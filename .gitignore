@@ -1,0 +1,36 @@
+# Local product data, including temporary and database sidecar files
+.env
+.env.*
+!.env.example
+.a23_token*
+..a23_token.*
+*.local.json*
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+test_files/
+debug_logs/
+batch_summaries/
+**/learning_data/*
+!**/learning_data/README.txt
+
+# Windows release attachments, expanded payload and build inputs
+runtime/
+文档智能提取-安装程序.exe
+文档智能提取.zip
+/windows-pack/dist/
+/windows-pack/build/
+/windows-pack/cache/
+/_offline_windows_runtime_cache
+
+# Local environments, QA runs and caches
+/qa-a23/
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.log

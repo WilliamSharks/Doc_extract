@@ -1,0 +1,2984 @@
+# -*- coding: utf-8 -*-
+"""Excel parsing functions and internal compatibility routes for the unified API."""
+from backend.llm_gateway import resolve_backend_engine as _a23_resolve_backend_engine, task_error_message
+
+from fastapi import UploadFile as excel_UploadFile, File as excel_File, Form as excel_Form, Depends as excel_Depends, HTTPException as excel_HTTPException, BackgroundTasks as excel_BackgroundTasks
+from backend.api_security import create_app
+from backend import file_storage as storage
+from backend.llm_gateway import public_task_result, redact_model_text, task_result_json
+from backend.model_endpoint import MODEL_MAX_RETRIES, model_http_client, model_request_errors, model_request_timeout, validate_base_url
+from fastapi.responses import FileResponse as excel_FileResponse, Response as excel_Response
+from sqlalchemy.orm import Session as excel_Session
+from backend.database import BatchResult, save_batch_result
+from typing import List as excel_List, Dict as excel_Dict, Any as excel_Any, Tuple as excel_Tuple, Union as excel_Union
+import openpyxl as excel_openpyxl
+import os as excel_os
+import docx as excel_docx
+import uuid as excel_uuid
+import json as excel_json
+import pandas as excel_pd
+import re as excel_re
+import time as excel_time
+import html as excel_html
+from copy import copy as excel_copy
+from backend.database import cancel_parse_task, create_parse_tasks, update_task, get_db as excel_get_db, ParseTask as excel_ParseTask
+from backend.llm_controller import analyze_document as excel__primary_analyze_document
+import logging as excel_logging
+excel_app = create_app(title='A23 智能解析 API - 通用结构化填表版')
+excel_logger = excel_logging.getLogger(__name__)
+
+def excel__read_file_for_langchain(file_path: str) -> str:
+    """Best-effort text extraction for fallback mode."""
+    _, ext = excel_os.path.splitext(str(file_path).lower())
+    ext = ext.lower()
+    try:
+        if ext in {'.txt', '.md', '.json', '.csv', '.html', '.htm', '.py'}:
+            with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+                return f.read()
+        if ext == '.docx':
+            doc = excel_docx.Document(file_path)
+            parts = []
+            seen = set()
+
+            def _append_docx_text(value):
+                value = str(value or '').strip()
+                if not value:
+                    return
+                norm = excel_re.sub(r'\s+', ' ', value).strip()
+                if not norm or norm in seen:
+                    return
+                seen.add(norm)
+                parts.append(value)
+
+            # Standard body paragraphs + tables (original behavior).
+            for p in doc.paragraphs:
+                _append_docx_text(p.text)
+            for table in doc.tables:
+                for row in table.rows:
+                    cells = [str(cell.text or '').strip() for cell in row.cells]
+                    if any(cells):
+                        _append_docx_text(' | '.join(cells))
+
+            # New-file compatibility: many Word files keep useful text in
+            # headers/footers or text boxes. python-docx's document.paragraphs
+            # does not expose text-box paragraphs, so add them as a fallback
+            # without replacing or removing the original extraction path.
+            try:
+                for section in doc.sections:
+                    for p in section.header.paragraphs:
+                        _append_docx_text(p.text)
+                    for p in section.footer.paragraphs:
+                        _append_docx_text(p.text)
+            except Exception:
+                pass
+
+            try:
+                import zipfile as _a23_zipfile
+                import xml.etree.ElementTree as _a23_et
+                _ns = {'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
+                with _a23_zipfile.ZipFile(file_path, 'r') as _zf:
+                    xml_names = [name for name in _zf.namelist() if name == 'word/document.xml' or name.startswith('word/header') or name.startswith('word/footer')]
+                    for xml_name in xml_names:
+                        try:
+                            root = _a23_et.fromstring(_zf.read(xml_name))
+                        except Exception:
+                            continue
+                        if xml_name == 'word/document.xml':
+                            paragraphs = root.findall('.//w:txbxContent//w:p', _ns)
+                        else:
+                            paragraphs = root.findall('.//w:p', _ns)
+                        for para in paragraphs:
+                            text_nodes = [node.text or '' for node in para.findall('.//w:t', _ns)]
+                            _append_docx_text(''.join(text_nodes))
+            except Exception:
+                pass
+
+            return '\n'.join(parts)
+        if ext == '.xlsx':
+            wb = excel_openpyxl.load_workbook(file_path, data_only=True, read_only=True)
+            try:
+                chunks = []
+                for sheet_name in wb.sheetnames[:3]:
+                    ws = wb[sheet_name]
+                    chunks.append(f'[Sheet] {sheet_name}')
+                    for idx, row in enumerate(ws.iter_rows(values_only=True)):
+                        if idx >= 80:
+                            break
+                        vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
+                        if vals:
+                            chunks.append(' | '.join(vals))
+                return '\n'.join(chunks)
+            finally:
+                wb.close()
+    except Exception as extract_err:
+        excel_logger.exception('LangChain fallback: file extraction failed for %s', file_path)
+        return f'[fallback-read-error] {extract_err}\n[file] {file_path}'
+    return f'[unsupported-file] {file_path}'
+
+def excel__langchain_model_kwargs(engine_name: str) -> dict:
+    from backend.llm_gateway import model_kwargs_from_engine
+    return model_kwargs_from_engine(engine_name)
+
+def excel__analyze_document_with_langchain(file_path: str, engine_name: str, user_requirement: str) -> str:
+    try:
+        from langchain_core.prompts import ChatPromptTemplate
+        from langchain_openai import ChatOpenAI
+    except Exception as import_err:
+        raise RuntimeError(f'原有解析链路失败，且 LangChain 依赖不可用: {import_err}') from import_err
+    model_kwargs = excel__langchain_model_kwargs(engine_name)
+    if not model_kwargs.get('api_key'):
+        raise RuntimeError('原有解析链路失败，且未配置 LangChain 可用的 API Key')
+    document_text = excel__read_file_for_langchain(file_path)
+    prompt = ChatPromptTemplate.from_messages([('system', '你是稳定、保守、可复现的文档结构化抽取助手。必须严格按用户要求和模板表头抽取；只输出合法 JSON；禁止解释、前言、备注、Markdown、代码块。不得凭空增删记录；同一输入重复运行时，记录粒度、字段名和记录数量应保持一致。'), ('human', '用户要求：\n{user_requirement}\n\n文件路径：{file_path}\n\n文档内容：\n{document_text}')])
+    base_url = validate_base_url(model_kwargs['base_url'], model_kwargs['provider_type'])
+    with model_http_client() as client, model_request_errors():
+        llm = ChatOpenAI(model=model_kwargs['model'], base_url=base_url, api_key=model_kwargs['api_key'], temperature=0,
+                         http_client=client, timeout=model_request_timeout(), max_retries=MODEL_MAX_RETRIES)
+        chain = prompt | llm
+        response = chain.invoke({'user_requirement': user_requirement, 'file_path': file_path, 'document_text': document_text[:120000]})
+    return redact_model_text(str(getattr(response, 'content', response)), model_kwargs)
+
+def excel_analyze_document(file_path: str, engine: str='DeepSeek', user_requirement: str='') -> str:
+    try:
+        return excel__primary_analyze_document(file_path, engine=engine, user_requirement=user_requirement)
+    except TimeoutError:
+        raise
+    except Exception as primary_err:
+        excel_logger.exception('Primary analyze_document failed, switching to LangChain fallback')
+        try:
+            return excel__analyze_document_with_langchain(file_path=file_path, engine_name=engine, user_requirement=user_requirement)
+        except Exception as fallback_err:
+            raise RuntimeError(f'主解析链路失败: {primary_err}; LangChain 兜底也失败: {fallback_err}') from fallback_err
+excel_EXCEL_MAX_ROWS = int(excel_os.getenv('EXCEL_EXTRACT_MAX_ROWS', '0'))
+excel_EXCEL_PREVIEW_ROWS = int(excel_os.getenv('EXCEL_PREVIEW_ROWS', '50'))
+excel_EXCEL_HEADER_SCAN_LIMIT = int(excel_os.getenv('EXCEL_HEADER_SCAN_LIMIT', '200'))
+
+def excel__effective_scan_limit(total: int, configured: int) -> int:
+    if total <= 0:
+        return 0
+    if configured <= 0:
+        return total
+    return min(total, configured)
+
+def excel__refresh_rows_metadata(payload: excel_Dict[str, excel_Any], preview_limit: int=excel_EXCEL_PREVIEW_ROWS) -> excel_Dict[str, excel_Any]:
+    """Keep rows-related metadata consistent after filtering or normalization."""
+    if not isinstance(payload, dict) or payload.get('mode') != 'rows':
+        return payload
+    rows = [row for row in payload.get('rows', []) or [] if isinstance(row, dict)]
+    payload['rows'] = rows
+    payload['preview_rows'] = rows[:preview_limit] if preview_limit and preview_limit > 0 else rows[:]
+    payload['row_count'] = len(rows)
+    return payload
+
+def excel_upsert_batch_result(db: excel_Session, batch_id: str, task_ids: excel_List[str], result_data: excel_Dict[str, excel_Any]):
+    save_batch_result(db, batch_id, excel_json.dumps(task_ids, ensure_ascii=False),
+                      excel_json.dumps(result_data, ensure_ascii=False))
+
+
+def excel_get_batch_result(db: excel_Session, batch_id: str):
+    row = db.get(BatchResult, batch_id)
+    if not row:
+        return None
+    return {'batch_id': row.batch_id, 'task_ids_json': row.task_ids_json, 'result_json': row.result_json}
+
+def excel_normalize_label(text: str) -> str:
+    if text is None:
+        return ""
+    text = str(text).strip().lower().replace("\n", "").replace("\r", "")
+    text = excel_re.sub(r"\s+", "", text)
+    text = excel_re.sub(r"[()（）\[\]【】{}<>《》'\"`·,，。:：;；/\\|_\-]", "", text)
+    return text
+
+def excel_get_full_rows_or_error(saved_data: excel_Dict[str, excel_Any]) -> excel_List[excel_Dict[str, excel_Any]]:
+    """Return full rows only; never use preview_rows for export or template filling."""
+    rows = saved_data.get('rows', []) if isinstance(saved_data, dict) else []
+    if isinstance(rows, list) and rows:
+        return rows
+    preview_rows = saved_data.get('preview_rows', []) if isinstance(saved_data, dict) else []
+    if isinstance(preview_rows, list) and preview_rows:
+        raise excel_HTTPException(status_code=409, detail={'message': '当前结果只包含预览数据 preview_rows，不能用于全量导出或填表；请重新解析源文件，确保保存完整 rows。', 'preview_row_count': len(preview_rows)})
+    raise excel_HTTPException(status_code=404, detail='当前结果没有完整 rows 数据，无法全量导出或填表')
+excel_TRACE_DOCUMENT_HTML_LIMIT = int(excel_os.getenv('TRACE_DOCUMENT_HTML_LIMIT', '700000'))
+excel_TRACE_ITEM_LIMIT = int(excel_os.getenv('TRACE_ITEM_LIMIT', '800'))
+excel_TRACE_XLSX_MAX_SHEETS = int(excel_os.getenv('TRACE_XLSX_MAX_SHEETS', '5'))
+excel_TRACE_XLSX_MAX_ROWS = int(excel_os.getenv('TRACE_XLSX_MAX_ROWS', '240'))
+excel_TRACE_XLSX_MAX_COLS = int(excel_os.getenv('TRACE_XLSX_MAX_COLS', '60'))
+excel_TRACE_TEXT_MAX_LINES = int(excel_os.getenv('TRACE_TEXT_MAX_LINES', '4000'))
+
+def excel__trace_escape(value: excel_Any) -> str:
+    return excel_html.escape(str(value if value is not None else ''), quote=True)
+
+def excel__trace_norm(value: excel_Any) -> str:
+    excel_text = str(value if value is not None else '').strip()
+    excel_text = excel_text.replace('，', ',')
+    excel_text = excel_re.sub('[\\s,]+', '', excel_text)
+    return excel_text.lower()
+
+def excel__trace_clip(value: excel_Any, limit: int=1200) -> str:
+    excel_text = str(value if value is not None else '').strip()
+    return excel_text[:limit]
+
+def excel__trace_effective_limit(total: int, configured: int) -> int:
+    """Return the effective trace preview size. configured <= 0 means unlimited; use carefully for trace pages."""
+    try:
+        total_value = max(0, int(total or 0))
+    except Exception:
+        total_value = 0
+    try:
+        configured_value = int(configured or 0)
+    except Exception:
+        configured_value = 0
+    if configured_value <= 0:
+        return total_value
+    return min(total_value, configured_value)
+
+def excel__trace_item_limit_reached(items: excel_List[excel_Dict[str, excel_Any]]) -> bool:
+    return excel_TRACE_ITEM_LIMIT > 0 and len(items) >= excel_TRACE_ITEM_LIMIT
+
+def excel__trace_append_limited(parts: excel_List[str], html_text: str) -> bool:
+    if excel_TRACE_DOCUMENT_HTML_LIMIT > 0:
+        current_len = sum((len(p) for p in parts))
+        if current_len + len(html_text) > excel_TRACE_DOCUMENT_HTML_LIMIT:
+            parts.append('<div class="trace-source-truncated">原文内容较长，定位页仅展示有限快照；提取结果和导出仍为全量。如需扩大定位范围，请适当调大 TRACE_DOCUMENT_HTML_LIMIT，不建议大文件设为 0。</div>')
+            return False
+    parts.append(html_text)
+    return True
+
+def excel__build_xlsx_trace_source(file_path: str, source_filename: str) -> excel_Dict[str, excel_Any]:
+    """Build an HTML preview plus a rich cell index for accurate provenance locating.
+
+    The previous index kept only the first selector for a normalized value. That is
+    unsafe for tables where values such as 0, 5, 7, city names, or dates repeat.
+    This version stores every candidate cell with its row context, so selector
+    resolution can score value + row context instead of returning the first match.
+    """
+    wb = excel_openpyxl.load_workbook(file_path, data_only=True, read_only=False)
+    cell_index: excel_Dict[str, excel_Any] = {'__cells__': []}
+    parts: excel_List[str] = [f'<div class="trace-source-document trace-source-xlsx" data-source-file="{excel__trace_escape(source_filename)}">', f'<div class="trace-source-title">{excel__trace_escape(source_filename)}</div>']
+    try:
+        for ws_idx, ws in enumerate(wb.worksheets[:excel__trace_effective_limit(len(wb.worksheets), excel_TRACE_XLSX_MAX_SHEETS)]):
+            if not excel__trace_append_limited(parts, f'<section class="trace-source-sheet" data-source-sheet="{excel__trace_escape(ws.title)}"><h3>{excel__trace_escape(ws.title)}</h3><table class="trace-source-table"><tbody>'):
+                break
+            max_rows = excel__trace_effective_limit(ws.max_row or 0, excel_TRACE_XLSX_MAX_ROWS)
+            max_cols = excel__trace_effective_limit(ws.max_column or 0, excel_TRACE_XLSX_MAX_COLS)
+            header_by_col: excel_Dict[int, str] = {}
+            for probe in ws.iter_rows(min_row=1, max_row=min(max_rows, 12), max_col=max_cols):
+                values = ['' if c.value is None else str(c.value).strip() for c in probe]
+                non_empty = [v for v in values if v]
+                if len(non_empty) >= 2:
+                    header_by_col = {idx + 1: value for idx, value in enumerate(values) if value}
+                    break
+            for row in ws.iter_rows(min_row=1, max_row=max_rows, max_col=max_cols):
+                row_values = ['' if cell.value is None else str(cell.value) for cell in row]
+                row_non_empty = [excel_text.strip() for excel_text in row_values if str(excel_text).strip()]
+                row_has_value = bool(row_non_empty)
+                if not row_has_value:
+                    continue
+                row_text = ' '.join(row_non_empty)
+                row_norm = excel__trace_norm(row_text)
+                row_cells = []
+                for cell, excel_text in zip(row, row_values):
+                    selector = f'{ws.title}!{cell.coordinate}'
+                    norm = excel__trace_norm(excel_text)
+                    header_text = header_by_col.get(cell.column, '')
+                    if norm:
+                        if norm not in cell_index:
+                            cell_index[norm] = selector
+                        cell_index['__cells__'].append({'selector': selector, 'value': str(excel_text), 'norm': norm, 'row_text': row_text, 'row_norm': row_norm, 'sheet': ws.title, 'row': cell.row, 'col': cell.column, 'header': header_text, 'header_norm': excel__trace_norm(header_text)})
+                    tag = 'th' if cell.row == 1 else 'td'
+                    row_cells.append(f'<{tag} data-source-cell="{excel__trace_escape(selector)}" data-source-sheet="{excel__trace_escape(ws.title)}" data-source-row="{cell.row}" data-source-col="{cell.column}" data-source-norm="{excel__trace_escape(norm)}">{excel__trace_escape(excel_text)}</{tag}>')
+                if not excel__trace_append_limited(parts, f'''<tr data-source-row="{excel__trace_escape(ws.title)}!{row[0].row}" data-source-row-norm="{excel__trace_escape(row_norm)}">{''.join(row_cells)}</tr>'''):
+                    break
+            if not excel__trace_append_limited(parts, '</tbody></table></section>'):
+                break
+    finally:
+        wb.close()
+    parts.append('</div>')
+    return {'html': ''.join(parts), 'cell_index': cell_index, 'type': 'xlsx'}
+
+def excel__build_docx_trace_source(file_path: str, source_filename: str) -> excel_Dict[str, excel_Any]:
+    """Build DOCX preview with stable paragraph/block anchors plus table-cell indexes.
+
+    Paragraphs are first-class provenance targets. This keeps natural-language DOCX
+    locating deterministic instead of forcing the browser to rescan the whole preview.
+    Existing table-cell indexing is preserved unchanged.
+    """
+    document = excel_docx.Document(file_path)
+    cell_index: excel_Dict[str, excel_Any] = {'__cells__': [], '__blocks__': []}
+    parts: excel_List[str] = [f'<div class="trace-source-document trace-source-docx" data-source-file="{excel__trace_escape(source_filename)}">', f'<div class="trace-source-title">{excel__trace_escape(source_filename)}</div>']
+    for idx, para in enumerate(document.paragraphs):
+        excel_text = str(para.text or '').strip()
+        if not excel_text:
+            continue
+        selector = f'p{idx}'
+        norm = excel__trace_norm(excel_text)
+        cell_index['__blocks__'].append({'selector': selector, 'value': excel_text, 'text': excel_text, 'norm': norm, 'type': 'paragraph', 'index': idx})
+        if not excel__trace_append_limited(parts, f'<p data-source-block="{excel__trace_escape(selector)}" data-source-norm="{excel__trace_escape(norm)}">{excel__trace_escape(excel_text)}</p>'):
+            break
+    for table_idx, table in enumerate(document.tables):
+        if not excel__trace_append_limited(parts, f'<section class="trace-source-sheet" data-source-table="{table_idx}"><h3>表格 {table_idx + 1}</h3><table class="trace-source-table"><tbody>'):
+            break
+        header_by_col: excel_Dict[int, str] = {}
+        try:
+            if table.rows:
+                header_by_col = {idx: str(cell.text or '').strip() for idx, cell in enumerate(table.rows[0].cells)}
+        except Exception:
+            header_by_col = {}
+        for row_idx, row in enumerate(table.rows):
+            row_texts = [str(cell.text or '').strip() for cell in row.cells]
+            row_non_empty = [excel_text for excel_text in row_texts if excel_text]
+            if not row_non_empty:
+                continue
+            row_text = ' '.join(row_non_empty)
+            row_norm = excel__trace_norm(row_text)
+            cells = []
+            for col_idx, cell in enumerate(row.cells):
+                excel_text = str(cell.text or '').strip()
+                selector = f't{table_idx}-r{row_idx}-c{col_idx}'
+                norm = excel__trace_norm(excel_text)
+                header_text = header_by_col.get(col_idx, '')
+                if norm:
+                    if norm not in cell_index:
+                        cell_index[norm] = selector
+                    cell_index['__cells__'].append({'selector': selector, 'value': excel_text, 'norm': norm, 'row_text': row_text, 'row_norm': row_norm, 'sheet': f'表格 {table_idx + 1}', 'row': row_idx + 1, 'col': col_idx + 1, 'header': header_text, 'header_norm': excel__trace_norm(header_text)})
+                tag = 'th' if row_idx == 0 else 'td'
+                cells.append(f'<{tag} data-source-block="{excel__trace_escape(selector)}" data-source-cell="{excel__trace_escape(selector)}" data-source-row="{row_idx + 1}" data-source-col="{col_idx + 1}" data-source-norm="{excel__trace_escape(norm)}">{excel__trace_escape(excel_text)}</{tag}>')
+            if not excel__trace_append_limited(parts, f'<tr data-source-row="t{table_idx}-r{row_idx}" data-source-row-norm="{excel__trace_escape(row_norm)}">{"".join(cells)}</tr>'):
+                break
+        if not excel__trace_append_limited(parts, '</tbody></table></section>'):
+            break
+    parts.append('</div>')
+    return {'html': ''.join(parts), 'cell_index': cell_index, 'type': 'docx'}
+
+def excel__build_text_trace_source(file_path: str, source_filename: str) -> excel_Dict[str, excel_Any]:
+    try:
+        with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+            raw_text = f.read()
+    except Exception:
+        raw_text = excel__read_file_for_langchain(file_path)
+    cell_index: excel_Dict[str, excel_Any] = {'__cells__': [], '__blocks__': []}
+    parts: excel_List[str] = [f'<div class="trace-source-document trace-source-text" data-source-file="{excel__trace_escape(source_filename)}">', f'<div class="trace-source-title">{excel__trace_escape(source_filename)}</div>']
+    all_lines = str(raw_text or '').splitlines()
+    for idx, line in enumerate(all_lines[:excel__trace_effective_limit(len(all_lines), excel_TRACE_TEXT_MAX_LINES)]):
+        excel_text = line.strip()
+        if not excel_text:
+            continue
+        selector = f'l{idx}'
+        norm = excel__trace_norm(excel_text)
+        cell_index['__blocks__'].append({'selector': selector, 'value': excel_text, 'text': excel_text, 'norm': norm, 'type': 'line', 'index': idx})
+        if not excel__trace_append_limited(parts, f'<p data-source-block="{excel__trace_escape(selector)}" data-source-norm="{excel__trace_escape(norm)}">{excel__trace_escape(excel_text)}</p>'):
+            break
+    parts.append('</div>')
+    return {'html': ''.join(parts), 'cell_index': cell_index, 'type': 'text'}
+
+def excel_build_source_trace_document(file_path: str, source_filename: str) -> excel_Dict[str, excel_Any]:
+    ext = excel_os.path.splitext(str(file_path).lower())[1]
+    try:
+        if ext == '.xlsx':
+            return excel__build_xlsx_trace_source(file_path, source_filename)
+        if ext == '.docx':
+            return excel__build_docx_trace_source(file_path, source_filename)
+        return excel__build_text_trace_source(file_path, source_filename)
+    except Exception as exc:
+        return {'html': f'<div class="trace-source-document" data-source-file="{excel__trace_escape(source_filename)}"><div class="trace-source-title">{excel__trace_escape(source_filename)}</div><p>原文预览生成失败：{excel__trace_escape(exc)}</p></div>', 'cell_index': {}, 'type': ext.lstrip('.') or 'unknown'}
+
+def excel__trace_is_numeric_like(value: excel_Any) -> bool:
+    excel_text = str(value if value is not None else '').strip().replace(',', '').replace('，', '')
+    return bool(excel_re.fullmatch('[-+]?\\d+(?:\\.\\d+)?%?', excel_text))
+
+def excel__trace_is_weak_locator_value(value: excel_Any) -> bool:
+    norm = excel__trace_norm(value)
+    if not norm:
+        return True
+    if excel__trace_is_numeric_like(value) and len(norm.replace('%', '')) <= 2:
+        return True
+    return len(norm) <= 1
+
+def excel__trace_context_tokens(*values: excel_Any) -> excel_List[str]:
+    tokens: excel_List[str] = []
+    seen = set()
+
+    def add(token: excel_Any):
+        excel_text = str(token if token is not None else '').strip()
+        if not excel_text:
+            return
+        norm = excel__trace_norm(excel_text)
+        if not norm or norm in seen:
+            return
+        seen.add(norm)
+        tokens.append(excel_text)
+    for value in values:
+        excel_text = str(value if value is not None else '').strip()
+        if not excel_text:
+            continue
+        if len(excel_text) <= 120:
+            add(excel_text)
+        for part in excel_re.split('[\\s,，、;；/|]+', excel_text):
+            add(part)
+    return tokens
+
+def excel__trace_token_weight(token: excel_Any) -> int:
+    norm = excel__trace_norm(token)
+    if not norm:
+        return 0
+    if excel__trace_is_numeric_like(token):
+        return 3 if len(norm.replace('%', '')) <= 2 else 10
+    if len(norm) >= 8:
+        return 42
+    if len(norm) >= 4:
+        return 30
+    if len(norm) >= 2:
+        return 14
+    return 3
+
+def excel__trace_field_similarity_score(field_context: excel_Any, header: excel_Any) -> int:
+    field_norm = excel__trace_norm(field_context)
+    header_norm = excel__trace_norm(header)
+    if not field_norm or not header_norm:
+        return 0
+    if field_norm == header_norm:
+        return 50
+    if field_norm in header_norm or header_norm in field_norm:
+        return 28
+    score = 0
+    for token in excel__trace_context_tokens(field_context):
+        token_norm = excel__trace_norm(token)
+        if len(token_norm) >= 2 and token_norm in header_norm:
+            score += 10
+    return min(score, 30)
+
+def excel__trace_numeric_canonical(value: excel_Any) -> str:
+    text = str(value if value is not None else '').strip().replace('，', ',').replace(' ', '')
+    if not excel_re.fullmatch(r'[-+]?\d[\d,]*(?:\.\d+)?%?', text):
+        return ''
+    return text.replace(',', '').lstrip('+')
+
+def excel__trace_text_contains_value(source_text: excel_Any, value: excel_Any) -> bool:
+    """Type-aware value matching; numeric values are matched as complete numbers."""
+    value_text = str(value if value is not None else '').strip()
+    if not value_text:
+        return False
+    canonical = excel__trace_numeric_canonical(value_text)
+    if canonical:
+        tokens = excel_re.findall(r'[-+]?\d[\d,，]*(?:\.\d+)?%?', str(source_text or ''))
+        return any(excel__trace_numeric_canonical(token) == canonical for token in tokens)
+    norm = excel__trace_norm(value_text)
+    source_norm = excel__trace_norm(source_text)
+    return bool(norm and source_norm and (norm == source_norm or norm in source_norm))
+
+def excel__trace_blocks_from_index(cell_index: excel_Dict[str, excel_Any]) -> excel_List[excel_Dict[str, excel_Any]]:
+    blocks = cell_index.get('__blocks__') if isinstance(cell_index, dict) else None
+    return [b for b in (blocks or []) if isinstance(b, dict) and str(b.get('text') or b.get('value') or '').strip()]
+
+def excel__trace_score_source_block_for_pairs(block: excel_Dict[str, excel_Any], pairs: excel_List[excel_Dict[str, excel_Any]]) -> excel_Tuple[int, excel_Dict[str, excel_Any]]:
+    block_text = str(block.get('text') or block.get('value') or '')
+    if not block_text or not pairs:
+        return (-1, {})
+    score = 0
+    hit_count = 0
+    identity_hit_count = 0
+    strong_hit_count = 0
+    numeric_hit_count = 0
+    weak_hit_count = 0
+    missing_identity_count = 0
+    for pair in pairs:
+        value = str(pair.get('value') or '').strip()
+        if not value or value in {'—', '-'}:
+            continue
+        field = str(pair.get('field') or '')
+        identity = excel__trace_is_identity_field_name(field)
+        weak = excel__trace_is_weak_locator_value(value)
+        if not excel__trace_text_contains_value(block_text, value):
+            if identity and not weak:
+                missing_identity_count += 1
+            continue
+        hit_count += 1
+        if identity and not weak:
+            identity_hit_count += 1
+            score += 115 + excel__trace_row_value_weight(value)
+        elif weak:
+            weak_hit_count += 1
+            score += 6
+        elif excel__trace_is_numeric_like(value):
+            numeric_hit_count += 1
+            strong_hit_count += 1
+            score += 34 + excel__trace_row_value_weight(value)
+        else:
+            strong_hit_count += 1
+            score += 48 + excel__trace_row_value_weight(value)
+        field_norm = excel__trace_norm(field)
+        if field_norm and len(field_norm) >= 2 and field_norm in excel__trace_norm(block_text):
+            score += 8
+    identity_pairs = [p for p in pairs if excel__trace_is_identity_field_name(p.get('field')) and not excel__trace_is_weak_locator_value(p.get('value'))]
+    strong_pairs = [p for p in pairs if not excel__trace_is_weak_locator_value(p.get('value'))]
+    if hit_count == 0:
+        return (-1, {'hit_count': 0})
+    if identity_pairs and identity_hit_count == 0:
+        return (-1, {'hit_count': hit_count, 'identity_hit_count': 0})
+    if len(strong_pairs) >= 3 and strong_hit_count + identity_hit_count < 2:
+        return (-1, {'hit_count': hit_count, 'strong_hit_count': strong_hit_count})
+    score += hit_count * 10 + identity_hit_count * 35 + min(strong_hit_count, 4) * 16 + min(numeric_hit_count, 4) * 5
+    score -= missing_identity_count * 55
+    return (score, {'hit_count': hit_count, 'identity_hit_count': identity_hit_count, 'strong_hit_count': strong_hit_count, 'numeric_hit_count': numeric_hit_count, 'weak_hit_count': weak_hit_count})
+
+def excel__trace_find_block_for_result_row(cell_index: excel_Dict[str, excel_Any], row: excel_Dict[str, excel_Any], columns: excel_List[str]) -> excel_Dict[str, excel_Any]:
+    if not isinstance(row, dict):
+        return {'selector': '', 'confidence': 0}
+    pairs = []
+    for idx, col in enumerate(columns or list(row.keys())):
+        value = row.get(col, '')
+        if value is None or not str(value).strip() or str(value).strip() in {'—', '-'}:
+            continue
+        pairs.append({'field': str(col), 'value': str(value).strip(), 'col_index': idx})
+    blocks = excel__trace_blocks_from_index(cell_index)
+    if not pairs or not blocks:
+        return {'selector': '', 'confidence': 0}
+    ranked = []
+    for block in blocks:
+        score, details = excel__trace_score_source_block_for_pairs(block, pairs)
+        if score >= 0:
+            ranked.append((score, block, details))
+    ranked.sort(key=lambda x: x[0], reverse=True)
+    if not ranked:
+        return {'selector': '', 'confidence': 0}
+    best_score, best, details = ranked[0]
+    second_score = ranked[1][0] if len(ranked) > 1 else -1
+    strong_count = sum(1 for p in pairs if not excel__trace_is_weak_locator_value(p.get('value')))
+    threshold = 105 if strong_count >= 2 else 82
+    ambiguous = second_score >= 0 and best_score - second_score < 18
+    selector = '' if best_score < threshold or ambiguous else str(best.get('selector') or '')
+    return {'selector': selector, 'confidence': int(best_score), 'second_confidence': int(second_score), 'ambiguous': ambiguous, 'match_details': details, 'text': excel__trace_clip(best.get('text') or best.get('value') or '', 1500)}
+
+def excel__trace_find_value_block_selector(cell_index: excel_Dict[str, excel_Any], value: excel_Any, row_context: excel_Any='', field_context: excel_Any='', row_label: excel_Any='') -> excel_Dict[str, excel_Any]:
+    blocks = excel__trace_blocks_from_index(cell_index)
+    if not blocks or not str(value or '').strip():
+        return {'selector': '', 'confidence': 0}
+    context_tokens = excel__trace_context_tokens(row_label, row_context)
+    ranked = []
+    for block in blocks:
+        block_text = str(block.get('text') or block.get('value') or '')
+        if not excel__trace_text_contains_value(block_text, value):
+            continue
+        score = 105 if not excel__trace_is_weak_locator_value(value) else 58
+        block_norm = excel__trace_norm(block_text)
+        for token in context_tokens:
+            token_norm = excel__trace_norm(token)
+            if not token_norm or excel__trace_is_weak_locator_value(token):
+                continue
+            if excel__trace_text_contains_value(block_text, token):
+                score += min(42, excel__trace_token_weight(token))
+        field_norm = excel__trace_norm(field_context)
+        if field_norm and len(field_norm) >= 2 and field_norm in block_norm:
+            score += 10
+        ranked.append((score, block))
+    ranked.sort(key=lambda x: x[0], reverse=True)
+    if not ranked:
+        return {'selector': '', 'confidence': 0}
+    best_score, best = ranked[0]
+    second_score = ranked[1][0] if len(ranked) > 1 else -1
+    ambiguous = second_score >= 0 and best_score - second_score < (24 if excel__trace_is_weak_locator_value(value) else 14)
+    selector = '' if ambiguous else str(best.get('selector') or '')
+    return {'selector': selector, 'confidence': int(best_score), 'second_confidence': int(second_score), 'ambiguous': ambiguous, 'text': excel__trace_clip(best.get('text') or best.get('value') or '', 1500)}
+
+def excel__trace_find_selector(cell_index: excel_Dict[str, excel_Any], value: excel_Any, row_context: excel_Any='', field_context: excel_Any='', row_label: excel_Any='', col_index: excel_Any=None) -> str:
+    """Resolve a source selector using value plus row/field context.
+
+    Repeated short numeric values are intentionally not resolved by value alone;
+    returning an empty selector is safer than jumping to the wrong row. The
+    front-end can then use row-level fuzzy scoring over the rendered source table.
+    """
+    if not cell_index:
+        return ''
+    norm = excel__trace_norm(value)
+    if not norm:
+        return ''
+    rich_cells = cell_index.get('__cells__') if isinstance(cell_index, dict) else None
+    if isinstance(rich_cells, list) and rich_cells:
+        candidates = []
+        for rec in rich_cells:
+            key = str(rec.get('norm') or '')
+            if not key:
+                continue
+            exact = key == norm
+            partial = len(norm) >= 2 and (norm in key or key in norm)
+            if exact or partial:
+                candidates.append((rec, exact))
+        if not candidates:
+            return ''
+        context_tokens = excel__trace_context_tokens(row_label, row_context)
+        best_selector = ''
+        best_score = -1
+        for rec, exact in candidates:
+            score = 220 if exact else 135
+            row_norm = str(rec.get('row_norm') or '')
+            cell_norm = str(rec.get('norm') or '')
+            for token in context_tokens:
+                token_norm = excel__trace_norm(token)
+                if not token_norm:
+                    continue
+                if token_norm in row_norm:
+                    score += excel__trace_token_weight(token)
+                    if token_norm == cell_norm:
+                        score += 10
+            score += excel__trace_field_similarity_score(field_context, rec.get('header', ''))
+            try:
+                if col_index is not None and abs(int(rec.get('col', 0)) - int(col_index) - 1) <= 1:
+                    score += 2
+            except Exception:
+                pass
+            if score > best_score:
+                best_score = score
+                best_selector = str(rec.get('selector') or '')
+        if len(candidates) > 1 and excel__trace_is_weak_locator_value(value):
+            contextual_floor = 235
+            if best_score < contextual_floor:
+                return ''
+        return best_selector
+    if norm in cell_index:
+        return str(cell_index[norm] or '')
+    if len(norm) >= 2:
+        for key, selector in cell_index.items():
+            if str(key).startswith('__'):
+                continue
+            if norm in str(key) or str(key) in norm:
+                if excel__trace_is_weak_locator_value(value):
+                    return ''
+                return str(selector or '')
+    return ''
+
+def excel__trace_row_selector_from_cell_rec(rec: excel_Dict[str, excel_Any]) -> str:
+    selector = str(rec.get('selector') or '').strip()
+    if selector:
+        m = excel_re.match('^(t\\d+-r\\d+)-c\\d+$', selector)
+        if m:
+            return m.group(1)
+    sheet = str(rec.get('sheet') or '').strip()
+    row = rec.get('row')
+    try:
+        row_int = int(row)
+    except Exception:
+        row_int = 0
+    if sheet and row_int > 0:
+        return f'{sheet}!{row_int}'
+    return ''
+
+def excel__trace_source_rows_from_index(cell_index: excel_Dict[str, excel_Any]) -> excel_List[excel_Dict[str, excel_Any]]:
+    """Return source rows reconstructed from the rich cell index.
+
+    Row-level provenance is the only reliable locator for tabular data with many
+    repeated values. This helper groups the already-built source cell index by
+    physical source row, preserving workbook/table order.
+    """
+    rich_cells = cell_index.get('__cells__') if isinstance(cell_index, dict) else None
+    if not isinstance(rich_cells, list) or not rich_cells:
+        return []
+    grouped: excel_Dict[str, excel_Dict[str, excel_Any]] = {}
+    order: excel_List[str] = []
+    for rec in rich_cells:
+        if not isinstance(rec, dict):
+            continue
+        row_selector = excel__trace_row_selector_from_cell_rec(rec)
+        if not row_selector:
+            continue
+        if row_selector not in grouped:
+            grouped[row_selector] = {'selector': row_selector, 'sheet': str(rec.get('sheet') or ''), 'row': rec.get('row'), 'row_text': str(rec.get('row_text') or ''), 'row_norm': str(rec.get('row_norm') or ''), 'cells': []}
+            order.append(row_selector)
+        grouped[row_selector]['cells'].append(rec)
+        if not grouped[row_selector].get('row_text') and rec.get('row_text'):
+            grouped[row_selector]['row_text'] = str(rec.get('row_text') or '')
+        if not grouped[row_selector].get('row_norm') and rec.get('row_norm'):
+            grouped[row_selector]['row_norm'] = str(rec.get('row_norm') or '')
+    rows = []
+    for selector in order:
+        row = grouped[selector]
+        if not row.get('row_norm'):
+            values = [str(c.get('value') or '') for c in row.get('cells', []) if str(c.get('value') or '').strip()]
+            row['row_text'] = ' '.join(values)
+            row['row_norm'] = excel__trace_norm(row['row_text'])
+        rows.append(row)
+    return rows
+
+def excel__trace_is_identity_field_name(field: excel_Any) -> bool:
+    excel_text = str(field or '').strip().lower()
+    return bool(excel_re.search('城市|市|区|地区|县|站点|站名|名称|姓名|公司|机构|单位|项目|对象|地址|国家|大洲|省份|日期|时间|country|region|continent|province|state|city|county|district|site|station|name|date|time|location', excel_text, excel_re.I))
+
+def excel__trace_row_value_weight(value: excel_Any) -> int:
+    norm = excel__trace_norm(value)
+    if not norm:
+        return 0
+    if excel__trace_is_weak_locator_value(value):
+        return 4
+    compact = str(value or '').strip().replace('，', ',')
+    if excel_re.fullmatch('[-+]?\\d[\\d,]*(?:\\.\\d+)?%?', compact.replace(' ', '')):
+        return 22 if len(norm.replace('%', '')) >= 4 else 10
+    if len(norm) >= 8:
+        return 42
+    if len(norm) >= 4:
+        return 30
+    return 16
+
+def excel__trace_cell_value_matches(value_norm: str, cell_norm: str) -> bool:
+    if not value_norm or not cell_norm:
+        return False
+    if value_norm == cell_norm:
+        return True
+    return len(value_norm) >= 4 and (value_norm in cell_norm or cell_norm in value_norm)
+
+def excel__trace_score_source_row_for_result_row(source_row: excel_Dict[str, excel_Any], pairs: excel_List[excel_Dict[str, excel_Any]]) -> excel_Tuple[int, excel_Dict[str, excel_Any]]:
+    row_norm = str(source_row.get('row_norm') or '')
+    cells = source_row.get('cells') or []
+    if not row_norm or not cells or (not pairs):
+        return (-1, {})
+    score = 0
+    hit_count = 0
+    strong_hit_count = 0
+    identity_hit_count = 0
+    weak_hit_count = 0
+    field_header_hit_count = 0
+    missing_identity_count = 0
+    missing_strong_count = 0
+    for pair in pairs:
+        value = pair.get('value')
+        value_norm = excel__trace_norm(value)
+        if not value_norm or value_norm in {'—', '-', 'none', 'null'}:
+            continue
+        field = pair.get('field', '')
+        is_identity = excel__trace_is_identity_field_name(field)
+        is_weak = excel__trace_is_weak_locator_value(value)
+        matched_cells = [c for c in cells if excel__trace_cell_value_matches(value_norm, str(c.get('norm') or ''))]
+        if not matched_cells:
+            if is_identity and (not is_weak):
+                missing_identity_count += 1
+            elif not is_weak:
+                missing_strong_count += 1
+            continue
+        hit_count += 1
+        if is_weak:
+            weak_hit_count += 1
+        else:
+            strong_hit_count += 1
+        if is_identity and (not is_weak):
+            identity_hit_count += 1
+        base = excel__trace_row_value_weight(value)
+        best_cell_bonus = 0
+        for cell in matched_cells:
+            cell_score = base
+            if excel__trace_norm(value) == str(cell.get('norm') or ''):
+                cell_score += 12
+            header_score = excel__trace_field_similarity_score(field, cell.get('header', ''))
+            if header_score:
+                cell_score += header_score
+                field_header_hit_count += 1
+            try:
+                if pair.get('col_index') is not None and abs(int(cell.get('col', 0)) - int(pair.get('col_index')) - 1) <= 1:
+                    cell_score += 2
+            except Exception:
+                pass
+            best_cell_bonus = max(best_cell_bonus, cell_score)
+        score += best_cell_bonus
+    identity_pairs = [p for p in pairs if excel__trace_is_identity_field_name(p.get('field')) and (not excel__trace_is_weak_locator_value(p.get('value')))]
+    strong_pairs = [p for p in pairs if not excel__trace_is_weak_locator_value(p.get('value'))]
+    if hit_count == 0:
+        return (-1, {'hit_count': hit_count})
+    if identity_pairs and identity_hit_count == 0:
+        return (-1, {'hit_count': hit_count, 'identity_hit_count': identity_hit_count})
+    if len(identity_pairs) >= 2 and identity_hit_count < min(2, len(identity_pairs)) and (weak_hit_count < 3):
+        return (-1, {'hit_count': hit_count, 'identity_hit_count': identity_hit_count})
+    if strong_pairs and strong_hit_count == 0:
+        return (-1, {'hit_count': hit_count, 'strong_hit_count': strong_hit_count})
+    if len(strong_pairs) >= 3 and strong_hit_count < 2:
+        return (-1, {'hit_count': hit_count, 'strong_hit_count': strong_hit_count})
+    if not strong_pairs and hit_count < 3:
+        return (-1, {'hit_count': hit_count})
+    score += hit_count * 8
+    score += strong_hit_count * 20
+    score += identity_hit_count * 35
+    score += min(field_header_hit_count, 3) * 8
+    try:
+        source_row_number = int(source_row.get('row') or 0)
+        if source_row_number <= 1:
+            score -= 120
+    except Exception:
+        pass
+    header_norms = [str(c.get('header_norm') or '') for c in cells if c.get('header_norm')]
+    cell_norms = [str(c.get('norm') or '') for c in cells if c.get('norm')]
+    if header_norms and cell_norms and (sum((1 for n in cell_norms if n in set(header_norms))) >= max(2, len(cell_norms) // 2)):
+        score -= 80
+    score -= missing_identity_count * 45
+    score -= max(0, missing_strong_count - 2) * 10
+    return (score, {'hit_count': hit_count, 'strong_hit_count': strong_hit_count, 'identity_hit_count': identity_hit_count, 'weak_hit_count': weak_hit_count})
+
+def excel__trace_find_row_selector(cell_index: excel_Dict[str, excel_Any], row: excel_Dict[str, excel_Any], columns: excel_List[str]) -> excel_Dict[str, excel_Any]:
+    """Find the physical source row for an extracted result row.
+
+    This returns a row selector such as ``Sheet1!135`` or ``t0-r134``. The front
+    end can use that selector directly instead of guessing from individual cell
+    values. Low-confidence matches deliberately return an empty selector.
+    """
+    if not isinstance(row, dict):
+        return {'selector': '', 'confidence': 0}
+    pairs: excel_List[excel_Dict[str, excel_Any]] = []
+    for idx, col in enumerate(columns or list(row.keys())):
+        value = row.get(col, '')
+        if value is None:
+            continue
+        excel_text = str(value).strip()
+        if not excel_text or excel_text in {'—', '-'}:
+            continue
+        pairs.append({'field': str(col), 'value': excel_text, 'col_index': idx})
+    if not pairs:
+        return {'selector': '', 'confidence': 0}
+    source_rows = excel__trace_source_rows_from_index(cell_index)
+    if not source_rows:
+        return {'selector': '', 'confidence': 0}
+    best: excel_Dict[str, excel_Any] | None = None
+    best_score = -1
+    second_score = -1
+    best_details: excel_Dict[str, excel_Any] = {}
+    for source_row in source_rows:
+        score, details = excel__trace_score_source_row_for_result_row(source_row, pairs)
+        if score > best_score:
+            second_score = best_score
+            best_score = score
+            best = source_row
+            best_details = details
+        elif score > second_score:
+            second_score = score
+    if not best:
+        return {'selector': '', 'confidence': 0}
+    strong_pair_count = sum((1 for p in pairs if not excel__trace_is_weak_locator_value(p.get('value'))))
+    threshold = 95 if strong_pair_count >= 2 else 70
+    if best_score < threshold:
+        return {'selector': '', 'confidence': int(best_score)}
+    if second_score >= 0 and best_score - second_score < 18:
+        return {'selector': '', 'confidence': int(best_score), 'ambiguous': True}
+    return {'selector': str(best.get('selector') or ''), 'confidence': int(best_score), 'match_details': best_details}
+
+def excel__trace_append_item(items: excel_List[excel_Dict[str, excel_Any]], item: excel_Dict[str, excel_Any]) -> None:
+    if excel__trace_item_limit_reached(items):
+        return
+    value = excel__trace_clip(item.get('value', ''), 1000)
+    quote = excel__trace_clip(item.get('quote', ''), 1500)
+    search_text = excel__trace_clip(item.get('search_text') or quote or value, 1500)
+    if not value and (not search_text):
+        return
+    safe_item = {
+        'id': item.get('id') or f'trace-{len(items)}',
+        'field': excel__trace_clip(item.get('field', ''), 300),
+        'value': value,
+        'quote': quote,
+        'search_text': search_text,
+        'source_file': excel__trace_clip(item.get('source_file', ''), 500),
+        'source_selector': excel__trace_clip(item.get('source_selector', ''), 500),
+        'source_row_selector': excel__trace_clip(item.get('source_row_selector', ''), 500),
+        'source_block': excel__trace_clip(item.get('source_block', ''), 500),
+        'source_context': excel__trace_clip(item.get('source_context', ''), 1500),
+    }
+    for score_key in ['source_row_confidence', 'source_block_confidence']:
+        if score_key in item:
+            safe_item[score_key] = item.get(score_key)
+    for optional_key in ['row_index', 'col_index', 'task_id', 'row_label', 'row_context', 'field_context']:
+        if optional_key in item:
+            safe_item[optional_key] = excel__trace_clip(item.get(optional_key, ''), 1000) if optional_key in {'row_label', 'row_context', 'field_context'} else item.get(optional_key)
+    items.append(safe_item)
+
+def excel_build_trace_items_for_result(result_data: excel_Dict[str, excel_Any], source_filename: str, cell_index: excel_Dict[str, str]) -> excel_List[excel_Dict[str, excel_Any]]:
+    items: excel_List[excel_Dict[str, excel_Any]] = []
+    if not isinstance(result_data, dict):
+        return items
+    if isinstance(result_data.get('fields'), dict):
+        for field_name, info in result_data.get('fields', {}).items():
+            if isinstance(info, dict):
+                value = info.get('value', '')
+                quote = info.get('quote', '')
+                item_source = info.get('source_file') or source_filename
+            else:
+                value = info
+                quote = ''
+                item_source = source_filename
+            source_selector = excel__trace_find_selector(cell_index, value, row_context=quote, field_context=field_name)
+            block_match = excel__trace_find_value_block_selector(cell_index, value, row_context=quote, field_context=field_name)
+            excel__trace_append_item(items, {
+                'id': f'field-{len(items)}', 'field': field_name, 'value': value, 'quote': quote,
+                'search_text': quote or value, 'source_file': item_source, 'source_selector': source_selector,
+                'source_block': block_match.get('selector', ''), 'source_block_confidence': block_match.get('confidence', 0),
+                'source_context': block_match.get('text', '')
+            })
+    rows = result_data.get('rows') or result_data.get('preview_rows') or []
+    if isinstance(rows, list) and rows:
+        columns = result_data.get('columns') or result_data.get('template_headers') or []
+        if not columns:
+            seen: excel_List[str] = []
+            for row in rows:
+                if isinstance(row, dict):
+                    for key in row.keys():
+                        if key not in seen:
+                            seen.append(key)
+            columns = seen
+        for row_idx, row in enumerate(rows):
+            if not isinstance(row, dict):
+                continue
+            row_match = excel__trace_find_row_selector(cell_index, row, columns)
+            block_match = excel__trace_find_block_for_result_row(cell_index, row, columns)
+            source_row_selector = str(row_match.get('selector') or '')
+            source_row_confidence = row_match.get('confidence', 0)
+            source_block = str(block_match.get('selector') or '')
+            source_block_confidence = block_match.get('confidence', 0)
+            source_context = block_match.get('text', '')
+            row_label = ''
+            for label_key in columns:
+                if any((k in str(label_key) for k in ['城市', '地区', '名称', '姓名', '公司', '机构', '项目', '对象'])):
+                    row_label = str(row.get(label_key, '') or '').strip()
+                    if row_label:
+                        break
+            if not row_label and columns:
+                row_label = str(row.get(columns[0], '') or '').strip()
+            row_context_parts = []
+            if row_label:
+                row_context_parts.append(row_label)
+            for context_col in columns[:8]:
+                context_val = str(row.get(context_col, '') or '').strip()
+                if context_val and context_val not in row_context_parts:
+                    row_context_parts.append(context_val)
+            row_context = ' '.join(row_context_parts[:8])
+            for col_idx, col in enumerate(columns):
+                value = row.get(col, '')
+                if value is None or str(value).strip() == '':
+                    continue
+                source_selector = excel__trace_find_selector(cell_index, value, row_context=row_context, field_context=col, row_label=row_label, col_index=col_idx)
+                item_block = block_match if source_block else excel__trace_find_value_block_selector(cell_index, value, row_context=row_context, field_context=col, row_label=row_label)
+                excel__trace_append_item(items, {
+                    'id': f'r{row_idx}-c{col_idx}', 'field': col, 'value': value, 'quote': '', 'search_text': value,
+                    'source_file': source_filename, 'source_selector': source_selector,
+                    'source_row_selector': source_row_selector, 'source_row_confidence': source_row_confidence,
+                    'source_block': item_block.get('selector', ''), 'source_block_confidence': item_block.get('confidence', 0),
+                    'source_context': item_block.get('text', source_context),
+                    'row_index': row_idx, 'col_index': col_idx, 'row_label': row_label,
+                    'row_context': row_context, 'field_context': col
+                })
+                if excel__trace_item_limit_reached(items):
+                    break
+            if excel__trace_item_limit_reached(items):
+                break
+    return items
+
+def excel_attach_trace_bundle_to_result(final_result: excel_Dict[str, excel_Any], file_path: str, source_filename: str) -> excel_Dict[str, excel_Any]:
+    if not isinstance(final_result, dict):
+        return final_result
+    try:
+        source_doc = excel_build_source_trace_document(file_path, source_filename)
+        final_result['source_document'] = {'file_name': source_filename, 'file_type': source_doc.get('type', ''), 'html': source_doc.get('html', '')}
+        final_result['trace_items'] = excel_build_trace_items_for_result(final_result, source_filename, source_doc.get('cell_index', {}) or {})
+    except Exception as exc:
+        final_result['source_document'] = {'file_name': source_filename, 'file_type': excel_os.path.splitext(str(file_path).lower())[1].lstrip('.'), 'html': f'<div class="trace-source-document"><p>原文定位信息生成失败：{excel__trace_escape(exc)}</p></div>'}
+        final_result['trace_items'] = []
+    return final_result
+excel_TABLE_FORMAT_FONT_NAMES = ['微软雅黑', 'Microsoft YaHei', '黑体', 'SimHei', '宋体', 'SimSun', '仿宋', 'FangSong', '楷体', 'KaiTi', '等线', 'Arial', 'Calibri', 'Times New Roman', '华文宋体', '华文黑体', '华文仿宋', '华文楷体']
+excel_TABLE_FORMAT_CHINESE_SIZE_MAP = {'初号': 42, '小初': 36, '一号': 26, '小一': 24, '二号': 22, '小二': 18, '三号': 16, '小三': 15, '四号': 14, '小四': 12, '五号': 10.5, '小五': 9, '六号': 7.5, '小六': 6.5, '七号': 5.5, '八号': 5}
+
+def excel__contains_table_format_intent(text: str) -> bool:
+    text = str(text or '')
+    if not text:
+        return False
+    format_words = ['字体', '字号', '号', 'pt', '磅', '居中', '左对齐', '右对齐', '两端对齐', '自适应', '列宽', '加粗', '粗体', '斜体', '下划线', '宋体', '黑体', '微软雅黑', '仿宋', '楷体', '等线']
+    return any((word in text for word in format_words))
+
+def excel__format_clause_targets_title_only(clause: str) -> bool:
+    excel_text = excel_re.sub('\\s+', '', str(clause or ''))
+    if '标题' not in excel_text:
+        return False
+    return not any((word in excel_text for word in ['表头', '标题行', '首行', '字段名', '列名']))
+
+def excel__parse_table_style_clause(clause: str) -> excel_Dict[str, excel_Any]:
+    raw = str(clause or '').strip()
+    style: excel_Dict[str, excel_Any] = {}
+    if not raw or not excel__contains_table_format_intent(raw):
+        return style
+    for font_name in excel_TABLE_FORMAT_FONT_NAMES:
+        if font_name.lower() in raw.lower():
+            style['font_name'] = font_name
+            break
+    for cn_name, pt_size in excel_TABLE_FORMAT_CHINESE_SIZE_MAP.items():
+        if cn_name in raw:
+            style['font_size'] = pt_size
+            break
+    if 'font_size' not in style:
+        size_patterns = ['(?:字号|字体大小|大小|font-size)\\s*[：:=为]?\\s*(\\d{1,2}(?:\\.\\d+)?)', '(\\d{1,2}(?:\\.\\d+)?)\\s*(?:号|pt|磅)', '(?:黑体|宋体|微软雅黑|仿宋|楷体|等线)\\s*(\\d{1,2}(?:\\.\\d+)?)']
+        for pattern in size_patterns:
+            match = excel_re.search(pattern, raw, flags=excel_re.I)
+            if match:
+                try:
+                    size = float(match.group(1))
+                    if 1 <= size <= 72:
+                        style['font_size'] = int(size) if size.is_integer() else size
+                        break
+                except Exception:
+                    pass
+    if '居中' in raw or '水平居中' in raw or '中间对齐' in raw:
+        style['horizontal'] = 'center'
+    elif '右对齐' in raw or '靠右' in raw:
+        style['horizontal'] = 'right'
+    elif '左对齐' in raw or '靠左' in raw:
+        style['horizontal'] = 'left'
+    elif '两端对齐' in raw or '分散对齐' in raw:
+        style['horizontal'] = 'distributed'
+    if '加粗' in raw or '粗体' in raw:
+        style['bold'] = True
+    if '斜体' in raw:
+        style['italic'] = True
+    if '下划线' in raw:
+        style['underline'] = True
+    if '自动换行' in raw or '换行' in raw:
+        style['wrap_text'] = True
+    return style
+
+def excel__normalize_table_format_style_for_target(target: str, style: excel_Dict[str, excel_Any], clause: str='') -> excel_Dict[str, excel_Any]:
+    """Make natural-language format commands deterministic.
+
+    When users say "所有数据调整为黑体12号且居中", they usually expect all
+    data cells to become one uniform style.  The template may contain a styled
+    sample/data row (often row 2); if we only set font name/size/alignment,
+    that old bold/fill remains and looks like a special highlighted row.  For
+    data/numeric targets, reset emphasis/fill unless the user explicitly asks
+    for them.
+    """
+    normalized = dict(style or {})
+    target = str(target or '').strip().lower()
+    clause_text = str(clause or '')
+    has_text_style = any((k in normalized for k in ['font_name', 'font_size', 'horizontal']))
+    if target in {'data', 'numeric'} and has_text_style:
+        if 'bold' not in normalized:
+            normalized['bold'] = False
+        if 'italic' not in normalized:
+            normalized['italic'] = False
+        if 'underline' not in normalized:
+            normalized['underline'] = False
+        if not any((k in clause_text for k in ['保留背景', '保留底色', '保留填充'])):
+            normalized['reset_fill'] = True
+    return normalized
+
+def excel_parse_table_format_instructions(user_requirement: str) -> excel_Dict[str, excel_Any]:
+    excel_text = str(user_requirement or '').strip()
+    config: excel_Dict[str, excel_Any] = {'enabled': False, 'rules': [], 'auto_fit': False, 'source': excel_text}
+    if not excel__contains_table_format_intent(excel_text):
+        return config
+    clauses = [c.strip() for c in excel_re.split('[，,；;\\n]+', excel_text) if c.strip()]
+    if not clauses:
+        clauses = [excel_text]
+    for clause in clauses:
+        if not excel__contains_table_format_intent(clause):
+            continue
+        normalized_clause = clause.replace(' ', '')
+        if excel__format_clause_targets_title_only(clause):
+            target = 'title'
+        elif any((k in normalized_clause for k in ['表头', '标题行', '首行', '字段名', '列名'])):
+            target = 'header'
+        elif any((k in normalized_clause for k in ['数字', '数值', '金额', '数量'])):
+            target = 'numeric'
+        elif any((k in normalized_clause for k in ['数据', '正文', '内容', '数据区'])):
+            target = 'data'
+        elif any((k in normalized_clause for k in ['全表', '全部', '所有', '整表'])):
+            target = 'all'
+        else:
+            target = ''
+        style = excel__parse_table_style_clause(clause)
+        if target == 'title':
+            if style:
+                config.setdefault('title_style', {}).update(style)
+                config['enabled'] = True
+            continue
+        if not target:
+            continue
+        style = excel__normalize_table_format_style_for_target(target, style, clause)
+        if style:
+            config['rules'].append({'target': target, 'style': style, 'text': clause})
+            config['enabled'] = True
+        if any((k in normalized_clause for k in ['自适应', '自动列宽', '列宽自适应', '适应列宽', '自适应列宽'])):
+            config['auto_fit'] = True
+            config['enabled'] = True
+    return config
+
+def excel__is_effective_table_format_config(config: excel_Any) -> bool:
+    return isinstance(config, dict) and bool(config.get('enabled')) and (bool(config.get('rules')) or bool(config.get('auto_fit')))
+
+def excel__is_numeric_cell_value(value: excel_Any) -> bool:
+    if isinstance(value, (int, float)) and (not isinstance(value, bool)):
+        return True
+    excel_text = str(value or '').strip()
+    if not excel_text:
+        return False
+    excel_text = excel_text.replace(',', '').replace('，', '')
+    return bool(excel_re.fullmatch('[-+]?\\d+(?:\\.\\d+)?%?', excel_text))
+
+def excel__table_cell_has_value(cell) -> bool:
+    value = getattr(cell, 'value', None)
+    return value is not None and str(value).strip() != ''
+
+def excel__is_chinese_font_name(font_name: str) -> bool:
+    name = str(font_name or '')
+    return any((ord(ch) > 127 for ch in name))
+
+def excel__build_forced_openpyxl_font(base_font, style: excel_Dict[str, excel_Any]):
+    """Build a new Font instead of mutating a copied theme font.
+
+    Excel templates often use theme fonts such as 等线 through font.scheme="minor".
+    If we only assign font.name on top of that scheme, Excel may still display the
+    cell as 等线.  Creating a Font with scheme=None forces the requested font.
+    """
+    from openpyxl.styles import Font
+    font_name = style.get('font_name') or getattr(base_font, 'name', None)
+    force_font_name = bool(style.get('font_name'))
+    font_size = style.get('font_size') or getattr(base_font, 'sz', None)
+    bold = bool(style.get('bold')) if 'bold' in style else getattr(base_font, 'bold', False)
+    italic = bool(style.get('italic')) if 'italic' in style else getattr(base_font, 'italic', False)
+    underline = 'single' if style.get('underline') else None if 'underline' in style else getattr(base_font, 'underline', None)
+    try:
+        color = excel_copy(getattr(base_font, 'color', None))
+    except Exception:
+        color = getattr(base_font, 'color', None)
+    kwargs = {'name': font_name, 'sz': font_size, 'bold': bold, 'italic': italic, 'underline': underline, 'strike': getattr(base_font, 'strike', None), 'color': color, 'vertAlign': getattr(base_font, 'vertAlign', None), 'outline': getattr(base_font, 'outline', None), 'shadow': getattr(base_font, 'shadow', None), 'condense': getattr(base_font, 'condense', None), 'extend': getattr(base_font, 'extend', None), 'family': 2 if force_font_name and excel__is_chinese_font_name(font_name) else getattr(base_font, 'family', None), 'charset': 134 if force_font_name and excel__is_chinese_font_name(font_name) else getattr(base_font, 'charset', None), 'scheme': None if force_font_name else getattr(base_font, 'scheme', None)}
+    return Font(**kwargs)
+
+def excel__apply_openpyxl_style_to_cell(cell, style: excel_Dict[str, excel_Any]) -> bool:
+    if not style or not excel__table_cell_has_value(cell):
+        return False
+    try:
+        font_related_keys = {'font_name', 'font_size', 'bold', 'italic', 'underline'}
+        if any((key in style for key in font_related_keys)):
+            cell.font = excel__build_forced_openpyxl_font(cell.font, style)
+        alignment = excel_copy(cell.alignment)
+        if style.get('horizontal'):
+            alignment.horizontal = style.get('horizontal')
+        if style.get('wrap_text'):
+            alignment.wrap_text = True
+        cell.alignment = alignment
+        if style.get('reset_fill'):
+            from openpyxl.styles import PatternFill
+            cell.fill = PatternFill(fill_type=None)
+        return True
+    except Exception:
+        return False
+
+def excel__iter_target_cells_for_table_format(ws, target: str, header_row_index: int):
+    max_row = ws.max_row or 0
+    max_col = ws.max_column or 0
+    header_row = header_row_index if header_row_index and header_row_index > 0 else 1
+    if target == 'header':
+        rows = range(header_row, min(header_row, max_row) + 1)
+    elif target == 'data':
+        rows = range(min(header_row + 1, max_row + 1), max_row + 1)
+    elif target == 'numeric':
+        rows = range(min(header_row + 1, max_row + 1), max_row + 1)
+    else:
+        rows = range(1, max_row + 1)
+    for row_idx in rows:
+        for col_idx in range(1, max_col + 1):
+            cell = ws.cell(row=row_idx, column=col_idx)
+            if target == 'numeric' and (not excel__is_numeric_cell_value(cell.value)):
+                continue
+            if not excel__table_cell_has_value(cell):
+                continue
+            yield cell
+
+def excel__auto_fit_worksheet_columns(ws) -> excel_Dict[str, excel_Any]:
+    adjusted = 0
+    try:
+        from openpyxl.utils import get_column_letter
+        max_row = ws.max_row or 0
+        max_col = ws.max_column or 0
+        for col_idx in range(1, max_col + 1):
+            max_units = 0
+            for row_idx in range(1, max_row + 1):
+                value = ws.cell(row=row_idx, column=col_idx).value
+                if value is None:
+                    continue
+                excel_text = str(value)
+                units = sum((2 if ord(ch) > 127 else 1 for ch in excel_text))
+                max_units = max(max_units, units)
+            if max_units <= 0:
+                continue
+            letter = get_column_letter(col_idx)
+            width = min(max(max_units + 3, 8), 60)
+            ws.column_dimensions[letter].width = width
+            ws.column_dimensions[letter].bestFit = True
+            adjusted += 1
+    except Exception as exc:
+        return {'adjusted_columns': adjusted, 'error': str(exc)}
+    return {'adjusted_columns': adjusted}
+
+def excel_apply_table_format_instructions_to_workbook(wb, user_requirement: str='', format_config: excel_Dict[str, excel_Any]=None, header_row_index: int=None, sheet_name: str='') -> excel_Dict[str, excel_Any]:
+    config = format_config if excel__is_effective_table_format_config(format_config) else excel_parse_table_format_instructions(user_requirement)
+    if not excel__is_effective_table_format_config(config):
+        return {'applied': False, 'reason': 'no table format instructions'}
+    sheet_names = []
+    if sheet_name and sheet_name in wb.sheetnames:
+        sheet_names = [sheet_name]
+    elif wb.sheetnames:
+        sheet_names = [wb.sheetnames[0]]
+    applied_cells = 0
+    auto_fit_result = {}
+    for current_sheet in sheet_names:
+        ws = wb[current_sheet]
+        header_row = header_row_index if isinstance(header_row_index, int) and header_row_index > 0 else 1
+        for rule in config.get('rules', []):
+            target = rule.get('target') or 'data'
+            style = rule.get('style') or {}
+            for cell in excel__iter_target_cells_for_table_format(ws, target, header_row):
+                if excel__apply_openpyxl_style_to_cell(cell, style):
+                    applied_cells += 1
+        if config.get('auto_fit'):
+            auto_fit_result[current_sheet] = excel__auto_fit_worksheet_columns(ws)
+    return {'applied': True, 'applied_cells': applied_cells, 'auto_fit': bool(config.get('auto_fit')), 'auto_fit_result': auto_fit_result, 'rules': config.get('rules', [])}
+
+def excel_save_dataframe_to_excel_with_format(df: excel_pd.DataFrame, output_path: str, user_requirement: str='', format_config: excel_Dict[str, excel_Any]=None) -> excel_Dict[str, excel_Any]:
+    df.to_excel(output_path, index=False)
+    wb = excel_openpyxl.load_workbook(output_path)
+    try:
+        result = excel_apply_table_format_instructions_to_workbook(wb, user_requirement=user_requirement, format_config=format_config, header_row_index=1, sheet_name=wb.sheetnames[0] if wb.sheetnames else '')
+        wb.save(output_path)
+        return result
+    finally:
+        wb.close()
+excel_JsonType = excel_Union[dict, list]
+excel_CANCELLED_STATUS = 'cancelled'
+
+def excel_is_task_cancelled(db: excel_Session, task_id: str) -> bool:
+    try:
+        db.expire_all()
+        task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
+        return bool(task and str(task.status or '').lower() == excel_CANCELLED_STATUS)
+    except Exception:
+        return False
+
+@excel_app.post('/task/{task_id}/cancel')
+async def excel_cancel_task(task_id: str, db: excel_Session=excel_Depends(excel_get_db)):
+    status, changed = cancel_parse_task(db, task_id)
+    if changed:
+        return {'message': '已发送终止信号', 'task_id': task_id, 'status': status}
+    if status is None:
+        raise excel_HTTPException(status_code=404, detail='任务不存在')
+    if status.lower() == excel_CANCELLED_STATUS:
+        return {'message': '任务已处于终止状态', 'task_id': task_id, 'status': excel_CANCELLED_STATUS}
+    return {'message': '任务已完成，不能终止', 'task_id': task_id, 'status': status}
+
+def excel_parse_llm_json(raw_text: str) -> excel_JsonType:
+    if raw_text is None:
+        raise ValueError('模型返回为空')
+    excel_text = str(raw_text).replace('\ufeff', '').replace('\u200b', '').strip()
+    if not excel_text:
+        raise ValueError('模型返回为空字符串')
+
+    def _cleanup(s: str) -> str:
+        s = s.strip()
+        s = excel_re.sub('^```json\\s*', '', s, flags=excel_re.I)
+        s = excel_re.sub('^```\\s*', '', s, flags=excel_re.I)
+        s = excel_re.sub('\\s*```$', '', s)
+        s = s.replace('：', ':').replace('，', ',')
+        s = s.replace('\ufeff', '').replace('\u200b', '')
+        s = excel_re.sub(',(\\s*[}\\]])', '\\1', s)
+        return s.strip()
+    candidates: excel_List[str] = [excel_text]
+    fenced = excel_re.search('```json\\s*(.*?)\\s*```', excel_text, flags=excel_re.S | excel_re.I)
+    if fenced:
+        candidates.append(_cleanup(fenced.group(1)))
+    obj_start = excel_text.find('{')
+    if obj_start != -1:
+        candidates.append(_cleanup(excel_text[obj_start:]))
+    arr_start = excel_text.find('[')
+    if arr_start != -1:
+        candidates.append(_cleanup(excel_text[arr_start:]))
+    for candidate in candidates:
+        try:
+            data = excel_json.loads(_cleanup(candidate))
+            if isinstance(data, (dict, list)):
+                return data
+        except Exception:
+            continue
+    raise ValueError('无法从模型输出中解析 JSON')
+
+def excel_build_enhanced_requirement(user_requirement: str) -> str:
+    base_requirement = str(user_requirement or '').strip() or '请智能提取文档中的核心实体要素'
+    return f'\n【用户要求】\n{base_requirement}\n\n【最高优先级：稳定、完整、可复现】\n1. 同一份原文、同一份用户要求，重复运行时必须输出相同的记录粒度、字段名和记录数量。\n2. 不要因为表达方式不同而有时多抽、有时少抽；凡是满足用户要求且属于同一类抽取对象的信息，都必须全部输出。\n3. 不要自由发挥、不要总结、不要推断原文没有明确写出的事实；只能抽取原文直接出现或可由同一行/同一段明确对应的信息。\n4. 如果无法确认某字段，字段值填空字符串，不要删除整条记录；只有整条记录完全不满足用户要求时才排除。\n\n【先确定“记录单位”，再抽取】\n1. 记录单位必须稳定：优先按原文中可重复出现的最小对象拆行，例如“每个人/每个地区/每个日期/每个项目/每个机构/每个指标/每个表格数据行”。\n2. 一旦确定记录单位，必须遍历全文，把所有同类记录都输出；不要只输出样例、前几条、重点条目或看起来重要的条目。\n3. 如果原文是表格，通常一行就是一条记录；若一行包含多个指标，可按“行对象 + 指标”拆成多条稳定记录。\n4. 如果原文是“时间/地区 + 指标名 + 指标值”的重复结构，必须按每个组合逐条展开。\n5. 除非全文确实只有一个对象，否则不要返回单个 JSON 对象。\n\n【字段稳定规则】\n1. 优先返回 JSON 数组，每条记录都是一个对象。\n2. 同一批记录必须使用完全一致的字段名；不要第一条叫“地区”、第二条叫“城市”，应统一为一个字段名。\n3. 字段必须原子化，不要把多个维度拼成一个长字段名。\n4. 推荐公共字段：地区、日期、对象、项目、机构、指标、数值、单位、来源、备注、quote。可根据原文调整，但整批记录必须一致。\n5. 每条记录尽量包含 quote 字段，quote 填与该记录直接对应的原文短句或表格行内容，便于定位核对。\n6. 缺失字段填空字符串；不要因为某字段缺失而省略该记录。\n\n【输出格式硬性要求】\n1. 只输出合法 JSON，不要解释文字、前言、备注、Markdown、代码块标记。\n2. 优先输出 JSON 数组；即使只有 1 条记录，也返回只含 1 个对象的数组。\n3. 如果文档天然就是单对象说明且无法拆成多条记录，才允许返回 JSON 对象；对象字段值必须形如 {{"value": "", "quote": ""}}。\n\n【JSON 数组示例】\n[\n  {{\n    "地区": "湖北省",\n    "日期": "2020-07-27",\n    "指标": "核酸检测量",\n    "数值": "12.6万份",\n    "单位": "份",\n    "quote": "当日核酸检测量约 12.6 万份"\n  }}\n]\n'
+
+def excel_safe_llm_json_call(virtual_filename: str, engine_name: str, prompt: str) -> excel_JsonType:
+    """Only call analyze_document with a real file path.
+    Auxiliary semantic tasks should fall back to local heuristics instead of
+    passing fake filenames like template_headers.txt into the document parser.
+    """
+    if not virtual_filename or not excel_os.path.exists(str(virtual_filename)):
+        raise ValueError('safe_llm_json_call requires a real existing file path')
+    raw = excel_analyze_document(virtual_filename, engine=engine_name, user_requirement=prompt)
+    return excel_parse_llm_json(raw)
+
+def excel_build_template_guided_requirement(user_requirement: str, template_headers: excel_List[str], template_header_to_standard: excel_Dict[str, str]=None) -> str:
+    template_headers = [str(x).strip() for x in template_headers or [] if str(x).strip()]
+    template_header_to_standard = template_header_to_standard or {}
+    if not template_headers:
+        return excel_build_enhanced_requirement(user_requirement)
+    example_one = {h: '示例值' if i == 0 else '' for i, h in enumerate(template_headers[:min(6, len(template_headers))])}
+    example_two = {h: '另一条示例值' if i == 0 else '' for i, h in enumerate(template_headers[:min(6, len(template_headers))])}
+    base_requirement = str(user_requirement or '').strip() or '请智能提取文档中的核心实体要素'
+    return f'\n【用户要求】\n{base_requirement}\n\n【最高优先级：模板字段固定 + 记录数量稳定】\n1. 必须先理解模板表头，模板表头就是唯一输出结构；不要脱离模板自由总结。\n2. 输出字段必须以模板表头为准：每个对象的 key 必须直接使用模板表头原名；不要新增无关字段、不要改名、不要中英文混用。\n3. 同一份原文、同一份模板、同一份用户要求，重复运行时必须输出相同的记录粒度和记录数量。\n4. 不要因为某个模板字段缺失就删除整条记录；缺失字段填空字符串。\n5. 只有整条记录明确不满足用户要求时才排除；不得凭主观重要性删减。\n\n【模板表头】\n{excel_json.dumps(template_headers, ensure_ascii=False)}\n\n【模板表头语义归一映射】\n{excel_json.dumps(template_header_to_standard, ensure_ascii=False)}\n\n【稳定抽取步骤】\n1. 先确定“记录单位”：优先按原文表格数据行、项目、地区、日期、机构、人员、指标等重复对象拆行。\n2. 遍历全文/全表，输出所有满足用户要求且能映射到模板的记录；不要只输出样例、前几条、重点条目。\n3. 如果目标文件包含多个对象、多个地区、多个日期、多个项目、多个条目，必须拆成多行。\n4. 如果一条源记录能映射出多个模板字段，应放在同一个 JSON 对象中，不要拆散。\n5. 如果一个源行/段落包含多个并列指标，而模板是指标型结构，则按“源对象 + 指标”稳定拆成多条。\n\n【输出规则】\n1. 只能返回合法 JSON，不要解释文字，不要 Markdown，不要代码块。\n2. 必须优先输出 JSON 数组；数组中的每个对象代表模板中的一行记录。\n3. 即使只提取到单条记录，也返回只含 1 个对象的 JSON 数组。\n4. 每个对象尽量包含全部模板表头；没有找到的模板字段填空字符串。\n5. 不允许把多个值塞进一个字段形成长文本总结。\n6. 不允许输出模板之外的大量无关字段。\n7. 不要合并不同日期、不同地区、不同对象、不同项目的数据。\n\n【输出示例】\n{excel_json.dumps([example_one, example_two], ensure_ascii=False, indent=2)}\n'
+
+def excel_semantic_bucket(label: str) -> str:
+    """Lightweight generic bucketing used only as a weak heuristic.
+    It should never dominate exact/normalized matches.
+    """
+    n = excel_normalize_label(label)
+    if not n:
+        return ''
+    if any((k in n for k in ['日期', '时间', 'date', 'time'])):
+        return 'date'
+    if any((k in n for k in ['名称', 'name', '项目', '类型', '类别'])):
+        return 'name'
+    if any((k in n for k in ['值', 'value', '金额', '数量', 'price', 'count', 'total'])):
+        return 'value'
+    return ''
+
+def excel_smart_match_labels(candidate_labels: excel_List[str], target_labels: excel_List[str], engine_name: str) -> excel_Dict[str, str]:
+    left = [str(x).strip() for x in candidate_labels if str(x).strip()]
+    right = [str(x).strip() for x in target_labels if str(x).strip()]
+    if not left or not right:
+        return {}
+    result: excel_Dict[str, str] = {}
+    used_right = set()
+
+    def _score_pair(src: str, tgt: str) -> int:
+        ns = excel_normalize_label(src)
+        nt = excel_normalize_label(tgt)
+        if not ns or not nt:
+            return -10 ** 9
+        if excel_is_conflicting_label_match(src, tgt):
+            return -10 ** 6
+        score = 0
+        if ns == nt:
+            score += 1000
+        if ns in nt or nt in ns:
+            score += 300 - abs(len(ns) - len(nt))
+        overlap = len(set(excel_re.findall('[A-Za-z0-9一-鿿]+', src)) & set(excel_re.findall('[A-Za-z0-9一-鿿]+', tgt)))
+        score += overlap * 30
+        if excel_semantic_bucket(src) and excel_semantic_bucket(src) == excel_semantic_bucket(tgt):
+            score += 40
+        return score
+    for l in left:
+        best = ''
+        best_score = -10 ** 9
+        for r in right:
+            if r in used_right:
+                continue
+            score = _score_pair(l, r)
+            if score > best_score:
+                best_score = score
+                best = r
+        if best and best_score >= 300:
+            result[l] = best
+            used_right.add(best)
+    remaining_left = [l for l in left if l not in result]
+    remaining_right = [r for r in right if r not in used_right]
+    if remaining_left and remaining_right:
+        try:
+            ai_map = excel_classify_labels_by_ai(remaining_left, remaining_right, engine_name)
+            for l in remaining_left:
+                v = ai_map.get(l, '')
+                if v in remaining_right and (not excel_is_conflicting_label_match(l, v)):
+                    result[l] = v
+                    used_right.add(v)
+        except Exception:
+            pass
+    return result
+
+def excel_classify_labels_by_ai(candidate_labels: excel_List[str], target_labels: excel_List[str], engine_name: str) -> excel_Dict[str, str]:
+    left = [str(x).strip() for x in candidate_labels if str(x).strip()]
+    right = [str(x).strip() for x in target_labels if str(x).strip()]
+    if not left or not right:
+        return {}
+    prompt = f'\n你是一个字段语义归类助手。\n\n待匹配标签列表：\n{excel_json.dumps(left, ensure_ascii=False)}\n\n可选目标字段列表：\n{excel_json.dumps(right, ensure_ascii=False)}\n\n请把每个待匹配标签映射到最合适的目标字段。\n要求：\n1. 只返回 JSON 对象\n2. 键是待匹配标签，值是目标字段列表中最合适的一个字段名\n3. 如果找不到合适匹配，返回空字符串\n4. 必须优先按语义判断同类词、近义词、业务等价表达，而不是仅按字面相似\n5. 目标字段必须从可选目标字段列表中选择，不能编造新字段\n\n返回格式示例：\n{{\n  "统计日期": "日期",\n  "报告时间": "日期",\n  "确诊人数": "数值",\n  "检测量": "数值"\n}}\n'
+    try:
+        parsed = excel_safe_llm_json_call('generic_label_mapping.txt', engine_name, prompt)
+        if isinstance(parsed, dict):
+            out: excel_Dict[str, str] = {}
+            for k in left:
+                v = str(parsed.get(k, '')).strip()
+                out[k] = v if v in right else ''
+            return out
+    except Exception:
+        pass
+    normalized_targets = {excel_normalize_label(x): x for x in right}
+    out: excel_Dict[str, str] = {}
+    for item in left:
+        n_item = excel_normalize_label(item)
+        if n_item in normalized_targets:
+            out[item] = normalized_targets[n_item]
+            continue
+        match = ''
+        for n_target, raw_target in normalized_targets.items():
+            if n_item and (n_item in n_target or n_target in n_item):
+                match = raw_target
+                break
+        out[item] = match
+    return out
+
+def excel_classify_template_headers_by_ai(template_headers: excel_List[str], engine_name: str) -> excel_Tuple[excel_List[str], excel_Dict[str, str]]:
+    headers = [h for h in template_headers if str(h).strip()]
+    if not headers:
+        return ([], {})
+    prompt = f'\n你是一个表头语义归类助手。\n下面是用户模板的表头列表：\n{excel_json.dumps(headers, ensure_ascii=False)}\n\n请完成两件事：\n1. 从这些模板表头中，提炼出它们各自对应的“标准字段”名称。\n2. 返回模板表头到标准字段的映射。\n\n标准字段命名要求：\n- 使用中文\n- 简洁\n- 能代表业务语义\n- 如果模板里本身就是合理中文列名，可以直接沿用\n\n只返回一个 JSON 对象，格式如下：\n{{\n  "standard_fields": ["地区", "日期", "指标", "数值"],\n  "template_header_to_standard": {{\n    "报告日期": "日期",\n    "检测量": "数值"\n  }}\n}}\n'
+    try:
+        parsed = excel_safe_llm_json_call('template_headers.txt', engine_name, prompt)
+        if isinstance(parsed, dict):
+            std = parsed.get('standard_fields', [])
+            mp = parsed.get('template_header_to_standard', {})
+            if isinstance(std, list) and isinstance(mp, dict):
+                std = [str(x).strip() for x in std if str(x).strip()]
+                mp = {str(k).strip(): str(v).strip() for k, v in mp.items() if str(k).strip() and str(v).strip()}
+                if std and mp:
+                    return (std, mp)
+    except Exception:
+        pass
+    return (headers[:], {h: h for h in headers})
+
+def excel__sheet_row_values(ws) -> excel_List[excel_Tuple[excel_Any, ...]]:
+    return list(ws.iter_rows(values_only=True))
+
+def excel__pick_best_header_index(raw_rows: excel_List[excel_Tuple[excel_Any, ...]]):
+    if not raw_rows:
+        return None
+
+    def _is_numeric_like(text: str) -> bool:
+        return bool(excel_re.fullmatch('[0-9.\\-/%]+', str(text or '').strip()))
+    best_header_idx = None
+    best_score = -10 ** 9
+    scan_limit = excel__effective_scan_limit(len(raw_rows), excel_EXCEL_HEADER_SCAN_LIMIT)
+    for idx in range(scan_limit):
+        row = [str(x).strip() if x is not None else '' for x in raw_rows[idx]]
+        non_empty_cells = [x for x in row if x]
+        non_empty = len(non_empty_cells)
+        if non_empty < 2:
+            continue
+        score = non_empty * 10
+        text_like = sum((1 for x in non_empty_cells if not _is_numeric_like(x)))
+        numeric_like = sum((1 for x in non_empty_cells if _is_numeric_like(x)))
+        score += text_like * 8
+        score -= numeric_like * 5
+        row_join = ' '.join(non_empty_cells)
+        if len(non_empty_cells) <= 2 and len(row_join) > 20:
+            score -= 30
+        if any((k in row_join for k in ['数据来源', '导出时间', '统计时间', '说明', '备注'])):
+            score -= 20
+        next_row = raw_rows[idx + 1] if idx + 1 < len(raw_rows) else None
+        if next_row:
+            next_cells = [str(x).strip() if x is not None else '' for x in next_row]
+            next_non_empty = [x for x in next_cells if x]
+            next_numeric = sum((1 for x in next_non_empty if _is_numeric_like(x)))
+            if next_numeric >= max(1, len(next_non_empty) // 2):
+                score += 12
+        if score > best_score:
+            best_score = score
+            best_header_idx = idx
+    return best_header_idx if best_score > 0 else None
+
+def excel_extract_excel_rows(file_path: str, max_rows: int=excel_EXCEL_MAX_ROWS) -> dict:
+    """Extract all structured rows from every worksheet.
+
+    The old implementation only read the first worksheet. This version mirrors
+    the DOCX branch: it scans every sheet, stores full rows in `rows`, and keeps
+    a small `preview_rows` only for display.
+    """
+    wb = excel_openpyxl.load_workbook(file_path, data_only=True, read_only=False)
+    try:
+        all_rows: excel_List[excel_Dict[str, str]] = []
+        columns_order: excel_List[str] = []
+        sheet_summaries: excel_List[excel_Dict[str, excel_Any]] = []
+        total_source_rows = 0
+        truncated = False
+        first_header_row_index = None
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            raw_rows = excel__sheet_row_values(ws)
+            if not raw_rows:
+                sheet_summaries.append({'sheet_name': sheet_name, 'header_row_index': None, 'row_count': 0, 'source_row_count': 0, 'truncated': False})
+                continue
+            best_header_idx = excel__pick_best_header_index(raw_rows)
+            if best_header_idx is None:
+                sheet_summaries.append({'sheet_name': sheet_name, 'header_row_index': None, 'row_count': 0, 'source_row_count': 0, 'truncated': False})
+                continue
+            if first_header_row_index is None:
+                first_header_row_index = best_header_idx + 1
+            headers = [str(x).strip() if x is not None else '' for x in raw_rows[best_header_idx]]
+            non_empty_headers = [h for h in headers if h]
+            if not non_empty_headers:
+                sheet_summaries.append({'sheet_name': sheet_name, 'header_row_index': best_header_idx + 1, 'row_count': 0, 'source_row_count': 0, 'truncated': False})
+                continue
+            source_data_rows = raw_rows[best_header_idx + 1:]
+            total_source_rows += len(source_data_rows)
+            if max_rows and max_rows > 0:
+                data_rows = source_data_rows[:max_rows]
+                sheet_truncated = len(source_data_rows) > max_rows
+                truncated = truncated or sheet_truncated
+            else:
+                data_rows = source_data_rows
+                sheet_truncated = False
+            row_count = 0
+            for row in data_rows:
+                item: excel_Dict[str, str] = {}
+                has_value = False
+                for h, v in zip(headers, row):
+                    if not h:
+                        continue
+                    item[h] = '' if v is None else str(v).strip()
+                    if item[h] != '':
+                        has_value = True
+                    if h not in columns_order:
+                        columns_order.append(h)
+                if has_value:
+                    if len(wb.sheetnames) > 1 and '来源工作表' not in item:
+                        item['来源工作表'] = sheet_name
+                        if '来源工作表' not in columns_order:
+                            columns_order.insert(0, '来源工作表')
+                    all_rows.append(item)
+                    row_count += 1
+            sheet_summaries.append({'sheet_name': sheet_name, 'header_row_index': best_header_idx + 1, 'row_count': row_count, 'source_row_count': len(source_data_rows), 'truncated': sheet_truncated, 'headers': non_empty_headers})
+        return {'mode': 'rows', 'columns': columns_order, 'rows': all_rows, 'preview_rows': all_rows[:excel_EXCEL_PREVIEW_ROWS], 'row_count': len(all_rows), 'source_row_count': total_source_rows, 'truncated': truncated, 'source_file_type': 'excel', 'header_row_index': first_header_row_index, 'sheet_count': len(wb.sheetnames), 'sheet_names': wb.sheetnames[:], 'sheets': sheet_summaries}
+    finally:
+        wb.close()
+
+def excel_detect_structured_rows(parsed_data: excel_JsonType, filename: str) -> dict:
+    rows_source = None
+    if isinstance(parsed_data, list):
+        rows_source = parsed_data
+    elif isinstance(parsed_data, dict):
+        for key in ['data', 'rows', 'items', 'records']:
+            candidate = parsed_data.get(key)
+            if isinstance(candidate, list):
+                rows_source = candidate
+                break
+    if rows_source is None:
+        raise ValueError('当前数据不是 rows 模式')
+    rows = []
+    columns_order: excel_List[str] = []
+    for item in rows_source:
+        if not isinstance(item, dict):
+            continue
+        normalized_row: excel_Dict[str, excel_Any] = {}
+        for k, v in item.items():
+            key = str(k).strip()
+            if not key:
+                continue
+            normalized_row[key] = '' if v is None else str(v).strip()
+            if key not in columns_order:
+                columns_order.append(key)
+        if any((str(v).strip() for v in normalized_row.values())):
+            rows.append(normalized_row)
+    return {'mode': 'rows', 'columns': columns_order, 'rows': rows, 'source_file': filename}
+
+def excel_detect_field_mode(parsed_data: excel_JsonType, filename: str) -> dict:
+    if not isinstance(parsed_data, dict):
+        raise ValueError('当前数据不是字段模式')
+    formatted_fields: excel_Dict[str, excel_Dict[str, str]] = {}
+    for key, value_obj in parsed_data.items():
+        safe_key = str(key).strip()
+        if not safe_key:
+            continue
+        if isinstance(value_obj, dict):
+            quote_text = str(value_obj.get('quote', '')).replace('"', "'").replace('\r', ' ').replace('\n', ' ')[:1000]
+            value_text = str(value_obj.get('value', ''))[:5000]
+            formatted_fields[safe_key] = {'value': value_text, 'quote': quote_text, 'source_file': filename}
+        else:
+            formatted_fields[safe_key] = {'value': str(value_obj)[:5000], 'quote': '', 'source_file': filename}
+    return {'mode': 'fields', 'fields': formatted_fields}
+
+def excel_extract_template_headers_from_workbook(template_path: str) -> excel_Dict[str, excel_Any]:
+    wb = excel_openpyxl.load_workbook(template_path, data_only=True, read_only=True)
+    try:
+        ws = wb[wb.sheetnames[0]]
+        best_row_index = None
+        best_headers: excel_List[str] = []
+        best_score = 0
+        for row_idx in range(1, min(ws.max_row, 30) + 1):
+            headers = []
+            non_empty = 0
+            for col_idx in range(1, ws.max_column + 1):
+                val = ws.cell(row=row_idx, column=col_idx).value
+                excel_text = str(val).strip() if val is not None else ''
+                headers.append(excel_text)
+                if excel_text:
+                    non_empty += 1
+            if non_empty >= 2 and non_empty > best_score:
+                best_row_index = row_idx
+                best_score = non_empty
+                best_headers = [h for h in headers if h]
+        return {'row_index': best_row_index, 'headers': best_headers}
+    finally:
+        wb.close()
+
+def excel_collect_placeholders_from_workbook(wb) -> excel_Tuple[excel_List[str], excel_List[excel_Tuple[excel_Any, str]]]:
+    pattern = excel_re.compile('\\{([^{}]+)\\}')
+    placeholder_names: excel_List[str] = []
+    cell_hits: excel_List[excel_Tuple[excel_Any, str]] = []
+    for sheet_name in wb.sheetnames:
+        ws = wb[sheet_name]
+        for row in ws.iter_rows():
+            for cell in row:
+                if cell.value and isinstance(cell.value, str):
+                    hits = pattern.findall(cell.value)
+                    if hits:
+                        cell_hits.append((cell, cell.value))
+                        placeholder_names.extend([str(x).strip() for x in hits if str(x).strip()])
+    deduped = list(dict.fromkeys(placeholder_names))
+    return (deduped, cell_hits)
+
+def excel_replace_placeholders_in_workbook(wb, flat_data: dict, engine_name: str, target_sheet_name: str='') -> excel_Dict[str, excel_Any]:
+    replaced = 0
+    pattern = excel_re.compile('\\{([^{}]+)\\}')
+    if target_sheet_name:
+        sheet_names = [target_sheet_name] if target_sheet_name in wb.sheetnames else []
+    else:
+        sheet_names = wb.sheetnames[:1]
+    placeholder_names: excel_List[str] = []
+    cell_hits: excel_List[excel_Tuple[excel_Any, str]] = []
+    for sheet_name in sheet_names:
+        ws = wb[sheet_name]
+        for row in ws.iter_rows():
+            for cell in row:
+                if cell.value and isinstance(cell.value, str):
+                    hits = pattern.findall(cell.value)
+                    if hits:
+                        cell_hits.append((cell, cell.value))
+                        placeholder_names.extend([str(x).strip() for x in hits if str(x).strip()])
+    placeholder_names = list(dict.fromkeys(placeholder_names))
+    field_keys = [str(k).strip() for k in flat_data.keys() if str(k).strip()]
+    ai_map = excel_classify_labels_by_ai(placeholder_names, field_keys, engine_name)
+    for cell, original in cell_hits:
+
+        def repl(match):
+            raw_name = str(match.group(1)).strip()
+            real_key = ai_map.get(raw_name, '')
+            if real_key:
+                return str(flat_data.get(real_key, ''))
+            return match.group(0)
+        new_text = pattern.sub(repl, original)
+        if new_text != original:
+            cell.value = new_text
+            replaced += 1
+    return {'placeholder_hits': replaced, 'placeholder_names': placeholder_names, 'placeholder_map': ai_map, 'target_sheet_name': sheet_names[0] if sheet_names else ''}
+
+def excel_row_to_text_features(row_data: excel_Dict[str, excel_Any]) -> excel_List[str]:
+    texts: excel_List[str] = []
+    for k, v in row_data.items():
+        kk = str(k).strip()
+        vv = str(v).strip()
+        if kk:
+            texts.append(kk)
+        if vv:
+            texts.append(vv)
+    metric = str(row_data.get('指标', '')).strip()
+    if metric:
+        texts.append(metric)
+    return [x for x in dict.fromkeys(texts) if x]
+
+def excel_map_row_to_template_headers(row_data: excel_Dict[str, excel_Any], template_headers: excel_List[str], engine_name: str) -> excel_Dict[str, str]:
+    candidates = excel_row_to_text_features(row_data)
+    if not candidates or not template_headers:
+        return {}
+    reverse_map = excel_classify_labels_by_ai(template_headers, candidates, engine_name)
+    return reverse_map
+
+def excel_union_row_columns(rows_data: excel_List[excel_Dict[str, excel_Any]]) -> excel_List[str]:
+    columns: excel_List[str] = []
+    seen = set()
+    for row in rows_data or []:
+        if not isinstance(row, dict):
+            continue
+        for key in row.keys():
+            col = str(key).strip()
+            if not col or col in seen:
+                continue
+            seen.add(col)
+            columns.append(col)
+    return columns
+
+def excel_safe_remove_file(file_path: str, retries: int=5, delay: float=0.2) -> bool:
+    file_path = excel__safe_history_path(file_path)
+    if not file_path:
+        return False
+    for attempt in range(retries):
+        try:
+            if excel_os.path.exists(file_path):
+                excel_os.remove(file_path)
+            return True
+        except PermissionError:
+            if attempt == retries - 1:
+                return False
+            excel_time.sleep(delay)
+        except FileNotFoundError:
+            return True
+        except Exception:
+            return False
+    return False
+
+def excel__history_generated_file_name(filename: str) -> bool:
+    name = excel_os.path.basename(str(filename or ''))
+    return '已填充' in name or name.endswith('_台账.xlsx') or name.startswith('批量导出汇总_') or name.startswith('多源融合汇总_')
+
+def excel__safe_history_path(file_path: str) -> str:
+    try:
+        return str(storage.stored_history_path(file_path))
+    except excel_HTTPException:
+        return ''
+
+def excel_cleanup_uploaded_files_for_task(task_id: str, file_path: str='', template_path: str='') -> excel_Dict[str, excel_Any]:
+    """Delete user-uploaded working files after successful extraction.
+
+    This intentionally keeps generated/downloadable files such as:
+    - {task_id}_已填充_*.xlsx / .docx
+    - {task_id}_台账.xlsx
+    - 批量导出汇总_*.xlsx
+    - 多源融合汇总_*.xlsx
+    """
+    safe_task_id = str(task_id or '').strip()
+    deleted: excel_List[str] = []
+    skipped: excel_List[str] = []
+
+    def _delete_one(path: str):
+        safe_path = excel__safe_history_path(path)
+        if not safe_path:
+            return
+        name = excel_os.path.basename(safe_path)
+        if not excel_os.path.exists(safe_path):
+            return
+        if storage.is_raw_debug_file(name):
+            excel_safe_remove_file(safe_path)
+            return
+        if excel__history_generated_file_name(name):
+            skipped.append(name)
+            return
+        if excel_safe_remove_file(safe_path):
+            deleted.append(name)
+        else:
+            skipped.append(name)
+    _delete_one(file_path)
+    if template_path and (not excel_os.path.basename(str(template_path)).startswith('batch_template_')):
+        _delete_one(template_path)
+    if safe_task_id:
+        try:
+            for path in storage.history_files(include_raw=True):
+                if path.name.startswith(f'template_{safe_task_id}_') or path.name == f'{safe_task_id}_raw_llm.txt':
+                    _delete_one(str(path))
+        except Exception:
+            pass
+    return {'deleted': deleted, 'skipped': skipped}
+
+def excel_cleanup_uploaded_files_by_task_id(task_id: str, db: excel_Session=None) -> excel_Dict[str, excel_Any]:
+    task = None
+    if db is not None:
+        try:
+            task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
+        except Exception:
+            task = None
+    return excel_cleanup_uploaded_files_for_task(task_id=task_id, file_path=getattr(task, 'file_path', '') if task else '', template_path='')
+
+def excel_retain_success_history_files(db: excel_Session=None) -> excel_Dict[str, excel_Any]:
+    """Compatibility endpoint helper used by the professional history panel.
+
+    It removes uploaded/temporary files for successful tasks, while preserving
+    generated result files for the “再次下载” button.
+    """
+    task_ids: excel_List[str] = []
+    if db is not None:
+        try:
+            tasks = db.query(excel_ParseTask).filter(excel_ParseTask.status.in_(['parsed', 'completed'])).all()
+            task_ids = [str(t.task_id) for t in tasks if getattr(t, 'task_id', '')]
+        except Exception:
+            task_ids = []
+    deleted: excel_List[str] = []
+    skipped: excel_List[str] = []
+    for task_id in task_ids:
+        result = excel_cleanup_uploaded_files_by_task_id(task_id, db=db)
+        deleted.extend(result.get('deleted', []))
+        skipped.extend(result.get('skipped', []))
+    try:
+        for path in storage.history_files(include_raw=True):
+            if storage.is_raw_debug_file(path.name):
+                excel_safe_remove_file(path)
+                continue
+            if excel__history_generated_file_name(path.name):
+                continue
+            if path.name.startswith(('template_', 'batch_template_')) and excel_safe_remove_file(path):
+                deleted.append(path.name)
+    except Exception:
+        pass
+    deleted = list(dict.fromkeys(deleted))
+    skipped = list(dict.fromkeys(skipped))
+    return {'message': '已清理上传源文件，保留生成结果文件', 'deleted': deleted, 'skipped': skipped}
+
+def excel_unique_non_empty(items: excel_List[str]) -> excel_List[str]:
+    out: excel_List[str] = []
+    seen = set()
+    for item in items:
+        val = str(item).strip()
+        if not val or val in seen:
+            continue
+        seen.add(val)
+        out.append(val)
+    return out
+
+def excel_extract_date_range_from_requirement(user_requirement: str) -> excel_Tuple[str, str]:
+    excel_text = str(user_requirement or '').strip()
+    if not excel_text:
+        return ('', '')
+    normalized = excel_text.replace('年', '/').replace('月', '/').replace('日', '')
+    normalized = normalized.replace('.', '/').replace('-', '/')
+    matches = excel_re.findall('(20\\d{2}/\\d{1,2}/\\d{1,2})', normalized)
+    if len(matches) >= 2:
+        return (matches[0], matches[1])
+    return ('', '')
+
+def excel_normalize_date_text(value: excel_Any) -> str:
+    if value is None:
+        return ''
+    if isinstance(value, excel_pd.Timestamp):
+        return value.strftime('%Y/%m/%d')
+    excel_text = str(value).strip()
+    if not excel_text:
+        return ''
+    excel_text = excel_text.replace('年', '/').replace('月', '/').replace('日', '')
+    excel_text = excel_text.replace('.', '/').replace('-', '/')
+    try:
+        dt = excel_pd.to_datetime(excel_text, errors='coerce')
+        if excel_pd.isna(dt):
+            return ''
+        return dt.strftime('%Y/%m/%d')
+    except Exception:
+        return ''
+
+def excel_filter_rows_by_requirement_date_range(rows: excel_List[excel_Dict[str, excel_Any]], columns: excel_List[str], user_requirement: str) -> excel_Tuple[excel_List[excel_Dict[str, excel_Any]], excel_Dict[str, excel_Any]]:
+    start_text, end_text = excel_extract_date_range_from_requirement(user_requirement)
+    if not start_text or not end_text:
+        return (rows, {'applied': False, 'reason': 'no date range detected'})
+    start_dt = excel_pd.to_datetime(start_text, errors='coerce')
+    end_dt = excel_pd.to_datetime(end_text, errors='coerce')
+    if excel_pd.isna(start_dt) or excel_pd.isna(end_dt):
+        return (rows, {'applied': False, 'reason': 'invalid date range', 'start': start_text, 'end': end_text})
+    date_columns = [c for c in columns or [] if excel_is_time_like_label(c)]
+    if not date_columns and rows:
+        sample_keys = list(rows[0].keys())
+        date_columns = [c for c in sample_keys if excel_is_time_like_label(c)]
+    if not date_columns:
+        return (rows, {'applied': False, 'reason': 'no date column detected', 'start': start_text, 'end': end_text})
+    kept: excel_List[excel_Dict[str, excel_Any]] = []
+    for row in rows:
+        matched = False
+        for col in date_columns:
+            normalized = excel_normalize_date_text(row.get(col, ''))
+            if not normalized:
+                continue
+            dt = excel_pd.to_datetime(normalized, errors='coerce')
+            if excel_pd.isna(dt):
+                continue
+            if start_dt <= dt <= end_dt:
+                matched = True
+                break
+        if matched:
+            kept.append(row)
+    return (kept, {'applied': True, 'start': start_dt.strftime('%Y/%m/%d'), 'end': end_dt.strftime('%Y/%m/%d'), 'date_columns': date_columns, 'before_count': len(rows), 'after_count': len(kept)})
+
+def excel_is_conflicting_label_match(left_label: str, right_label: str) -> bool:
+    left = str(left_label).strip()
+    right = str(right_label).strip()
+    if not left or not right:
+        return False
+    nl = excel_normalize_label(left)
+    nr = excel_normalize_label(right)
+    if nl == nr:
+        return False
+    ratio_markers = ['占比', '比例', '比率', '率', '百分比']
+    age_markers = ['年龄', '岁', '老年', '中位数']
+    avg_markers = ['平均', '均', '中位']
+    left_has_ratio = any((x in left for x in ratio_markers)) or any((x in nl for x in ratio_markers))
+    right_has_ratio = any((x in right for x in ratio_markers)) or any((x in nr for x in ratio_markers))
+    if left_has_ratio != right_has_ratio:
+        return True
+    left_has_age = any((x in left for x in age_markers)) or any((x in nl for x in age_markers))
+    right_has_age = any((x in right for x in age_markers)) or any((x in nr for x in age_markers))
+    if left_has_age != right_has_age:
+        return True
+    left_has_avg = any((x in left for x in avg_markers)) or any((x in nl for x in avg_markers))
+    right_has_avg = any((x in right for x in avg_markers)) or any((x in nr for x in avg_markers))
+    if left_has_avg != right_has_avg and nl != nr:
+        return True
+    return False
+
+def excel_parse_possible_list_value(value: excel_Any) -> excel_List[str]:
+    if isinstance(value, list):
+        return [str(x).strip() for x in value if str(x).strip()]
+    if value is None:
+        return []
+    excel_text = str(value).strip()
+    if not excel_text:
+        return []
+
+    def _clean_list(items: excel_List[excel_Any]) -> excel_List[str]:
+        out: excel_List[str] = []
+        for item in items:
+            val = str(item).strip().strip('"').strip("'")
+            if val:
+                out.append(val)
+        return out
+    if excel_text.startswith('[') and excel_text.endswith(']') or (excel_text.startswith('(') and excel_text.endswith(')')):
+        try:
+            parsed = excel_json.loads(excel_text.replace("'", '"'))
+            if isinstance(parsed, list):
+                return _clean_list(parsed)
+        except Exception:
+            pass
+        try:
+            import ast
+            parsed = ast.literal_eval(excel_text)
+            if isinstance(parsed, list):
+                return _clean_list(parsed)
+        except Exception:
+            pass
+        inner = excel_text[1:-1].strip()
+        if inner:
+            rough = excel_re.split('\\s*,\\s*|\\s*，\\s*|\\n+|\\s*;\\s*|\\s*；\\s*', inner)
+            cleaned = _clean_list(rough)
+            if len(cleaned) > 1:
+                return cleaned
+    if '\n' in excel_text:
+        parts = _clean_list(excel_text.splitlines())
+        if len(parts) > 1:
+            return parts
+    if '，' in excel_text or ',' in excel_text or '；' in excel_text or (';' in excel_text):
+        parts = _clean_list(excel_re.split('\\s*,\\s*|\\s*，\\s*|\\s*;\\s*|\\s*；\\s*', excel_text))
+        if len(parts) > 1:
+            return parts
+    return []
+
+def excel_convert_fields_payload_to_general_rows(fields_payload: excel_Dict[str, excel_Dict[str, str]], filename: str) -> excel_Dict[str, excel_Any]:
+    list_candidates: excel_Dict[str, excel_List[str]] = {}
+    scalar_fields: excel_Dict[str, str] = {}
+    for field_name, field_obj in (fields_payload or {}).items():
+        raw_value = ''
+        if isinstance(field_obj, dict):
+            raw_value = field_obj.get('value', '')
+        else:
+            raw_value = field_obj
+        parsed_list = excel_parse_possible_list_value(raw_value)
+        if parsed_list:
+            list_candidates[str(field_name).strip()] = parsed_list
+        else:
+            scalar_fields[str(field_name).strip()] = str(raw_value).strip()
+    valid_lengths = sorted({len(v) for v in list_candidates.values() if len(v) > 0})
+    if valid_lengths:
+        freq: excel_Dict[int, int] = {}
+        for vals in list_candidates.values():
+            freq[len(vals)] = freq.get(len(vals), 0) + 1
+        target_len = sorted(freq.items(), key=lambda x: (x[1], x[0]), reverse=True)[0][0]
+        row_headers: excel_List[str] = []
+        for key in list_candidates.keys():
+            if len(list_candidates.get(key, [])) == target_len and key not in row_headers:
+                row_headers.append(key)
+        for key in scalar_fields.keys():
+            if key and key not in row_headers:
+                row_headers.append(key)
+        rows: excel_List[excel_Dict[str, str]] = []
+        for idx in range(target_len):
+            row: excel_Dict[str, str] = {}
+            non_empty_hits = 0
+            for header in row_headers:
+                vals = list_candidates.get(header)
+                if vals and len(vals) == target_len:
+                    value = vals[idx] if idx < len(vals) else ''
+                else:
+                    value = scalar_fields.get(header, '')
+                row[header] = str(value).strip()
+                if row[header]:
+                    non_empty_hits += 1
+            if non_empty_hits > 0:
+                rows.append(row)
+        if rows:
+            return {'mode': 'rows', 'columns': row_headers, 'rows': rows, 'source_file': filename, 'expanded_from_fields': True, 'structure_upgrade': 'fields_to_rows_by_list_alignment'}
+    non_empty_scalar_headers = [k for k, v in scalar_fields.items() if str(v).strip()]
+    if len(non_empty_scalar_headers) >= 2:
+        one_row = {header: scalar_fields.get(header, '') for header in non_empty_scalar_headers}
+        return {'mode': 'rows', 'columns': non_empty_scalar_headers, 'rows': [one_row], 'source_file': filename, 'expanded_from_fields': True, 'structure_upgrade': 'fields_to_single_row'}
+    return {'mode': 'fields', 'fields': fields_payload, 'source_file': filename}
+
+def excel_convert_fields_payload_to_template_rows(fields_payload: excel_Dict[str, excel_Dict[str, str]], template_headers: excel_List[str], filename: str) -> excel_Dict[str, excel_Any]:
+    list_candidates: excel_Dict[str, excel_List[str]] = {}
+    scalar_fields: excel_Dict[str, str] = {}
+    for header in template_headers:
+        field_obj = fields_payload.get(header, {}) or {}
+        raw_value = field_obj.get('value', '') if isinstance(field_obj, dict) else ''
+        parsed_list = excel_parse_possible_list_value(raw_value)
+        if parsed_list:
+            list_candidates[header] = parsed_list
+        else:
+            scalar_fields[header] = str(raw_value).strip()
+    valid_lengths = sorted({len(v) for v in list_candidates.values() if len(v) > 0})
+    if not valid_lengths:
+        return {'mode': 'fields', 'fields': fields_payload, 'source_file': filename}
+    freq: excel_Dict[int, int] = {}
+    for vals in list_candidates.values():
+        freq[len(vals)] = freq.get(len(vals), 0) + 1
+    target_len = sorted(freq.items(), key=lambda x: (x[1], x[0]), reverse=True)[0][0]
+    aligned_headers = [h for h, v in list_candidates.items() if len(v) == target_len]
+    if not aligned_headers:
+        return {'mode': 'fields', 'fields': fields_payload, 'source_file': filename}
+    rows: excel_List[excel_Dict[str, str]] = []
+    for idx in range(target_len):
+        row = {}
+        non_empty_hits = 0
+        for header in template_headers:
+            vals = list_candidates.get(header)
+            if vals and len(vals) == target_len:
+                value = vals[idx] if idx < len(vals) else ''
+            else:
+                value = scalar_fields.get(header, '')
+            row[header] = value
+            if str(value).strip():
+                non_empty_hits += 1
+        aligned_hit = any((str(row.get(h, '')).strip() for h in aligned_headers))
+        if aligned_hit or non_empty_hits > 0:
+            rows.append(row)
+    if rows:
+        return {'mode': 'rows', 'columns': template_headers, 'rows': rows, 'source_file': filename, 'expanded_from_fields': True}
+    return {'mode': 'fields', 'fields': fields_payload, 'source_file': filename}
+
+def excel_ai_detect_row_structure(columns: excel_List[str], sample_rows: excel_List[excel_Dict[str, excel_Any]], engine_name: str) -> excel_Dict[str, excel_Any]:
+    cols = [str(c).strip() for c in columns if str(c).strip()]
+    samples = []
+    for row in (sample_rows or [])[:5]:
+        if isinstance(row, dict):
+            samples.append({str(k).strip(): '' if v is None else str(v).strip() for k, v in row.items() if str(k).strip()})
+    if not cols:
+        return {'table_type': 'wide', 'dimension_fields': [], 'metric_name_field': '', 'metric_value_field': '', 'reason': 'empty columns fallback'}
+    prompt = f'\n你是一个表格结构识别助手。\n\n表头列表：\n{excel_json.dumps(cols, ensure_ascii=False)}\n\n样例行数据：\n{excel_json.dumps(samples, ensure_ascii=False)}\n\n请判断这批行数据更接近哪一种结构，并只返回一个 JSON 对象：\n\n{{\n  "table_type": "wide" 或 "long",\n  "dimension_fields": ["..."],\n  "metric_name_field": "...",\n  "metric_value_field": "...",\n  "reason": "..."\n}}\n\n规则：\n1. wide 表：一行里已经包含多个业务字段，适合直接写模板\n2. long 表：一行通常表示一个“维度组合 + 指标名 + 指标值”\n3. 如果是 long 表：\n   - dimension_fields 填维度列名数组\n   - metric_name_field 填“指标名”那一列\n   - metric_value_field 填“指标值”那一列\n4. 如果是 wide 表，后三个字段返回空数组或空字符串\n5. 只能返回 JSON，不要解释文字\n'
+    try:
+        parsed = excel_safe_llm_json_call('row_structure_detect.txt', engine_name, prompt)
+        if isinstance(parsed, dict):
+            table_type = str(parsed.get('table_type', '')).strip().lower()
+            dim_fields = parsed.get('dimension_fields', [])
+            metric_name_field = str(parsed.get('metric_name_field', '')).strip()
+            metric_value_field = str(parsed.get('metric_value_field', '')).strip()
+            if table_type in {'wide', 'long'}:
+                return {'table_type': table_type, 'dimension_fields': [str(x).strip() for x in dim_fields if str(x).strip()], 'metric_name_field': metric_name_field, 'metric_value_field': metric_value_field, 'reason': str(parsed.get('reason', '')).strip()}
+    except Exception:
+        pass
+    metric_name_field = ''
+    metric_value_field = ''
+    dimension_fields: excel_List[str] = []
+    for col in cols:
+        bucket = excel_semantic_bucket(col)
+        if not metric_name_field and bucket == 'metric':
+            metric_name_field = col
+            continue
+        if not metric_value_field and bucket in {'value', 'cases', 'tests', 'deaths'}:
+            metric_value_field = col
+            continue
+        if bucket != 'quote':
+            dimension_fields.append(col)
+    if metric_name_field and metric_value_field:
+        return {'table_type': 'long', 'dimension_fields': dimension_fields, 'metric_name_field': metric_name_field, 'metric_value_field': metric_value_field, 'reason': 'fallback by semantic bucket'}
+    return {'table_type': 'wide', 'dimension_fields': [], 'metric_name_field': '', 'metric_value_field': '', 'reason': 'fallback wide'}
+
+def excel_has_derived_or_ratio_semantics(text: str) -> bool:
+    n = excel_normalize_label(text)
+    keywords = ['占比', '比例', '比重', '占率', '中位数', '中位', '百分比']
+    return any((k in n for k in keywords))
+
+def excel_is_mapping_conflicted(candidate_label: str, template_label: str) -> bool:
+    c = str(candidate_label).strip()
+    t = str(template_label).strip()
+    if not c or not t:
+        return False
+    nc = excel_normalize_label(c)
+    nt = excel_normalize_label(t)
+    if excel_has_derived_or_ratio_semantics(c) and (not excel_has_derived_or_ratio_semantics(t)):
+        return True
+    if ('中位' in nc or 'median' in nc) and ('人口' in nt or '人数' in nt or '数量' in nt):
+        return True
+    if ('年龄' in nc and '人口' in nt) and nc != nt:
+        return True
+    return False
+
+def excel_coerce_rows_to_template(rows_data: excel_List[excel_Dict[str, excel_Any]], template_headers: excel_List[str]) -> excel_List[excel_Dict[str, str]]:
+    out: excel_List[excel_Dict[str, str]] = []
+    for item in rows_data or []:
+        if not isinstance(item, dict):
+            continue
+        normalized_key_map = {excel_normalize_label(k): k for k in item.keys()}
+        row = {}
+        for header in template_headers:
+            raw_key = normalized_key_map.get(excel_normalize_label(header), header)
+            value_obj = item.get(raw_key, '')
+            if isinstance(value_obj, dict):
+                row[header] = str(value_obj.get('value', '')).strip()
+            else:
+                row[header] = str(value_obj).strip() if value_obj is not None else ''
+        if any((str(v).strip() for v in row.values())):
+            out.append(row)
+    return out
+
+def excel_coerce_parsed_template_result_to_rows(parsed_data: excel_JsonType, template_headers: excel_List[str], filename: str, engine_name: str='DeepSeek') -> excel_Dict[str, excel_Any]:
+    if isinstance(parsed_data, list):
+        rows = excel_coerce_rows_to_template(parsed_data, template_headers)
+        return {'mode': 'rows', 'columns': template_headers, 'rows': rows, 'source_file': filename}
+    if isinstance(parsed_data, dict):
+        for key in ['data', 'rows', 'items', 'records']:
+            candidate = parsed_data.get(key)
+            if isinstance(candidate, list):
+                rows = excel_coerce_rows_to_template(candidate, template_headers)
+                if rows:
+                    return {'mode': 'rows', 'columns': template_headers, 'rows': rows, 'source_file': filename}
+        candidate_keys = [str(k).strip() for k in parsed_data.keys() if str(k).strip()]
+        normalized_key_map = {excel_normalize_label(k): k for k in candidate_keys}
+        template_to_candidate = excel_smart_match_labels(template_headers, candidate_keys, engine_name)
+        fields: excel_Dict[str, excel_Dict[str, str]] = {}
+        for header in template_headers:
+            obj = parsed_data.get(header)
+            if obj is None:
+                matched_key = normalized_key_map.get(excel_normalize_label(header), '')
+                if not matched_key:
+                    matched_key = template_to_candidate.get(header, '')
+                if matched_key:
+                    obj = parsed_data.get(matched_key)
+            if isinstance(obj, dict):
+                value_text = str(obj.get('value', '')).strip()
+                quote_text = str(obj.get('quote', '')).strip()
+            else:
+                value_text = str(obj).strip() if obj is not None else ''
+                quote_text = ''
+            fields[header] = {'value': value_text, 'quote': quote_text, 'source_file': filename}
+        converted = excel_convert_fields_payload_to_template_rows(fields, template_headers, filename)
+        if converted.get('mode') == 'rows' and converted.get('rows'):
+            converted['header_mapping'] = template_to_candidate
+            return converted
+        single_row = {header: fields.get(header, {}).get('value', '') for header in template_headers}
+        if any((str(v).strip() for v in single_row.values())):
+            return {'mode': 'rows', 'columns': template_headers, 'rows': [single_row], 'source_file': filename, 'expanded_from_fields': True, 'header_mapping': template_to_candidate}
+        return {'mode': 'fields', 'fields': fields, 'source_file': filename, 'expanded_from_fields': True, 'header_mapping': template_to_candidate}
+    return {'mode': 'rows', 'columns': template_headers, 'rows': [], 'source_file': filename}
+
+def excel_ai_map_labels_to_template(candidate_labels: excel_List[str], template_fields: excel_List[str], engine_name: str) -> excel_Dict[str, str]:
+    left = [str(x).strip() for x in candidate_labels if str(x).strip()]
+    right = [str(x).strip() for x in template_fields if str(x).strip()]
+    if not left or not right:
+        return {}
+    result: excel_Dict[str, str] = {}
+    used_right = set()
+    right_norm_map = {excel_normalize_label(r): r for r in right}
+    for l in left:
+        nl = excel_normalize_label(l)
+        exact = right_norm_map.get(nl, '')
+        if exact and (not excel_is_mapping_conflicted(l, exact)):
+            result[l] = exact
+            used_right.add(exact)
+    for l in left:
+        if l in result:
+            continue
+        nl = excel_normalize_label(l)
+        matched = ''
+        for r in right:
+            if r in used_right:
+                continue
+            nr = excel_normalize_label(r)
+            if not nr:
+                continue
+            if (nl in nr or nr in nl) and (not excel_is_mapping_conflicted(l, r)):
+                matched = r
+                break
+        if matched:
+            result[l] = matched
+            used_right.add(matched)
+    remaining_left = [l for l in left if l not in result]
+    remaining_right = [r for r in right if r not in used_right]
+    if remaining_left and remaining_right:
+        ai_map = excel_classify_labels_by_ai(remaining_left, remaining_right, engine_name)
+        for l in remaining_left:
+            v = str(ai_map.get(l, '')).strip()
+            if v in remaining_right and (not excel_is_mapping_conflicted(l, v)):
+                result[l] = v
+                used_right.add(v)
+    for l in left:
+        result.setdefault(l, '')
+    return result
+
+def excel_normalize_rows_for_template(rows: excel_List[excel_Dict[str, excel_Any]], columns: excel_List[str], template_fields: excel_List[str], engine_name: str) -> excel_Dict[str, excel_Any]:
+    diagnostics: excel_Dict[str, excel_Any] = {'table_type': 'unknown', 'structure': {}, 'source_to_template_map': {}, 'metric_to_template_map': {}, 'source_columns': [str(c).strip() for c in columns if str(c).strip()]}
+    if not rows:
+        return {'normalized_rows': [], 'diagnostics': diagnostics}
+    structure = excel_ai_detect_row_structure(columns, rows, engine_name)
+    diagnostics['structure'] = structure
+    table_type = structure.get('table_type', 'wide')
+    diagnostics['table_type'] = table_type
+    if table_type == 'wide':
+        source_to_template_map = excel_ai_map_labels_to_template(columns, template_fields, engine_name)
+        diagnostics['source_to_template_map'] = source_to_template_map
+        normalized_rows: excel_List[excel_Dict[str, excel_Any]] = []
+        for row in rows:
+            item = {field: '' for field in template_fields}
+            for src_col, tpl_field in source_to_template_map.items():
+                if tpl_field:
+                    item[tpl_field] = str(row.get(src_col, '')).strip()
+            normalized_rows.append(item)
+        return {'normalized_rows': normalized_rows, 'diagnostics': diagnostics}
+    dimension_fields = [str(x).strip() for x in structure.get('dimension_fields', []) if str(x).strip()]
+    metric_name_field = str(structure.get('metric_name_field', '')).strip()
+    metric_value_field = str(structure.get('metric_value_field', '')).strip()
+    dim_to_template_map = excel_ai_map_labels_to_template(dimension_fields, template_fields, engine_name)
+    diagnostics['source_to_template_map'] = dim_to_template_map
+    metric_candidates = list({str(r.get(metric_name_field, '')).strip() for r in rows if metric_name_field and str(r.get(metric_name_field, '')).strip()})
+    metric_to_template_map = excel_ai_map_labels_to_template(metric_candidates, template_fields, engine_name)
+    diagnostics['metric_to_template_map'] = metric_to_template_map
+    grouped: excel_Dict[excel_Tuple[excel_Any, ...], excel_Dict[str, excel_Any]] = {}
+    row_counter = 0
+    for row in rows:
+        row_counter += 1
+        dim_key_values = [str(row.get(dim, '')).strip() for dim in dimension_fields]
+        group_key = tuple(dim_key_values) if dim_key_values else (f'__row_{row_counter}',)
+        if group_key not in grouped:
+            grouped[group_key] = {field: '' for field in template_fields}
+            for dim in dimension_fields:
+                tpl_field = dim_to_template_map.get(dim, '')
+                if tpl_field:
+                    grouped[group_key][tpl_field] = str(row.get(dim, '')).strip()
+        metric_name = str(row.get(metric_name_field, '')).strip() if metric_name_field else ''
+        metric_value = str(row.get(metric_value_field, '')).strip() if metric_value_field else ''
+        tpl_metric_field = metric_to_template_map.get(metric_name, '')
+        if tpl_metric_field and metric_value:
+            grouped[group_key][tpl_metric_field] = metric_value
+    return {'normalized_rows': list(grouped.values()), 'diagnostics': diagnostics}
+
+def excel_prepare_rows_for_template(rows_data: excel_List[excel_Dict[str, excel_Any]], template_headers: excel_List[str], engine_name: str) -> excel_Tuple[excel_List[excel_Dict[str, excel_Any]], excel_Dict[str, excel_Any]]:
+    normalized = excel_normalize_rows_for_template(rows=rows_data, columns=excel_union_row_columns(rows_data), template_fields=template_headers, engine_name=engine_name)
+    diagnostics = normalized.get('diagnostics', {})
+    diagnostics['preprocess_applied'] = bool(rows_data)
+    diagnostics['preprocess_type'] = diagnostics.get('table_type', '')
+    diagnostics['pivoted_row_count'] = len(normalized.get('normalized_rows', []))
+    return (normalized.get('normalized_rows', []), diagnostics)
+
+def excel_fill_rows_into_template_by_ai_mapping(ws, rows_data: excel_List[excel_Dict[str, excel_Any]], template_headers: excel_List[str], template_header_row_index: int, engine_name: str) -> excel_Dict[str, excel_Any]:
+    if not rows_data or not template_headers or (not template_header_row_index):
+        return {'header_hits': 0, 'row_matches': [], 'template_header_map': {}}
+    header_to_col: excel_Dict[str, int] = {}
+    for col_idx in range(1, ws.max_column + 1):
+        val = ws.cell(row=template_header_row_index, column=col_idx).value
+        excel_text = str(val).strip() if val is not None else ''
+        if excel_text:
+            header_to_col[excel_text] = col_idx
+    row_columns = excel_union_row_columns(rows_data)
+    global_match_map = excel_smart_match_labels(template_headers, row_columns, engine_name)
+    write_count = 0
+    row_matches = []
+    aggregate_map: excel_Dict[str, str] = {}
+    for offset, row_data in enumerate(rows_data, start=1):
+        target_row = template_header_row_index + offset
+        row_hit = 0
+        row_map: excel_Dict[str, str] = {}
+        for template_header in template_headers:
+            if template_header not in header_to_col:
+                continue
+            matched_candidate = ''
+            if template_header in row_data:
+                matched_candidate = template_header
+            else:
+                for rk in row_data.keys():
+                    if excel_normalize_label(rk) == excel_normalize_label(template_header):
+                        matched_candidate = rk
+                        break
+                if not matched_candidate:
+                    mapped = global_match_map.get(template_header, '')
+                    if mapped and mapped in row_data:
+                        matched_candidate = mapped
+            if not matched_candidate:
+                continue
+            value = row_data.get(matched_candidate, '')
+            if str(value).strip() == '':
+                continue
+            ws.cell(row=target_row, column=header_to_col[template_header]).value = value
+            row_hit += 1
+            row_map[template_header] = matched_candidate
+            aggregate_map[template_header] = matched_candidate
+        write_count += row_hit
+        row_matches.append({'target_row': target_row, 'mapping': row_map, 'hits': row_hit})
+    return {'header_hits': write_count, 'row_matches': row_matches, 'template_header_map': aggregate_map}
+
+def excel_fill_fields_by_header_row(ws, flat_data: excel_Dict[str, excel_Any], engine_name: str) -> excel_Dict[str, excel_Any]:
+    field_keys = [str(k).strip() for k in flat_data.keys() if str(k).strip() and str(flat_data.get(k, '')).strip() not in ['', 'None']]
+    if not field_keys:
+        return {'header_hits': 0, 'header_row_index': None, 'header_mapping': {}}
+    best_row_idx = None
+    best_mapping: excel_Dict[str, str] = {}
+    best_score = 0
+    for row_idx in range(1, min(ws.max_row, 30) + 1):
+        headers = []
+        for col_idx in range(1, ws.max_column + 1):
+            val = ws.cell(row=row_idx, column=col_idx).value
+            excel_text = str(val).strip() if val is not None else ''
+            if excel_text:
+                headers.append(excel_text)
+        if len(headers) < 2:
+            continue
+        ai_map = excel_classify_labels_by_ai(headers, field_keys, engine_name)
+        score = sum((1 for _, v in ai_map.items() if v))
+        if score > best_score:
+            best_score = score
+            best_row_idx = row_idx
+            best_mapping = ai_map
+    if not best_row_idx or best_score == 0:
+        return {'header_hits': 0, 'header_row_index': None, 'header_mapping': {}}
+    write_count = 0
+    for col_idx in range(1, ws.max_column + 1):
+        val = ws.cell(row=best_row_idx, column=col_idx).value
+        header = str(val).strip() if val is not None else ''
+        if not header:
+            continue
+        matched_key = best_mapping.get(header, '')
+        if not matched_key:
+            continue
+        ws.cell(row=best_row_idx + 1, column=col_idx).value = flat_data.get(matched_key, '')
+        write_count += 1
+    return {'header_hits': write_count, 'header_row_index': best_row_idx, 'header_mapping': best_mapping}
+
+def excel_autofill_excel_flex(template_path: str, output_path: str, payload: dict, engine_name: str) -> dict:
+    wb = excel_openpyxl.load_workbook(template_path)
+    try:
+        diagnostics: excel_Dict[str, excel_Any] = {'mode': payload.get('mode'), 'placeholder_hits': 0, 'header_hits': 0, 'template_headers': [], 'template_header_row_index': None, 'placeholder_names': [], 'placeholder_map': {}, 'header_mapping': {}, 'row_matches': [], 'preprocess': {}}
+        target_sheet_name = wb.sheetnames[0] if wb.sheetnames else ''
+        diagnostics['target_sheet_name'] = target_sheet_name
+        if payload.get('mode') == 'rows':
+            template_info = excel_extract_template_headers_from_workbook(template_path)
+            template_headers = template_info.get('headers', [])
+            diagnostics['template_headers'] = template_headers
+            diagnostics['template_header_row_index'] = template_info.get('row_index')
+            payload_columns = [str(x).strip() for x in payload.get('columns', []) if str(x).strip()]
+            payload_rows = payload.get('rows', [])
+            if payload_columns and template_headers and ([excel_normalize_label(x) for x in payload_columns] == [excel_normalize_label(x) for x in template_headers]):
+                prepared_rows = [{h: str((row or {}).get(h, '')).strip() for h in template_headers} for row in payload_rows if isinstance(row, dict)]
+                diagnostics['preprocess'] = {'preprocess_applied': False, 'reason': 'payload already aligned to template headers'}
+            else:
+                prepared_rows, preprocess_info = excel_prepare_rows_for_template(rows_data=payload_rows, template_headers=template_headers, engine_name=engine_name)
+                diagnostics['preprocess'] = preprocess_info
+            if target_sheet_name:
+                ws = wb[target_sheet_name]
+                fill_result = excel_fill_rows_into_template_by_ai_mapping(ws=ws, rows_data=prepared_rows, template_headers=template_headers, template_header_row_index=template_info.get('row_index'), engine_name=engine_name)
+                diagnostics['header_hits'] += fill_result.get('header_hits', 0)
+                diagnostics['row_matches'].extend(fill_result.get('row_matches', []))
+                diagnostics['header_mapping'].update(fill_result.get('template_header_map', {}))
+        else:
+            flat_data = payload.get('flat_data', {})
+            placeholder_result = excel_replace_placeholders_in_workbook(wb, flat_data, engine_name, target_sheet_name=target_sheet_name)
+            diagnostics['placeholder_hits'] = placeholder_result.get('placeholder_hits', 0)
+            diagnostics['placeholder_names'] = placeholder_result.get('placeholder_names', [])
+            diagnostics['placeholder_map'] = placeholder_result.get('placeholder_map', {})
+            if diagnostics['placeholder_hits'] == 0 and target_sheet_name:
+                ws = wb[target_sheet_name]
+                fill_result = excel_fill_fields_by_header_row(ws, flat_data, engine_name)
+                diagnostics['header_hits'] += fill_result.get('header_hits', 0)
+                diagnostics['template_header_row_index'] = fill_result.get('header_row_index')
+                diagnostics['header_mapping'].update(fill_result.get('header_mapping', {}))
+        format_result = excel_apply_table_format_instructions_to_workbook(wb, user_requirement=str(payload.get('user_requirement', '') or ''), format_config=payload.get('format_instructions') if isinstance(payload, dict) else None, header_row_index=diagnostics.get('template_header_row_index'), sheet_name=diagnostics.get('target_sheet_name', ''))
+        diagnostics['formatting'] = format_result
+        wb.save(output_path)
+        return diagnostics
+    finally:
+        wb.close()
+
+def excel_parse_excel_with_llm(excel_payload: excel_Dict[str, excel_Any], filename: str, engine_name: str, user_requirement: str, template_headers: excel_List[str], template_header_to_standard: excel_Dict[str, str]) -> excel_Dict[str, excel_Any]:
+    """Programmatic full-row Excel parser with optional template-column mapping.
+
+    Large Excel files should not be round-tripped through an LLM as one huge
+    JSON response; that is the common cause of partial output.  This function
+    keeps the full extracted `rows` in Python and only uses deterministic label
+    matching to shape the output.
+    """
+    rows = [x for x in excel_payload.get('rows', []) or [] if isinstance(x, dict)]
+    columns = excel_payload.get('columns', []) or excel_union_row_columns(rows)
+    if template_headers:
+        header_map = excel_smart_match_labels(template_headers, columns, engine_name)
+        normalized_rows: excel_List[excel_Dict[str, excel_Any]] = []
+        for row in rows:
+            normalized: excel_Dict[str, excel_Any] = {}
+            for tpl in template_headers:
+                matched = ''
+                if tpl in row:
+                    matched = tpl
+                else:
+                    for src_col in columns:
+                        if excel_normalize_label(src_col) == excel_normalize_label(tpl):
+                            matched = src_col
+                            break
+                    if not matched:
+                        mapped = header_map.get(tpl, '')
+                        if mapped:
+                            matched = mapped
+                normalized[tpl] = row.get(matched, '') if matched else ''
+            if any((str(v).strip() for v in normalized.values())):
+                normalized_rows.append(normalized)
+        payload = {'mode': 'rows', 'columns': template_headers, 'rows': normalized_rows if normalized_rows else rows, 'template_headers': template_headers, 'template_header_map': header_map}
+        return excel__refresh_rows_metadata(payload)
+    payload = {'mode': 'rows', 'columns': columns, 'rows': rows}
+    return excel__refresh_rows_metadata(payload)
+
+@excel_app.post('/upload')
+async def excel_upload_file(file: excel_UploadFile=excel_File(...), db: excel_Session=excel_Depends(excel_get_db)):
+    with storage.store_sources([file]) as (sources, _):
+        create_parse_tasks(db, sources, 'uploaded')
+        task_id = sources[0][0]
+    return {'message': '上传成功并已持久化入库', 'task_id': task_id}
+
+@excel_app.post('/llm/parse/batch')
+async def excel_batch_parse_documents(background_tasks: excel_BackgroundTasks, files: excel_List[excel_UploadFile]=excel_File(...), model: str=excel_Form('DeepSeek'), user_requirement: str=excel_Form('请智能提取文档中的核心实体要素'), template_file: excel_UploadFile=excel_File(None), db: excel_Session=excel_Depends(excel_get_db)):
+    engine_name = _a23_resolve_backend_engine(model)
+    batch_id = str(excel_uuid.uuid4())[:12]
+    response_tasks = []
+    with storage.store_sources(files, template_file) as (sources, shared_template_path):
+        for task_id, name, path in sources:
+            background_tasks.add_task(excel_background_parse_task, task_id, path, engine_name, user_requirement, shared_template_path)
+            response_tasks.append({'task_id': task_id, 'filename': name})
+        create_parse_tasks(db, sources, 'processing', result_json='')
+    return {'message': f'成功接收 {len(files)} 份文件，已全部进入并发解析队列！', 'batch_id': batch_id, 'tasks': response_tasks}
+
+def excel_is_time_like_label(label: str) -> bool:
+    n = excel_normalize_label(label)
+    if not n:
+        return False
+    keywords = ['日期', '时间', '年月', '月份', 'month', 'date', 'time', 'day', 'dt']
+    return any((k in n for k in keywords))
+
+def excel_is_metric_like_label(label: str) -> bool:
+    n = excel_normalize_label(label)
+    if not n:
+        return False
+    keywords = ['指标', '项目', '科目', '类型', '类别', 'metric', 'measure', 'item', 'name']
+    return any((k in n for k in keywords))
+
+def excel_reorder_rows_by_headers(rows_data: excel_List[excel_Dict[str, excel_Any]], headers_order: excel_List[str]) -> excel_List[excel_Dict[str, str]]:
+    ordered_headers = [str(h).strip() for h in headers_order or [] if str(h).strip()]
+    out: excel_List[excel_Dict[str, str]] = []
+    for row in rows_data or []:
+        if not isinstance(row, dict):
+            continue
+        ordered_row: excel_Dict[str, str] = {}
+        if ordered_headers:
+            for header in ordered_headers:
+                ordered_row[header] = str(row.get(header, '')).strip()
+        else:
+            for k, v in row.items():
+                ordered_row[str(k).strip()] = str(v).strip()
+        out.append(ordered_row)
+    return out
+
+def excel_sort_rows_by_source_order(rows_data: excel_List[excel_Dict[str, excel_Any]], source_rows: excel_List[excel_Dict[str, excel_Any]], template_headers: excel_List[str]) -> excel_List[excel_Dict[str, str]]:
+    rows = excel_reorder_rows_by_headers(rows_data, template_headers)
+    if not rows or not source_rows:
+        return rows
+    compare_headers = [h for h in template_headers if not excel_is_metric_like_label(h) and (not excel_is_time_like_label(h))]
+    if not compare_headers:
+        compare_headers = [str(h).strip() for h in template_headers if str(h).strip()]
+    source_positions: excel_Dict[excel_Tuple[str, ...], int] = {}
+    for idx, src in enumerate(source_rows):
+        if not isinstance(src, dict):
+            continue
+        key = tuple((str(src.get(h, '')).strip() for h in compare_headers))
+        if key not in source_positions:
+            source_positions[key] = idx
+    decorated = []
+    for idx, row in enumerate(rows):
+        key = tuple((str(row.get(h, '')).strip() for h in compare_headers))
+        decorated.append((source_positions.get(key, 10 ** 9), idx, row))
+    decorated.sort(key=lambda x: (x[0], x[1]))
+    return [row for _, _, row in decorated]
+
+def excel_background_parse_task(task_id: str, file_path: str, engine_name: str, user_requirement: str, template_path: str=''):
+    db_gen = excel_get_db()
+    db = next(db_gen)
+    try:
+        if excel_is_task_cancelled(db, task_id):
+            return
+        task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
+        filename = task.file_name if task else '未知文件'
+        ext = excel_os.path.splitext(file_path)[1].lower()
+        template_headers: excel_List[str] = []
+        template_header_to_standard: excel_Dict[str, str] = {}
+        template_row_index = None
+        if template_path and excel_os.path.exists(template_path) and template_path.lower().endswith('.xlsx'):
+            try:
+                if excel_is_task_cancelled(db, task_id):
+                    return
+                template_info = excel_extract_template_headers_from_workbook(template_path)
+                if excel_is_task_cancelled(db, task_id):
+                    return
+                template_headers = excel_unique_non_empty(template_info.get('headers', []) or [])
+                template_row_index = template_info.get('row_index')
+                if template_headers:
+                    if excel_is_task_cancelled(db, task_id):
+                        return
+                    _, template_header_to_standard = excel_classify_template_headers_by_ai(template_headers, engine_name)
+                    if excel_is_task_cancelled(db, task_id):
+                        return
+            except Exception:
+                template_headers = []
+                template_header_to_standard = {}
+                template_row_index = None
+        if ext == '.xlsx':
+            if excel_is_task_cancelled(db, task_id):
+                return
+            excel_payload = excel_extract_excel_rows(file_path)
+            if excel_is_task_cancelled(db, task_id):
+                return
+            excel_payload['source_file'] = filename
+            excel_payload['source_columns'] = excel_payload.get('columns', [])
+            if excel_is_task_cancelled(db, task_id):
+                return
+            filtered_rows, date_filter_info = excel_filter_rows_by_requirement_date_range(excel_payload.get('rows', []), excel_payload.get('columns', []), user_requirement)
+            if excel_is_task_cancelled(db, task_id):
+                return
+            excel_payload['rows'] = filtered_rows
+            excel__refresh_rows_metadata(excel_payload)
+            excel_payload['date_filter'] = date_filter_info
+            should_use_llm_for_excel = bool(str(user_requirement or '').strip()) or bool(template_headers)
+            if should_use_llm_for_excel and excel_payload.get('rows'):
+                llm_error = ''
+                try:
+                    if excel_is_task_cancelled(db, task_id):
+                        return
+                    llm_result = excel_parse_excel_with_llm(excel_payload=excel_payload, filename=filename, engine_name=engine_name, user_requirement=user_requirement, template_headers=template_headers, template_header_to_standard=template_header_to_standard)
+                    if excel_is_task_cancelled(db, task_id):
+                        return
+                except Exception as e:
+                    if excel_is_task_cancelled(db, task_id):
+                        return
+                    llm_result = {}
+                    llm_error = str(e)
+                llm_rows: excel_List[excel_Dict[str, excel_Any]] = []
+                if isinstance(llm_result, dict) and llm_result.get('mode') == 'rows':
+                    llm_rows = [row for row in llm_result.get('rows', []) if isinstance(row, dict)]
+                elif isinstance(llm_result, dict) and llm_result.get('mode') == 'fields':
+                    llm_rows = [row for row in llm_result.get('preview_rows', []) if isinstance(row, dict)]
+                if template_headers and llm_rows:
+                    if excel_is_task_cancelled(db, task_id):
+                        return
+                    ordered_rows = excel_sort_rows_by_source_order(llm_rows, excel_payload.get('rows', []), template_headers)
+                    if excel_is_task_cancelled(db, task_id):
+                        return
+                    llm_result['mode'] = 'rows'
+                    llm_result['columns'] = template_headers
+                    llm_result['rows'] = ordered_rows
+                    llm_result['preprocess'] = dict(llm_result.get('preprocess', {}) or {})
+                    llm_result['preprocess']['llm_applied'] = True
+                    llm_result['preprocess']['output_order'] = template_headers
+                elif template_headers and excel_payload.get('rows'):
+                    if excel_is_task_cancelled(db, task_id):
+                        return
+                    normalized_rows, preprocess_diag = excel_prepare_rows_for_template(excel_payload.get('rows', []), template_headers, engine_name)
+                    if excel_is_task_cancelled(db, task_id):
+                        return
+                    if excel_is_task_cancelled(db, task_id):
+                        return
+                    normalized_rows = excel_sort_rows_by_source_order(normalized_rows, excel_payload.get('rows', []), template_headers)
+                    if excel_is_task_cancelled(db, task_id):
+                        return
+                    preprocess_diag['llm_applied'] = False
+                    if llm_error:
+                        preprocess_diag['llm_error'] = llm_error
+                    preprocess_diag['output_order'] = template_headers
+                    llm_result = {'mode': 'rows', 'columns': template_headers, 'rows': normalized_rows, 'preprocess': preprocess_diag}
+                else:
+                    excel_payload['rows'] = excel_reorder_rows_by_headers(excel_payload.get('rows', []), excel_payload.get('columns', []))
+                    llm_result = excel_payload
+                llm_result['source_columns'] = excel_payload.get('columns', [])
+                llm_result['date_filter'] = excel_payload.get('date_filter', {})
+                llm_result['source_file'] = filename
+                llm_result['excel_header_row_index'] = excel_payload.get('header_row_index')
+                if template_headers:
+                    llm_result['template_headers'] = template_headers
+                    llm_result['template_header_row_index'] = template_row_index
+                    llm_result['template_header_to_standard'] = template_header_to_standard
+                final_result = llm_result
+            elif template_headers and excel_payload.get('rows'):
+                if excel_is_task_cancelled(db, task_id):
+                    return
+                normalized_rows, preprocess_diag = excel_prepare_rows_for_template(excel_payload.get('rows', []), template_headers, engine_name)
+                if excel_is_task_cancelled(db, task_id):
+                    return
+                if excel_is_task_cancelled(db, task_id):
+                    return
+                normalized_rows = excel_sort_rows_by_source_order(normalized_rows, excel_payload.get('rows', []), template_headers)
+                if excel_is_task_cancelled(db, task_id):
+                    return
+                preprocess_diag['output_order'] = template_headers
+                final_result = {'mode': 'rows', 'columns': template_headers, 'rows': normalized_rows, 'source_file': filename, 'source_columns': excel_payload.get('columns', []), 'template_headers': template_headers, 'template_header_row_index': template_row_index, 'template_header_to_standard': template_header_to_standard, 'preprocess': preprocess_diag, 'date_filter': excel_payload.get('date_filter', {})}
+            else:
+                excel_payload['rows'] = excel_reorder_rows_by_headers(excel_payload.get('rows', []), excel_payload.get('columns', []))
+                final_result = excel_payload
+                final_result['date_filter'] = excel_payload.get('date_filter', {})
+                if template_headers:
+                    final_result['template_headers'] = template_headers
+                    final_result['template_header_row_index'] = template_row_index
+                    final_result['template_header_to_standard'] = template_header_to_standard
+        else:
+            enhanced_req = excel_build_template_guided_requirement(user_requirement=user_requirement, template_headers=template_headers, template_header_to_standard=template_header_to_standard)
+            if excel_is_task_cancelled(db, task_id):
+                return
+            raw = excel_analyze_document(file_path, engine=engine_name, user_requirement=enhanced_req)
+            if excel_is_task_cancelled(db, task_id):
+                return
+            if excel_is_task_cancelled(db, task_id):
+                return
+            parsed_data = excel_parse_llm_json(raw)
+            if excel_is_task_cancelled(db, task_id):
+                return
+            if template_headers:
+                if excel_is_task_cancelled(db, task_id):
+                    return
+                converted = excel_coerce_parsed_template_result_to_rows(parsed_data, template_headers, filename, engine_name=engine_name)
+                if excel_is_task_cancelled(db, task_id):
+                    return
+                if converted.get('mode') == 'rows' and (not converted.get('rows')):
+                    retry_req = excel_build_template_guided_requirement(user_requirement=user_requirement + '\n【再次强调】如果文本中出现多条记录，必须返回 JSON 数组；如果只能识别到一条记录，也返回只含一个对象的 JSON 数组。', template_headers=template_headers, template_header_to_standard=template_header_to_standard)
+                    try:
+                        if excel_is_task_cancelled(db, task_id):
+                            return
+                        retry_raw = excel_analyze_document(file_path, engine=engine_name, user_requirement=retry_req)
+                        if excel_is_task_cancelled(db, task_id):
+                            return
+                        if excel_is_task_cancelled(db, task_id):
+                            return
+                        retry_parsed = excel_parse_llm_json(retry_raw)
+                        if excel_is_task_cancelled(db, task_id):
+                            return
+                        if excel_is_task_cancelled(db, task_id):
+                            return
+                        retry_converted = excel_coerce_parsed_template_result_to_rows(retry_parsed, template_headers, filename, engine_name=engine_name)
+                        if excel_is_task_cancelled(db, task_id):
+                            return
+                        if retry_converted.get('rows') or retry_converted.get('mode') == 'fields':
+                            converted = retry_converted
+                    except Exception:
+                        pass
+                if converted.get('mode') == 'fields':
+                    fields = converted.get('fields', {})
+                    single_row = {h: str((fields.get(h, {}) or {}).get('value', '')).strip() for h in template_headers}
+                    if any(single_row.values()):
+                        converted['preview_rows'] = [single_row]
+                converted['template_headers'] = template_headers
+                converted['template_header_row_index'] = template_row_index
+                converted['template_header_to_standard'] = template_header_to_standard
+                final_result = converted
+            else:
+                try:
+                    if excel_is_task_cancelled(db, task_id):
+                        return
+                    final_result = excel_detect_structured_rows(parsed_data, filename)
+                    if excel_is_task_cancelled(db, task_id):
+                        return
+                except Exception:
+                    if excel_is_task_cancelled(db, task_id):
+                        return
+                    final_result = excel_detect_field_mode(parsed_data, filename)
+                    if excel_is_task_cancelled(db, task_id):
+                        return
+                    if excel_is_task_cancelled(db, task_id):
+                        return
+                    upgraded_result = excel_convert_fields_payload_to_general_rows(final_result.get('fields', {}), filename)
+                    if excel_is_task_cancelled(db, task_id):
+                        return
+                    if upgraded_result.get('mode') == 'rows' and upgraded_result.get('rows'):
+                        final_result = upgraded_result
+                    else:
+                        retry_req = excel_build_enhanced_requirement(user_requirement + '\n【再次强调】无模板场景下，如果文本中存在多条对象、多组时间、多组地区、多项指标，必须优先返回 JSON 数组，并保持字段名一致。')
+                        try:
+                            if excel_is_task_cancelled(db, task_id):
+                                return
+                            retry_raw = excel_analyze_document(file_path, engine=engine_name, user_requirement=retry_req)
+                            if excel_is_task_cancelled(db, task_id):
+                                return
+                            if excel_is_task_cancelled(db, task_id):
+                                return
+                            retry_parsed = excel_parse_llm_json(retry_raw)
+                            if excel_is_task_cancelled(db, task_id):
+                                return
+                            try:
+                                if excel_is_task_cancelled(db, task_id):
+                                    return
+                                final_result = excel_detect_structured_rows(retry_parsed, filename)
+                                if excel_is_task_cancelled(db, task_id):
+                                    return
+                                final_result['structure_retry_applied'] = True
+                            except Exception:
+                                if excel_is_task_cancelled(db, task_id):
+                                    return
+                                retry_field_result = excel_detect_field_mode(retry_parsed, filename)
+                                if excel_is_task_cancelled(db, task_id):
+                                    return
+                                if excel_is_task_cancelled(db, task_id):
+                                    return
+                                retry_upgraded = excel_convert_fields_payload_to_general_rows(retry_field_result.get('fields', {}), filename)
+                                if excel_is_task_cancelled(db, task_id):
+                                    return
+                                if retry_upgraded.get('mode') == 'rows' and retry_upgraded.get('rows'):
+                                    retry_upgraded['structure_retry_applied'] = True
+                                    final_result = retry_upgraded
+                                else:
+                                    final_result = retry_field_result
+                        except Exception:
+                            pass
+        if isinstance(final_result, dict):
+            excel_attach_trace_bundle_to_result(final_result, file_path, filename)
+            final_result['user_requirement'] = user_requirement
+            final_result['format_instructions'] = excel_parse_table_format_instructions(user_requirement)
+        storage.write_debug_raw(task_id, final_result, engine_name)
+        saved = update_task(db, task_id, 'parsed', task_result_json(final_result, engine_name), unless_cancelled=True)
+        if saved:
+            excel_cleanup_uploaded_files_for_task(task_id, file_path=file_path, template_path=template_path)
+    except Exception as exc:
+        db.rollback()
+        error = {'error': task_error_message(exc, engine_name), 'error_stage': 'background_parse'}
+        update_task(db, task_id, 'error', excel_json.dumps(error, ensure_ascii=False), unless_cancelled=True)
+    finally:
+        db.close()
+
+@excel_app.post('/llm/parse')
+async def excel_parse_document(background_tasks: excel_BackgroundTasks, task_id: str=excel_Form(...), model: str=excel_Form('DeepSeek'), user_requirement: str=excel_Form('请智能提取文档中的核心实体要素'), template_file: excel_UploadFile=excel_File(None), db: excel_Session=excel_Depends(excel_get_db)):
+    task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
+    if not task:
+        raise excel_HTTPException(status_code=404, detail='任务不存在或已丢失')
+    engine_name = _a23_resolve_backend_engine(model)
+    source_path = str(storage.stored_history_path(task.file_path))
+    template_path = ''
+    if template_file is not None:
+        prefix = f'template_{task_id}_{excel_uuid.uuid4().hex[:8]}'
+        template_path = storage.save_upload(template_file, prefix, storage.PARSE_TEMPLATE_TYPES)
+    try:
+        update_task(db, task_id, 'processing')
+    except Exception:
+        excel_safe_remove_file(template_path)
+        raise
+    background_tasks.add_task(excel_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path)
+    return {'message': '任务已放入后台队列', 'task_id': task_id, 'status': 'processing'}
+
+@excel_app.get('/task/{task_id}/result')
+async def excel_get_task_result(task_id: str, db: excel_Session=excel_Depends(excel_get_db)):
+    task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
+    if not task:
+        raise excel_HTTPException(status_code=404, detail='任务不存在')
+    if task.status in ['uploaded', 'processing']:
+        return {'status': 'processing', 'message': '大模型正在后台异步解析中，请稍候...'}
+    elif task.status == 'error':
+        return {'status': 'error', 'message': '解析失败', 'details': public_task_result(task.result_json, error=True)}
+    elif task.status == excel_CANCELLED_STATUS:
+        try:
+            result_data = excel_json.loads(public_task_result(task.result_json))
+        except Exception:
+            result_data = {}
+        result_data['status'] = excel_CANCELLED_STATUS
+        result_data.setdefault('cancelled', True)
+        result_data.setdefault('message', '用户已终止任务')
+        return result_data
+    else:
+        excel_cleanup_uploaded_files_by_task_id(task_id, db=db)
+        result_data = excel_json.loads(public_task_result(task.result_json))
+        result_data['status'] = task.status
+        return result_data
+
+@excel_app.post('/save')
+async def excel_save_result(data: dict, db: excel_Session=excel_Depends(excel_get_db)):
+    task_id = data.get('task_id')
+    task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
+    if not task:
+        raise excel_HTTPException(status_code=404, detail='任务不存在')
+    if data.get('mode') == 'rows':
+        final_data = {'mode': 'rows', 'columns': data.get('columns', []), 'rows': data.get('rows', []), 'source_file': data.get('source_file', task.file_name), 'source_columns': data.get('source_columns', []), 'user_requirement': data.get('user_requirement', ''), 'format_instructions': data.get('format_instructions') or excel_parse_table_format_instructions(data.get('user_requirement', ''))}
+    else:
+        final_data = {'mode': 'fields', 'fields': data.get('fields', {}), 'user_requirement': data.get('user_requirement', ''), 'format_instructions': data.get('format_instructions') or excel_parse_table_format_instructions(data.get('user_requirement', ''))}
+    update_task(db, task_id, 'completed', excel_json.dumps(final_data, ensure_ascii=False))
+    return {'message': '保存成功并已落库'}
+
+@excel_app.post('/save/batch')
+async def excel_save_batch_result_deprecated():
+    raise excel_HTTPException(status_code=410, detail='接口已废弃，请改用 /batch/save 保存批量汇总结果')
+
+@excel_app.post('/batch/save')
+async def excel_save_batch_aggregate(data: dict, db: excel_Session=excel_Depends(excel_get_db)):
+    batch_id = str(data.get('batch_id', '')).strip()
+    task_ids = data.get('task_ids', [])
+    if not batch_id:
+        raise excel_HTTPException(status_code=400, detail='缺少 batch_id')
+    if not isinstance(task_ids, list) or not task_ids:
+        raise excel_HTTPException(status_code=400, detail='未提供有效的 task_ids')
+    if data.get('mode') == 'rows':
+        final_data = {'mode': 'rows', 'columns': data.get('columns', []), 'rows': data.get('rows', []), 'source_file': data.get('source_file', ''), 'source_columns': data.get('source_columns', []), 'source_header_map': data.get('source_header_map', {}), 'user_requirement': data.get('user_requirement', ''), 'format_instructions': data.get('format_instructions') or excel_parse_table_format_instructions(data.get('user_requirement', ''))}
+    else:
+        final_data = {'mode': 'fields', 'fields': data.get('fields', {}), 'user_requirement': data.get('user_requirement', ''), 'format_instructions': data.get('format_instructions') or excel_parse_table_format_instructions(data.get('user_requirement', ''))}
+    excel_upsert_batch_result(db, batch_id, task_ids, final_data)
+    return {'message': '批量汇总结果保存成功', 'batch_id': batch_id, 'saved_task_ids': task_ids}
+
+@excel_app.get('/export/excel')
+async def excel_export_excel(task_id: str, db: excel_Session=excel_Depends(excel_get_db)):
+    task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
+    if not task or not task.result_json:
+        raise excel_HTTPException(status_code=404, detail='任务不存在或暂无可导出数据')
+    saved_data = excel_json.loads(task.result_json)
+    if saved_data.get('mode') == 'rows':
+        df = excel_pd.DataFrame(excel_get_full_rows_or_error(saved_data))
+    else:
+        fields = saved_data.get('fields', {})
+        flat_data = {key: info.get('value', '') for key, info in fields.items() if isinstance(info, dict)}
+        df = excel_pd.DataFrame([flat_data])
+    output_path = str(storage.history_path(f'{task_id}_台账.xlsx'))
+    excel_save_dataframe_to_excel_with_format(df, output_path, user_requirement=str(saved_data.get('user_requirement', '') or ''), format_config=saved_data.get('format_instructions'))
+    return excel_FileResponse(output_path, filename=f'智能提取结果_{task_id}.xlsx')
+
+@excel_app.get('/export/excel/batch')
+async def excel_batch_export_excel(batch_id: str, db: excel_Session=excel_Depends(excel_get_db)):
+    batch_id = str(batch_id).strip()
+    if not batch_id:
+        raise excel_HTTPException(status_code=400, detail='未提供 batch_id')
+    batch = excel_get_batch_result(db, batch_id)
+    if not batch or not batch.get('result_json'):
+        raise excel_HTTPException(status_code=404, detail='批量汇总结果不存在')
+    saved_data = excel_json.loads(batch['result_json'])
+    if saved_data.get('mode') == 'rows':
+        df = excel_pd.DataFrame(excel_get_full_rows_or_error(saved_data))
+    else:
+        fields = saved_data.get('fields', {})
+        flat_data = {key: info.get('value', '') for key, info in fields.items() if isinstance(info, dict)}
+        df = excel_pd.DataFrame([flat_data])
+    if df.empty:
+        raise excel_HTTPException(status_code=404, detail='暂无可导出数据')
+    output_path = str(storage.history_path(f'批量导出汇总_{str(excel_uuid.uuid4())[:8]}.xlsx'))
+    excel_save_dataframe_to_excel_with_format(df, output_path, user_requirement=str(saved_data.get('user_requirement', '') or ''), format_config=saved_data.get('format_instructions'))
+    return excel_FileResponse(output_path, filename=excel_os.path.basename(output_path))
+
+@excel_app.post('/autofill')
+async def excel_auto_fill_template(task_id: str=excel_Form(...), template_file: excel_UploadFile=excel_File(...), db: excel_Session=excel_Depends(excel_get_db)):
+    task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
+    if not task or not task.result_json:
+        raise excel_HTTPException(status_code=404, detail='任务不存在或暂无解析结果')
+    saved_data = excel_json.loads(task.result_json)
+    name = storage.safe_filename(template_file.filename)
+    prefix = f'temp_{task_id}_{excel_uuid.uuid4().hex[:8]}'
+    user_template_path = storage.save_upload(template_file, prefix, storage.TEMPLATE_TYPES)
+    try:
+        ext = excel_os.path.splitext(name)[1].lower()
+        output_filename = f'{task_id}_已填充_{name}'
+        output_path = str(storage.history_path(output_filename))
+        if ext == '.xlsx':
+            if saved_data.get('mode') == 'rows':
+                rows_data = excel_get_full_rows_or_error(saved_data)
+                fill_payload = dict(saved_data)
+                fill_payload['rows'] = rows_data
+                fill_result = excel_autofill_excel_flex(user_template_path, output_path, fill_payload, engine_name='DeepSeek')
+            else:
+                fields = saved_data.get('fields', {})
+                flat_data = {k: v.get('value', '') if isinstance(v, dict) else v for k, v in fields.items()}
+                fill_result = excel_autofill_excel_flex(user_template_path, output_path, {'mode': 'fields', 'flat_data': flat_data, 'user_requirement': saved_data.get('user_requirement', ''), 'format_instructions': saved_data.get('format_instructions')}, engine_name='DeepSeek')
+            if fill_result['placeholder_hits'] == 0 and fill_result['header_hits'] == 0:
+                raise excel_HTTPException(status_code=400, detail={'message': '模板未命中占位符，也没有成功匹配可填充表头', 'diagnostics': fill_result})
+        elif ext == '.docx':
+            if saved_data.get('mode') == 'rows':
+                raise excel_HTTPException(status_code=400, detail='当前 DOCX 模板仅支持字段模式，不支持行表格模式')
+            fields = saved_data.get('fields', {})
+            flat_data = {k: v.get('value', '') if isinstance(v, dict) else v for k, v in fields.items()}
+            doc = excel_docx.Document(user_template_path)
+            replace_hits = 0
+            for para in doc.paragraphs:
+                for key, val in flat_data.items():
+                    placeholder = f'{{{key}}}'
+                    if placeholder in para.text:
+                        para.text = para.text.replace(placeholder, str(val))
+                        replace_hits += 1
+            for table in doc.tables:
+                for row in table.rows:
+                    for cell in row.cells:
+                        for key, val in flat_data.items():
+                            placeholder = f'{{{key}}}'
+                            if placeholder in cell.text:
+                                cell.text = cell.text.replace(placeholder, str(val))
+                                replace_hits += 1
+            if replace_hits == 0:
+                raise excel_HTTPException(status_code=400, detail='DOCX 模板中未找到任何 {字段名} 占位符')
+            doc.save(output_path)
+        else:
+            raise excel_HTTPException(status_code=400, detail='模板仅支持 .xlsx 或 .docx 格式')
+    finally:
+        excel_safe_remove_file(user_template_path)
+    return {'message': '用户模板自动填充成功！', 'download_url': f'/download/{output_filename}'}
+
+@excel_app.post('/autofill/batch')
+async def excel_batch_auto_fill_template(task_ids: str=excel_Form(...), template_file: excel_UploadFile=excel_File(...), db: excel_Session=excel_Depends(excel_get_db)):
+    id_list = [t.strip() for t in task_ids.split(',') if t.strip()]
+    if not id_list:
+        raise excel_HTTPException(status_code=400, detail='未提供任何任务 ID')
+    task_results = []
+    for t_id in id_list:
+        task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == t_id).first()
+        if task and task.result_json:
+            task_results.append(excel_json.loads(task.result_json))
+    if not task_results:
+        raise excel_HTTPException(status_code=404, detail='未找到任何有效的提取数据')
+    batch_task_id = str(excel_uuid.uuid4())[:8]
+    clean_template_name = storage.safe_filename(template_file.filename)
+    output_filename = f'多源融合汇总_{batch_task_id}_{clean_template_name}'
+    output_path = str(storage.history_path(output_filename))
+    user_template_path = storage.save_upload(template_file, f'batch_{batch_task_id}', {'.xlsx'})
+    try:
+        _, ext = excel_os.path.splitext(clean_template_name)
+        ext = ext.lower()
+        if ext != '.xlsx':
+            raise excel_HTTPException(status_code=400, detail='批量模板当前仅支持 .xlsx 格式')
+        template_info = excel_extract_template_headers_from_workbook(user_template_path)
+        template_fields = template_info.get('headers', [])
+        if any((item.get('mode') == 'rows' for item in task_results)):
+            merged_rows: excel_List[excel_Dict[str, excel_Any]] = []
+            preprocess_diagnostics: excel_List[excel_Dict[str, excel_Any]] = []
+            for item in task_results:
+                if item.get('mode') != 'rows':
+                    continue
+                source_rows = item.get('rows', [])
+                source_columns = item.get('columns', []) or excel_union_row_columns(source_rows)
+                normalized = excel_normalize_rows_for_template(rows=source_rows, columns=source_columns, template_fields=template_fields, engine_name='DeepSeek')
+                merged_rows.extend(normalized.get('normalized_rows', []))
+                preprocess_diagnostics.append(normalized.get('diagnostics', {}))
+            if not merged_rows:
+                raise excel_HTTPException(status_code=400, detail={'message': '未生成任何可写入模板的行数据', 'template_fields': template_fields, 'preprocess': preprocess_diagnostics})
+            fill_result = excel_autofill_excel_flex(user_template_path, output_path, {'mode': 'rows', 'rows': merged_rows, 'columns': template_fields, 'user_requirement': '\n'.join((str(item.get('user_requirement', '') or '') for item in task_results)), 'format_instructions': excel_parse_table_format_instructions('\n'.join((str(item.get('user_requirement', '') or '') for item in task_results)))}, engine_name='DeepSeek')
+            fill_result['preprocess'] = preprocess_diagnostics
+        else:
+            merged_flat_data = {}
+            for item in task_results:
+                fields = item.get('fields', {})
+                for k, v in fields.items():
+                    val = v.get('value', '') if isinstance(v, dict) else v
+                    if val and str(val).strip() not in ['', 'None']:
+                        merged_flat_data[k] = val
+            fill_result = excel_autofill_excel_flex(user_template_path, output_path, {'mode': 'fields', 'flat_data': merged_flat_data, 'user_requirement': '\n'.join((str(item.get('user_requirement', '') or '') for item in task_results)), 'format_instructions': excel_parse_table_format_instructions('\n'.join((str(item.get('user_requirement', '') or '') for item in task_results)))}, engine_name='DeepSeek')
+        if fill_result.get('placeholder_hits', 0) == 0 and fill_result.get('header_hits', 0) == 0:
+            raise excel_HTTPException(status_code=400, detail={'message': '模板未命中占位符，也没有成功匹配可填充表头', 'diagnostics': fill_result, 'template_fields': template_fields})
+    finally:
+        excel_safe_remove_file(user_template_path)
+    return {'message': '多源数据融合及跨文档填表成功！', 'download_url': f'/download/{output_filename}'}
+
+@excel_app.get('/favicon.ico')
+async def excel_favicon():
+    return excel_Response(status_code=204)
+
+@excel_app.post('/test_file/retain_success')
+@excel_app.get('/test_file/retain_success')
+async def excel_retain_success_test_files(db: excel_Session=excel_Depends(excel_get_db)):
+    return excel_retain_success_history_files(db=db)
+
+@excel_app.post('/test_file/cleanup_uploaded')
+@excel_app.get('/test_file/cleanup_uploaded')
+async def excel_cleanup_uploaded_test_files(db: excel_Session=excel_Depends(excel_get_db)):
+    return excel_retain_success_history_files(db=db)
+
+@excel_app.get('/download/{filename}')
+async def excel_download_file(filename: str):
+    return storage.download_history_file(filename)
+
+@excel_app.get('/health')
+async def excel_health_check():
+    return {'status': 'healthy', 'module': 'excel'}
