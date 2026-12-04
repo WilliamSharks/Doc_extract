@@ -1,0 +1,17 @@
+
+fastapi==0.135.1
+uvicorn[standard]==0.42.0
+python-multipart==0.0.22
+
+pandas==2.3.3
+openpyxl==3.1.5
+python-docx==1.2.0
+pdfplumber==0.11.9
+
+sqlalchemy==2.0.48
+python-dotenv==1.2.2
+
+httpx>=0.27,<1
+openai==2.29.0
+langchain-core==1.2.19
+langchain-openai==1.1.11

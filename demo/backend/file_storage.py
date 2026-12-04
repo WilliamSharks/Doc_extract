@@ -1,0 +1,219 @@
+"""Validate uploaded documents and confine history operations to one directory."""
+from contextlib import contextmanager, ExitStack
+import logging
+import os
+import ntpath
+from pathlib import Path, PureWindowsPath
+import re
+import uuid
+from tempfile import mkstemp
+from zipfile import BadZipFile, ZipFile
+
+from fastapi import HTTPException
+from fastapi.responses import FileResponse
+
+from backend.local_config import PROJECT_ROOT
+
+SOURCE_TYPES = {'.xlsx', '.docx', '.pdf', '.txt', '.md', '.csv', '.json', '.html', '.htm'}
+TEMPLATE_TYPES = {'.xlsx', '.docx'}
+PARSE_TEMPLATE_TYPES = TEMPLATE_TYPES | {'.pdf'}
+
+_UPLOAD_MIME_TYPES = {
+    '.xlsx': {'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'application/vnd.ms-excel', 'application/zip'},
+    '.docx': {'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/msword', 'application/zip'},
+    '.pdf': {'application/pdf', 'application/x-pdf'},
+    '.csv': {'text/csv', 'text/plain', 'application/csv', 'application/vnd.ms-excel'},
+    '.md': {'text/markdown', 'text/x-markdown', 'text/plain'},
+    '.txt': {'text/plain'}, '.json': {'application/json', 'text/json', 'text/plain'},
+    '.html': {'text/html', 'text/plain'}, '.htm': {'text/html', 'text/plain'},
+}
+
+
+def max_upload_bytes():
+    return int(os.getenv('A23_MAX_UPLOAD_BYTES', 20 * 1024 * 1024))
+
+
+def max_batch_files():
+    return int(os.getenv('A23_MAX_BATCH_FILES', 20))
+
+
+def history_dir():
+    configured = Path(os.getenv('HISTORY_FILE_DIR') or 'test_files')
+    base = (PROJECT_ROOT / configured).resolve()
+    if PROJECT_ROOT.is_relative_to(base):
+        raise ValueError('历史目录不能包含项目根目录')
+    if not configured.is_absolute() and not base.is_relative_to(PROJECT_ROOT):
+        raise ValueError('相对历史目录必须位于项目根目录内')
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def safe_filename(value):
+    name = str(value or '').strip()
+    reserved = ntpath.isreserved(name) if hasattr(ntpath, 'isreserved') else PureWindowsPath(name).is_reserved()
+    if (not name or name.startswith('.') or name.endswith('.') or len(name.encode()) > 255
+            or re.search(r'[/\\<>:"|?*\x00-\x1f\x7f]', name) or reserved):
+        raise HTTPException(400, '非法文件名')
+    return name
+
+
+def anchored_path(directory, filename):
+    base = Path(directory).resolve()
+    candidate = base / safe_filename(filename)
+    if candidate.is_symlink() or not candidate.resolve().is_relative_to(base):
+        raise HTTPException(400, '非法文件路径')
+    return candidate
+
+
+def history_path(filename, *, existing=False):
+    path = anchored_path(history_dir(), filename)
+    if is_raw_debug_file(path.name):
+        raise HTTPException(404, '文件不存在')
+    if existing and not path.is_file():
+        raise HTTPException(404, '文件不存在')
+    return path
+
+
+def download_history_file(filename):
+    path = history_path(filename, existing=True)
+    return FileResponse(path, filename=path.name)
+
+
+def history_files(*, include_raw=False):
+    base = history_dir()
+    for item in base.iterdir():
+        if not include_raw and is_raw_debug_file(item.name):
+            continue
+        try:
+            path = anchored_path(base, item.name)
+        except HTTPException:
+            continue
+        if path.is_file():
+            yield path
+
+
+def is_raw_debug_file(name):
+    return name.casefold().endswith('_raw_llm.txt')
+
+
+def write_debug_raw(task_id, data, engine_name):
+    if os.getenv('WRITE_DEBUG_RAW') != '1':
+        return
+    from backend.llm_gateway import task_result_json
+    try:
+        directory = PROJECT_ROOT / 'debug_logs'
+        if directory.is_symlink() or directory.resolve().is_relative_to(history_dir()):
+            raise ValueError('调试目录必须位于历史目录以外')
+        directory.mkdir(mode=0o700, exist_ok=True)
+        path = anchored_path(directory, f'{task_id}_raw_llm.txt')
+        content = task_result_json(data, engine_name)
+        # Avoid persisting credential fields from a document or an echoed header, even
+        # when the value differs from the credential used for this request.
+        if re.search(r'\b(?:api[_-]?key|authorization|bearer)\b', content, re.I):
+            content = '[已隐藏含凭据的调试内容]'
+        fd, temp = mkstemp(dir=directory, prefix='.raw-')
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                stream.write(content)
+            os.replace(temp, path)
+        finally:
+            Path(temp).unlink(missing_ok=True)
+    except (OSError, ValueError, HTTPException):
+        logging.getLogger(__name__).warning('未能写入私有模型调试文件')
+
+
+def stored_history_path(value):
+    """Accept current absolute paths and legacy project-relative task records."""
+    path = Path(value or '')
+    base = history_dir()
+    if path.is_absolute():
+        valid_parent = path.parent == base
+    else:
+        valid_parent = (path.parent in {Path('.'), Path('test_files')}
+                        or (PROJECT_ROOT / path.parent).resolve() == base)
+    if not valid_parent or '..' in path.parts:
+        raise HTTPException(400, '非法历史文件路径')
+    return anchored_path(base, path.name)
+
+
+def validate_upload(upload, allowed=SOURCE_TYPES):
+    name = safe_filename(upload.filename)
+    if is_raw_debug_file('_' + name):
+        raise HTTPException(400, '此文件名保留给内部调试')
+    ext = Path(name).suffix.lower()
+    mime = (upload.content_type or '').partition(';')[0].strip().lower()
+    if ext not in allowed or (mime not in {'', 'application/octet-stream'} and mime not in _UPLOAD_MIME_TYPES[ext]):
+        raise HTTPException(415, '不支持的文件类型')
+    stream = upload.file
+    size = stream.seek(0, os.SEEK_END)
+    stream.seek(0)
+    if size == 0:
+        raise HTTPException(400, '上传文件为空')
+    if size > max_upload_bytes():
+        raise HTTPException(413, '上传文件超过大小限制')
+    try:
+        header = stream.read(1024)
+        if ext in TEMPLATE_TYPES:
+            member = 'word/document.xml' if ext == '.docx' else 'xl/workbook.xml'
+            try:
+                with ZipFile(stream) as archive:
+                    archive.getinfo('[Content_Types].xml')
+                    archive.getinfo(member)
+            except (BadZipFile, KeyError, UnicodeError, ValueError):
+                raise HTTPException(415, '文件内容与 Office 文档类型不符') from None
+        elif ext == '.pdf':
+            if not header.startswith(b'%PDF-'):
+                raise HTTPException(415, '文件内容与 PDF 类型不符')
+        elif not header.startswith((b'\xff\xfe', b'\xfe\xff')) and re.search(rb'[\x00-\x08\x0e-\x1f]', header):
+            raise HTTPException(415, '文件内容与文本类型不符')
+    finally:
+        stream.seek(0)
+    return name
+
+
+def copy_upload(upload, output):
+    total = 0
+    limit = max_upload_bytes()
+    while chunk := upload.file.read(64 * 1024):
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(413, '上传文件超过大小限制')
+        output.write(chunk)
+
+
+def save_upload_at(upload_file, destination, allowed=SOURCE_TYPES):
+    validate_upload(upload_file, allowed)
+    path = stored_history_path(destination)
+    with path.open('xb') as output:
+        try:
+            copy_upload(upload_file, output)
+        except BaseException:
+            output.close()
+            path.unlink(missing_ok=True)
+            raise
+    return str(path)
+
+
+def save_upload(upload, prefix, allowed=SOURCE_TYPES):
+    filename = f'{safe_filename(prefix)}_{safe_filename(upload.filename)}'
+    return save_upload_at(upload, filename, allowed)
+
+
+@contextmanager
+def store_sources(files, template=None):
+    """Remove files from a rejected batch or an unsuccessful database transaction."""
+    if not files or len(files) > max_batch_files():
+        raise HTTPException(400, '上传文件个数超出允许范围')
+    with ExitStack() as rollback:
+        template_path = ''
+        if template is not None:
+            template_path = save_upload(template, 'batch_template_' + uuid.uuid4().hex[:8], PARSE_TEMPLATE_TYPES)
+            rollback.callback(Path(template_path).unlink, missing_ok=True)
+        sources = []
+        for upload in files:
+            task_id = uuid.uuid4().hex[:8]
+            path = save_upload(upload, task_id)
+            rollback.callback(Path(path).unlink, missing_ok=True)
+            sources.append((task_id, safe_filename(upload.filename), path))
+        yield sources, template_path
+        rollback.pop_all()

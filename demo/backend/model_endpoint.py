@@ -1,0 +1,90 @@
+"""Policy shared by model probes, table editing, SDK and LangChain clients."""
+from contextlib import contextmanager
+import ipaddress
+import math
+import os
+import re
+from urllib.parse import urlsplit
+
+import httpx
+from openai import APIError, APIStatusError, APITimeoutError, DEFAULT_CONNECTION_LIMITS, DefaultHttpxClient
+
+CLOUD_HOSTS = {'api.deepseek.com', 'api.moonshot.cn', 'api.moonshot.ai', 'api.openai.com'}
+LOOPBACK_HOSTS = {'localhost', '127.0.0.1', '::1'}
+MODEL_MAX_RETRIES = 0
+
+
+class InvalidModelConfig(ValueError):
+    pass
+
+
+class InvalidModelURL(InvalidModelConfig):
+    pass
+
+
+def validate_base_url(value, provider_type):
+    url = str(value or '').strip().rstrip('/')
+    invalid = InvalidModelURL('模型服务 base_url 无效或主机不在允许列表中')
+    if not url or len(url) > 1000 or re.search(r'[\s\\\x00-\x1f\x7f?#]', url):
+        raise invalid
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        raise invalid from None
+    if (parts.scheme not in {'http', 'https'} or not host or port == 0 or
+            not re.fullmatch(r'(?:[A-Za-z0-9.-]+|\[::1\])(?::[0-9]+)?', parts.netloc)):
+        raise invalid
+    if provider_type == 'local':
+        if host not in LOOPBACK_HOSTS:
+            raise invalid
+    else:
+        allowed = CLOUD_HOSTS | {h.strip().lower() for h in os.getenv('A23_LLM_ALLOWED_HOSTS', '').split(',')}
+        if provider_type != 'cloud' or host not in allowed or host in LOOPBACK_HOSTS:
+            raise invalid
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            address = None
+        if address is not None and not address.is_global:
+            raise invalid
+    return url
+
+
+def same_origin(first, second):
+    def origin(url):
+        parts = urlsplit(url)
+        return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == 'https' else 80)
+    return origin(first) == origin(second)
+
+
+def _timeout_seconds(name, default):
+    seconds = float(os.getenv(name, default))
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f'{name} 必须为有限的正数')
+    return seconds
+
+
+def model_request_timeout(*, probe=False):
+    timeout = _timeout_seconds('LLM_REQUEST_TIMEOUT', 120)
+    return min(timeout, _timeout_seconds('LLM_TEST_TIMEOUT', 30)) if probe else timeout
+
+
+def model_http_client(*, probe=False):
+    timeout = model_request_timeout(probe=probe)
+    transport = httpx.HTTPTransport(retries=MODEL_MAX_RETRIES, trust_env=False, limits=DEFAULT_CONNECTION_LIMITS)
+    return DefaultHttpxClient(timeout=timeout, transport=transport, follow_redirects=False, trust_env=False)
+
+
+@contextmanager
+def model_request_errors():
+    """Keep upstream diagnostics (which can echo credentials) out of task results and logs."""
+    try:
+        yield
+    except (APITimeoutError, httpx.TimeoutException):
+        raise TimeoutError('模型服务请求超时') from None
+    except APIStatusError as exc:
+        raise RuntimeError(f'模型服务请求失败（HTTP {exc.status_code}）') from None
+    except (APIError, httpx.HTTPError):
+        raise RuntimeError('模型服务请求失败') from None
