@@ -1,98 +1,98 @@
 # 文档智能提取
 
-文档智能提取是在本机运行的智能文档结构化解析工具，支持 Excel、Word、PDF 的结构化抽取和批量解析。你可以查看、编辑和保存结果，导出为 Excel 或 Word，也可以定位数据来源、自动填充模板或使用学习中心。
+文档智能提取 (Intelligent Document Extraction) is a structured document-parsing tool that runs on your own machine. It supports structured extraction and batch parsing for Excel, Word, and PDF. You can review, edit, and save the results, export them as Excel or Word, trace data back to its source, fill a template automatically, or use the learning center.
 
-> 本仓库是本机独立运行的产品程序与源码。如果你希望直接在 Codex 中使用（无需先安装本程序），请前往独立技能仓库 [WilliamSharks/Doc-extract-skill](https://github.com/WilliamSharks/Doc-extract-skill)。
+> This repository is the standalone local product and its source code. To use it directly in Codex, without installing this program first, go to the separate skill repository [WilliamSharks/Doc-extract-skill](https://github.com/WilliamSharks/Doc-extract-skill).
 
-## Windows 安装与启动
+## Windows installation and startup
 
-Windows 安装包在 [Release v1.0.0](https://github.com/WilliamSharks/Doc_extract/releases/tag/v1.0.0) 中提供，不在代码仓库中分发。当前 Release 已附安装程序；便携版 zip 尚未作为附件上传。
+The Windows packages are provided in [Release v1.0.0](https://github.com/WilliamSharks/Doc_extract/releases/tag/v1.0.0) and are not distributed in this source repository. The installer is already attached to the current Release. The portable zip has not been uploaded as an attachment yet.
 
-1. 从 Release `v1.0.0` 下载 `文档智能提取-安装程序.exe` 并双击运行。首次打开安装程序时，Windows SmartScreen 可能提示未知应用，选择「仍要运行」即可。
-2. 默认安装目录是 `%LOCALAPPDATA%\Programs\文档智能提取`，不需要管理员权限。若要更改位置，请选择自己可写的目录，避开 `Program Files`。安装完成后，桌面和开始菜单各只新增一个「文档智能提取」图标。
-3. 点击桌面或开始菜单的「文档智能提取」图标。服务就绪后，浏览器会自动打开 `http://127.0.0.1:8000/`。请通过这个地址访问，不要用 `file://` 打开 `demo.html`。
-4. 首次启动会进入模型配置页，测试并保存模型配置后即可使用；已有可用配置时，启动后直接进入主界面。
+1. Download `文档智能提取-安装程序.exe` (the installer) from Release `v1.0.0` and double-click it. The first time you open the installer, Windows SmartScreen may say the app is unrecognized. Choose "Run anyway" (仍要运行).
+2. The default install directory is `%LOCALAPPDATA%\Programs\文档智能提取`. Administrator permission is not required. To install somewhere else, choose a directory you can write to, and avoid `Program Files`. After installation, the desktop and the Start menu each gain exactly one 「文档智能提取」 icon.
+3. Click the 「文档智能提取」 icon on the desktop or in the Start menu. When the service is ready, the browser opens `http://127.0.0.1:8000/` automatically. Use that address. Do not open `demo.html` with `file://`.
+4. The first launch opens the model configuration page. Test and save a model configuration, and you can start using the app. If a working configuration is already in place, startup goes straight to the main screen.
 
-使用期间请保持控制台窗口打开，关闭窗口即停止服务。如果提示 8000 端口被占用，请先结束占用程序，再点击图标重新启动。请勿更改端口。
+Leave the console window open while you use the app. Closing the window stops the service. If you see a message that port 8000 is in use, quit the program that is using the port, then click the icon to start again. Do not change the port.
 
-## Windows 便携版
+## Windows portable edition
 
-1. 将 `文档智能提取.zip` 完整解压到桌面、文档或 D 盘上自己可写的目录，保留 `runtime` 与启动器的相对位置。
-2. 双击解压目录中的 `文档智能提取.exe`，浏览器会打开同一本机地址 `http://127.0.0.1:8000/`。
+1. Extract `文档智能提取.zip` (the portable zip) completely into a directory you can write to, such as the desktop, Documents, or a folder on drive D:. Keep `runtime` and the launcher in their relative positions.
+2. Double-click `文档智能提取.exe` in the extracted directory. The browser opens the same local address, `http://127.0.0.1:8000/`.
 
-配置和数据直接保存在解压目录中。重复双击会打开正在运行的服务。
+Configuration and data are stored in the extracted directory. Double-clicking again opens the service that is already running.
 
-## 令牌、配置与业务数据
+## Tokens, configuration, and business data
 
-访问令牌 `.a23_token`、模型配置 `A23_llm_config.local.json` 和业务库 `A23_data.db` 都保存在程序所在目录，与 `文档智能提取.exe` 同级。程序不会把这些数据写到其他 AppData 位置，也不会写入 `.env`。
+The access token `.a23_token`, the model configuration `A23_llm_config.local.json`, and the business database `A23_data.db` are all stored in the program directory, next to `文档智能提取.exe`. The program does not write this data to any other AppData location, and it does not write it into `.env`.
 
-升级时会保留这些文件，卸载默认保留这些用户数据。如需修改模型设置，可在主界面点击「重新配置大模型」重新打开配置页。
+Upgrades keep these files. Uninstall leaves this user data in place by default. To change the model settings, click 「重新配置大模型」 (reconfigure the model) on the main screen to open the configuration page again.
 
 ---
 
-## Linux 与开发环境启动
+## Linux and development startup
 
-1. 安装依赖并启动本机服务：
+1. Install the dependencies and start the local service:
 
 ```bash
 pip install -r requirements.txt
 uvicorn main:app --host 127.0.0.1 --port 8000
 ```
 
-2. 在本机浏览器打开 `http://127.0.0.1:8000/` 或 `http://localhost:8000/`。首页会自动建立 HttpOnly Cookie 会话。
-3. 模型配置可用时直接进入主界面，首次使用时在配置页测试并保存模型。主界面的「重新配置大模型」可以重新打开配置页。
+2. Open `http://127.0.0.1:8000/` or `http://localhost:8000/` in a browser on this machine. The home page creates an HttpOnly cookie session automatically.
+3. If a model configuration is available, you go straight to the main screen. On first use, test and save a model on the configuration page. 「重新配置大模型」 (reconfigure the model) on the main screen opens that page again.
 
-### 令牌与访问控制
+### Tokens and access control
 
-局域网浏览器需要手工输入服务访问令牌，手填令牌仅用于当前页面。令牌来自启动环境变量 `A23_API_TOKEN`，未设置时由服务在项目根目录生成并复用 `.a23_token`。
+A browser on the local network must enter the service access token by hand. A token typed into the page applies only to that page. The token comes from the startup environment variable `A23_API_TOKEN`. When that variable is not set, the service creates `.a23_token` in the project root and reuses it.
 
-API 客户端可使用 `Authorization` 请求头的 Bearer 方式，或通过 `X-A23-Token` 请求头传递令牌。接口文档默认关闭。
+An API client can send the token as a Bearer token in the `Authorization` header, or in the `X-A23-Token` header. API documentation is off by default.
 
-### 模型配置、网络白名单与存储选项
+### Model configuration, network allowlist, and storage
 
-模型配置页将设置保存到项目根目录的 `A23_llm_config.local.json`。删除该文件中的配置后，服务使用进程环境变量中的初始配置。
+The model configuration page saves settings to `A23_llm_config.local.json` in the project root. After the configuration in that file is removed, the service uses the initial configuration from the process environment.
 
-云端模型地址按主机名精确匹配，默认允许 `api.deepseek.com`、`api.moonshot.cn`、`api.moonshot.ai` 和 `api.openai.com`。本地服务可使用 `127.0.0.1`、`localhost` 或 `[::1]`。模型请求使用 HTTP 或 HTTPS，关闭重定向。
+Cloud model addresses are matched by exact hostname. The hosts allowed by default are `api.deepseek.com`, `api.moonshot.cn`, `api.moonshot.ai`, and `api.openai.com`. A local service may use `127.0.0.1`, `localhost`, or `[::1]`. Model requests use HTTP or HTTPS, and redirects are disabled.
 
-可用 `A23_LLM_ALLOWED_HOSTS` 追加云端主机名，用 `A23_CORS_ORIGINS` 追加前端来源，多个值以逗号分隔。两个默认前端来源是本机 `127.0.0.1` 和 `localhost` 的 HTTP 8000 端口。
+`A23_LLM_ALLOWED_HOSTS` adds further cloud hostnames, and `A23_CORS_ORIGINS` adds further frontend origins. Separate multiple values with commas. The two default frontend origins are HTTP port 8000 on local `127.0.0.1` and `localhost`.
 
-上传、导出和历史文件默认位于项目根目录的 `test_files/`。`HISTORY_FILE_DIR` 支持绝对路径，或相对于项目根目录的子目录。单文件默认上限为 20 MiB，批量默认最多 20 份源文件，可分别通过 `A23_MAX_UPLOAD_BYTES` 和 `A23_MAX_BATCH_FILES` 调整。
+Uploads, exports, and history files are kept in `test_files/` under the project root by default. `HISTORY_FILE_DIR` accepts an absolute path, or a subdirectory relative to the project root. The default limit is 20 MiB per file, and a batch allows at most 20 source files. Change those limits with `A23_MAX_UPLOAD_BYTES` and `A23_MAX_BATCH_FILES`.
 
-数据库默认写入项目根目录 `A23_data.db`。如需覆盖，可设置：
+The database is written to `A23_data.db` in the project root by default. To override that location, set:
 
 ```bash
 A23_DATABASE_URL=sqlite:///./your_data.db
 ```
 
-模型配置仍兼容 DeepSeek / Kimi 旧调用方式，同时支持 Ollama、LM Studio、vLLM、Xinference 和其他 OpenAI-compatible 服务。统一实现位于 `backend/llm_gateway.py`；根目录 `llm_gateway.py` 仅作为旧导入路径兼容层。
+Model configuration still accepts the older DeepSeek / Kimi calling style, and it also supports Ollama, LM Studio, vLLM, Xinference, and other OpenAI-compatible services. The shared implementation is `backend/llm_gateway.py`. The root `llm_gateway.py` is only a compatibility layer for the old import path.
 
-## 当前架构
+## Current architecture
 
 ```text
-main.py                         # 唯一 HTTP 入口，转发统一应用和历史库函数
+main.py                         # sole HTTP entry; forwards the unified app and legacy library functions
 backend/
-  unified/application.py        # 产品路由、项目根前端、健康检查及文档分流
-  embedded/                     # 三套内部解析模块，仅用于库调用和兼容测试
-    excel_backend.py            # Excel 专用后端
-    docx_backend.py             # Word 专用后端
-    pdf_backend.py              # PDF 专用后端
-  llm_controller.py             # 文档分块、规则预抽取、LLM 并发、结果合并
-  llm_gateway.py                # 唯一的大模型配置/客户端网关
-  parser.py                     # TXT / DOCX / XLSX 文本化
-  generic_regex_rule_library.py # 通用本地规则库
-  learning/                     # 标准样本、证据对齐、Few-shot 学习
-  database.py                   # SQLAlchemy 数据层
+  unified/application.py        # product routes, project-root frontend, health check, and document routing
+  embedded/                     # three internal parser modules, only for library calls and compatibility tests
+    excel_backend.py            # Excel-specific backend
+    docx_backend.py             # Word-specific backend
+    pdf_backend.py              # PDF-specific backend
+  llm_controller.py             # document chunking, rule pre-extraction, LLM concurrency, and result merging
+  llm_gateway.py                # the only gateway for model configuration and clients
+  parser.py                     # TXT / DOCX / XLSX to text
+  generic_regex_rule_library.py # general local rule library
+  learning/                     # standard samples, evidence alignment, and few-shot learning
+  database.py                   # SQLAlchemy data layer
 ```
 
-`/upload`、`/llm/parse`、`/llm/parse/batch`、`/task/{task_id}/result`、`/save`、`/batch/save`、导出、自动填表、编辑、学习中心和 LLM 配置等路由接受有效访问令牌或已建立的本机会话。`main.excel_* / main.docx_* / main.pdf_*` 的旧属性访问也保留了兼容代理。
+Routes such as `/upload`, `/llm/parse`, `/llm/parse/batch`, `/task/{task_id}/result`, `/save`, `/batch/save`, export, automatic form fill, editing, the learning center, and LLM configuration accept a valid access token or an established local session. Compatibility proxies are still kept for the older attribute access `main.excel_* / main.docx_* / main.pdf_*`.
 
-## 回归测试与离线基准
+## Regression tests and offline benchmark
 
 ```bash
 python -m unittest discover -s tests -v
 python tools/benchmark_core.py
 ```
 
-测试不调用真实大模型。完整 LLM 链路需要按 `requirements.txt` 安装依赖并配置对应 API 或本地模型服务。
+The tests do not call a real language model. The full LLM path needs the dependencies in `requirements.txt` and a configured API or local model service.
 
-更详细的拆分原则、算法优化和兼容说明见 `ARCHITECTURE.md` 与 `OPTIMIZATION_NOTES.md`。
+For the module split, the algorithm notes, and the compatibility details, see `ARCHITECTURE.md` and `OPTIMIZATION_NOTES.md`.
