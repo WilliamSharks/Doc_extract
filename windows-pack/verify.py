@@ -21,8 +21,9 @@ from packaging.version import Version
 
 BASE = Path(__file__).resolve().parent
 SOURCE = BASE.parent / 'demo'
-TITLE = '文档智能提取'
+TITLE = 'Smart Document Extraction'
 EXE = TITLE + '.exe'
+ZIP_NAME = TITLE + '.zip'
 VERSION = '3.12.10'
 SITE = 'runtime/Lib/site-packages/'
 PTH = 'python312.zip\n.\n..\nLib/site-packages\nimport site\n'
@@ -34,7 +35,7 @@ embedded/__init__ embedded/docx_backend embedded/excel_backend embedded/pdf_back
 learning/__init__ learning/router learning/service unified/__init__ unified/application'''.split()
 PRODUCT_FILES = (*ROOT_FILES, *(f'backend/{m}.py' for m in MODULES), 'learning_data/README.txt')
 IGNORE_SHA = '9a2c87657f6f430e92f63a2aefd4216cfd8ffd92e54d92ea46e6e3fe2e5a034d'
-FROZEN_ZIP_SHA = '3d7c7b5aff796dbbeb41b280fac4c1f9cdef04761f9ac67b9e33e2d50d0a7d2b'
+FROZEN_ZIP_SHA = '4edfb0b8db151e6ddc3ca9679d36da600b9bdfc1fd9b25221f9f14df8eb2eaf1'
 REQUIRED_RUNTIME = ('python.exe', 'python3.dll', 'python312.dll', 'python312.zip', 'python312._pth',
                     '_sqlite3.pyd', 'sqlite3.dll', '_ssl.pyd', 'unicodedata.pyd')
 TARGET_TAGS = set(cpython_tags((3, 12), ['cp312'], ['win_amd64'])) | set(compatible_tags((3, 12), 'cp312', ['win_amd64']))
@@ -109,6 +110,8 @@ def product_checks(files):
     need(digest(files['.gitignore']) == IGNORE_SHA, '.gitignore 与初始规则不同')
     need(re.findall(r'<title>(.*?)</title>', files['demo.html'].decode(), re.I | re.S) == [TITLE], '页面标题不符')
     need(files['README.md'].decode().splitlines()[0] == '# ' + TITLE, 'README 主标题不符')
+    for name in ('README.md', 'ARCHITECTURE.md', 'OPTIMIZATION_NOTES.md', 'learning_data/README.txt'):
+        need(not re.search(r'[\u3400-\u9fff]', files[name].decode()), f'英文发行说明含中文 {name}')
     for name in PRODUCT_FILES:
         need(not SECRET.search(files[name]), f'产品文件中发现疑似凭据 {name}')
 
@@ -273,18 +276,11 @@ def archive_entries(archive):
 
 def audit(directory, archive_path, *, require_frozen=False):
     source = read_product()
-    archive_ok = archive_path.name == TITLE+'.zip' and not archive_path.is_symlink() and archive_path.is_file()
-    if archive_ok:
+    archive_ok = archive_path.name == ZIP_NAME and not archive_path.is_symlink() and archive_path.is_file()
+    if archive_ok and require_frozen:
         with archive_path.open('rb') as stream:
-            frozen = hashlib.file_digest(stream, 'sha256').hexdigest() == FROZEN_ZIP_SHA
-            if require_frozen:
-                need(frozen, '便携 ZIP 的 SHA-256 与冻结基线不符')
-            if frozen:
-                # This exact release predates the installer instructions. All other
-                # product files, and every README in a new build, still match demo.
-                with zipfile.ZipFile(stream) as archive:
-                    source['README.md'] = archive.read(TITLE+'/README.md')
-                product_checks(source)
+            need(hashlib.file_digest(stream, 'sha256').hexdigest() == FROZEN_ZIP_SHA,
+                 '便携 ZIP 的 SHA-256 与冻结基线不符')
     results = []
     failures = []
     for label, path in [('目录', directory), ('ZIP', archive_path)]:
@@ -310,6 +306,6 @@ if __name__ == '__main__':
     parser.add_argument('--dist', type=Path, default=BASE/'dist')
     args = parser.parse_args()
     try:
-        audit(args.dist/TITLE, args.dist/(TITLE+'.zip'), require_frozen=args.dist.resolve() == BASE/'dist')
+        audit(args.dist/TITLE, args.dist/ZIP_NAME, require_frozen=args.dist.resolve() == BASE/'dist')
     except (Invalid, OSError) as err:
         sys.exit(str(err))

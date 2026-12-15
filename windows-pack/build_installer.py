@@ -20,10 +20,10 @@ from build import WORK, sha_file
 
 DIST = v.BASE / 'dist'
 PAYLOAD = DIST / v.TITLE
-PORTABLE_ZIP = DIST / (v.TITLE + '.zip')
-INSTALLER = DIST / (v.TITLE + '-安装程序.exe')
+PORTABLE_ZIP = DIST / v.ZIP_NAME
+INSTALLER = DIST / (v.TITLE + ' Setup.exe')
 SCRIPT = v.BASE / 'installer' / (v.TITLE + '.nsi')
-UNINSTALLER = '卸载.exe'
+UNINSTALLER = 'Uninstall.exe'
 # Modern UI assets are unpacked only to the NSIS process's temporary directory.
 UI_FILES = {'$PLUGINSDIR/' + name for name in ('System.dll', 'nsDialogs.dll', 'modern-wizard.bmp')}
 
@@ -33,16 +33,13 @@ def installed_path(name):
 
 
 def installer_manifest():
-    hashes, directories, packages = v.audit(PAYLOAD, PORTABLE_ZIP, require_frozen=True)
-    hashes['README.md'] = sha_file(v.SOURCE / 'README.md')
-    return hashes, directories, packages
+    return v.audit(PAYLOAD, PORTABLE_ZIP, require_frozen=True)
 
 
 def prepare_layout(layout, files, directories):
-    """Stage the frozen payload with the repository README and generate literal NSIS instructions."""
+    """Stage the audited portable package and generate literal NSIS instructions."""
     payload = layout / v.TITLE
     shutil.copytree(PAYLOAD, payload)
-    shutil.copyfile(v.SOURCE / 'README.md', payload / 'README.md')
     children = defaultdict(list)
     for name in sorted(files):
         children[name.rpartition('/')[0]].append(name)

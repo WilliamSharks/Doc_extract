@@ -3,9 +3,11 @@ import importlib
 import sys
 from pathlib import Path
 
+from verify import BASE, SITE, TITLE
+
 
 def main():
-    site = Path(__file__).resolve().parent/'dist'/'文档智能提取'/'runtime'/'Lib'/'site-packages'
+    site = BASE/'dist'/TITLE/SITE
     for name in ('pandas.core.tools', 'langchain_core.tools', 'langchain_openai.tools'):
         parent_name = name.rsplit('.', 1)[0]
         parent = importlib.import_module(parent_name)

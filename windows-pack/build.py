@@ -20,7 +20,7 @@ from pathlib import Path
 from packaging.requirements import Requirement
 from packaging.utils import parse_wheel_filename
 
-from verify import (BASE, EXE, LIBRARY_TOOLS, PTH, SOURCE, TARGET_TAGS, TITLE, VERSION, Invalid, audit,
+from verify import (BASE, EXE, LIBRARY_TOOLS, PTH, SOURCE, TARGET_TAGS, TITLE, VERSION, ZIP_NAME, Invalid, audit,
                     check_pe, check_stdlib, digest, need, read_product, safe_name)
 
 CACHE = BASE / 'cache'
@@ -308,7 +308,7 @@ def assemble(binary, files, inputs):
             path.write_bytes(data)
         shutil.copyfile(binary, root/EXE)
         install_runtime(root/'runtime', embed, source, *dependencies)
-        archive = stage/(TITLE+'.zip')
+        archive = stage/ZIP_NAME
         archive_tree(root, archive)
         audit(root, archive)
         old_zip = destination/archive.name
@@ -334,7 +334,7 @@ def assemble(binary, files, inputs):
             raise
         if previous:
             print(f'上次发行物保存在 {previous}')
-    print(f'发行目录 {destination/TITLE}，ZIP {destination/(TITLE+".zip")}')
+    print(f'发行目录 {destination/TITLE}，ZIP {destination/ZIP_NAME}')
 
 
 def main():

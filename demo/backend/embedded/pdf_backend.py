@@ -34,7 +34,7 @@ import logging as pdf_logging
 import html as pdf_html
 from backend.database import create_parse_tasks, update_task, get_db as pdf_get_db, ParseTask as pdf_ParseTask
 from backend.llm_controller import analyze_document as pdf__primary_analyze_document
-pdf_app = create_app(title='A23 智能解析 API - PDF 结构化链路版')
+pdf_app = create_app(title='Smart Document Extraction - PDF API')
 pdf_logger = pdf_logging.getLogger(__name__)
 pdf_JsonType = pdf_Union[dict, list]
 pdf_BASE_DIR = storage.history_dir()
@@ -135,7 +135,7 @@ def pdf__read_file_for_langchain(file_path: str) -> str:
             return result
     except Exception as e:
         pdf_logger.exception('LangChain fallback: file extraction failed for %s', file_path)
-        raise RuntimeError(f'文件内容提取失败: {e}') from e
+        raise RuntimeError(f'Could not extract file contents: {e}') from e
     return f'[unsupported-file] {file_path}'
 
 def pdf__llm_model_kwargs(engine_name: str) -> dict:
@@ -158,7 +158,8 @@ def pdf__is_primary_unsupported_error(raw: str) -> bool:
         import json as _json
         parsed = _json.loads(raw)
         items = parsed if isinstance(parsed, list) else [parsed]
-        return any((isinstance(item, dict) and 'error' in item and ('不支持' in str(item.get('error', ''))) for item in items))
+        return any(isinstance(item, dict) and any(marker in str(item.get('error', '')).lower()
+                                                for marker in ('不支持', 'unsupported file format')) for item in items)
     except Exception:
         return False
 
@@ -189,7 +190,7 @@ def pdf_analyze_document(file_path: str, engine: str='DeepSeek', user_requiremen
         raw = pdf__primary_analyze_document(file_path, engine=engine, user_requirement=user_requirement)
         if not pdf__is_primary_unsupported_error(raw):
             return raw
-        primary_err_msg = f'主控制器不支持该文件格式: {raw[:200]}'
+        primary_err_msg = f'The primary parser does not support this file format: {raw[:200]}'
         pdf_logger.warning('Primary controller returned unsupported-format, switching to openai-sdk fallback. %s', primary_err_msg)
     except TimeoutError:
         raise
@@ -199,7 +200,7 @@ def pdf_analyze_document(file_path: str, engine: str='DeepSeek', user_requiremen
     try:
         return pdf__analyze_document_with_openai_sdk(file_path=file_path, engine_name=engine, user_requirement=user_requirement)
     except Exception as fallback_err:
-        raise RuntimeError(f'主解析链路失败: {primary_err_msg}; openai-sdk 兜底也失败: {fallback_err}') from fallback_err
+        raise RuntimeError(f'Primary parser failed: {primary_err_msg}. OpenAI SDK fallback failed: {fallback_err}') from fallback_err
 pdf_CANCELLED_STATUS = 'cancelled'
 
 pdf_is_task_cancelled = excel_is_task_cancelled  # shared identical helper
@@ -380,7 +381,7 @@ def pdf__json_decode_first(cleaned: str):
     data, _idx = decoder.raw_decode(value)
     if isinstance(data, (dict, list)):
         return data
-    raise ValueError('JSON 顶层不是对象或数组')
+    raise ValueError('Expected a JSON object or array.')
 
 def pdf_parse_llm_json(raw_text: str) -> pdf_JsonType:
     """Parse JSON from LLM output robustly without mutating real field values.
@@ -393,10 +394,10 @@ def pdf_parse_llm_json(raw_text: str) -> pdf_JsonType:
     - partially truncated closing brackets/quotes
     """
     if raw_text is None:
-        raise ValueError('模型返回为空')
+        raise ValueError('The model returned no data.')
     pdf_text = str(raw_text).replace('\ufeff', '').replace('\u200b', '').strip()
     if not pdf_text:
-        raise ValueError('模型返回为空字符串')
+        raise ValueError('The model returned an empty string.')
     candidates: pdf_List[str] = []
 
     def add_candidate(value: str):
@@ -427,7 +428,7 @@ def pdf_parse_llm_json(raw_text: str) -> pdf_JsonType:
                 errors.append(str(exc))
                 continue
     sample = pdf_text[:500].replace('\n', '\\n')
-    raise ValueError('无法从模型输出中解析 JSON: ' + '; '.join(errors[:3]) + f'; 输出片段={sample}')
+    raise ValueError('Could not parse JSON from the model response: ' + '; '.join(errors[:3]) + f'. Response excerpt: {sample}')
 
 def pdf_build_enhanced_requirement(user_requirement: str) -> str:
     return user_requirement + '\n【重要强制要求】\n你必须优先输出结构化 JSON，不要输出解释文字、前言、备注、Markdown、代码块标记。\nJSON 必须可被 json.loads 直接解析：所有 key 和字符串值必须使用英文双引号；字符串内部不能出现未转义换行，换行必须写成 \n；不要输出多个 JSON 块；不要在 JSON 后追加任何文字。\n\n优先返回 JSON 数组，每条记录都是一条可用于填表的数据行。\n每条记录请尽量拆分为原子字段，而不是把多个维度拼成一个长字段名。\n例如优先拆成：地区、日期、指标、数值、来源、备注等独立字段。\n\n【无模板时的结构化要求】\n1. 如果原文中存在多个人名、地区、时间点、项目、机构、指标或多段并列信息，必须拆成多条记录输出，优先输出 JSON 数组。\n2. 同一批记录要尽量使用一致的字段名。\n3. 如果原文是"对象 + 多个属性"的重复结构，必须按对象逐条展开。\n4. 如果原文是"时间/地区 + 指标名 + 指标值"的重复结构，必须按每个组合逐条展开。\n5. 除非全文确实只有一个对象，否则不要只返回单个 JSON 对象。\n6. 即使无法完整识别全部字段，也要先保留最稳定的公共字段，尽量形成行结构。\n'
@@ -658,7 +659,7 @@ def pdf_build_pdf_source_trace(file_path: str, filename: str) -> pdf_Dict[str, p
         total_pages = len(pdf.pages)
         for page_idx, page in enumerate(pdf.pages, start=1):
             page_obj: pdf_Dict[str, pdf_Any] = {'page': page_idx, 'text_blocks': [], 'tables': []}
-            section_parts = [f'<section class="trace-source-sheet trace-source-pdf-page" data-source-page="{page_idx}">', f'<h3>第 {page_idx} 页 / 共 {total_pages} 页</h3>']
+            section_parts = [f'<section class="trace-source-sheet trace-source-pdf-page" data-source-page="{page_idx}">', f'<h3>Page {page_idx} of {total_pages}</h3>']
             try:
                 raw_text = page.extract_text(layout=True) or page.extract_text() or ''
             except Exception as exc:
@@ -679,7 +680,7 @@ def pdf_build_pdf_source_trace(file_path: str, filename: str) -> pdf_Dict[str, p
                     page_obj['text_blocks'].append({'page': page_idx, 'block_index': block_idx, 'selector': selector, 'text': line, 'norm': norm})
                     section_parts.append(f'<p data-source-block="{pdf_html.escape(selector, quote=True)}" data-source-page="{page_idx}" data-source-norm="{pdf_html.escape(norm, quote=True)}">{pdf_html.escape(line)}</p>')
                 if len(str(raw_text or '').splitlines()) > len(lines):
-                    section_parts.append('<p class="trace-source-truncated">本页文本过长，预览已截断；表格定位仍会继续显示。</p>')
+                    section_parts.append('<p class="trace-source-truncated">The page preview is truncated. Table locations are still shown.</p>')
                 section_parts.append('</div>')
             try:
                 tables = page.extract_tables() or []
@@ -690,7 +691,7 @@ def pdf_build_pdf_source_trace(file_path: str, filename: str) -> pdf_Dict[str, p
                 if not table:
                     continue
                 table_obj = {'table_index': table_idx, 'rows': []}
-                section_parts.append(f'<div class="trace-source-table-wrap" data-source-table="pdf:p{page_idx}:t{table_idx}"><h3>第 {page_idx} 页 · 表格 {table_idx}</h3><table class="trace-source-table trace-source-pdf-table"><tbody>')
+                section_parts.append(f'<div class="trace-source-table-wrap" data-source-table="pdf:p{page_idx}:t{table_idx}"><h3>Page {page_idx} · Table {table_idx}</h3><table class="trace-source-table trace-source-pdf-table"><tbody>')
                 for row_idx, row in enumerate(table, start=1):
                     cells = [str(c).strip() if c is not None else '' for c in row or []]
                     if not any(cells):
@@ -720,8 +721,8 @@ def pdf_build_pdf_source_trace(file_path: str, filename: str) -> pdf_Dict[str, p
                 truncated = True
             pages.append(page_obj)
     if truncated:
-        html_parts.append('<div class="trace-source-truncated">PDF 原文预览内容过长，后续页面 HTML 已截断；提取结果中的页码与原文片段仍会保留。</div>')
-    source_html = f'''<div class="trace-source-document trace-source-pdf-document" data-source-file="{pdf_html.escape(filename, quote=True)}"><div class="trace-source-title">{pdf_html.escape(filename)}（PDF 原文追溯）</div>{''.join(html_parts) or '<div class="trace-empty">未能从 PDF 提取可预览文本。</div>'}</div>'''
+        html_parts.append('<div class="trace-source-truncated">The PDF preview is truncated. Page numbers and excerpts are preserved in the results.</div>')
+    source_html = f'''<div class="trace-source-document trace-source-pdf-document" data-source-file="{pdf_html.escape(filename, quote=True)}"><div class="trace-source-title">{pdf_html.escape(filename)} (PDF source)</div>{''.join(html_parts) or '<div class="trace-empty">No text is available to preview in this PDF.</div>'}</div>'''
     return {'source_trace': {'file_type': 'pdf', 'source_file': filename, 'page_count': len(pages), 'pages': pages, 'html_truncated': truncated}, 'source_document': {'file_type': 'pdf', 'file_name': filename, 'html': source_html, 'html_truncated': truncated}}
 
 def pdf__pdf_trace_flatten_cells(source_trace: pdf_Dict[str, pdf_Any]) -> pdf_List[pdf_Dict[str, pdf_Any]]:
@@ -1766,6 +1767,7 @@ def pdf_maybe_improve_pdf_completeness(file_path: str, filename: str, engine_nam
         diagnostics['reason'] = 'disabled by PDF_COMPLETENESS_RETRY'
         return current_result
     base_rows = pdf__pdf_result_rows(current_result)
+    has_page_field = any('来源页码' in row for row in base_rows)
     base_quality = pdf__score_rows_quality(base_rows, template_headers)
     diagnostics['base_quality'] = base_quality
     try:
@@ -1809,6 +1811,7 @@ def pdf_maybe_improve_pdf_completeness(file_path: str, filename: str, engine_nam
             normalized_rows = []
             for row in rows:
                 item = dict(row)
+                has_page_field = has_page_field or '来源页码' in item
                 if '来源页码' not in item and chunk.get('pages'):
                     item['来源页码'] = '-'.join([str(chunk['pages'][0]), str(chunk['pages'][-1])])
                 normalized_rows.append(item)
@@ -1836,6 +1839,11 @@ def pdf_maybe_improve_pdf_completeness(file_path: str, filename: str, engine_nam
         improved['rows'] = [{h: str(row.get(h, '')).strip() for h in template_headers} for row in merged_rows]
     else:
         columns = improved.get('columns') or pdf_union_row_columns(merged_rows)
+        if not improved.get('columns') and not has_page_field and '来源页码' in columns and 'Source page' not in columns:
+            columns[columns.index('来源页码')] = 'Source page'
+            for row in merged_rows:
+                if '来源页码' in row:
+                    row['Source page'] = row.pop('来源页码')
         improved['columns'] = columns
         improved['rows'] = pdf_reorder_rows_by_headers(merged_rows, columns)
     improved['pdf_completeness_diagnostics'] = diagnostics
@@ -1985,13 +1993,13 @@ async def pdf_upload_file(file: pdf_UploadFile=pdf_File(...), db: pdf_Session=pd
     with storage.store_sources([file]) as (sources, _):
         create_parse_tasks(db, sources, 'uploaded')
         task_id = sources[0][0]
-    return {'message': '上传成功并已持久化入库', 'task_id': task_id}
+    return {'message': 'File uploaded and saved.', 'task_id': task_id}
 
 @pdf_app.post('/llm/parse')
 async def pdf_parse_document(background_tasks: pdf_BackgroundTasks, task_id: str=pdf_Form(...), model: str=pdf_Form('DeepSeek'), user_requirement: str=pdf_Form('请智能提取文档中的核心实体要素'), template_file: pdf_UploadFile=pdf_File(None), db: pdf_Session=pdf_Depends(pdf_get_db)):
     task = db.query(pdf_ParseTask).filter(pdf_ParseTask.task_id == task_id).first()
     if not task:
-        raise pdf_HTTPException(status_code=404, detail='任务不存在或已丢失')
+        raise pdf_HTTPException(status_code=404, detail='Task not found.')
     engine_name = _a23_resolve_backend_engine(model)
     source_path = str(storage.stored_history_path(task.file_path))
     template_path = ''
@@ -2004,7 +2012,7 @@ async def pdf_parse_document(background_tasks: pdf_BackgroundTasks, task_id: str
         pdf_safe_remove_file(template_path)
         raise
     background_tasks.add_task(pdf_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path)
-    return {'message': '任务已放入后台队列', 'task_id': task_id, 'status': 'processing'}
+    return {'message': 'Task queued for processing.', 'task_id': task_id, 'status': 'processing'}
 
 @pdf_app.post('/llm/parse/batch')
 async def pdf_batch_parse_documents(background_tasks: pdf_BackgroundTasks, files: pdf_List[pdf_UploadFile]=pdf_File(...), model: str=pdf_Form('DeepSeek'), user_requirement: str=pdf_Form('请智能提取文档中的核心实体要素'), template_file: pdf_UploadFile=pdf_File(None), db: pdf_Session=pdf_Depends(pdf_get_db)):
@@ -2016,17 +2024,17 @@ async def pdf_batch_parse_documents(background_tasks: pdf_BackgroundTasks, files
             background_tasks.add_task(pdf_background_parse_task, task_id, path, engine_name, user_requirement, shared_template_path)
             response_tasks.append({'task_id': task_id, 'filename': name})
         create_parse_tasks(db, sources, 'processing', result_json='')
-    return {'message': f'成功接收 {len(files)} 份 PDF 文件，已全部进入并发解析队列！', 'batch_id': batch_id, 'tasks': response_tasks}
+    return {'message': f'PDF files received and queued for processing: {len(files)}.', 'batch_id': batch_id, 'tasks': response_tasks}
 
 @pdf_app.get('/task/{task_id}/result')
 async def pdf_get_task_result(task_id: str, db: pdf_Session=pdf_Depends(pdf_get_db)):
     task = db.query(pdf_ParseTask).filter(pdf_ParseTask.task_id == task_id).first()
     if not task:
-        raise pdf_HTTPException(status_code=404, detail='任务不存在')
+        raise pdf_HTTPException(status_code=404, detail='Task not found.')
     if task.status in ['uploaded', 'processing']:
-        return {'status': 'processing', 'message': '大模型正在后台异步解析中，请稍候...'}
+        return {'status': 'processing', 'message': 'The model is processing the document. Please wait...'}
     elif task.status == 'error':
-        return {'status': 'error', 'message': '解析失败', 'details': public_task_result(task.result_json, error=True)}
+        return {'status': 'error', 'message': 'Parsing failed', 'details': public_task_result(task.result_json, error=True)}
     else:
         result_data = pdf_json.loads(public_task_result(task.result_json))
         result_data['status'] = task.status
@@ -2041,7 +2049,7 @@ async def pdf_save_result(data: dict, db: pdf_Session=pdf_Depends(pdf_get_db)):
     task_id = data.get('task_id')
     task = db.query(pdf_ParseTask).filter(pdf_ParseTask.task_id == task_id).first()
     if not task:
-        raise pdf_HTTPException(status_code=404, detail='任务不存在')
+        raise pdf_HTTPException(status_code=404, detail='Task not found.')
     if data.get('mode') == 'rows':
         final_data = {'mode': 'rows', 'columns': data.get('columns', []), 'rows': data.get('rows', []), 'source_file': data.get('source_file', task.file_name), 'source_columns': data.get('source_columns', []), 'source_document': data.get('source_document', {}), 'source_trace': data.get('source_trace', {}), 'trace_items': data.get('trace_items', [])}
     else:
@@ -2050,20 +2058,20 @@ async def pdf_save_result(data: dict, db: pdf_Session=pdf_Depends(pdf_get_db)):
             if key in data:
                 final_data[key] = data.get(key)
     update_task(db, task_id, 'completed', pdf_json.dumps(final_data, ensure_ascii=False))
-    return {'message': '保存成功并已落库'}
+    return {'message': 'Results saved.'}
 
 @pdf_app.post('/save/batch')
 async def pdf_save_batch_result_deprecated():
-    raise pdf_HTTPException(status_code=410, detail='接口已废弃，请改用 /batch/save 保存批量汇总结果')
+    raise pdf_HTTPException(status_code=410, detail='This endpoint has been retired. Use /batch/save to save batch results.')
 
 @pdf_app.post('/batch/save')
 async def pdf_save_batch_aggregate(data: dict, db: pdf_Session=pdf_Depends(pdf_get_db)):
     batch_id = str(data.get('batch_id', '')).strip()
     task_ids = data.get('task_ids', [])
     if not batch_id:
-        raise pdf_HTTPException(status_code=400, detail='缺少 batch_id')
+        raise pdf_HTTPException(status_code=400, detail='Missing batch_id.')
     if not isinstance(task_ids, list) or not task_ids:
-        raise pdf_HTTPException(status_code=400, detail='未提供有效的 task_ids')
+        raise pdf_HTTPException(status_code=400, detail='Provide valid task_ids.')
     if data.get('mode') == 'rows':
         final_data = {'mode': 'rows', 'columns': data.get('columns', []), 'rows': data.get('rows', []), 'source_file': data.get('source_file', ''), 'source_columns': data.get('source_columns', []), 'source_header_map': data.get('source_header_map', {}), 'source_document': data.get('source_document', {}), 'source_trace': data.get('source_trace', {}), 'trace_items': data.get('trace_items', [])}
     else:
@@ -2072,13 +2080,13 @@ async def pdf_save_batch_aggregate(data: dict, db: pdf_Session=pdf_Depends(pdf_g
             if key in data:
                 final_data[key] = data.get(key)
     pdf_upsert_batch_result(db, batch_id, task_ids, final_data)
-    return {'message': '批量汇总结果保存成功', 'batch_id': batch_id, 'saved_task_ids': task_ids}
+    return {'message': 'Batch results saved.', 'batch_id': batch_id, 'saved_task_ids': task_ids}
 
 @pdf_app.get('/export/excel')
 async def pdf_export_excel(task_id: str, db: pdf_Session=pdf_Depends(pdf_get_db)):
     task = db.query(pdf_ParseTask).filter(pdf_ParseTask.task_id == task_id).first()
     if not task or not task.result_json:
-        raise pdf_HTTPException(status_code=404, detail='任务不存在或暂无可导出数据')
+        raise pdf_HTTPException(status_code=404, detail='Task not found or no data available for export.')
     saved_data = pdf_json.loads(task.result_json)
     if saved_data.get('mode') == 'rows':
         df = pdf_pd.DataFrame(saved_data.get('rows', []))
@@ -2086,18 +2094,18 @@ async def pdf_export_excel(task_id: str, db: pdf_Session=pdf_Depends(pdf_get_db)
         fields = saved_data.get('fields', {})
         flat_data = {key: info.get('value', '') for key, info in fields.items() if isinstance(info, dict)}
         df = pdf_pd.DataFrame([flat_data])
-    output_path = pdf_test_file_path(f'{task_id}_台账.xlsx')
+    output_path = pdf_test_file_path(f'Smart_Extraction_Results_{task_id}.xlsx')
     df.to_excel(output_path, index=False)
-    return pdf_FileResponse(output_path, filename=f'智能提取结果_{task_id}.xlsx')
+    return pdf_FileResponse(output_path, filename=pdf_os.path.basename(output_path))
 
 @pdf_app.get('/export/excel/batch')
 async def pdf_batch_export_excel(batch_id: str, db: pdf_Session=pdf_Depends(pdf_get_db)):
     batch_id = str(batch_id).strip()
     if not batch_id:
-        raise pdf_HTTPException(status_code=400, detail='未提供 batch_id')
+        raise pdf_HTTPException(status_code=400, detail='Missing batch_id.')
     batch = pdf_get_batch_result(db, batch_id)
     if not batch or not batch.get('result_json'):
-        raise pdf_HTTPException(status_code=404, detail='批量汇总结果不存在')
+        raise pdf_HTTPException(status_code=404, detail='Batch results not found.')
     saved_data = pdf_json.loads(batch['result_json'])
     if saved_data.get('mode') == 'rows':
         df = pdf_pd.DataFrame(saved_data.get('rows', []))
@@ -2106,8 +2114,8 @@ async def pdf_batch_export_excel(batch_id: str, db: pdf_Session=pdf_Depends(pdf_
         flat_data = {key: info.get('value', '') for key, info in fields.items() if isinstance(info, dict)}
         df = pdf_pd.DataFrame([flat_data])
     if df.empty:
-        raise pdf_HTTPException(status_code=404, detail='暂无可导出数据')
-    output_path = pdf_test_file_path(f'批量导出汇总_{str(pdf_uuid.uuid4())[:8]}.xlsx')
+        raise pdf_HTTPException(status_code=404, detail='No data available for export.')
+    output_path = pdf_test_file_path(f'Batch_Export_{str(pdf_uuid.uuid4())[:8]}.xlsx')
     df.to_excel(output_path, index=False)
     return pdf_FileResponse(output_path, filename=pdf_os.path.basename(output_path))
 
@@ -2115,14 +2123,14 @@ async def pdf_batch_export_excel(batch_id: str, db: pdf_Session=pdf_Depends(pdf_
 async def pdf_auto_fill_template(task_id: str=pdf_Form(...), template_file: pdf_UploadFile=pdf_File(...), db: pdf_Session=pdf_Depends(pdf_get_db)):
     task = db.query(pdf_ParseTask).filter(pdf_ParseTask.task_id == task_id).first()
     if not task or not task.result_json:
-        raise pdf_HTTPException(status_code=404, detail='任务不存在或暂无解析结果')
+        raise pdf_HTTPException(status_code=404, detail='Task not found or results not ready.')
     saved_data = pdf_json.loads(task.result_json)
     name = storage.safe_filename(template_file.filename)
     prefix = f'temp_{task_id}_{pdf_uuid.uuid4().hex[:8]}'
     user_template_path = storage.save_upload(template_file, prefix, storage.TEMPLATE_TYPES)
     try:
         ext = pdf_os.path.splitext(name)[1].lower()
-        output_filename = f'{task_id}_已填充_{name}'
+        output_filename = f'{task_id}_Filled_{name}'
         output_path = str(storage.history_path(output_filename))
         if ext == '.xlsx':
             if saved_data.get('mode') == 'rows' and saved_data.get('rows'):
@@ -2135,10 +2143,10 @@ async def pdf_auto_fill_template(task_id: str=pdf_Form(...), template_file: pdf_
                 flat_data = {k: v.get('value', '') if isinstance(v, dict) else v for k, v in fields.items()}
                 fill_result = pdf_autofill_excel_flex(user_template_path, output_path, {'mode': 'fields', 'flat_data': flat_data}, engine_name='DeepSeek')
             if fill_result['placeholder_hits'] == 0 and fill_result['header_hits'] == 0:
-                raise pdf_HTTPException(status_code=400, detail={'message': '模板未命中占位符，也没有成功匹配可填充表头', 'diagnostics': fill_result})
+                raise pdf_HTTPException(status_code=400, detail={'message': 'No placeholders or matching column headers found in the template.', 'diagnostics': fill_result})
         elif ext == '.docx':
             if saved_data.get('mode') == 'rows':
-                raise pdf_HTTPException(status_code=400, detail='当前 DOCX 模板仅支持字段模式，不支持行表格模式')
+                raise pdf_HTTPException(status_code=400, detail='This DOCX template requires field data. Row data is unsupported.')
             fields = saved_data.get('fields', {})
             flat_data = {k: v.get('value', '') if isinstance(v, dict) else v for k, v in fields.items()}
             doc = pdf_docx.Document(user_template_path)
@@ -2158,36 +2166,36 @@ async def pdf_auto_fill_template(task_id: str=pdf_Form(...), template_file: pdf_
                                 cell.text = cell.text.replace(placeholder, str(val))
                                 replace_hits += 1
             if replace_hits == 0:
-                raise pdf_HTTPException(status_code=400, detail='DOCX 模板中未找到任何 {字段名} 占位符')
+                raise pdf_HTTPException(status_code=400, detail='No {field} placeholders found in the DOCX template.')
             doc.save(output_path)
         else:
-            raise pdf_HTTPException(status_code=400, detail='模板仅支持 .xlsx 或 .docx 格式')
+            raise pdf_HTTPException(status_code=400, detail='Select an .xlsx or .docx template.')
     finally:
         pdf_safe_remove_file(user_template_path)
-    return {'message': '用户模板自动填充成功！', 'download_url': f'/download/{output_filename}'}
+    return {'message': 'Template filled successfully.', 'download_url': f'/download/{output_filename}'}
 
 @pdf_app.post('/autofill/batch')
 async def pdf_batch_auto_fill_template(task_ids: str=pdf_Form(...), template_file: pdf_UploadFile=pdf_File(...), db: pdf_Session=pdf_Depends(pdf_get_db)):
     id_list = [t.strip() for t in task_ids.split(',') if t.strip()]
     if not id_list:
-        raise pdf_HTTPException(status_code=400, detail='未提供任何任务 ID')
+        raise pdf_HTTPException(status_code=400, detail='No task IDs provided.')
     task_results = []
     for t_id in id_list:
         task = db.query(pdf_ParseTask).filter(pdf_ParseTask.task_id == t_id).first()
         if task and task.result_json:
             task_results.append(pdf_json.loads(task.result_json))
     if not task_results:
-        raise pdf_HTTPException(status_code=404, detail='未找到任何有效的提取数据')
+        raise pdf_HTTPException(status_code=404, detail='No valid extracted data found.')
     batch_task_id = str(pdf_uuid.uuid4())[:8]
     clean_template_name = storage.safe_filename(template_file.filename)
-    output_filename = f'多源融合汇总_{batch_task_id}_{clean_template_name}'
+    output_filename = f'Combined_Results_{batch_task_id}_{clean_template_name}'
     output_path = str(storage.history_path(output_filename))
     user_template_path = storage.save_upload(template_file, f'batch_{batch_task_id}', {'.xlsx'})
     try:
         _, ext = pdf_os.path.splitext(clean_template_name)
         ext = ext.lower()
         if ext != '.xlsx':
-            raise pdf_HTTPException(status_code=400, detail='批量模板当前仅支持 .xlsx 格式')
+            raise pdf_HTTPException(status_code=400, detail='Batch templates must be .xlsx files.')
         template_info = pdf_extract_template_headers_from_workbook(user_template_path)
         template_fields = template_info.get('headers', [])
         if any((item.get('mode') == 'rows' for item in task_results)):
@@ -2202,7 +2210,7 @@ async def pdf_batch_auto_fill_template(task_ids: str=pdf_Form(...), template_fil
                 merged_rows.extend(normalized.get('normalized_rows', []))
                 preprocess_diagnostics.append(normalized.get('diagnostics', {}))
             if not merged_rows:
-                raise pdf_HTTPException(status_code=400, detail={'message': '未生成任何可写入模板的行数据', 'template_fields': template_fields, 'preprocess': preprocess_diagnostics})
+                raise pdf_HTTPException(status_code=400, detail={'message': 'No rows were generated for the template.', 'template_fields': template_fields, 'preprocess': preprocess_diagnostics})
             fill_result = pdf_autofill_excel_flex(user_template_path, output_path, {'mode': 'rows', 'rows': merged_rows, 'columns': template_fields}, engine_name='DeepSeek')
             fill_result['preprocess'] = preprocess_diagnostics
         else:
@@ -2215,10 +2223,10 @@ async def pdf_batch_auto_fill_template(task_ids: str=pdf_Form(...), template_fil
                         merged_flat_data[k] = val
             fill_result = pdf_autofill_excel_flex(user_template_path, output_path, {'mode': 'fields', 'flat_data': merged_flat_data}, engine_name='DeepSeek')
         if fill_result.get('placeholder_hits', 0) == 0 and fill_result.get('header_hits', 0) == 0:
-            raise pdf_HTTPException(status_code=400, detail={'message': '模板未命中占位符，也没有成功匹配可填充表头', 'diagnostics': fill_result, 'template_fields': template_fields})
+            raise pdf_HTTPException(status_code=400, detail={'message': 'No placeholders or matching column headers found in the template.', 'diagnostics': fill_result, 'template_fields': template_fields})
     finally:
         pdf_safe_remove_file(user_template_path)
-    return {'message': '多源数据融合及跨文档填表成功！', 'download_url': f'/download/{output_filename}'}
+    return {'message': 'Results combined and template filled successfully.', 'download_url': f'/download/{output_filename}'}
 
 @pdf_app.get('/download/{filename}')
 async def pdf_download_file(filename: str):

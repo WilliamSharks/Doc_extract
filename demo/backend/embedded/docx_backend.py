@@ -40,7 +40,7 @@ from backend.database import write_with_retry
 from backend.database import create_parse_tasks, update_task, get_db as docx_get_db, ParseTask as docx_ParseTask
 from backend.llm_controller import analyze_document as docx__primary_analyze_document
 import logging as docx_logging
-docx_app = create_app(title='A23 智能解析 API - 通用结构化填表版')
+docx_app = create_app(title='Smart Document Extraction - Template API')
 docx_logger = docx_logging.getLogger(__name__)
 
 docx__read_file_for_langchain = excel__read_file_for_langchain  # shared identical helper
@@ -52,10 +52,10 @@ def docx__analyze_document_with_langchain(file_path: str, engine_name: str, user
         from langchain_core.prompts import ChatPromptTemplate
         from langchain_openai import ChatOpenAI
     except Exception as import_err:
-        raise RuntimeError(f'原有解析链路失败，且 LangChain 依赖不可用: {import_err}') from import_err
+        raise RuntimeError(f'The primary parser failed and LangChain is unavailable: {import_err}') from import_err
     model_kwargs = docx__langchain_model_kwargs(engine_name)
     if not model_kwargs.get('api_key'):
-        raise RuntimeError('原有解析链路失败，且未配置 LangChain 可用的 API Key')
+        raise RuntimeError('The primary parser failed and no API key is configured for LangChain.')
     document_text = docx__read_file_for_langchain(file_path)
     prompt = ChatPromptTemplate.from_messages([('system', '你是稳定、保守、可复现的文档结构化抽取助手。必须严格按用户要求和模板表头抽取；只输出合法 JSON；禁止解释、前言、备注、Markdown、代码块。不得凭空增删记录；同一输入重复运行时，记录粒度、字段名和记录数量应保持一致。'), ('human', '用户要求：\n{user_requirement}\n\n文件路径：{file_path}\n\n文档内容：\n{document_text}')])
     base_url = validate_base_url(model_kwargs['base_url'], model_kwargs['provider_type'])
@@ -76,7 +76,7 @@ def docx_analyze_document(file_path: str, engine: str='DeepSeek', user_requireme
         try:
             return docx__analyze_document_with_langchain(file_path=file_path, engine_name=engine, user_requirement=user_requirement)
         except Exception as fallback_err:
-            raise RuntimeError(f'主解析链路失败: {primary_err}; LangChain 兜底也失败: {fallback_err}') from fallback_err
+            raise RuntimeError(f'Primary parser failed: {primary_err}. LangChain fallback failed: {fallback_err}') from fallback_err
 docx__TEMPLATE_CACHE: docx_Dict[str, docx_Dict[str, docx_Any]] = {}
 docx__TEMPLATE_CACHE_LOCK = docx_Lock()
 docx_JsonType = docx_Union[dict, list]
@@ -263,7 +263,7 @@ def docx__build_docx_trace_source(file_path: str, source_filename: str) -> docx_
         if not docx__trace_append_limited(parts, f'<p data-source-block="{docx__trace_escape(selector)}" data-source-norm="{docx__trace_escape(norm)}">{docx__trace_escape(docx_text)}</p>'):
             break
     for table_idx, table in enumerate(document.tables):
-        if not docx__trace_append_limited(parts, f'<section class="trace-source-sheet" data-source-table="{table_idx}"><h3>表格 {table_idx + 1}</h3><table class="trace-source-table"><tbody>'):
+        if not docx__trace_append_limited(parts, f'<section class="trace-source-sheet" data-source-table="{table_idx}"><h3>Table {table_idx + 1}</h3><table class="trace-source-table"><tbody>'):
             break
         header_by_col: docx_Dict[int, str] = {}
         try:
@@ -287,7 +287,7 @@ def docx__build_docx_trace_source(file_path: str, source_filename: str) -> docx_
                 if norm:
                     if norm not in cell_index:
                         cell_index[norm] = selector
-                    cell_index['__cells__'].append({'selector': selector, 'value': docx_text, 'norm': norm, 'row_text': row_text, 'row_norm': row_norm, 'sheet': f'表格 {table_idx + 1}', 'row': row_idx + 1, 'col': col_idx + 1, 'header': header_text, 'header_norm': docx__trace_norm(header_text)})
+                    cell_index['__cells__'].append({'selector': selector, 'value': docx_text, 'norm': norm, 'row_text': row_text, 'row_norm': row_norm, 'sheet': f'Table {table_idx + 1}', 'row': row_idx + 1, 'col': col_idx + 1, 'header': header_text, 'header_norm': docx__trace_norm(header_text)})
                 tag = 'th' if row_idx == 0 else 'td'
                 cells.append(f'<{tag} data-source-block="{docx__trace_escape(selector)}" data-source-cell="{docx__trace_escape(selector)}" data-source-row="{row_idx + 1}" data-source-col="{col_idx + 1}" data-source-norm="{docx__trace_escape(norm)}">{docx__trace_escape(docx_text)}</{tag}>')
             if not docx__trace_append_limited(parts, f'<tr data-source-row="t{table_idx}-r{row_idx}" data-source-row-norm="{docx__trace_escape(row_norm)}">{"".join(cells)}</tr>'):
@@ -327,7 +327,7 @@ def docx_build_source_trace_document(file_path: str, source_filename: str) -> do
             return docx__build_docx_trace_source(file_path, source_filename)
         return docx__build_text_trace_source(file_path, source_filename)
     except Exception as exc:
-        return {'html': f'<div class="trace-source-document" data-source-file="{docx__trace_escape(source_filename)}"><div class="trace-source-title">{docx__trace_escape(source_filename)}</div><p>原文预览生成失败：{docx__trace_escape(exc)}</p></div>', 'cell_index': {}, 'type': ext.lstrip('.') or 'unknown'}
+        return {'html': f'<div class="trace-source-document" data-source-file="{docx__trace_escape(source_filename)}"><div class="trace-source-title">{docx__trace_escape(source_filename)}</div><p>Could not generate the source preview: {docx__trace_escape(exc)}</p></div>', 'cell_index': {}, 'type': ext.lstrip('.') or 'unknown'}
 
 def docx__trace_is_numeric_like(value: docx_Any) -> bool:
     text = str(value if value is not None else '').strip().replace(',', '').replace('，', '')
@@ -999,7 +999,7 @@ def docx_attach_trace_bundle_to_result(final_result: docx_Dict[str, docx_Any], f
         final_result['source_document'] = {'file_name': source_filename, 'file_type': source_doc.get('type', ''), 'html': source_doc.get('html', '')}
         final_result['trace_items'] = docx_build_trace_items_for_result(final_result, source_filename, cell_index)
     except Exception as exc:
-        final_result['source_document'] = {'file_name': source_filename, 'file_type': docx_os.path.splitext(str(file_path).lower())[1].lstrip('.'), 'html': f'<div class="trace-source-document"><p>原文定位信息生成失败：{docx__trace_escape(exc)}</p></div>'}
+        final_result['source_document'] = {'file_name': source_filename, 'file_type': docx_os.path.splitext(str(file_path).lower())[1].lstrip('.'), 'html': f'<div class="trace-source-document"><p>Could not locate the source: {docx__trace_escape(exc)}</p></div>'}
         final_result['trace_items'] = []
     return final_result
 docx_TABLE_FORMAT_FONT_NAMES = ['微软雅黑', 'Microsoft YaHei', '黑体', 'SimHei', '宋体', 'SimSun', '仿宋', 'FangSong', '楷体', 'KaiTi', '等线', 'Arial', 'Calibri', 'Times New Roman', '华文宋体', '华文黑体', '华文仿宋', '华文楷体']
@@ -1160,10 +1160,10 @@ def docx_save_dataframe_to_excel_with_format(df: docx_pd.DataFrame, output_path:
 
 def docx_parse_llm_json(raw_text: str) -> docx_JsonType:
     if raw_text is None:
-        raise ValueError('模型返回为空')
+        raise ValueError('The model returned no data.')
     text = str(raw_text).replace('\ufeff', '').replace('\u200b', '').strip()
     if not text:
-        raise ValueError('模型返回为空字符串')
+        raise ValueError('The model returned an empty string.')
 
     def _cleanup(s: str) -> str:
         s = s.strip()
@@ -1191,7 +1191,7 @@ def docx_parse_llm_json(raw_text: str) -> docx_JsonType:
                 return data
         except Exception:
             continue
-    raise ValueError('无法从模型输出中解析 JSON')
+    raise ValueError('Could not parse JSON from the model response.')
 
 def docx_build_enhanced_requirement(user_requirement: str) -> str:
     base_requirement = str(user_requirement or '').strip() or '请智能提取文档中的核心实体要素'
@@ -1555,7 +1555,7 @@ docx_detect_structured_rows = excel_detect_structured_rows  # shared identical h
 
 def docx_detect_field_mode(parsed_data: docx_JsonType, filename: str) -> dict:
     if not isinstance(parsed_data, dict):
-        raise ValueError('当前数据不是字段模式')
+        raise ValueError('Expected field data.')
     formatted_fields: docx_Dict[str, docx_Dict[str, str]] = {}
     for key, value_obj in parsed_data.items():
         safe_key = str(key).strip()
@@ -2347,7 +2347,7 @@ def docx_validate_parsed_result(data: dict) -> dict:
         return {'ok': True, 'shape': 'preview_rows', 'count': len(preview_rows)}
     if any((str(v.get('value', '')).strip() for v in fields.values() if isinstance(v, dict))):
         return {'ok': True, 'shape': 'fields', 'count': len(fields)}
-    return {'ok': False, 'message': '解析结果为空', 'diagnostics': {'mode': data.get('mode', ''), 'row_count': len(rows), 'preview_row_count': len(preview_rows), 'field_count': len(fields), 'top_level_keys': list(data.keys())}}
+    return {'ok': False, 'message': 'No results found.', 'diagnostics': {'mode': data.get('mode', ''), 'row_count': len(rows), 'preview_row_count': len(preview_rows), 'field_count': len(fields), 'top_level_keys': list(data.keys())}}
 
 def docx__align_text_rows_to_template_headers(rows_data: docx_List[docx_Dict[str, docx_Any]], template_headers: docx_List[str]) -> docx_Tuple[docx_List[docx_Dict[str, docx_Any]], docx_Dict[str, str]]:
     """Align text-document rows to template headers without adding another LLM call."""
@@ -2424,7 +2424,7 @@ async def docx_upload_file(file: docx_UploadFile=docx_File(...), db: docx_Sessio
     with storage.store_sources([file]) as (sources, _):
         create_parse_tasks(db, sources, 'uploaded')
         task_id = sources[0][0]
-    return {'message': '上传成功并已持久化入库', 'task_id': task_id}
+    return {'message': 'File uploaded and saved.', 'task_id': task_id}
 
 @docx_app.post('/llm/parse/batch')
 async def docx_batch_parse_documents(background_tasks: docx_BackgroundTasks, files: docx_List[docx_UploadFile]=docx_File(...), model: str=docx_Form('DeepSeek'), user_requirement: str=docx_Form('请智能提取文档中的核心实体要素'), template_file: docx_UploadFile=docx_File(None), db: docx_Session=docx_Depends(docx_get_db)):
@@ -2435,7 +2435,7 @@ async def docx_batch_parse_documents(background_tasks: docx_BackgroundTasks, fil
             background_tasks.add_task(docx_background_parse_task, task_id, path, engine_name, user_requirement, shared_template_path)
             response_tasks.append({'task_id': task_id, 'filename': name})
         create_parse_tasks(db, sources, 'processing', result_json='')
-    return {'message': f'成功接收 {len(files)} 份文件，已全部进入并发解析队列！', 'tasks': response_tasks}
+    return {'message': f'Files received and queued for processing: {len(files)}.', 'tasks': response_tasks}
 
 def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, user_requirement: str, template_path: str=''):
     db_gen = docx_get_db()
@@ -2445,7 +2445,7 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
         if docx_is_task_cancelled(db, task_id):
             return
         task = db.query(docx_ParseTask).filter(docx_ParseTask.task_id == task_id).first()
-        filename = task.file_name if task else '未知文件'
+        filename = task.file_name if task else 'Unknown file'
         ext = docx_os.path.splitext(file_path)[1].lower()
         template_headers: docx_List[str] = []
         template_header_to_standard: docx_Dict[str, str] = {}
@@ -2481,7 +2481,7 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
             docx__refresh_rows_metadata(excel_payload)
             excel_payload['requirement_filter'] = requirement_filter_diag
             if not excel_payload.get('rows'):
-                final_result = {'mode': 'rows', 'columns': excel_payload.get('columns', []), 'rows': [], 'source_file': filename, 'source_file_type': 'excel', 'source_columns': excel_payload.get('columns', []), 'sheet_count': excel_payload.get('sheet_count', 0), 'sheets': excel_payload.get('sheets', []), 'requirement_filter': requirement_filter_diag, 'error_stage': 'parse_filter', 'error_message': '源表已读取成功，但经过用户要求过滤后无可用数据', 'user_requirement': user_requirement, 'format_instructions': docx_parse_table_format_instructions(user_requirement)}
+                final_result = {'mode': 'rows', 'columns': excel_payload.get('columns', []), 'rows': [], 'source_file': filename, 'source_file_type': 'excel', 'source_columns': excel_payload.get('columns', []), 'sheet_count': excel_payload.get('sheet_count', 0), 'sheets': excel_payload.get('sheets', []), 'requirement_filter': requirement_filter_diag, 'error_stage': 'parse_filter', 'error_message': 'The source table was read successfully, but no rows matched your filters.', 'user_requirement': user_requirement, 'format_instructions': docx_parse_table_format_instructions(user_requirement)}
                 if docx_is_task_cancelled(db, task_id):
                     return
                 docx_attach_trace_bundle_to_result(final_result, file_path, filename)
@@ -2530,7 +2530,7 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
                     parsed_data = docx_parse_llm_json(raw_retry)
                     raw = raw_retry
                 except Exception as retry_json_err:
-                    raise ValueError(f'模型连续两次返回不可解析 JSON；首次错误: {first_json_err}; 重试错误: {retry_json_err}') from retry_json_err
+                    raise ValueError(f'The model returned invalid JSON twice. First error: {first_json_err}. Retry error: {retry_json_err}') from retry_json_err
             if docx_is_task_cancelled(db, task_id):
                 return
             try:
@@ -2584,7 +2584,7 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
             source_size = None
         error = {'error': task_error_message(exc, engine_name), 'error_stage': 'background_parse',
                  'source_file': filename, 'source_exists': source_size is not None, 'source_size': source_size or 0,
-                 'engine': engine_name if engine_name in {'DeepSeek', 'Kimi'} else '已配置模型'}
+                 'engine': engine_name if engine_name in {'DeepSeek', 'Kimi'} else 'Configured model'}
         update_task(db, task_id, 'error', docx_json.dumps(error, ensure_ascii=False), unless_cancelled=True)
     finally:
         db.close()
@@ -2593,7 +2593,7 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
 async def docx_parse_document(background_tasks: docx_BackgroundTasks, task_id: str=docx_Form(...), model: str=docx_Form('DeepSeek'), user_requirement: str=docx_Form('请智能提取文档中的核心实体要素'), template_file: docx_UploadFile=docx_File(None), db: docx_Session=docx_Depends(docx_get_db)):
     task = db.query(docx_ParseTask).filter(docx_ParseTask.task_id == task_id).first()
     if not task:
-        raise docx_HTTPException(status_code=404, detail='任务不存在或已丢失')
+        raise docx_HTTPException(status_code=404, detail='Task not found.')
     engine_name = _a23_resolve_backend_engine(model)
     source_path = str(storage.stored_history_path(task.file_path))
     template_path = ''
@@ -2606,17 +2606,17 @@ async def docx_parse_document(background_tasks: docx_BackgroundTasks, task_id: s
         docx_safe_remove_file(template_path)
         raise
     background_tasks.add_task(docx_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path)
-    return {'message': '任务已放入后台队列', 'task_id': task_id, 'status': 'processing'}
+    return {'message': 'Task queued for processing.', 'task_id': task_id, 'status': 'processing'}
 
 @docx_app.get('/task/{task_id}/result')
 async def docx_get_task_result(task_id: str, db: docx_Session=docx_Depends(docx_get_db)):
     task = db.query(docx_ParseTask).filter(docx_ParseTask.task_id == task_id).first()
     if not task:
-        raise docx_HTTPException(status_code=404, detail='任务不存在')
+        raise docx_HTTPException(status_code=404, detail='Task not found.')
     if task.status in ['uploaded', 'processing']:
-        return {'status': 'processing', 'message': '大模型正在后台异步解析中，请稍候...'}
+        return {'status': 'processing', 'message': 'The model is processing the document. Please wait...'}
     elif task.status == 'error':
-        return {'status': 'error', 'message': '解析失败', 'details': public_task_result(task.result_json, error=True)}
+        return {'status': 'error', 'message': 'Parsing failed', 'details': public_task_result(task.result_json, error=True)}
     elif task.status == docx_CANCELLED_STATUS:
         try:
             result_data = docx_json.loads(public_task_result(task.result_json))
@@ -2624,7 +2624,7 @@ async def docx_get_task_result(task_id: str, db: docx_Session=docx_Depends(docx_
             result_data = {}
         result_data['status'] = docx_CANCELLED_STATUS
         result_data.setdefault('cancelled', True)
-        result_data.setdefault('message', '用户已终止任务')
+        result_data.setdefault('message', 'Task stopped by the user.')
         return result_data
     else:
         docx_cleanup_uploaded_files_by_task_id(task_id, db=db)
@@ -2637,22 +2637,22 @@ async def docx_save_result(data: dict, db: docx_Session=docx_Depends(docx_get_db
     task_id = data.get('task_id')
     task = db.query(docx_ParseTask).filter(docx_ParseTask.task_id == task_id).first()
     if not task:
-        raise docx_HTTPException(status_code=404, detail='任务不存在')
+        raise docx_HTTPException(status_code=404, detail='Task not found.')
     if data.get('mode') == 'rows':
         final_data = {'mode': 'rows', 'columns': data.get('columns', []), 'rows': data.get('rows', []), 'source_file': data.get('source_file', task.file_name), 'source_columns': data.get('source_columns', []), 'user_requirement': data.get('user_requirement', ''), 'format_instructions': data.get('format_instructions') or docx_parse_table_format_instructions(data.get('user_requirement', ''))}
     else:
         final_data = {'mode': 'fields', 'fields': data.get('fields', {}), 'user_requirement': data.get('user_requirement', ''), 'format_instructions': data.get('format_instructions') or docx_parse_table_format_instructions(data.get('user_requirement', ''))}
     update_task(db, task_id, 'completed', docx_json.dumps(final_data, ensure_ascii=False))
-    return {'message': '保存成功并已落库'}
+    return {'message': 'Results saved.'}
 
 @docx_app.post('/save/batch')
 async def docx_save_batch_result(data: dict, db: docx_Session=docx_Depends(docx_get_db)):
     task_ids = docx_normalize_task_ids(data.get('task_ids', []))
     if not task_ids:
-        raise docx_HTTPException(status_code=400, detail='未提供任何任务 ID')
+        raise docx_HTTPException(status_code=400, detail='No task IDs provided.')
     tasks = db.query(docx_ParseTask).filter(docx_ParseTask.task_id.in_(task_ids)).all()
     if not tasks:
-        raise docx_HTTPException(status_code=404, detail='任务不存在')
+        raise docx_HTTPException(status_code=404, detail='Task not found.')
     if data.get('mode') == 'rows':
         final_data = {'mode': 'rows', 'columns': data.get('columns', []), 'rows': data.get('rows', []), 'source_file': data.get('source_file', ''), 'source_columns': data.get('source_columns', []), 'user_requirement': data.get('user_requirement', '')}
     else:
@@ -2663,13 +2663,13 @@ async def docx_save_batch_result(data: dict, db: docx_Session=docx_Depends(docx_
     stmt = update(docx_ParseTask).where(docx_ParseTask.task_id.in_(task_ids),
                                        docx_ParseTask.status.in_(['uploaded', 'processing'])).values(status='completed')
     write_with_retry(db, lambda: db.execute(stmt))
-    return {'message': f'成功保存批量汇总，共 {len(tasks)} 个任务', 'saved_task_ids': [task.task_id for task in tasks], 'batch_id': batch_id}
+    return {'message': f'Batch results saved for {len(tasks)} tasks.', 'saved_task_ids': [task.task_id for task in tasks], 'batch_id': batch_id}
 
 @docx_app.get('/export/excel')
 async def docx_export_excel(task_id: str, db: docx_Session=docx_Depends(docx_get_db)):
     task = db.query(docx_ParseTask).filter(docx_ParseTask.task_id == task_id).first()
     if not task or not task.result_json:
-        raise docx_HTTPException(status_code=404, detail='任务不存在或暂无可导出数据')
+        raise docx_HTTPException(status_code=404, detail='Task not found or no data available for export.')
     saved_data = docx_json.loads(task.result_json)
     if saved_data.get('mode') == 'rows':
         df = docx_pd.DataFrame(docx_get_full_rows_or_error(saved_data))
@@ -2677,16 +2677,17 @@ async def docx_export_excel(task_id: str, db: docx_Session=docx_Depends(docx_get
         fields = saved_data.get('fields', {})
         flat_data = {key: info.get('value', '') for key, info in fields.items() if isinstance(info, dict)}
         df = docx_pd.DataFrame([flat_data])
-    output_path = str(storage.history_path(f'{task_id}_台账.xlsx'))
+    output_path = str(storage.history_path(f'Smart_Extraction_Results_{task_id}.xlsx'))
     docx_save_dataframe_to_excel_with_format(df, output_path, user_requirement=str(saved_data.get('user_requirement', '') or ''), format_config=saved_data.get('format_instructions'))
-    return docx_FileResponse(output_path, filename=f'智能提取结果_{task_id}.xlsx')
+    return docx_FileResponse(output_path, filename=docx_os.path.basename(output_path))
 
 @docx_app.get('/export/excel/batch')
 async def docx_batch_export_excel(task_ids: str, db: docx_Session=docx_Depends(docx_get_db)):
     id_list = [t.strip() for t in task_ids.split(',') if t.strip()]
     if not id_list:
-        raise docx_HTTPException(status_code=400, detail='未提供任何任务 ID')
+        raise docx_HTTPException(status_code=400, detail='No task IDs provided.')
     frames = []
+    source_files = []
     for t_id in id_list:
         task = db.query(docx_ParseTask).filter(docx_ParseTask.task_id == t_id).first()
         if not task or not task.result_json:
@@ -2699,11 +2700,16 @@ async def docx_batch_export_excel(task_ids: str, db: docx_Session=docx_Depends(d
             flat_data = {key: info.get('value', '') for key, info in fields.items() if isinstance(info, dict)}
             df = docx_pd.DataFrame([flat_data])
         if not df.empty:
-            df.insert(0, '来源文件', task.file_name)
+            source_files.append(task.file_name)
             frames.append(df)
     if not frames:
-        raise docx_HTTPException(status_code=404, detail='未找到任何有效的数据，可能还在解析中')
-    output_path = str(storage.history_path(f'批量导出汇总_{str(docx_uuid.uuid4())[:8]}.xlsx'))
+        raise docx_HTTPException(status_code=404, detail='No data available yet. Parsing may still be in progress.')
+    source_label = 'Source file'
+    while any(source_label in frame.columns for frame in frames):
+        source_label += ' (input)'
+    for frame, filename in zip(frames, source_files):
+        frame.insert(0, source_label, filename)
+    output_path = str(storage.history_path(f'Batch_Export_{str(docx_uuid.uuid4())[:8]}.xlsx'))
     combined_df = docx_pd.concat(frames, ignore_index=True)
     combined_requirement = '\n'.join((str(docx_json.loads(task.result_json).get('user_requirement', '') or '') for task in [db.query(docx_ParseTask).filter(docx_ParseTask.task_id == t_id).first() for t_id in id_list] if task and task.result_json))
     docx_save_dataframe_to_excel_with_format(combined_df, output_path, user_requirement=combined_requirement, format_config=docx_parse_table_format_instructions(combined_requirement))
@@ -2713,14 +2719,14 @@ async def docx_batch_export_excel(task_ids: str, db: docx_Session=docx_Depends(d
 async def docx_auto_fill_template(task_id: str=docx_Form(...), template_file: docx_UploadFile=docx_File(...), db: docx_Session=docx_Depends(docx_get_db)):
     task = db.query(docx_ParseTask).filter(docx_ParseTask.task_id == task_id).first()
     if not task or not task.result_json:
-        raise docx_HTTPException(status_code=404, detail='任务不存在或暂无解析结果')
+        raise docx_HTTPException(status_code=404, detail='Task not found or results not ready.')
     saved_data = docx_json.loads(task.result_json)
     name = storage.safe_filename(template_file.filename)
     prefix = f'temp_{task_id}_{docx_uuid.uuid4().hex[:8]}'
     user_template_path = storage.save_upload(template_file, prefix, storage.TEMPLATE_TYPES)
     try:
         ext = docx_os.path.splitext(name)[1].lower()
-        output_filename = f'{task_id}_已填充_{name}'
+        output_filename = f'{task_id}_Filled_{name}'
         output_path = str(storage.history_path(output_filename))
         if ext == '.xlsx':
             if saved_data.get('mode') == 'rows':
@@ -2733,7 +2739,7 @@ async def docx_auto_fill_template(task_id: str=docx_Form(...), template_file: do
                 flat_data = {k: v.get('value', '') if isinstance(v, dict) else v for k, v in fields.items()}
                 fill_result = docx_autofill_excel_flex(user_template_path, output_path, {'mode': 'fields', 'flat_data': flat_data, 'user_requirement': saved_data.get('user_requirement', ''), 'format_instructions': saved_data.get('format_instructions')}, engine_name='DeepSeek')
             if fill_result['placeholder_hits'] == 0 and fill_result['header_hits'] == 0:
-                raise docx_HTTPException(status_code=400, detail={'message': '模板未命中占位符，也没有成功匹配可填充表头', 'diagnostics': fill_result})
+                raise docx_HTTPException(status_code=400, detail={'message': 'No placeholders or matching column headers found in the template.', 'diagnostics': fill_result})
         elif ext == '.docx':
             if saved_data.get('mode') == 'rows':
                 rows_data = docx_get_full_rows_or_error(saved_data)
@@ -2745,41 +2751,41 @@ async def docx_auto_fill_template(task_id: str=docx_Form(...), template_file: do
                     fill_result = docx_fill_rows_into_docx_table_auto(user_template_path, output_path, effective_rows)
                     fill_result['requirement_filtering'] = requirement_diag
                 if fill_result.get('write_hits', 0) == 0:
-                    raise docx_HTTPException(status_code=400, detail={'message': 'DOCX 模板中未找到可写入的表格结构，或模板区块与数据分组无法自动匹配', 'diagnostics': fill_result})
+                    raise docx_HTTPException(status_code=400, detail={'message': 'No writable table found in the DOCX template, or the template sections could not be matched to the data groups.', 'diagnostics': fill_result})
             else:
                 fields = saved_data.get('fields', {})
                 flat_data = {k: v.get('value', '') if isinstance(v, dict) else v for k, v in fields.items()}
                 replace_hits = docx_replace_docx_placeholders(user_template_path, output_path, flat_data)
                 if replace_hits == 0:
-                    raise docx_HTTPException(status_code=400, detail='DOCX 模板中未找到任何 {字段名} 占位符')
+                    raise docx_HTTPException(status_code=400, detail='No {field} placeholders found in the DOCX template.')
         else:
-            raise docx_HTTPException(status_code=400, detail='模板仅支持 .xlsx 或 .docx 格式')
+            raise docx_HTTPException(status_code=400, detail='Select an .xlsx or .docx template.')
     finally:
         docx_safe_remove_file(user_template_path)
-    return {'message': '用户模板自动填充成功！', 'download_url': f'/download/{output_filename}'}
+    return {'message': 'Template filled successfully.', 'download_url': f'/download/{output_filename}'}
 
 @docx_app.post('/autofill/batch')
 async def docx_batch_auto_fill_template(task_ids: str=docx_Form(...), template_file: docx_UploadFile=docx_File(...), db: docx_Session=docx_Depends(docx_get_db)):
     id_list = [t.strip() for t in task_ids.split(',') if t.strip()]
     if not id_list:
-        raise docx_HTTPException(status_code=400, detail='未提供任何任务 ID')
+        raise docx_HTTPException(status_code=400, detail='No task IDs provided.')
     task_results = []
     for t_id in id_list:
         task = db.query(docx_ParseTask).filter(docx_ParseTask.task_id == t_id).first()
         if task and task.result_json:
             task_results.append(docx_json.loads(task.result_json))
     if not task_results:
-        raise docx_HTTPException(status_code=404, detail='未找到任何有效的提取数据')
+        raise docx_HTTPException(status_code=404, detail='No valid extracted data found.')
     batch_task_id = str(docx_uuid.uuid4())[:8]
     clean_template_name = storage.safe_filename(template_file.filename)
-    output_filename = f'多源融合汇总_{batch_task_id}_{clean_template_name}'
+    output_filename = f'Combined_Results_{batch_task_id}_{clean_template_name}'
     output_path = str(storage.history_path(output_filename))
     user_template_path = storage.save_upload(template_file, f'batch_{batch_task_id}', {'.xlsx'})
     try:
         _, ext = docx_os.path.splitext(clean_template_name)
         ext = ext.lower()
         if ext != '.xlsx':
-            raise docx_HTTPException(status_code=400, detail='批量模板当前仅支持 .xlsx 格式')
+            raise docx_HTTPException(status_code=400, detail='Batch templates must be .xlsx files.')
         template_info = docx_extract_template_headers_from_workbook(user_template_path)
         template_fields = template_info.get('headers', [])
         merged_rows: docx_List[docx_Dict[str, docx_Any]] = []
@@ -2798,10 +2804,10 @@ async def docx_batch_auto_fill_template(task_ids: str=docx_Form(...), template_f
                         merged_flat_data[k] = val
             fill_result = docx_autofill_excel_flex(user_template_path, output_path, {'mode': 'fields', 'flat_data': merged_flat_data}, engine_name='DeepSeek')
         if fill_result.get('placeholder_hits', 0) == 0 and fill_result.get('header_hits', 0) == 0:
-            raise docx_HTTPException(status_code=400, detail={'message': '模板未命中占位符，也没有成功匹配可填充表头', 'diagnostics': fill_result, 'template_fields': template_fields})
+            raise docx_HTTPException(status_code=400, detail={'message': 'No placeholders or matching column headers found in the template.', 'diagnostics': fill_result, 'template_fields': template_fields})
     finally:
         docx_safe_remove_file(user_template_path)
-    return {'message': '多源数据融合及跨文档填表成功！', 'download_url': f'/download/{output_filename}'}
+    return {'message': 'Results combined and template filled successfully.', 'download_url': f'/download/{output_filename}'}
 
 @docx_app.get('/favicon.ico')
 async def docx_favicon():

@@ -1,4 +1,4 @@
-// Exercise the two inline gateway scripts from the shipped page without a network or a model.
+// Exercise the shipped page scripts without a network or a model.
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const { readFileSync } = require('node:fs');
@@ -10,15 +10,24 @@ const html = readFileSync(path.join(__dirname, '..', 'demo.html'), 'utf8');
 const scripts = Array.from(html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi), match => match[1]);
 const elementIds = new Set(Array.from(html.matchAll(/\bid="([\w-]+)"/g), match => match[1]));
 const cacheKey = 'a23.llm.gateway.config';
+const languageKey = 'a23.ui.language';
 const sessionPath = '/auth/local-session';
 const statusPath = '/llm/config/status';
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 class Control extends EventTarget {
   value = '';
+  dataset = {};
+  style = {};
+  querySelector() { return null; }
+  querySelectorAll() { return []; }
+  attributes = new Map();
+  setAttribute(name, value) { this.attributes.set(name, value); this[name] = value; }
+  getAttribute(name) { return this.attributes.get(name); }
   disabled = false;
   classes = new Set();
   classList = {
+    contains: name => this.classes.has(name),
     add: name => this.classes.add(name), remove: name => this.classes.delete(name),
     toggle: (name, active) => active ? this.classes.add(name) : this.classes.delete(name)
   };
@@ -42,7 +51,7 @@ function model() {
   return { ...item, internal_only: true, provider_configs: { kimi: { ...item, internal_only: true } } };
 }
 
-async function openPage(url, { config = model(), bootstrap = true, cookies = true } = {}) {
+async function openPage(url, { config = model(), bootstrap = true, cookies = true, savedStorage } = {}) {
   const elements = new Map();
   function field(id) {
     if (!elementIds.has(id)) return null;
@@ -50,10 +59,20 @@ async function openPage(url, { config = model(), bootstrap = true, cookies = tru
     return elements.get(id);
   }
   const body = new Control();
+  const markup = html.split('<script id="ui-language">')[0];
+  for (const match of markup.matchAll(/<\w+ [^>]*id="([\w-]+)"[^>]*data-zh="([^"]+)">([^<]+)</g)) {
+    const element = field(match[1]);
+    element.setAttribute('data-zh', match[2]);
+    element.textContent = match[3];
+  }
+  for (const match of markup.matchAll(/<\w+\s+[^>]*id="([\w-]+)"[^>]*\s(placeholder|data-placeholder)="([^"]+)" data-zh-\2="([^"]+)"/g)) {
+    field(match[1]).setAttribute(match[2], match[3]);
+    field(match[1]).setAttribute(`data-zh-${match[2]}`, match[4]);
+  }
   body.classList.add('llm-gateway-active');
   const location = new URL(url);
   const manualToken = randomUUID(), modelKey = randomUUID();
-  const local = storage([[cacheKey, JSON.stringify({ provider: 'obsolete', api_key: modelKey })]]);
+  const local = savedStorage || storage([[cacheKey, JSON.stringify({ provider: 'obsolete', api_key: modelKey })]]);
   const session = storage([['a23.access.token', manualToken]]);
   const calls = [];
   let cookieIssued = false;
@@ -72,7 +91,7 @@ async function openPage(url, { config = model(), bootstrap = true, cookies = tru
       return reply(bootstrap ? 200 : 401, { session_established: bootstrap, model_ready: ready() });
     }
     if (!(cookieIssued && options.credentials === 'include') && bearer !== 'Bearer ' + manualToken) {
-      return reply(401, { detail: '需要有效的访问令牌' });
+      return reply(401, { detail: 'A valid access token is required.' });
     }
     if (route === statusPath) return reply(200, { exists: !!config, model_ready: ready(), config });
     if (route === '/llm/test') return reply(200, { ok: true });
@@ -92,27 +111,41 @@ async function openPage(url, { config = model(), bootstrap = true, cookies = tru
   }
 
   const document = {
-    body, getElementById: field, createElement: () => new Control(),
+    querySelector: () => null,
+    body, documentElement: {}, getElementById: field, createElement: () => new Control(),
+    querySelectorAll: selector => [...elements.values()].filter(control => control.attributes.has(selector.slice(1, -1))),
     get cookie() { throw new Error('页面不应读取会话 Cookie'); },
     set cookie(value) { throw new Error('页面不应写入会话 Cookie'); }
   };
-  const page = { URL, Headers, Option: class {}, fetch, location, localStorage: local, sessionStorage: session, document };
+  class DataTransfer {
+    files = [];
+    items = { add: file => this.files.push(file) };
+  }
+  const dialogs = [];
+  const page = { URL, Headers, Blob, Option: Control, DataTransfer, fetch, location, localStorage: local, sessionStorage: session, document,
+    alert: message => dialogs.push(message), confirm: message => { dialogs.push(message); return false; } };
   page.window = page;
   vm.createContext(page);
-  for (const symbol of ['function apiFetch(', 'function bindGateway(']) {
+  for (const symbol of ['const ui = (', 'function apiFetch(', 'function refreshProgress(', 'function bindGateway(']) {
     const script = scripts.find(code => code.includes(symbol));
     assert.ok(script);
     vm.runInContext(script, page);
   }
   await tick();
   return {
-    apiFetch: page.apiFetch, field, calls, local, manualToken, modelKey,
+    apiFetch: page.apiFetch, field, calls, local, manualToken, modelKey, document, dialogs,
+    evaluate: code => vm.runInContext(code, page),
+    select(id, value) { field(id).value = value; field(id).dispatchEvent(new Event('change')); },
     inGateway: () => body.classes.has('llm-gateway-active'),
     async click(id) { field(id).dispatchEvent(new Event('click')); await tick(); },
     type(id, value) { field(id).value = value; field(id).dispatchEvent(new Event('input')); },
     checkStorage() {
       assert.equal(session.getItem('a23.access.token'), null);
       for (const [key, value] of [...local.writes, ...session.writes]) {
+        if (key === languageKey) {
+          assert.ok(value === 'en' || value === 'zh');
+          continue;
+        }
         assert.equal(key, cacheKey);
         for (const privateValue of [manualToken, modelKey, '"api_key"', 'internal_only']) {
           assert.ok(!value.includes(privateValue));
@@ -123,6 +156,170 @@ async function openPage(url, { config = model(), bootstrap = true, cookies = tru
     }
   };
 }
+
+test('model setup defaults to English and remembers both language choices across reloads', async () => {
+  assert.match(html, /<html lang="en">/);
+  assert.match(html, /<title>Smart Document Extraction<\/title>/);
+  const gateway = html.split('<section id="llmGatewayPage"')[1].split('</section>')[0];
+  assert.match(gateway, /<select id="llmGatewayLanguageSelect"[\s\S]*?>English<[\s\S]*?>中文</);
+  const url = 'http://localhost/';
+  const first = await openPage(url, { config: null });
+  assert.ok(first.inGateway());
+  assert.equal(first.document.documentElement.lang, 'en');
+  assert.equal(first.field('llmGatewayLanguageSelect').value, 'en');
+  assert.equal(first.field('llmGatewayTitle').textContent, 'Configure your model');
+  assert.equal(first.field('llmGatewayStatus').textContent, 'Connected. Configure your model to continue.');
+  first.type('llmGatewayModel', '模型-123');
+  first.type('llmGatewayApiKey', first.modelKey);
+  first.select('llmGatewayLanguageSelect', 'zh');
+  assert.equal(first.field('llmGatewayTitle').textContent, '配置大模型');
+  assert.equal(first.field('llmGatewayModel').value, '模型-123');
+  assert.equal(first.field('llmGatewayApiKey').value, first.modelKey);
+  assert.equal(first.field('llmGatewayStatus').textContent, '配置已变更，请重新真实测试。');
+  assert.equal(first.document.title, '文档智能提取');
+  assert.equal(first.local.getItem(cacheKey), null);
+  assert.deepEqual(first.calls.map(call => call.route), [sessionPath, statusPath]);
+  const second = await openPage(url, { config: null, savedStorage: first.local });
+  assert.equal(second.document.documentElement.lang, 'zh-CN');
+  assert.equal(second.field('llmGatewayLanguageSelect').value, 'zh');
+  assert.equal(second.field('llmGatewaySaveBtn').textContent, '保存');
+  second.select('llmGatewayLanguageSelect', 'en');
+  assert.equal(second.field('llmGatewayTitle').textContent, 'Configure your model');
+  assert.equal(second.field('llmGatewaySaveBtn').textContent, 'Save');
+  assert.equal(second.field('a23AccessToken').placeholder, 'Local session established');
+  const third = await openPage(url, { savedStorage: second.local });
+  assert.equal(third.document.documentElement.lang, 'en');
+  assert.equal(third.field('languageSelect').value, 'en');
+  const cached = third.local.getItem(cacheKey);
+  third.select('languageSelect', 'zh');
+  assert.equal(third.field('llmReconfigureBtn').textContent, '重新配置大模型');
+  assert.equal(third.local.getItem(cacheKey), cached);
+  await third.click('llmReconfigureBtn');
+  assert.equal(third.field('llmGatewayLanguageSelect').value, 'zh');
+  third.select('llmGatewayLanguageSelect', 'en');
+  assert.equal(third.field('languageSelect').value, 'en');
+  assert.equal(third.field('llmGatewayModel').value, 'offline-model');
+  third.checkStorage();
+});
+
+test('switching languages preserves running progress, user content and extracted rows', async () => {
+  const page = await openPage('http://localhost/');
+  const prompt = '请提取“保存”和“历史文件”';
+  page.type('promptInputPro', prompt);
+  page.evaluate(`
+    state.pro.sourceFiles = [{ name: '保存.pdf', size: 12 }];
+    renderSourceFiles('pro', proRefs);
+    currentResultMode = 'rows';
+    currentRowColumns = ['提取值'];
+    currentRowData = [{ 提取值: '保存' }];
+    runState = 'running';
+    progress = 42;
+    refreshProgress();
+  `);
+  const results = page.evaluate('buildCurrentResultEditorHtml()');
+  assert.match(results, /<th>提取值<\/th>/);
+  assert.match(results, /<td>保存<\/td>/);
+  assert.equal(page.field('sourceMetaPro').textContent, '1 file added');
+  assert.equal(page.field('progressStatus').textContent, 'In progress 42%');
+  assert.equal(page.field('step3').textContent, 'Processing');
+  assert.match(page.field('promptInputPro').placeholder, /^Example:/);
+  await page.click('deleteAllHistoryBtn');
+  assert.equal(page.dialogs.pop(), 'Delete all files in test_file?');
+  page.select('languageSelect', 'zh');
+  assert.equal(page.field('progressStatus').textContent, '进行中 42%');
+  assert.equal(page.field('step3').textContent, '处理中');
+  assert.equal(page.field('sourceMetaPro').textContent, '已加入 1 个文件');
+  assert.equal(page.field('promptInputPro').value, prompt);
+  assert.match(page.field('promptInputPro').placeholder, /^例如：/);
+  assert.match(page.field('sourceFileListPro').innerHTML, /保存\.pdf/);
+  assert.equal(page.evaluate('buildCurrentResultEditorHtml()'), results);
+  page.evaluate('progress = 75; refreshProgress();');
+  assert.equal(page.field('step4').textContent, '处理中');
+  await page.click('deleteAllHistoryBtn');
+  assert.equal(page.dialogs.pop(), '确定删除 test_file 目录下的全部历史文件？');
+  page.select('languageSelect', 'en');
+  assert.equal(page.field('progressStatus').textContent, 'In progress 75%');
+  assert.equal(page.field('step4').textContent, 'Processing');
+  assert.equal(page.evaluate('buildCurrentResultEditorHtml()'), results);
+  assert.equal(page.field('promptInputPro').value, prompt);
+  assert.deepEqual(page.calls.map(call => call.route), [sessionPath, statusPath]);
+});
+
+test('local model setup can switch languages after testing without another test or changing credentials', async () => {
+  const page = await openPage('http://localhost/', { config: null });
+  await page.click('llmGatewayLocalBtn');
+  assert.equal(page.field('llmGatewayProviderTitle').textContent, 'Local model services');
+  page.type('llmGatewayApiKey', page.modelKey);
+  await page.click('llmGatewayTestBtn');
+  assert.match(page.field('llmGatewayStatus').textContent, /^Connection successful: local \/ ollama/);
+  page.select('llmGatewayLanguageSelect', 'zh');
+  assert.equal(page.field('llmGatewayProviderTitle').textContent, '本地模型服务');
+  assert.match(page.field('llmGatewayStatus').textContent, /^真实测试通过：local \/ ollama/);
+  await page.click('llmGatewaySaveBtn');
+  assert.equal(page.field('llmGatewayStatus').textContent, '模型配置已保存。');
+  page.select('llmGatewayLanguageSelect', 'en');
+  assert.equal(page.field('llmGatewayStatus').textContent, 'Model settings saved.');
+  assert.deepEqual(page.calls.map(call => call.route), [sessionPath, statusPath, '/llm/test', '/llm/config/save']);
+  page.checkStorage();
+});
+
+test('download uses an English fallback and preserves server file names', async () => {
+  const page = await openPage('http://localhost/');
+  const anchor = { click() {}, remove() {} };
+  page.document.createElement = () => anchor;
+  page.evaluate('setTimeout = callback => callback()');
+  for (const [disposition, expected] of [
+    ['', 'Extraction_Results'],
+    ['attachment; filename="report.xlsx"', 'report.xlsx'],
+    ["attachment; filename*=UTF-8''" + encodeURIComponent('报表.xlsx'), '报表.xlsx']
+  ]) {
+    page.evaluate(`apiFetch = async () => ({ ok: true, headers: new Headers({
+      'Content-Disposition': ${JSON.stringify(disposition)}
+    }), blob: async () => new Blob() })`);
+    await page.evaluate('downloadResult("/export/excel")');
+    assert.equal(anchor.download, expected);
+  }
+});
+
+test('server messages and location labels switch between English and Chinese', async () => {
+  const page = await openPage('http://localhost/');
+  const message = 'ui.text("Task not found.")';
+  assert.equal(page.evaluate(message), 'Task not found.');
+  page.select('languageSelect', 'zh');
+  assert.equal(page.evaluate(message), '任务不存在或已丢失');
+  assert.equal(page.evaluate('ui.text("Formatting applied to 3 targets.")'), '已按命令完成格式调整，共应用到 3 个目标。');
+  assert.match(page.evaluate('ui.span("No supporting source evidence found")'), /data-zh="未找到可用原文证据"/);
+  page.select('languageSelect', 'en');
+  assert.equal(page.evaluate('ui.text("任务不存在或已丢失")'), 'Task not found.');
+});
+
+test('only generated headings are localized, and submission preserves edited headings', async () => {
+  const page = await openPage('http://localhost/');
+  const editor = page.field('docEditor');
+  const generated = { dataset: { uiHeading: '提取值' }, textContent: 'Extracted value' };
+  const edited = { dataset: { uiHeading: '来源文件' }, textContent: '已编辑的标题' };
+  const userCell = { dataset: {}, textContent: '输入' };
+  const cells = [generated, edited, userCell];
+  const table = entries => ({
+    querySelectorAll: selector => entries.filter(cell => selector === '[data-ui-heading]' && cell.dataset.uiHeading),
+    get innerHTML() { return entries.map(cell => cell.textContent).join('|'); }
+  });
+  editor.querySelectorAll = table(cells).querySelectorAll;
+  editor.querySelector = selector => editor.querySelectorAll(selector)[0];
+  editor.cloneNode = () => table(structuredClone(cells));
+  page.select('languageSelect', 'zh');
+  assert.equal(generated.textContent, '提取值');
+  assert.equal(edited.textContent, '已编辑的标题');
+  page.select('languageSelect', 'en');
+  assert.equal(generated.textContent, 'Extracted value');
+  assert.equal(page.evaluate('editorHtmlForSubmission()'), 'Extracted value|已编辑的标题|输入');
+  assert.equal(generated.textContent, 'Extracted value');
+  assert.equal(userCell.textContent, '输入');
+  const pager = page.evaluate(`renderTraceDataPager([{ title: '提取值', englishTitle: '提取值', totalCount: 2 }], 0)`);
+  assert.match(pager, />提取值 \(2 rows\)<\/option>/);
+  assert.match(pager, />Previous<\/button>/);
+  assert.match(pager, /data-zh="下一表格">Next<\/button>/);
+});
 
 test('configured loopback home enters using the cookie and restores only public model fields', async () => {
   for (const url of ['http://localhost:8123/', 'http://127.0.0.1:8000/index.html', 'http://[::1]:9999/']) {
@@ -183,7 +380,10 @@ test('LAN, file and other pages require manual credentials and ignore stale stor
     const p = await openPage(url);
     assert.ok(p.inGateway() && !p.field('a23AccessToken').disabled);
     assert.equal(p.local.getItem(cacheKey), null);
-    await assert.rejects(p.apiFetch('/llm/parse', { method: 'POST' }), /令牌/);
+    await assert.rejects(p.apiFetch('/llm/parse', { method: 'POST' }), /Enter the service access token first/);
+    p.select('llmGatewayLanguageSelect', 'zh');
+    await assert.rejects(p.apiFetch('/llm/parse', { method: 'POST' }), /请先输入服务访问令牌/);
+    p.select('llmGatewayLanguageSelect', 'en');
     assert.equal(p.calls.length, 0);
     if (url.startsWith('file:')) {
       assert.ok(p.field('llmGatewayStatus').textContent.includes('http://127.0.0.1:8000/'));
@@ -201,7 +401,7 @@ test('refused bootstrap or dropped cookie returns to manual authentication', asy
   for (const options of [{ bootstrap: false }, { cookies: false }]) {
     const p = await openPage('http://localhost/', options);
     assert.ok(p.inGateway() && !p.field('a23AccessToken').disabled);
-    await assert.rejects(p.apiFetch('/llm/parse', { method: 'POST' }), /令牌/);
+    await assert.rejects(p.apiFetch('/llm/parse', { method: 'POST' }), /Enter the service access token first/);
     assert.ok(!p.calls.some(call => call.route === '/llm/parse'));
     p.type('a23AccessToken', p.manualToken);
     await p.click('a23Connect');

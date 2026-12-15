@@ -16,13 +16,14 @@ import (
 )
 
 func TestModuleRoot(t *testing.T) {
+	exe := product + ".exe"
 	for input, want := range map[string]string{
-		`C:\Users\李 明\文档智能提取\文档智能提取.exe`:    `C:\Users\李 明\文档智能提取`,
-		`D:\文档智能提取.exe`:                     `D:\`,
-		`\\server\共享 盘\文件.exe`:              `\\server\共享 盘`,
-		`\\?\C:\文档智能提取.exe`:                 `\\?\C:\`,
-		`\\?\UNC\server\共享 盘\文档智能提取\文件.exe`: `\\?\UNC\server\共享 盘\文档智能提取`,
-		`文档智能提取.exe`:                        "", `C:起始位置\应用.exe`: "", `\起始位置\应用.exe`: "", `C:\资料\`: "",
+		`C:\Users\李 明\` + product + `\` + exe: `C:\Users\李 明\` + product,
+		`D:\` + exe:            `D:\`,
+		`\\server\共享 盘\` + exe: `\\server\共享 盘`,
+		`\\?\C:\` + exe:        `\\?\C:\`,
+		`\\?\UNC\server\共享 盘\` + product + `\` + exe: `\\?\UNC\server\共享 盘\` + product,
+		exe: "", `C:起始位置\应用.exe`: "", `\起始位置\应用.exe`: "", `C:\资料\`: "",
 	} {
 		got, err := moduleRoot(input)
 		if got != want || (err != nil) != (want == "") {
@@ -32,7 +33,7 @@ func TestModuleRoot(t *testing.T) {
 }
 
 func TestBackendCommand(t *testing.T) {
-	root := `C:\Users\陈 一\文档智能提取`
+	root := `C:\Users\陈 一\` + product
 	cmd := backendCommand(root, []string{"pYtHoNuTf8=0", "Path=unchanged", "PythonIOEncoding=ascii"})
 	if cmd.dir != root || cmd.exe != root+`\runtime\python.exe` || !reflect.DeepEqual(cmd.args, strings.Fields("-m uvicorn main:app --host 127.0.0.1 --port 8000")) || !reflect.DeepEqual(cmd.env, []string{"Path=unchanged", "PYTHONUTF8=1", "PYTHONIOENCODING=utf-8"}) {
 		t.Fatalf("unexpected command: %#v", cmd)
@@ -121,7 +122,7 @@ func TestColdStartWaitsAndKeepsConsole(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "exit 7") {
 		t.Fatalf("unexpected exit: %v", err)
 	}
-	if !opened || !stopped || !strings.Contains(output.String(), "关闭此窗口将停止服务") {
+	if !opened || !stopped || !strings.Contains(output.String(), "Closing this window will stop the service.") {
 		t.Fatal("incomplete lifecycle")
 	}
 }
@@ -148,7 +149,7 @@ func TestBusyPort(t *testing.T) {
 		l := fixture(t)
 		l.health = func(context.Context) healthState { return state }
 		l.available = func() bool { return false }
-		if err := l.run(context.Background()); err != portConflict || !strings.Contains(err.Error(), "8000 端口已被其他程序占用") {
+		if err := l.run(context.Background()); err != portConflict || !strings.Contains(err.Error(), "Port 8000 is already in use") {
 			t.Fatalf("unexpected %v", err)
 		}
 	}
@@ -241,7 +242,7 @@ func TestWindowsLifecycleSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := string(data)
-	for _, term := range []string{"//go:build windows && amd64", "GetModuleFileNameW", "SetConsoleTitleW", "CreateMutexW", "CreateJobObjectW", "SetInformationJobObject", "JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE", "PROC_THREAD_ATTRIBUTE_JOB_LIST", "syscall.CreateProcess(", "syscall.CREATE_UNICODE_ENVIRONMENT", "SetConsoleCtrlHandler", "syscall.ExitProcess(0)", "syscall.CloseHandle(job)", "ShellExecuteExW", "按回车键关闭此窗口"} {
+	for _, term := range []string{"//go:build windows && amd64", "GetModuleFileNameW", "SetConsoleTitleW", "CreateMutexW", "CreateJobObjectW", "SetInformationJobObject", "JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE", "PROC_THREAD_ATTRIBUTE_JOB_LIST", "syscall.CreateProcess(", "syscall.CREATE_UNICODE_ENVIRONMENT", "SetConsoleCtrlHandler", "syscall.ExitProcess(0)", "syscall.CloseHandle(job)", "ShellExecuteExW", "Press Enter to close this window."} {
 		if !strings.Contains(src, term) {
 			t.Errorf("missing %q", term)
 		}

@@ -9,6 +9,7 @@ from docx import Document
 
 
 TEXT_ENCODINGS = ["utf-8", "utf-8-sig", "gb18030", "gbk", "big5"]
+READ_ERROR = "[Document read error]"
 SENTENCE_SPLIT_RE = re.compile(r'(?<=[。！？!?；;])')
 PROVINCE_KEYWORDS = [
     "湖北", "广东", "河南", "四川", "江苏", "河北", "湖南", "安徽", "广西", "云南", "江西",
@@ -85,7 +86,7 @@ def parse_text_file(file_path: str) -> str:
                 return f.read()
         except Exception as e:
             last_error = e
-    return f"[后端报错] 读取纯文本失败: {last_error}"
+    return f"{READ_ERROR} Could not read the text file: {last_error}"
 
 
 def parse_docx_file(file_path: str) -> str:
@@ -136,12 +137,12 @@ def parse_docx_file(file_path: str) -> str:
 
         full_body = "\n\n".join(body_parts).strip()
         if not full_body:
-            return "[后端提示] Word 文档可读取内容为空"
+            return "[Notice] The Word document has no readable content."
 
         return _build_country_first_view(title=title, body_text=full_body)
 
     except Exception as e:
-        return f"[后端报错] 读取 Word 失败: {e}"
+        return f"{READ_ERROR} Could not read the Word document: {e}"
 
 
 def _normalize_dataframe(df: pd.DataFrame) -> pd.DataFrame:
@@ -158,7 +159,7 @@ def parse_xlsx_file(file_path: str) -> str:
         parts = []
         with pd.ExcelFile(file_path) as workbook:
             if not workbook.sheet_names:
-                return "[后端提示] Excel 工作簿为空"
+                return "[Notice] The Excel workbook is empty."
             for sheet_name in workbook.sheet_names:
                 df = workbook.parse(sheet_name=sheet_name)
                 if df is None:
@@ -178,15 +179,15 @@ def parse_xlsx_file(file_path: str) -> str:
                 ]
                 parts.append("\n".join(part))
 
-        return "\n\n".join(parts) if parts else "[后端提示] Excel 中没有可读取的有效工作表"
+        return "\n\n".join(parts) if parts else "[Notice] The Excel workbook has no readable sheets."
 
     except Exception as e:
-        return f"[后端报错] 读取 Excel 失败: {e}"
+        return f"{READ_ERROR} Could not read the Excel workbook: {e}"
 
 
 def extract_all_text(file_path: str) -> str:
     if not os.path.exists(file_path):
-        return f"[后端报错] 找不到文件: {file_path}"
+        return f"{READ_ERROR} File not found: {file_path}"
 
     _, extension = os.path.splitext(file_path)
     extension = extension.lower()
@@ -198,14 +199,14 @@ def extract_all_text(file_path: str) -> str:
     elif extension == ".xlsx":
         return parse_xlsx_file(file_path)
     else:
-        return f"[后端提示] 系统暂不支持该文件格式: {extension}"
+        return f"[Notice] Unsupported file format: {extension}"
 
 
 if __name__ == "__main__":
-    test_file_path = "../test_files/服务外包.docx"
-    print(f"🚀 后端引擎启动！正在测试读取: {test_file_path}")
+    test_file_path = "../test_files/sample.docx"
+    print(f"Testing document reader with {test_file_path}")
     print("-" * 50)
     result = extract_all_text(test_file_path)
     print(result[:2000])
     print("\n" + "-" * 50)
-    print("✅ 测试结束！")
+    print("Test complete.")

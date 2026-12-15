@@ -14,14 +14,14 @@ import (
 )
 
 const (
-	product        = "文档智能提取"
+	product        = "Smart Document Extraction"
 	address        = "127.0.0.1:8000"
 	homeURL        = "http://" + address + "/"
 	healthURL      = homeURL + "health"
 	startupTimeout = 2 * time.Minute
 )
 
-var portConflict = errors.New("8000 端口已被其他程序占用，请关闭占用程序后重试。")
+var portConflict = errors.New("Port 8000 is already in use. Close the program using it and try again.")
 
 // GetModuleFileNameW returns a fully qualified path. Keep its drive, UNC share
 // and optional extended-length prefix intact, even when the exe is at the root.
@@ -45,7 +45,7 @@ func moduleRoot(filename string) (string, error) {
 	if strings.HasPrefix(name, `\\`) && len(parts) >= 3 && parts[0] != "" && parts[0] != "?" && parts[0] != "." && parts[1] != "" && parts[len(parts)-1] != "" {
 		return name[:base], nil
 	}
-	return "", errors.New("无法确定启动器所在的 Windows 绝对路径。")
+	return "", errors.New("Could not determine the launcher's full Windows path.")
 }
 
 type command struct {
@@ -131,9 +131,9 @@ type launcher struct {
 
 func exited(err error) error {
 	if err == nil {
-		err = errors.New("退出码 0")
+		err = errors.New("exit code 0")
 	}
-	return fmt.Errorf("服务进程已退出（%w）。请查看本窗口上方的 Python 输出。", err)
+	return fmt.Errorf("The service stopped (%w). Check the Python output above for details.", err)
 }
 
 func (l launcher) awaitReady(ctx context.Context, p *child) error {
@@ -159,7 +159,7 @@ func (l launcher) awaitReady(ctx context.Context, p *child) error {
 	case err := <-p.done:
 		return exited(err)
 	case <-ctx.Done():
-		return fmt.Errorf("等待本机服务就绪超时或已取消。请查看本窗口上方的 Python 输出（%w）。", ctx.Err())
+		return fmt.Errorf("Service startup timed out or was canceled (%w). Check the Python output above for details.", ctx.Err())
 	case <-ready:
 		select {
 		case err := <-p.done:
@@ -203,14 +203,14 @@ func (l launcher) run(ctx context.Context) error {
 	}
 	if p == nil {
 		if err = l.open(homeURL); err != nil {
-			return fmt.Errorf("服务已运行，请在浏览器打开 %s（%w）。", homeURL, err)
+			return fmt.Errorf("The service is already running. Open %s in your browser (%w).", homeURL, err)
 		}
 		return nil
 	}
 	defer p.stop()
-	fmt.Fprintf(l.output, "服务运行于 %s\n关闭此窗口将停止服务。\n", homeURL)
+	fmt.Fprintf(l.output, "The service is running at %s\nClosing this window will stop the service.\n", homeURL)
 	if err = l.open(homeURL); err != nil {
-		fmt.Fprintf(l.output, "无法打开默认浏览器，请手动访问 %s（%v）。\n", homeURL, err)
+		fmt.Fprintf(l.output, "Could not start the default browser (%v). Open %s manually.\n", err, homeURL)
 	}
 	select {
 	case err = <-p.done:
@@ -224,7 +224,7 @@ func checkFiles(cmd command, mainFile string) error {
 	for _, file := range []string{cmd.exe, mainFile} {
 		st, err := os.Stat(file)
 		if err != nil || !st.Mode().IsRegular() {
-			return fmt.Errorf("缺少或无法读取启动文件 %s，请完整解压发行包。", file)
+			return fmt.Errorf("The startup file %s is missing or unreadable. Extract the entire ZIP file and try again.", file)
 		}
 	}
 	f, err := os.CreateTemp(cmd.dir, ".launcher-write-*")
@@ -233,7 +233,7 @@ func checkFiles(cmd command, mainFile string) error {
 		err = errors.Join(closeErr, os.Remove(f.Name()))
 	}
 	if err != nil {
-		return fmt.Errorf("程序目录不可写，请移到桌面、文档或 D 盘的可写目录（%w）。", err)
+		return fmt.Errorf("Cannot write to the program folder (%w). Move the app to a writable folder on your Desktop, in Documents, or on drive D.", err)
 	}
 	return nil
 }

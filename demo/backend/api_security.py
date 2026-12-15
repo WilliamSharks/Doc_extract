@@ -50,7 +50,7 @@ def _local_origin(scope, headers):
 
 
 async def _unauthorized(scope, receive, send):
-    response = JSONResponse({'detail': '需要有效的访问令牌'}, status_code=401,
+    response = JSONResponse({'detail': 'A valid access token is required.'}, status_code=401,
                             headers={'WWW-Authenticate': 'Bearer'})
     await response(scope, receive, send)
 
@@ -123,7 +123,7 @@ class APIAccessMiddleware:
         limit = slots * max_upload_bytes() + 1024 * 1024  # Allow space for form fields.
         length = headers.get('content-length', '')
         if length.isdecimal() and int(length) > limit:
-            response = JSONResponse({'detail': '上传请求超过大小限制'}, status_code=413)
+            response = JSONResponse({'detail': 'The upload exceeds the size limit.'}, status_code=413)
             return await response(scope, receive, send_response)
         received = 0
 
@@ -132,7 +132,7 @@ class APIAccessMiddleware:
             message = await receive()
             received += len(message.get('body', b''))
             if received > limit:
-                raise HTTPException(413, '上传请求超过大小限制')
+                raise HTTPException(413, 'The upload exceeds the size limit.')
             return message
 
         return await self.app(scope, limited_receive, send_response)

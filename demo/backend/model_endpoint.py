@@ -24,7 +24,7 @@ class InvalidModelURL(InvalidModelConfig):
 
 def validate_base_url(value, provider_type):
     url = str(value or '').strip().rstrip('/')
-    invalid = InvalidModelURL('模型服务 base_url 无效或主机不在允许列表中')
+    invalid = InvalidModelURL('The model service URL is invalid or the host is not allowed.')
     if not url or len(url) > 1000 or re.search(r'[\s\\\x00-\x1f\x7f?#]', url):
         raise invalid
     try:
@@ -62,7 +62,7 @@ def same_origin(first, second):
 def _timeout_seconds(name, default):
     seconds = float(os.getenv(name, default))
     if not math.isfinite(seconds) or seconds <= 0:
-        raise ValueError(f'{name} 必须为有限的正数')
+        raise ValueError(f'{name} must be a finite positive number.')
     return seconds
 
 
@@ -83,8 +83,8 @@ def model_request_errors():
     try:
         yield
     except (APITimeoutError, httpx.TimeoutException):
-        raise TimeoutError('模型服务请求超时') from None
+        raise TimeoutError('The model service request timed out.') from None
     except APIStatusError as exc:
-        raise RuntimeError(f'模型服务请求失败（HTTP {exc.status_code}）') from None
+        raise RuntimeError(f'Model service request failed (HTTP {exc.status_code}).') from None
     except (APIError, httpx.HTTPError):
-        raise RuntimeError('模型服务请求失败') from None
+        raise RuntimeError('The model service request failed.') from None

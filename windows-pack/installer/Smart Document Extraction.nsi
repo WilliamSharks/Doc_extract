@@ -12,28 +12,28 @@ AllowSkipFiles off
 !include MUI2.nsh
 !include FileFunc.nsh
 
-!define PRODUCT "文档智能提取"
+!define PRODUCT "Smart Document Extraction"
 !define APP "${PRODUCT}.exe"
-!define UNINSTALLER "卸载.exe"
+!define UNINSTALLER "Uninstall.exe"
 !define ARP "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT}"
 Name "${PRODUCT}"
-Caption "${PRODUCT}"
-UninstallCaption "${PRODUCT}"
+Caption "${PRODUCT} Setup"
+UninstallCaption "Uninstall ${PRODUCT}"
 OutFile "${OUTPUT}"
 InstallDir "$LOCALAPPDATA\Programs\${PRODUCT}"
 InstallDirRegKey HKCU "${ARP}" "InstallLocation"
 
-!define MUI_DIRECTORYPAGE_TEXT_TOP "请选择当前用户可以写入的程序目录。令牌、模型配置和业务库将保存在此目录。升级前请先关闭文档智能提取的启动窗口。"
+!define MUI_DIRECTORYPAGE_TEXT_TOP "Choose a folder you can write to. Your access token, model settings, and database will be stored here. Before upgrading, close the ${PRODUCT} console window."
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE CheckDestination
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP}"
-!define MUI_FINISHPAGE_RUN_TEXT "启动文档智能提取"
+!define MUI_FINISHPAGE_RUN_TEXT "Start ${PRODUCT}"
 !insertmacro MUI_PAGE_FINISH
-!define MUI_UNCONFIRMPAGE_TEXT_TOP "请先关闭文档智能提取的启动窗口。卸载将删除程序和快捷方式，已有的令牌、模型配置、业务库和其他用户文件将保留在安装目录。"
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "Close the ${PRODUCT} console window first. Uninstalling removes the app and shortcuts. Your access token, model settings, database, and other files will stay in the installation folder."
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
-!insertmacro MUI_LANGUAGE "SimpChinese"
+!insertmacro MUI_LANGUAGE "English"
 
 ; A second installer or uninstaller must not change the same shortcuts or files.
 !macro InitMaintenance
@@ -44,7 +44,7 @@ InstallDirRegKey HKCU "${ARP}" "InstallLocation"
   StrCmp $0 0 busy
   StrCmp $1 183 busy ready
   busy:
-    MessageBox MB_OK|MB_ICONSTOP "另一个安装或卸载程序正在运行，请关闭后重试。" /SD IDOK
+    MessageBox MB_OK|MB_ICONSTOP "Another installer or uninstaller is running. Wait for it to finish and try again." /SD IDOK
     Abort
   ready:
 !macroend
@@ -126,10 +126,10 @@ Function CheckDestination
   probe_failed:
     Delete "$0"
   invalid:
-    MessageBox MB_OK|MB_ICONSTOP "无法写入所选目录，请选择当前用户具有写入权限的文件夹。$\r$\n$INSTDIR" /SD IDOK
+    MessageBox MB_OK|MB_ICONSTOP "Cannot write to the selected folder. Choose a folder you can write to.$\r$\n$INSTDIR" /SD IDOK
     Abort
   protected:
-    MessageBox MB_OK|MB_ICONSTOP "请选择当前用户可写的目录。程序不能安装在 Program Files、Program Files (x86) 或 Windows 系统目录中。" /SD IDOK
+    MessageBox MB_OK|MB_ICONSTOP "Choose a writable folder outside Program Files, Program Files (x86), and the Windows system folder." /SD IDOK
     Abort
 FunctionEnd
 
@@ -165,10 +165,10 @@ Section "${PRODUCT}"
   IfErrors failed
   Goto done
   in_use:
-    MessageBox MB_OK|MB_ICONSTOP "无法更新程序文件。请关闭文档智能提取的启动窗口，确认目录可写后重试。" /SD IDOK
+    MessageBox MB_OK|MB_ICONSTOP "Could not update the program files. Close the ${PRODUCT} console window, check that you can write to the folder, and try again." /SD IDOK
     Abort
   failed:
-    MessageBox MB_OK|MB_ICONSTOP "安装未完成。请确认安装目录可写并关闭正在使用程序文件的窗口，然后重新运行安装程序。" /SD IDOK
+    MessageBox MB_OK|MB_ICONSTOP "Installation was incomplete. Check that you can write to the installation folder, close any windows using the program files, and run Setup again." /SD IDOK
     Abort
   done:
 SectionEnd
@@ -194,13 +194,13 @@ Section "Uninstall"
     IfErrors failed
     RMDir "$INSTDIR"
     IfErrors 0 done
-    MessageBox MB_OK|MB_ICONINFORMATION "程序已卸载。已有用户数据和其他保留文件位于：$\r$\n$INSTDIR" /SD IDOK
+    MessageBox MB_OK|MB_ICONINFORMATION "${PRODUCT} has been uninstalled. Your data and other files remain in this folder.$\r$\n$INSTDIR" /SD IDOK
     Goto done
   in_use:
-    MessageBox MB_OK|MB_ICONSTOP "请先关闭文档智能提取的启动窗口，再重新卸载。" /SD IDOK
+    MessageBox MB_OK|MB_ICONSTOP "Close the ${PRODUCT} console window and run the uninstaller again." /SD IDOK
     Abort
   failed:
-    MessageBox MB_OK|MB_ICONSTOP "卸载未完成。请关闭占用程序文件的窗口并检查权限后重试。用户数据仍保存在：$\r$\n$INSTDIR" /SD IDOK
+    MessageBox MB_OK|MB_ICONSTOP "Uninstall was incomplete. Close any windows using the program files, check your permissions, and try again. Your data remains in this folder.$\r$\n$INSTDIR" /SD IDOK
     Abort
   done:
 SectionEnd

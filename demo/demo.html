@@ -1,10 +1,10 @@
 <!DOCTYPE html>
 
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>文档智能提取</title>
+  <title>Smart Document Extraction</title>
   <link rel="icon" type="image/webp" href="data:image/webp;base64,UklGRiAFAABXRUJQVlA4WAoAAAAQAAAAPwAAPwAAQUxQSEcBAAABkCTJtmor69x97v8fd0bDp+Xcz3jouXuTebg7jMXdOVsWLme3iYiICcAvpQDr9h+5R+c//nziyLQUqAV/KMCWiy/YaTzavRoovzdgy1WSpt6BKckXeyvkN8qABaNbsNdQ8sJqyC9Kqefoyq6j8cUOjD8ptV6gsXujTZAfKs6xMaG7bUAFBDvZmFJ5r9Yiw7xq5KDxPERwl8qsjRsL5qlMq3EL4+2wPPTYsf4jI5HG2f2mTP1xD5PxPj1Zfk/3/+8v6U5Qc/mZbJw+eybnQ3nMSKTcJbvZ8gSfrceqlxZpWuzGiH1sWZwfV5UiS8675Yj2bgGCAYs/0FN85h6MAGSYzDXBZ15YMhYAEOxwam/hvCAo+OmITddo1lM06t6KAb8UyHmS1osr+XLCUPCbMmDLRWO/T3avRsUfFmA69bEL57296wDBzwEAVlA4ILIDAACQEACdASpAAEAAPqlKnEumJCKhqAoAwBUJaQARVP8BkL74Mqex3xAaQLHr+qvsAZrPzX/E+wJ/LP7L/zewj+0Hs5ft2sEfPNX2kOeWBPsN6hncZ0/g1qgNORpsoTc9rGGaSWuTGa/1OzEohwZ2CD0+lzs38UnOh6jEPj1iYz1hy2fhPk+aoM+ZNG9kROAA/v2cZ2gvqrluhFWE5ixyAZofL2NRUWrw94v4gDrF5QLIX+KMuvd/+H81HTz0I+vr9vA5gElH5uX08r/y/xUVktvn9413or/ocbi4QkkUzeFYYBfdxybwljex+s4PYhzs27b5O04wpl2//+qzq3d6OWZTv/m4W0q6mn6i/+vLPTWpRhvv+53u93hpWXHQ1Cg4d8LS7J0UjAOmdWitGbWADlKzGALKqztSF8Tp/Nav/3VQdwskW1gcfQls0o5f3V2fOchzSAHdZ8upLaYGbQ7KZmt/ybdDX3wQTdtqYRZMaNlKp0JD2cZsMhFH3ZZ1XqiV+qvK+xQLu+5edv2drA98sdB38qKvGCZuKtytaLGWTnWetBji2m7k2pqo8b7KLm79g9XqUmRK294e+y6HOY1azASuUcdOh2v8e+YX+ZLCIfnHfkfSuYQEKc89exhh6Cd+GUznzTIgJBL2+1omqtt/4Ihmj8NDAO2+whatnnhfBM1M8OyLWIPcvltUusLTUZWTYvK1G7a1YzNyNhL2uP8wFuN7c6MPxn9H7wnF4ZspLinP2XF1PFaqNs+zjY04xj4rzi1LzDRGFT1RyPcsffyQqgbJW0PF/+1ROsyMmyYjk5qJxKjVtB4h44GCf9lsFIDaD8pGM9OQB73kJPt2mgywpexKfKB12XZ3wbM2bzic1l32TdGKUXPmHflq2huNF1vNPKDckDi9TXlX6ne6T/zBTseJRdlbe/knVjrSMbWtqZy52j8RLEx00yM78/nmp2zn8zDTdqdp0/k15F83eUE2N3lois2KyilF2TbnnbTzVuL0fitqX+gt53PvnEg3ABo4dlz3XtbT7TrziVOsCXIxGIYXmo17u+3tSU03G9lMLyXaDAgsZ6wDS4HFk51lojuOCqyfC6XRd/Z7CHVmBntwf0fuqjn8kL4pd2LYtRsYKWRrZqnepCbl4+GE9TlLuReGZOv9ZGzNaIFN2cRNEtZz4+lt8DL/kcUsms3Px6FfC1f9KTEx78djgf8KQf0/jtML0IhpfOtQ8hcUQEpd9vbiXwsBbmGk+nJkdxmaNNKz2aCsAAAA" />
   <style>
     :root {
@@ -167,6 +167,7 @@
 
     .topbar {
       display: flex;
+      flex-wrap: wrap;
       justify-content: flex-end;
       margin-bottom: 20px;
       gap: 12px;
@@ -199,6 +200,7 @@
       color: #fff;
     }
 
+    .language-picker,
     .model-select-wrap {
       display: none;
       align-items: center;
@@ -209,10 +211,12 @@
       padding: 6px 10px 6px 12px;
     }
 
+    .language-picker,
     body.pro-mode .model-select-wrap {
       display: inline-flex;
     }
 
+    .language-picker label,
     .model-select-wrap label {
       font-size: 13px;
       color: var(--sub);
@@ -228,6 +232,14 @@
       font-weight: 600;
       padding-right: 4px;
     }
+
+    .language-picker:focus-within {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    html:lang(en) { --sidebar-width: 108px; }
+    html:lang(en) .side-item { width: 86px; }
 
     .hero {
       text-align: center;
@@ -2237,6 +2249,14 @@
       letter-spacing: -0.03em;
     }
 
+    .llm-setup-controls {
+      display: flex;
+      flex-shrink: 0;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 12px;
+    }
+
     .llm-simple-head p {
       margin: 8px 0 0;
       color: var(--sub);
@@ -2319,6 +2339,7 @@
     @media (max-width: 700px) {
       .llm-simple-card { padding: 20px; }
       .llm-simple-head { flex-direction: column; }
+      .llm-setup-controls { width: 100%; align-items: flex-start; }
       .llm-gateway-mode-toggle { width: 100%; }
       .llm-gateway-mode-btn { flex: 1; }
       .llm-gateway-provider-grid,
@@ -2452,23 +2473,32 @@
 </head>
 <body class="pro-mode llm-gateway-active">
 
-  <section id="llmGatewayPage" aria-label="大模型配置页面">
+  <section id="llmGatewayPage" aria-label="Model configuration" data-zh-aria-label="大模型配置页面">
     <main class="llm-simple-card">
       <div class="llm-simple-head">
         <div>
-          <div class="llm-simple-logo" role="img" aria-label="恐龙图标"></div>
-          <h1>配置大模型</h1>
-          <p>选择模型服务，保存后下次可直接进入平台。</p>
+          <div class="llm-simple-logo" role="img" aria-label="Dinosaur logo" data-zh-aria-label="恐龙图标"></div>
+          <h1 id="llmGatewayTitle" data-zh="配置大模型">Configure your model</h1>
+          <p data-zh="选择模型服务，保存后下次可直接进入平台。">Choose a model service and save your settings to skip setup next time.</p>
         </div>
-        <div class="llm-gateway-mode-toggle" aria-label="选择模型来源">
-          <button class="llm-gateway-mode-btn active" id="llmGatewayCloudBtn" type="button">云端 API</button>
-          <button class="llm-gateway-mode-btn" id="llmGatewayLocalBtn" type="button">本地模型</button>
+        <div class="llm-setup-controls">
+          <div class="language-picker">
+            <label for="llmGatewayLanguageSelect" data-zh="语言">Language</label>
+            <select id="llmGatewayLanguageSelect" class="model-select">
+              <option value="en" lang="en">English</option>
+              <option value="zh" lang="zh-CN">中文</option>
+            </select>
+          </div>
+          <div class="llm-gateway-mode-toggle" aria-label="Choose a model source" data-zh-aria-label="选择模型来源">
+            <button class="llm-gateway-mode-btn active" id="llmGatewayCloudBtn" type="button" data-zh="云端 API">Cloud API</button>
+            <button class="llm-gateway-mode-btn" id="llmGatewayLocalBtn" type="button" data-zh="本地模型">Local model</button>
+          </div>
         </div>
       </div>
 
       <div class="llm-simple-section">
         <div class="llm-simple-row-title">
-          <strong id="llmGatewayProviderTitle">云端供应商</strong>
+          <strong id="llmGatewayProviderTitle" data-zh="云端供应商">Cloud providers</strong>
           <span class="llm-gateway-badge" id="llmGatewayTypeBadge">cloud</span>
         </div>
         <div class="llm-gateway-provider-grid" id="llmGatewayProviderGrid"></div>
@@ -2476,71 +2506,71 @@
 
       <div class="llm-simple-form">
         <label class="llm-gateway-field full" for="a23AccessToken">
-          <span>服务访问令牌</span>
-          <input id="a23AccessToken" type="password" autocomplete="off" placeholder="输入服务访问令牌" />
+          <span data-zh="服务访问令牌">Service access token</span>
+          <input id="a23AccessToken" type="password" autocomplete="off" placeholder="Enter the service access token" data-zh-placeholder="输入服务访问令牌" />
         </label>
-        <button id="a23Connect" class="btn" type="button">连接服务</button>
+        <button id="a23Connect" class="btn" type="button" data-zh="连接服务">Connect</button>
 
         <label class="llm-gateway-field full" for="llmGatewayBaseUrl">
-          <span>模型服务地址 base_url</span>
-          <input id="llmGatewayBaseUrl" placeholder="例如 http://127.0.0.1:11434/v1" />
+          <span data-zh="模型服务地址 base_url">Model service URL (base_url)</span>
+          <input id="llmGatewayBaseUrl" placeholder="e.g. http://127.0.0.1:11434/v1" data-zh-placeholder="例如 http://127.0.0.1:11434/v1" />
         </label>
 
         <label class="llm-gateway-field" for="llmGatewayModel">
-          <span>模型名称 model</span>
-          <input id="llmGatewayModel" placeholder="例如 qwen2.5:14b" />
+          <span data-zh="模型名称 model">Model name</span>
+          <input id="llmGatewayModel" placeholder="e.g. qwen2.5:14b" data-zh-placeholder="例如 qwen2.5:14b" />
         </label>
 
         <label class="llm-gateway-field" for="llmGatewayProvider">
-          <span>provider</span>
-          <input id="llmGatewayProvider" placeholder="例如 ollama / deepseek" />
+          <span data-zh="provider">Provider</span>
+          <input id="llmGatewayProvider" placeholder="e.g. ollama / deepseek" data-zh-placeholder="例如 ollama / deepseek" />
         </label>
 
         <label class="llm-gateway-field full" for="llmGatewayApiKey">
           <span>API Key</span>
-          <input id="llmGatewayApiKey" type="password" placeholder="云端填真实 key；本地可填 local 或留空" />
+          <input id="llmGatewayApiKey" type="password" placeholder="Enter a valid cloud API key. For local models, enter local or leave blank." data-zh-placeholder="云端填真实 key；本地可填 local 或留空" />
         </label>
       </div>
 
       <div class="llm-gateway-actions llm-simple-actions">
-        <button class="llm-gateway-btn" id="llmGatewayTestBtn" type="button">真实测试</button>
-        <button class="llm-gateway-btn" id="llmGatewaySaveBtn" type="button">保存</button>
-        <button class="llm-gateway-btn primary" id="llmGatewayEnterBtn" type="button">保存并进入网站</button>
-        <button class="llm-gateway-btn" id="llmGatewayResetBtn" type="button">恢复默认</button>
+        <button class="llm-gateway-btn" id="llmGatewayTestBtn" type="button" data-zh="真实测试">Test connection</button>
+        <button class="llm-gateway-btn" id="llmGatewaySaveBtn" type="button" data-zh="保存">Save</button>
+        <button class="llm-gateway-btn primary" id="llmGatewayEnterBtn" type="button" data-zh="保存并进入网站">Save and continue</button>
+        <button class="llm-gateway-btn" id="llmGatewayResetBtn" type="button" data-zh="恢复默认">Reset to defaults</button>
       </div>
 
-      <div class="llm-gateway-status" id="llmGatewayStatus">正在检查服务连接…</div>
+      <div class="llm-gateway-status" id="llmGatewayStatus" data-zh="正在检查服务连接…">Checking service connection…</div>
     </main>
   </section>
 
 
   <div class="page">
     <aside class="sidebar">
-      <div class="logo" role="img" aria-label="恐龙图标"></div>
+      <div class="logo" role="img" aria-label="Dinosaur logo" data-zh-aria-label="恐龙图标"></div>
 
       <div class="side-menu">
         <button class="side-item active" data-panel="inputPanel" type="button">
           <div class="side-icon">✎</div>
-          <div class="side-text">输入</div>
+          <div class="side-text" data-zh="输入">Input</div>
         </button>
 
         <button class="side-item disabled" data-panel="progressPanel" type="button">
           <div class="side-icon">◔</div>
-          <div class="side-text">提取进度</div>
+          <div class="side-text" data-zh="提取进度">Extraction progress</div>
         </button>
 
         <button class="side-item disabled" data-panel="tracePanel" type="button">
           <div class="side-icon">⌖</div>
-          <div class="side-text">文档定位</div>
+          <div class="side-text" data-zh="文档定位">Source lookup</div>
         </button>
 
         <button class="side-item disabled" data-panel="previewPanel" type="button">
           <div class="side-icon">▦</div>
-          <div class="side-text">预览编辑</div>
+          <div class="side-text" data-zh="预览编辑">Preview &amp; edit</div>
         </button>
 <button class="side-item" data-panel="historyPanel" type="button">
           <div class="side-icon">⌫</div>
-          <div class="side-text">历史文件</div>
+          <div class="side-text" data-zh="历史文件">File history</div>
         </button>
       </div>
 
@@ -2551,68 +2581,76 @@
     <main class="main">
       <div class="topbar">
         <div class="model-select-wrap">
-          <label for="modelSelect">模型</label>
+          <label for="modelSelect"><span data-zh="模型">Model</span></label>
           <select id="modelSelect" class="model-select">
             <option value="deepseek">DeepSeek</option>
             <option value="kimi">Kimi</option>
           </select>
         </div>
 
-        <button class="llm-reconfigure-btn" id="llmReconfigureBtn" type="button">重新配置大模型</button>
+        <div class="language-picker">
+          <label for="languageSelect" data-zh="语言">Language</label>
+          <select id="languageSelect" class="model-select">
+            <option value="en" lang="en">English</option>
+            <option value="zh" lang="zh-CN">中文</option>
+          </select>
+        </div>
+
+        <button class="llm-reconfigure-btn" id="llmReconfigureBtn" type="button" data-zh="重新配置大模型">Reconfigure model</button>
 
         <div class="mode-switch">
-          <button class="mode-btn active" id="proModeBtn" type="button">专业版</button>
-          <button class="mode-btn" id="simpleModeBtn" type="button">简洁版</button>
+          <button class="mode-btn active" id="proModeBtn" type="button" data-zh="专业版">Professional</button>
+          <button class="mode-btn" id="simpleModeBtn" type="button" data-zh="简洁版">Simple</button>
         </div>
       </div>
 
       <div class="center">
         <section class="hero">
-          <h1>文档智能提取平台</h1>
+          <h1 data-zh="文档智能提取平台">Smart Document Extraction</h1>
           <p id="heroText"></p>
         </section>
 
         <div id="simpleHome" class="simple-only">
           <section class="prompt-card">
-            <div class="prompt-label">给大模型的文字要求</div>
+            <div class="prompt-label" data-zh="给大模型的文字要求">Extraction instructions</div>
             <textarea
               id="promptInputSimple"
               class="prompt-input"
-              placeholder="例如：请提取合同中的公司名称、金额、日期，并整理为结构清晰的表格。若未提供输出样式文件，则自动提取关键词并输出为 xlsx。"
+              placeholder="Example: Extract the company names, amounts, and dates from the contract and organize them in a table. Without a template, extract keywords and save them as an Excel file." data-zh-placeholder="例如：请提取合同中的公司名称、金额、日期，并整理为结构清晰的表格。若未提供输出样式文件，则自动提取关键词并输出为 xlsx。"
             ></textarea>
           </section>
 
           <section class="upload-row">
             <div class="upload-card">
               <div class="upload-head">
-                <h2>提交文件</h2>
-                <p>必填，支持一个一个文件拖入或选择。</p>
+                <h2 data-zh="提交文件">Source files</h2>
+                <p data-zh="必填，支持一个一个文件拖入或选择。">Required. Drop or select files to add them.</p>
               </div>
 
               <div class="drop-zone" id="sourceDropZoneSimple">
                 <input id="sourceInputSimple" type="file" accept=".docx,.xlsx,.pdf,.txt,.md,.csv,.json,.html,.htm" multiple hidden />
                 <div class="drop-icon">＋</div>
-                <div class="drop-main">拖拽文件到这里</div>
-                <div class="drop-sub">可重复拖入，文件会自动累加</div>
-                <button class="btn" id="chooseSourceBtnSimple" type="button">选择文件</button>
-                <div class="meta" id="sourceMetaSimple">未选择文件</div>
+                <div class="drop-main" data-zh="拖拽文件到这里">Drop files here</div>
+                <div class="drop-sub" data-zh="可重复拖入，文件会自动累加">Drop more files to add to your selection</div>
+                <button class="btn" id="chooseSourceBtnSimple" type="button" data-zh="选择文件">Choose files</button>
+                <div class="meta" id="sourceMetaSimple" data-zh="未选择文件">No files selected</div>
                 <div class="file-list" id="sourceFileListSimple"></div>
               </div>
             </div>
 
             <div class="upload-card">
               <div class="upload-head">
-                <h2>输出样式文件</h2>
-                <p>选填，不提供时自动提取关键词并输出 xlsx。</p>
+                <h2 data-zh="输出样式文件">Output template</h2>
+                <p data-zh="选填，不提供时自动提取关键词并输出 xlsx。">Optional. Without a template, keywords are extracted into an .xlsx file.</p>
               </div>
 
               <div class="drop-zone" id="styleDropZoneSimple">
                 <input id="styleInputSimple" type="file" accept=".xlsx,.docx" hidden />
                 <div class="drop-icon">≡</div>
-                <div class="drop-main">拖拽样式文件到这里</div>
-                <div class="drop-sub">也可点击选择样式文件</div>
-                <button class="btn" id="chooseStyleBtnSimple" type="button">选择样式文件</button>
-                <div class="meta" id="styleMetaSimple">未选择样式文件</div>
+                <div class="drop-main" data-zh="拖拽样式文件到这里">Drop a template here</div>
+                <div class="drop-sub" data-zh="也可点击选择样式文件">Or select a template from your device</div>
+                <button class="btn" id="chooseStyleBtnSimple" type="button" data-zh="选择样式文件">Choose template</button>
+                <div class="meta" id="styleMetaSimple" data-zh="未选择样式文件">No template selected</div>
                 <div class="file-list style-file-wrap" id="styleFileListSimple"></div>
               </div>
             </div>
@@ -2620,9 +2658,9 @@
         </div>
 
         <section class="content-panel simple-only hidden" id="simpleProgressPanel">
-          <div class="panel-title">工作进度</div>
+          <div class="panel-title" data-zh="工作进度">Progress</div>
           <div class="progress-top">
-            <div>当前任务进度</div>
+            <div data-zh="当前任务进度">Task progress</div>
             <div class="progress-status" id="simpleProgressStatus">0%</div>
           </div>
           <div class="bar">
@@ -2630,55 +2668,55 @@
           </div>
 
           <div class="control-row">
-            <button class="btn" id="simpleStopBtn" type="button">终止</button>
-            <button class="btn hidden" id="simpleExportBtn" type="button">导出文件</button>
+            <button class="btn" id="simpleStopBtn" type="button" data-zh="终止">Stop</button>
+            <button class="btn hidden" id="simpleExportBtn" type="button" data-zh="导出文件">Export file</button>
           </div>
         </section>
 
         <div id="proPanels" class="pro-only">
           <section class="content-panel" id="inputPanel">
-            <div class="panel-title">输入</div>
+            <div class="panel-title" data-zh="输入">Input</div>
             <div class="input-panel-grid">
               <section class="prompt-card" style="margin-bottom: 0;">
-                <div class="prompt-label">给大模型的文字要求</div>
+                <div class="prompt-label" data-zh="给大模型的文字要求">Extraction instructions</div>
                 <textarea
                   id="promptInputPro"
                   class="prompt-input"
-                  placeholder="例如：请提取合同中的公司名称、金额、日期，并整理为结构清晰的表格。若未提供输出样式文件，则自动提取关键词并输出为 xlsx。"
+                  placeholder="Example: Extract the company names, amounts, and dates from the contract and organize them in a table. Without a template, extract keywords and save them as an Excel file." data-zh-placeholder="例如：请提取合同中的公司名称、金额、日期，并整理为结构清晰的表格。若未提供输出样式文件，则自动提取关键词并输出为 xlsx。"
                 ></textarea>
               </section>
 
               <section class="upload-row">
                 <div class="upload-card">
                   <div class="upload-head">
-                    <h2>提交文件</h2>
-                    <p>必填，支持一个一个文件拖入或选择。</p>
+                    <h2 data-zh="提交文件">Source files</h2>
+                    <p data-zh="必填，支持一个一个文件拖入或选择。">Required. Drop or select files to add them.</p>
                   </div>
 
                   <div class="drop-zone" id="sourceDropZonePro">
                     <input id="sourceInputPro" type="file" accept=".docx,.xlsx,.pdf,.txt,.md,.csv,.json,.html,.htm" multiple hidden />
                     <div class="drop-icon">＋</div>
-                    <div class="drop-main">拖拽文件到这里</div>
-                    <div class="drop-sub">可重复拖入，文件会自动累加</div>
-                    <button class="btn" id="chooseSourceBtnPro" type="button">选择文件</button>
-                    <div class="meta" id="sourceMetaPro">未选择文件</div>
+                    <div class="drop-main" data-zh="拖拽文件到这里">Drop files here</div>
+                    <div class="drop-sub" data-zh="可重复拖入，文件会自动累加">Drop more files to add to your selection</div>
+                    <button class="btn" id="chooseSourceBtnPro" type="button" data-zh="选择文件">Choose files</button>
+                    <div class="meta" id="sourceMetaPro" data-zh="未选择文件">No files selected</div>
                     <div class="file-list" id="sourceFileListPro"></div>
                   </div>
                 </div>
 
                 <div class="upload-card">
                   <div class="upload-head">
-                    <h2>输出样式文件</h2>
-                    <p>选填，不提供时自动提取关键词并输出 xlsx。</p>
+                    <h2 data-zh="输出样式文件">Output template</h2>
+                    <p data-zh="选填，不提供时自动提取关键词并输出 xlsx。">Optional. Without a template, keywords are extracted into an .xlsx file.</p>
                   </div>
 
                   <div class="drop-zone" id="styleDropZonePro">
                     <input id="styleInputPro" type="file" accept=".xlsx,.docx" hidden />
                     <div class="drop-icon">≡</div>
-                    <div class="drop-main">拖拽样式文件到这里</div>
-                    <div class="drop-sub">也可点击选择样式文件</div>
-                    <button class="btn" id="chooseStyleBtnPro" type="button">选择样式文件</button>
-                    <div class="meta" id="styleMetaPro">未选择样式文件</div>
+                    <div class="drop-main" data-zh="拖拽样式文件到这里">Drop a template here</div>
+                    <div class="drop-sub" data-zh="也可点击选择样式文件">Or select a template from your device</div>
+                    <button class="btn" id="chooseStyleBtnPro" type="button" data-zh="选择样式文件">Choose template</button>
+                    <div class="meta" id="styleMetaPro" data-zh="未选择样式文件">No template selected</div>
                     <div class="file-list style-file-wrap" id="styleFileListPro"></div>
                   </div>
                 </div>
@@ -2686,10 +2724,10 @@
             </div>
           </section>
           <section class="content-panel" id="progressPanel">
-            <div class="panel-title">提取进度</div>
+            <div class="panel-title" data-zh="提取进度">Extraction progress</div>
             <div class="progress-top">
-              <div>当前任务状态</div>
-              <div class="progress-status" id="progressStatus">未开始</div>
+              <div data-zh="当前任务状态">Task status</div>
+              <div class="progress-status" id="progressStatus" data-zh="未开始">Not started</div>
             </div>
 
             <div class="bar">
@@ -2697,76 +2735,76 @@
             </div>
 
             <div class="control-row">
-              <button class="btn" id="pauseResumeBtn" type="button">暂停</button>
-              <button class="btn" id="stopBtn" type="button">终止</button>
+              <button class="btn" id="pauseResumeBtn" type="button" data-zh="暂停">Pause</button>
+              <button class="btn" id="stopBtn" type="button" data-zh="终止">Stop</button>
             </div>
 
             <div class="steps">
-              <div class="step"><span>文件接收</span><span id="step1">等待</span></div>
-              <div class="step"><span>文档解析</span><span id="step2">等待</span></div>
-              <div class="step"><span>模型提取</span><span id="step3">等待</span></div>
-              <div class="step"><span>结果生成</span><span id="step4">等待</span></div>
+              <div class="step"><span data-zh="文件接收">Receive files</span><span id="step1" data-zh="等待">Waiting</span></div>
+              <div class="step"><span data-zh="文档解析">Parse documents</span><span id="step2" data-zh="等待">Waiting</span></div>
+              <div class="step"><span data-zh="模型提取">Extract data</span><span id="step3" data-zh="等待">Waiting</span></div>
+              <div class="step"><span data-zh="结果生成">Generate results</span><span id="step4" data-zh="等待">Waiting</span></div>
             </div>
           </section>
 
           <section class="content-panel" id="tracePanel">
             <div class="history-toolbar">
               <div>
-                <div class="panel-title" style="margin-bottom: 4px;">文档定位</div>
-                <div class="history-status" id="traceStatus">提取完成后，可搜索左侧提取数据表中的字段、城市或数值，并自动跳转到原文定位处；双击左侧表格单元格可修改内容。</div>
-                <div class="trace-confidence-legend" aria-label="定位可信度说明">
-                  <span class="trace-confidence-legend-item"><span class="trace-confidence-dot trace-confidence-high" aria-hidden="true"></span>高可信</span>
-                  <span class="trace-confidence-legend-item"><span class="trace-confidence-dot trace-confidence-medium" aria-hidden="true"></span>建议核对</span>
-                  <span class="trace-confidence-legend-item"><span class="trace-confidence-dot trace-confidence-low" aria-hidden="true"></span>需要复核</span>
+                <div class="panel-title" style="margin-bottom: 4px;" data-zh="文档定位">Source lookup</div>
+                <div class="history-status" id="traceStatus" data-zh="提取完成后，可搜索左侧提取数据表中的字段、城市或数值，并自动跳转到原文定位处；双击左侧表格单元格可修改内容。">After extraction, search for a field, city, or value on the left to locate it in the source. Double-click a cell to edit it.</div>
+                <div class="trace-confidence-legend" aria-label="Source match confidence" data-zh-aria-label="定位可信度说明">
+                  <span class="trace-confidence-legend-item"><span class="trace-confidence-dot trace-confidence-high" aria-hidden="true"></span><span data-zh="高可信">High confidence</span></span>
+                  <span class="trace-confidence-legend-item"><span class="trace-confidence-dot trace-confidence-medium" aria-hidden="true"></span><span data-zh="建议核对">Check suggested</span></span>
+                  <span class="trace-confidence-legend-item"><span class="trace-confidence-dot trace-confidence-low" aria-hidden="true"></span><span data-zh="需要复核">Review required</span></span>
 
-                  <span class="trace-confidence-filter" id="traceConfidenceFilter" aria-label="按定位可信度筛选提取数据行">
-                    <span class="trace-confidence-filter-label">筛选行</span>
-                    <label class="trace-confidence-filter-option" title="显示高可信行">
+                  <span class="trace-confidence-filter" id="traceConfidenceFilter" aria-label="Filter extracted rows by confidence" data-zh-aria-label="按定位可信度筛选提取数据行">
+                    <span class="trace-confidence-filter-label" data-zh="筛选行">Filter rows</span>
+                    <label class="trace-confidence-filter-option" title="Show high-confidence rows" data-zh-title="显示高可信行">
                       <input type="checkbox" data-trace-confidence-filter="high" checked />
                       <span class="trace-confidence-dot trace-confidence-high" aria-hidden="true"></span>
-                      高可信
+                      <span data-zh="高可信">High confidence</span>
                     </label>
-                    <label class="trace-confidence-filter-option" title="显示建议核对行">
+                    <label class="trace-confidence-filter-option" title="Show rows suggested for checking" data-zh-title="显示建议核对行">
                       <input type="checkbox" data-trace-confidence-filter="medium" checked />
                       <span class="trace-confidence-dot trace-confidence-medium" aria-hidden="true"></span>
-                      建议核对
+                      <span data-zh="建议核对">Check suggested</span>
                     </label>
-                    <label class="trace-confidence-filter-option" title="显示需要复核行">
+                    <label class="trace-confidence-filter-option" title="Show rows that require review" data-zh-title="显示需要复核行">
                       <input type="checkbox" data-trace-confidence-filter="low" checked />
                       <span class="trace-confidence-dot trace-confidence-low" aria-hidden="true"></span>
-                      需要复核
+                      <span data-zh="需要复核">Review required</span>
                     </label>
                   </span>
                 </div>
               </div>
             </div>
 
-            <div class="trace-search-panel" aria-label="搜索提取数据并定位原文">
+            <div class="trace-search-panel" aria-label="Search extracted data and locate the source" data-zh-aria-label="搜索提取数据并定位原文">
               <div class="trace-search-row">
                 <input
                   class="trace-search-input"
                   id="traceSearchInput"
                   type="text"
                   disabled
-                  placeholder="搜索提取数据表内容，例如：成都、2000.7、一般公共预算收入"
+                  placeholder="Search extracted data, e.g. Chengdu, 2000.7, or budget revenue" data-zh-placeholder="搜索提取数据表内容，例如：成都、2000.7、一般公共预算收入"
                 />
-                <button class="btn primary" id="traceSearchBtn" type="button" disabled>搜索定位</button>
-                <button class="btn" id="traceSearchClearBtn" type="button" disabled>清空</button>
+                <button class="btn primary" id="traceSearchBtn" type="button" disabled data-zh="搜索定位">Find source</button>
+                <button class="btn" id="traceSearchClearBtn" type="button" disabled data-zh="清空">Clear</button>
               </div>
               <div class="trace-search-results hidden" id="traceSearchResults"></div>
             </div>
 
             <div class="trace-locator-grid">
               <div class="trace-result-card">
-                <div class="trace-subtitle">提取数据表</div>
+                <div class="trace-subtitle" data-zh="提取数据表">Extracted data</div>
                 <div class="trace-list trace-data-grid" id="traceDataList">
-                  <div class="trace-empty">暂无可定位数据。</div>
+                  <div class="trace-empty" data-zh="暂无可定位数据。">No data to locate yet.</div>
                 </div>
               </div>
               <div class="trace-source-card">
-                <div class="trace-subtitle">原文定位</div>
+                <div class="trace-subtitle" data-zh="原文定位">Source document</div>
                 <div class="trace-source-view" id="traceSourceView">
-                  <div class="trace-empty">暂无原文预览。完成提取后会显示源文档内容。</div>
+                  <div class="trace-empty" data-zh="暂无原文预览。完成提取后会显示源文档内容。">The source document will appear here after extraction.</div>
                 </div>
               </div>
             </div>
@@ -2775,32 +2813,32 @@
           <section class="content-panel" id="previewPanel">
             <div class="history-toolbar">
               <div>
-                <div class="panel-title" style="margin-bottom: 4px;">表格预览 / 编辑</div>
-                <div class="history-status" id="docFlowStatus">提取完成后，结果表格会直接显示在这里；预览区即编辑区。单击可选择单元格，双击任意格子（包括表头和首列）可直接编辑；Ctrl/⌘ 点击可追加矩形区域/整列/整行。</div>
+                <div class="panel-title" style="margin-bottom: 4px;" data-zh="表格预览 / 编辑">Table preview &amp; editing</div>
+                <div class="history-status" id="docFlowStatus" data-zh="提取完成后，结果表格会直接显示在这里；预览区即编辑区。单击可选择单元格，双击任意格子（包括表头和首列）可直接编辑；Ctrl/⌘ 点击可追加矩形区域/整列/整行。">Results appear here after extraction. Click a cell to select it or double-click to edit, including headers and the first column. Ctrl/⌘-click to add a range, column, or row.</div>
               </div>
             </div>
 
             <div class="doc-editor-shell merged-table-editor">
-              <div class="doc-ai-command-bar" aria-label="AI 表格自然语言调整">
+              <div class="doc-ai-command-bar" aria-label="Edit the table with AI" data-zh-aria-label="AI 表格自然语言调整">
                 <input
                   class="doc-ai-command-input doc-format-control"
                   id="docAiCommandInput"
                   type="text"
                   disabled
-                  placeholder="输入自然语言命令，例如：只保留GDP总量大于10000的城市，或把空值填为0，按 Enter 执行"
+                  placeholder="Enter a command, e.g. Keep cities with GDP above 10000 or Fill empty cells with 0. Press Enter to apply." data-zh-placeholder="输入自然语言命令，例如：只保留GDP总量大于10000的城市，或把空值填为0，按 Enter 执行"
                 />
-                <button class="btn primary doc-format-control" id="docAiCommandBtn" type="button" disabled>AI调整</button>
+                <button class="btn primary doc-format-control" id="docAiCommandBtn" type="button" disabled data-zh="AI调整">Apply AI edit</button>
               </div>
-              <div class="doc-editor-toolbar" role="toolbar" aria-label="表格预览编辑工具栏">
+              <div class="doc-editor-toolbar" role="toolbar" aria-label="Table editing toolbar" data-zh-aria-label="表格预览编辑工具栏">
                 <div class="doc-tool-group">
-                  <button class="btn doc-format-control" id="docTitleBtn" type="button" disabled>表头加粗</button>
-                  <button class="btn doc-format-control" data-doc-table-action="addRow" type="button" disabled>新增行</button>
-                  <button class="btn doc-format-control" data-doc-table-action="addCol" type="button" disabled>新增列</button>
-                  <button class="btn doc-format-control" data-doc-table-action="deleteRow" type="button" disabled>删除行</button>
-                  <button class="btn doc-format-control" data-doc-table-action="deleteCol" type="button" disabled>删除列</button>
-                  <button class="btn doc-format-control" data-doc-table-action="selectAllRows" type="button" disabled>全选行</button>
-                  <button class="btn doc-format-control" data-doc-table-action="clearSelection" type="button" disabled>取消选择</button>
-                  <button class="btn doc-format-control" id="docUndoBtn" data-doc-table-action="undo" type="button" disabled>撤销</button>
+                  <button class="btn doc-format-control" id="docTitleBtn" type="button" disabled data-zh="表头加粗">Bold header</button>
+                  <button class="btn doc-format-control" data-doc-table-action="addRow" type="button" disabled data-zh="新增行">Add row</button>
+                  <button class="btn doc-format-control" data-doc-table-action="addCol" type="button" disabled data-zh="新增列">Add column</button>
+                  <button class="btn doc-format-control" data-doc-table-action="deleteRow" type="button" disabled data-zh="删除行">Delete row</button>
+                  <button class="btn doc-format-control" data-doc-table-action="deleteCol" type="button" disabled data-zh="删除列">Delete column</button>
+                  <button class="btn doc-format-control" data-doc-table-action="selectAllRows" type="button" disabled data-zh="全选行">Select all rows</button>
+                  <button class="btn doc-format-control" data-doc-table-action="clearSelection" type="button" disabled data-zh="取消选择">Clear selection</button>
+                  <button class="btn doc-format-control" id="docUndoBtn" data-doc-table-action="undo" type="button" disabled data-zh="撤销">Undo</button>
                 </div>
 
                 <div class="doc-tool-group">
@@ -2810,17 +2848,17 @@
                 </div>
 
                 <div class="doc-tool-group">
-                  <label class="doc-tool-label" for="docFontFamily">字体
+                  <label class="doc-tool-label" for="docFontFamily"><span data-zh="字体">Font</span>
                     <select class="doc-select doc-format-control" id="docFontFamily" disabled>
-                      <option value="宋体">宋体</option>
-                      <option value="Microsoft YaHei">微软雅黑</option>
-                      <option value="黑体">黑体</option>
-                      <option value="楷体">楷体</option>
+                      <option value="宋体" data-zh="宋体">SimSun</option>
+                      <option value="Microsoft YaHei" data-zh="微软雅黑">Microsoft YaHei</option>
+                      <option value="黑体" data-zh="黑体">SimHei</option>
+                      <option value="楷体" data-zh="楷体">KaiTi</option>
                       <option value="Times New Roman">Times New Roman</option>
                       <option value="Arial">Arial</option>
                     </select>
                   </label>
-                  <label class="doc-tool-label" for="docFontSize">字号
+                  <label class="doc-tool-label" for="docFontSize"><span data-zh="字号">Size</span>
                     <select class="doc-select doc-format-control" id="docFontSize" disabled>
                       <option value="12">12</option>
                       <option value="14" selected>14</option>
@@ -2834,15 +2872,15 @@
                 </div>
 
                 <div class="doc-tool-group">
-                  <button class="btn doc-format-control" data-doc-cmd="justifyLeft" type="button" disabled>左对齐</button>
-                  <button class="btn doc-format-control" data-doc-cmd="justifyCenter" type="button" disabled>居中</button>
-                  <button class="btn doc-format-control" data-doc-cmd="justifyRight" type="button" disabled>右对齐</button>
-                  <button class="btn doc-format-control" data-doc-cmd="justifyFull" type="button" disabled>两端</button>
+                  <button class="btn doc-format-control" data-doc-cmd="justifyLeft" type="button" disabled data-zh="左对齐">Left</button>
+                  <button class="btn doc-format-control" data-doc-cmd="justifyCenter" type="button" disabled data-zh="居中">Center</button>
+                  <button class="btn doc-format-control" data-doc-cmd="justifyRight" type="button" disabled data-zh="右对齐">Right</button>
+                  <button class="btn doc-format-control" data-doc-cmd="justifyFull" type="button" disabled data-zh="两端">Justify</button>
                 </div>
 
                 <div class="doc-tool-group">
-                  <button class="btn doc-format-control" data-doc-table-action="clearCell" type="button" disabled>清空单元格</button>
-                  <button class="btn doc-format-control" data-doc-table-action="clearRow" type="button" disabled>清空选中行</button>
+                  <button class="btn doc-format-control" data-doc-table-action="clearCell" type="button" disabled data-zh="清空单元格">Clear cells</button>
+                  <button class="btn doc-format-control" data-doc-table-action="clearRow" type="button" disabled data-zh="清空选中行">Clear selected rows</button>
                 </div>
               </div>
 
@@ -2852,15 +2890,15 @@
                   id="docEditor"
                   contenteditable="false"
                   spellcheck="false"
-                  data-placeholder="提取完成后，结果表格会在这里自动显示。单击单元格定锚点；Ctrl/⌘ 点击追加矩形区域，点表头/行头则追加整列/整行。"
+                  data-placeholder="Results appear here after extraction. Click a cell to set the anchor. Ctrl/⌘-click to add a range, or click a header to add an entire column or row." data-zh-data-placeholder="提取完成后，结果表格会在这里自动显示。单击单元格定锚点；Ctrl/⌘ 点击追加矩形区域，点表头/行头则追加整列/整行。"
                 >
                   <table class="result-edit-table">
                     <thead>
                       <tr>
-                        <th>字段</th>
-                        <th>提取值</th>
-                        <th>来源文件</th>
-                        <th>原文片段</th>
+                        <th data-zh="字段">Field</th>
+                        <th data-zh="提取值">Extracted value</th>
+                        <th data-zh="来源文件">Source file</th>
+                        <th data-zh="原文片段">Source excerpt</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -2876,16 +2914,16 @@
               </div>
 
               <div class="doc-editor-footer">
-                <div class="doc-editor-status" id="docEditorStatus">等待主程序生成结果表格。</div>
+                <div class="doc-editor-status" id="docEditorStatus" data-zh="等待主程序生成结果表格。">Waiting for the results table.</div>
                 <div class="doc-editor-actions">
                   <label class="doc-output-select-wrap" for="outputFormatSelect">
-                    <span>文件输出</span>
+                    <span data-zh="文件输出">Output format</span>
                     <select id="outputFormatSelect" class="doc-output-select" disabled>
                       <option value="xlsx" selected>Excel</option>
                       <option value="docx">Word</option>
                     </select>
                   </label>
-                  <button class="btn primary" id="docSaveServerBtn" type="button" disabled>保存并下载</button>
+                  <button class="btn primary" id="docSaveServerBtn" type="button" disabled data-zh="保存并下载">Save and download</button>
                 </div>
               </div>
             </div>
@@ -2894,28 +2932,439 @@
           <section class="content-panel" id="historyPanel">
             <div class="history-toolbar">
               <div>
-                <div class="panel-title" style="margin-bottom: 4px;">删除历史文件</div>
-                <div class="history-status" id="historyStatus">点击刷新后读取 test_file 文件目录。</div>
+                <div class="panel-title" style="margin-bottom: 4px;" data-zh="删除历史文件">Delete past files</div>
+                <div class="history-status" id="historyStatus" data-zh="点击刷新后读取 test_file 文件目录。">Click Refresh to load files from test_file.</div>
               </div>
               <div class="history-actions">
-                <button class="btn" id="refreshHistoryBtn" type="button">刷新目录</button>
-                <button class="btn danger" id="deleteAllHistoryBtn" type="button">一键删除</button>
+                <button class="btn" id="refreshHistoryBtn" type="button" data-zh="刷新目录">Refresh</button>
+                <button class="btn danger" id="deleteAllHistoryBtn" type="button" data-zh="一键删除">Delete all</button>
               </div>
             </div>
             <div class="history-file-list" id="historyFileList">
-              <div class="history-empty">尚未加载历史文件。</div>
+              <div class="history-empty" data-zh="尚未加载历史文件。">File history has not been loaded yet.</div>
             </div>
           </section>
         </div>
 
         <div class="action-row" id="startActionRow">
-          <button class="btn primary" id="startBtn" type="button">开始提取</button>
+          <button class="btn primary" id="startBtn" type="button" data-zh="开始提取">Start extraction</button>
         </div>
       </div>
     </main>
   </div>
 
   
+  <script id="ui-language">
+    const ui = (() => {
+      const storageKey = "a23.ui.language";
+      let language = "en";
+      try {
+        if (localStorage.getItem(storageKey) === "zh") language = "zh";
+      } catch (_) {}
+
+      const translations = {
+        "文档智能提取": "Smart Document Extraction",
+        "输入服务访问令牌": "Enter the service access token",
+        "已建立本机会话": "Local session established",
+        "服务地址与当前页面不符": "The service address does not match this page.",
+        "请先输入服务访问令牌": "Enter the service access token first.",
+        "访问令牌无效，请重新输入": "Invalid access token. Please try again.",
+        "需要有效的访问令牌": "A valid access token is required.",
+        "云端供应商": "Cloud providers",
+        "OpenAI 兼容": "OpenAI-compatible",
+        "本地模型": "Local model",
+        "自定义本地": "Custom local model",
+        "本地模型服务": "Local model services",
+        "用户自定义": "Custom provider",
+        "自定义本地服务": "Custom local service",
+        "默认云端通道，兼容现有 DeepSeek 解析链路。": "Default cloud provider, compatible with the DeepSeek parser.",
+        "Moonshot / Kimi 云端接口。": "Moonshot / Kimi cloud API.",
+        "用户可自定义 base_url、model、provider 和 API Key。": "Specify the base URL, model, provider, and API key.",
+        "常用地址：127.0.0.1:11434/v1。": "Typical URL: 127.0.0.1:11434/v1.",
+        "常用地址：127.0.0.1:1234/v1。": "Typical URL: 127.0.0.1:1234/v1.",
+        "适合服务器部署 OpenAI-compatible server。": "For self-hosted OpenAI-compatible servers.",
+        "默认可通过 /v1 兼容 OpenAI SDK。": "Compatible with the OpenAI SDK via /v1 by default.",
+        "适合 FastChat、OneAPI、LiteLLM 等网关。": "For gateways such as FastChat, OneAPI, and LiteLLM.",
+        "未配置": "Not configured",
+        "请选择模型来源": "Select a model source.",
+        "请填写 provider 标识": "Enter the provider ID.",
+        "请填写模型服务 base_url": "Enter the model service URL.",
+        "请填写模型名称 model": "Enter the model name.",
+        "请先点击“真实测试”，通过后再保存。": "Click Test connection and wait for a successful test before saving.",
+        "模型配置已保存。": "Model settings saved.",
+        "修改模型配置后，请测试并保存。": "After editing the model settings, test the connection and save.",
+        "配置已变更，请先真实测试。": "Settings changed. Test the connection first.",
+        "配置已变更，请重新真实测试。": "Settings changed. Test the connection again.",
+        "读取模型配置失败": "Could not load model settings.",
+        "清除本地配置失败": "Could not clear local model settings.",
+        "已恢复默认配置，并已清除本地保存的模型配置。请保存后进入网站。": "Defaults restored and saved model settings cleared. Save your settings to continue.",
+        "已连接服务，请配置模型。": "Connected. Configure your model to continue.",
+        "请通过 http://127.0.0.1:8000/ 打开本机首页。": "Open the local home page at http://127.0.0.1:8000/.",
+        "请输入服务访问令牌。": "Enter the service access token.",
+        "供应商标识不能是文件路径": "The provider ID cannot be a file path.",
+        "云端 API 必须配置当前服务的 API Key": "Enter the API key for this cloud service.",
+        "模型服务 base_url 无效或主机不在允许列表中": "The model service URL is invalid or the host is not allowed.",
+        "模型服务请求失败": "The model service request failed.",
+        "模型服务请求超时": "The model service request timed out.",
+        "模型服务未返回有效回复": "The model service did not return a valid reply.",
+        "连接失败或模型服务响应无效": "Connection failed or the model service returned an invalid response.",
+        "上传请求超过大小限制": "The upload exceeds the size limit.",
+        "非法文件名": "Invalid file name.",
+        "非法文件路径": "Invalid file path.",
+        "文件不存在": "File not found.",
+        "非法历史文件路径": "Invalid history file path.",
+        "此文件名保留给内部调试": "This file name is reserved for internal use.",
+        "不支持的文件类型": "Unsupported file type.",
+        "上传文件为空": "The uploaded file is empty.",
+        "上传文件超过大小限制": "The file exceeds the upload size limit.",
+        "文件内容与 Office 文档类型不符": "The file contents do not match the Office document type.",
+        "文件内容与 PDF 类型不符": "The file contents do not match the PDF format.",
+        "文件内容与文本类型不符": "The file contents do not match the text format.",
+        "上传文件个数超出允许范围": "The number of uploaded files is outside the allowed range.",
+        "任务不存在或已丢失": "Task not found.",
+        "任务不存在或暂无结果": "Task not found or results not ready.",
+        "任务不存在或暂无可导出数据": "Task not found or no data available for export.",
+        "用户已终止任务": "Task stopped by the user.",
+        "已发送终止信号": "Stop request sent.",
+        "任务已处于终止状态": "Task already stopped.",
+        "任务已完成，不能终止": "The task has finished and cannot be stopped.",
+        "模型返回为空": "The model returned no data.",
+        "模型返回为空字符串": "The model returned an empty string.",
+        "无法从模型输出中解析 JSON": "Could not parse JSON from the model response.",
+        "解析失败，模型配置不可用": "Parsing failed. Model settings are unavailable.",
+        "未配置可用模型名称": "No model name configured.",
+        "缺少 batch_id": "Missing batch_id.",
+        "未提供 batch_id 或 task_ids": "Provide batch_id or task_ids.",
+        "未提供有效的 task_ids": "Provide valid task_ids.",
+        "批量汇总结果不存在": "Batch results not found.",
+        "暂无可导出数据": "No data available for export.",
+        "模板未命中占位符，也没有成功匹配可填充表头": "No placeholders or matching column headers found in the template.",
+        "当前 DOCX 模板仅支持字段模式，不支持行表格模式": "This DOCX template requires field data. Row data is unsupported.",
+        "DOCX 模板中未找到任何 {字段名} 占位符": "No {field} placeholders found in the DOCX template.",
+        "模板仅支持 .xlsx 或 .docx 格式": "Select an .xlsx or .docx template.",
+        "批量模板当前仅支持 .xlsx 格式": "Batch templates must be .xlsx files.",
+        "未生成任何可写入模板的行数据": "No rows were generated for the template.",
+        "未提供任何任务 ID": "No task IDs provided.",
+        "未找到任何有效的提取数据": "No valid extracted data found.",
+        "模型配置引用无效或已过期": "Invalid or expired model configuration reference.",
+        "旧模型配置无效": "Invalid legacy model configuration.",
+        "供应商、模型名和服务地址不能包含旧配置编码": "Remove legacy configuration codes from the provider, model name, and service URL.",
+        "缺少模型服务 base_url": "The model service URL is missing.",
+        "缺少模型名称 model": "The model name is missing.",
+        "缺少云端 API Key": "The cloud API key is missing.",
+        "未选择文件": "No files selected",
+        "未选择样式文件": "No template selected",
+        "已选择 1 个样式文件": "1 template selected",
+        "导出 Word": "Export Word",
+        "导出 Excel": "Export Excel",
+        "请先提交文件。": "Add a source file first.",
+        "未开始": "Not started",
+        "等待": "Waiting",
+        "处理中": "Processing",
+        "完成": "Done",
+        "已完成": "Completed",
+        "已终止": "Stopped",
+        "解析失败": "Parsing failed",
+        "暂停": "Pause",
+        "继续": "Resume",
+        "任务已终止。": "Task stopped.",
+        "未知错误": "Unknown error",
+        "正在读取 test_file 文件目录...": "Loading files from test_file…",
+        "读取失败：后端需要提供 GET /test_file 接口，返回文件名和大小。": "Could not load files. GET /test_file must return file names and sizes.",
+        "删除失败": "Could not delete the file.",
+        "一键删除失败": "Could not delete all files.",
+        "正在删除全部历史文件...": "Deleting all past files…",
+        "当前没有可导出的结果。": "No results are available to export.",
+        "暂无可打开的输出文件。": "No output file is available to open.",
+        "暂无可复制的下载链接。": "No download link is available to copy.",
+        "正在生成下载链接...": "Creating a download link…",
+        "已生成下载链接，正在打开文件。": "Download link created. Opening the file…",
+        "下载链接已复制。": "Download link copied.",
+        "输出状态已刷新。": "Output status refreshed.",
+        "自动匹配模板": "Match template automatically",
+        "Excel 表格（.xlsx）": "Excel workbook (.xlsx)",
+        "Word 文档（.docx）": "Word document (.docx)",
+        "CSV 数据（.csv）": "CSV data (.csv)",
+        "JSON 数据（.json）": "JSON data (.json)",
+        "HTML 网页（.html）": "HTML page (.html)",
+        "等待主程序生成结果表格。": "Waiting for the results table.",
+        "请先等待主程序生成结果表格。": "Please wait for the results table.",
+        "新任务已开始，等待生成结果表格。": "Task started. Waiting for the results table.",
+        "结果表格已显示，可直接预览和编辑。": "The results table is ready to preview and edit.",
+        "表格预览与表格编辑已合并：当前区域既是预览结果，也是二次编辑区。Excel 式选择：单击选择单元格，双击任意格子（包括表头和首列）进入编辑；Ctrl/⌘ 点击另一个单元格追加矩形区域，Ctrl/⌘ 点击表头/行头追加整列/整行。": "Edit the results directly in the preview. Click to select a cell or double-click to edit, including headers and the first column. Ctrl/⌘-click another cell to add a range, or a header to add an entire column or row.",
+        "表格预览与表格编辑已合并。新任务完成后，结果表格会直接显示在这里并可编辑；支持 Excel 式选择：单击定锚点，双击任意格子进入编辑；Ctrl/⌘ 点击追加矩形区域，点表头/行头追加整列/整行。": "Results appear here after extraction. Click to set an anchor or double-click any cell to edit. Ctrl/⌘-click to add a range, or click a header to add an entire column or row.",
+        "暂无可编辑的表格结果。": "No results are available to edit.",
+        "已进入单元格编辑。按 Esc 可取消选择，Ctrl/⌘+Z 可撤销。": "Editing a cell. Press Esc to clear the selection or Ctrl/⌘+Z to undo.",
+        "暂无可撤销操作": "Nothing to undo",
+        "暂无可撤销的操作。": "Nothing to undo.",
+        "编辑": "Edit",
+        "手动编辑": "Manual edit",
+        "上一步操作": "Last action",
+        "已选中 1 个单元格，并已作为矩形选择锚点。Ctrl/⌘ 点击另一个单元格会追加矩形区域。": "One cell selected as the anchor. Ctrl/⌘-click another cell to add a range.",
+        "已选中 1 个单元格，并已作为矩形选择锚点。Ctrl/⌘ 点击另一个单元格会追加矩形区域；Ctrl/⌘ 点击表头/行头会追加整列/整行。": "One cell selected as the anchor. Ctrl/⌘-click another cell to add a range, or a header to add an entire column or row.",
+        "已选中 1 列。Ctrl/⌘ 点击其他表头可继续追加整列。": "One column selected. Ctrl/⌘-click another column header to add it.",
+        "已选中 1 行。Ctrl/⌘ 点击其他行头可继续追加整行。": "One row selected. Ctrl/⌘-click another row header to add it.",
+        "已取消选择。": "Selection cleared.",
+        "请先点击一个单元格，再进行表格排版。": "Select a cell before formatting.",
+        "格式调整": "Formatting",
+        "宋体": "SimSun",
+        "黑体": "SimHei",
+        "楷体": "KaiTi",
+        "加粗": "Bold",
+        "斜体": "Italic",
+        "下划线": "Underline",
+        "当前编辑对象是结果表格，请使用单元格字体、字号和对齐工具。": "Use the font, size, and alignment tools to format the results table.",
+        "当前编辑区没有表格。": "No table in the editor.",
+        "表头加粗": "Bold header",
+        "已将首行设置为加粗表头。": "The first row is now a bold header.",
+        "当前编辑区没有可处理的表格。": "No table is available to edit.",
+        "已取消所有单元格、行和列选择。": "All cell, row, and column selections cleared.",
+        "新增行": "Add row",
+        "已新增一行。": "Row added.",
+        "请先点击一个单元格或选择一列。": "Click a cell or select a column first.",
+        "新增列": "Add column",
+        "已新增一列。": "Column added.",
+        "至少保留一行，不能继续删除。": "At least one row must remain.",
+        "不能删除全部行，至少需要保留一行。": "Cannot delete all rows. Keep at least one row.",
+        "删除行": "Delete row",
+        "至少保留一列，不能继续删除。": "At least one column must remain.",
+        "不能删除全部列，至少需要保留一列。": "Cannot delete all columns. Keep at least one column.",
+        "删除列": "Delete column",
+        "已删除当前列。": "Current column deleted.",
+        "请先选择需要清空的行。": "Select the rows to clear first.",
+        "清空选中行": "Clear selected rows",
+        "请先选择需要清空的单元格。": "Select the cells to clear first.",
+        "清空单元格": "Clear cells",
+        "当前没有可载入的结果表格。请先完成提取并生成表格文件。": "No results table to load. Finish extraction and generate a table first.",
+        "当前结果格式暂不支持在表格编辑器中载入，请先导出为 xlsx。": "The editor does not support this format. Export as .xlsx first.",
+        "正在载入主流程生成的结果表格...": "Loading results table…",
+        "后端未返回可编辑表格": "The server did not return an editable table.",
+        "当前编辑区只载入了部分行用于预览。为避免导出不完整，请使用主流程“导出/下载”按钮下载完整结果；不要将该预览另存为最终文件。": "This preview contains only some rows. Use Export or Download for the complete results. Do not save this preview as the final file.",
+        "已进入结果表格二次处理阶段。编辑完成后可保存为处理后文件。": "You can now edit the results and save a new file.",
+        "载入失败。请确认后端已增加 /table/edit/source 与 /document/edit/source 接口，且结果文件仍在 test_files 目录中。": "Could not load the table. Check that the server supports /table/edit/source and /document/edit/source and the file still exists in test_files.",
+        "请先载入或生成结果表格。": "Load or generate a results table first.",
+        "请输入要调整表格的自然语言命令。": "Enter instructions for editing the table.",
+        "当前编辑区没有可调整的表格。": "There is no table to adjust.",
+        "AI处理中...": "Working…",
+        "AI调整": "Apply AI edit",
+        "AI 正在根据命令调整表格...": "Applying your instructions to the table…",
+        "后端未返回调整后的表格": "The server did not return the edited table.",
+        "AI 已完成表格调整。": "AI edits complete.",
+        "已按命令完成标题格式调整，表格内容保持不变。": "Title formatting updated. The table contents are unchanged.",
+        "AI 没有返回内容，已保留原表。": "No AI response. The original table has been kept.",
+        "AI 返回内容不是合法 JSON，已保留原表。请把命令写得更明确后重试。": "Invalid JSON response. The original table has been kept. Try a more specific instruction.",
+        "AI 返回格式无法识别，已保留原表。": "Unrecognized AI response. The original table has been kept.",
+        "编辑内容中未找到可保存的表格": "No table found to save.",
+        "编辑表格为空，无法保存": "Cannot save an empty table.",
+        "编辑内容为空，无法保存": "Cannot save an empty document.",
+        "请输入表格调整命令": "Enter instructions for editing the table.",
+        "编辑内容为空，无法进行 AI 调整": "The editor is empty. Load a table before using AI edits.",
+        "编辑表格为空，无法保存为 Word": "Cannot save an empty table as a Word document.",
+        "当前表格编辑器仅支持 .xlsx 结果文件": "The table editor only supports .xlsx results.",
+        "当前结果文件格式暂不支持文档编辑": "This file format does not support document editing.",
+        "当前版本已取消 PDF 输出，请选择 Excel 或 Word。": "PDF output is unavailable. Select Excel or Word.",
+        "AI 已完成表格调整。请检查结果后保存下载。": "AI edits complete. Check the results before saving and downloading.",
+        "AI 已按自然语言命令完成表格调整，预览区内容已更新。确认无误后可点击“保存并下载”。": "AI edits applied. Check the updated preview, then click Save and download.",
+        "请先载入当前结果表格再保存。": "Load the current results table before saving.",
+        "表格编辑结果已回写到主程序结果文件链路，可在历史文件中再次下载。": "Changes saved. You can download the edited file again from File history.",
+        "字段": "Field",
+        "提取值": "Extracted value",
+        "来源文件": "Source file",
+        "原文片段": "Source excerpt",
+        "暂无表格结果": "No table results yet.",
+        "高可信": "High confidence",
+        "建议核对": "Check suggested",
+        "需要复核": "Review required",
+        "没有可用的原文定位信息": "No source location is available",
+        "未找到足够稳定的原文候选": "No reliable source match found",
+        "精确单元格坐标已验证，且原文值/上下文一致": "Cell coordinates verified against the source value and context",
+        "后端原文段落锚点已验证，且原文值/上下文一致": "Paragraph anchor verified against the source value and context",
+        "身份字段与同行多个字段共同命中，且候选唯一": "The identifier and several fields in the same row uniquely match",
+        "原文候选具有充分上下文证据且明显领先其他候选": "Context strongly favors this match over other candidates",
+        "已找到原文，但最佳候选与第二候选过于接近": "The top two source matches are too close to distinguish",
+        "已找到原文证据，但唯一性或上下文强度不足以判为高可信": "The match lacks uniqueness or strong contextual evidence",
+        "目标值区分度较低，缺少足够强的同行身份/上下文证据": "The value is not distinctive enough and lacks supporting row context",
+        "候选存在，但综合证据不足或存在明显歧义": "The match is ambiguous or lacks evidence",
+        "可信度评估失败，建议人工复核": "Confidence assessment failed. Review manually.",
+        "后端定位元数据初步判定": "Initial estimate based on location metadata",
+        "尚未完成原文证据评估": "Source evidence assessment pending",
+        "后端已提供物理行和具体位置": "Source row and location available",
+        "后端已提供物理行定位": "Source row available",
+        "后端已提供具体位置定位": "Source location available",
+        "后端已提供页码和文本块定位": "Page number and text block location available",
+        "后端已提供文本块定位": "Text block location available",
+        "仅有文本证据，等待前端结合真实原文候选校准": "Text evidence only, pending comparison with source candidates",
+        "缺少明确定位元数据": "Missing location metadata",
+        "按预览编辑表格分页": "By preview table",
+        "按原文表格/工作表分页": "By source table or sheet",
+        "按实际提取数据展示": "Extracted data",
+        "未匹配到预览表格的数据": "No matching preview table",
+        "未匹配到原文表格的数据": "No matching source table",
+        "未提取到可分页数据": "No extracted tables",
+        "全部提取数据": "All extracted data",
+        "未匹配数据页": "Unmatched data",
+        "按表格/工作表分页": "By table or sheet",
+        "单击按整行定位并高亮原表格整行": "Click to locate and highlight the entire source row",
+        "该行暂无可定位原文数据": "No source match for this row",
+        "DOCX 原文件仅支持点击左侧数据单元格定位，并高亮原文对应内容。": "For DOCX files, click a data cell on the left to highlight the source text.",
+        "PDF 原文件支持点击数据单元格或整行定位，并高亮页内原文/表格位置。": "For PDFs, click a cell or row to highlight the source text or table.",
+        "表格类原文件仅支持点击左侧整行定位，并高亮原表格整行。": "For spreadsheets, click a row on the left to highlight the entire source row.",
+        "点击左侧数据可定位原文。": "Click data on the left to locate the source.",
+        "表格类原文件：点击左侧整行定位，并高亮原表格整行。": "Click a row on the left to highlight the entire source row.",
+        "DOCX 原文件：点击左侧数据单元格定位，并高亮原文对应内容。": "Click a cell on the left to highlight the corresponding DOCX text.",
+        "PDF 原文件：点击数据单元格或整行可跳转到页内原文/表格位置。": "Click a cell or row to jump to the text or table in the PDF.",
+        "点击左侧数据可跳转至原文。双击数据单元格可修改内容。": "Click data on the left to jump to the source. Double-click a cell to edit it.",
+        "已取消修改。": "Edit canceled.",
+        "搜索范围：全部提取数据（包括未显示分页）。按 Enter 会选择最优候选，并联动左侧数据与右侧原文定位。": "Search all extracted data, including other pages. Press Enter to locate the best match in the table and source document.",
+        "暂无可搜索的提取数据表。完成新任务或载入预览编辑表格后会自动启用搜索。": "Search will be available after extraction or when a preview table is loaded.",
+        "请输入要搜索的提取数据，例如城市名、字段名或数值。": "Enter a city, field name, or value to search for.",
+        "已清空搜索。可继续搜索左侧提取数据表；右侧原文定位保持不变。": "Search cleared. The source position is unchanged.",
+        "暂无可搜索的提取数据表。": "No extracted data to search yet.",
+        "该行暂无可定位的原文数据。": "No source match for this row.",
+        "可见整行校验定位": "visible row match",
+        "源表行号映射定位": "source row number",
+        "整行定位": "full row match",
+        "未能可靠定位该整行：没有源行坐标，且可见整行指纹未找到唯一匹配。已停止跳转，避免误定位。": "Could not locate this row reliably. No source coordinates or unique row match were found. The source position is unchanged.",
+        "未能在原文预览中精确匹配该数据；可查看来源片段或尝试重新解析。": "No exact match in the source preview. Check the source excerpt or try parsing again.",
+        "本页文本过长，预览已截断；表格定位仍会继续显示。": "The page preview is truncated. Table locations are still shown.",
+        "PDF 原文预览内容过长，后续页面 HTML 已截断；提取结果中的页码与原文片段仍会保留。": "The PDF preview is truncated. Page numbers and excerpts are preserved in the results.",
+        "原文内容较长，定位页仅展示有限快照；提取结果和导出仍为全量。如需扩大定位范围，请适当调大 TRACE_DOCUMENT_HTML_LIMIT，不建议大文件设为 0。": "Only part of this document is shown. Results and exports remain complete. To expand the preview, increase TRACE_DOCUMENT_HTML_LIMIT. Avoid setting it to 0 for large files.",
+        "未能从 PDF 提取可预览文本。": "No text is available to preview in this PDF.",
+        "需要标注": "Annotation required",
+        "自动通过": "Accepted automatically",
+        "已人工确认": "Confirmed manually",
+        "人工标注已确认": "Manual annotation confirmed",
+        "证据有误": "Incorrect evidence",
+        "待人工复核": "Pending manual review",
+        "点击选择标准原文": "Choose a reference document",
+        "点击选择标准表格": "Choose a results table",
+        "系统学习增强已启用。": "Learning enabled.",
+        "系统学习增强已关闭；原提取流程保持原样。": "Learning disabled. The original extraction process is unchanged.",
+        "没有符合当前筛选条件的待复核项。": "No pending items match this filter.",
+        "黄色和红色证据已全部完成复核。": "All yellow and red matches have been reviewed.",
+        "当前没有此等级的证据。": "No evidence at this confidence level.",
+        "完成审核并设为已确认": "Finish review and verify",
+        "请先填写该字段对应的正确原文片段。": "Enter the correct source excerpt for this field first.",
+        "正在保存证据审核结果…": "Saving review…",
+        "证据审核结果已保存。": "Review saved.",
+        "正在完成审核…": "Finishing review…",
+        "审核完成，该样本已设为已确认。": "Review complete. Sample verified.",
+        "已确认": "Verified",
+        "已拒绝": "Rejected",
+        "待确认": "Unverified",
+        "请选择标准原文和人工确认后的标准结果文件。": "Choose a reference document and a verified results file.",
+        "正在自动对齐…": "Matching…",
+        "解析并建立标准样本": "Create reference sample",
+        "正在解析标准原文、标准表格，并自动建立每个字段与对应原文的证据关系…": "Reading the reference files and matching each field to source evidence…",
+        "标准样本已建立，证据全部满足自动通过条件。": "Sample created. All evidence was accepted automatically.",
+        "未找到可用原文证据": "No supporting source evidence found",
+        "值命中且候选唯一性较高": "The value has a distinctive match",
+        "涉及单位换算或近似值，需要人工核对": "Check the unit conversion or approximate value manually",
+        "存在多个相近候选，需要人工确认": "Multiple similar matches require confirmation",
+        "匹配可信但未达到自动通过条件": "Likely match, below the automatic acceptance threshold",
+        "未找到可靠对应原文，需人工标注": "No reliable match. Enter an excerpt manually.",
+        "标准结果表格为空": "The reference table is empty.",
+        "未识别到标准结果表头": "No header found in the reference table.",
+        "标准结果只有表头，没有数据行": "The reference table has headers but no data rows.",
+        "标准结果工作簿为空": "The reference workbook is empty.",
+        "标准结果 DOCX 中没有表格": "No table found in the reference DOCX file.",
+        "JSON 标准结果需为 rows 数组或对象数组": "Reference JSON must contain a rows array or be an array of objects.",
+        "标准样本保存失败": "Could not save the reference sample.",
+        "标准样本不存在": "Reference sample not found.",
+        "标准样本数据损坏": "The reference sample is damaged.",
+        "未能从标准原文提取有效文本": "No usable text found in the reference document.",
+        "未找到该字段的证据记录": "No evidence found for this field.",
+        "该字段还没有原文证据，请先填写对应原文再确认": "Enter the source excerpt for this field before confirming.",
+        "尚无完整的已核对证据": "No fully reviewed evidence yet."
+      };
+
+      const msg = (zh, en) => ({ zh, en });
+      function english(value) {
+        if (typeof value !== "string") return value?.en ?? String(value ?? "");
+        if (Object.hasOwn(translations, value)) return translations[value];
+        return value.replace(/^已按命令完成格式调整，共应用到 (\d+) 个目标。$/, "Formatting applied to $1 targets.")
+          .replace(/^模型服务请求失败（HTTP (\d+)）$/, "Model service request failed (HTTP $1).")
+          .replace(/^仍有 (\d+) 个黄\/红证据待人工复核$/, "Yellow or red matches pending review: $1.");
+      }
+      const chineseMessages = new Map(Object.entries(translations).map(([zh, en]) => [en, zh]));
+      function chinese(value) {
+        if (typeof value !== "string") return value?.zh ?? String(value ?? "");
+        return chineseMessages.get(value) ?? value.replace(/^Formatting applied to (\d+) targets\.$/, "已按命令完成格式调整，共应用到 $1 个目标。")
+          .replace(/^Model service request failed \(HTTP (\d+)\)\.$/, "模型服务请求失败（HTTP $1）")
+          .replace(/^Yellow or red matches pending review: (\d+)\.$/, "仍有 $1 个黄/红证据待人工复核");
+      }
+      const text = value => language === "zh" ? chinese(value) : english(value);
+      const choose = (zh, en) => language === "zh" ? zh : en;
+      const error = (zh, en) => Object.assign(new Error(choose(zh, en)), { uiMessage: msg(zh, en) });
+      const reason = cause => cause?.uiMessage || cause?.message || String(cause);
+      const failure = (zh, en, cause) => msg(`${zh}：${chinese(reason(cause))}`, `${en}: ${english(reason(cause))}`);
+      const count = (number, noun) => `${number} ${noun}${number === 1 ? "" : "s"}`;
+      const span = (zh, en = english(zh)) => `<span data-zh="${escapeHtml(chinese(zh))}">${escapeHtml(en)}</span>`;
+      const attr = (name, zh, en = english(zh)) => `data-zh-${name}="${escapeHtml(zh)}" ${name}="${escapeHtml(en)}"`;
+      const bindings = new WeakMap();
+      const selectors = ["llmGatewayLanguageSelect", "languageSelect"].map(id => document.getElementById(id));
+
+      function render(element, property, message) {
+        const value = text(message);
+        if (property === "textContent") element.textContent = value;
+        else element.setAttribute(property, value);
+      }
+
+      function set(element, message, property = "textContent") {
+        if (!bindings.has(element)) {
+          bindings.set(element, {});
+          element.setAttribute("data-ui", "");
+        }
+        bindings.get(element)[property] = message;
+        render(element, property, message);
+      }
+
+      function bind(root) {
+        for (const property of ["textContent", "title", "aria-label", "placeholder", "data-placeholder"]) {
+          const attribute = property === "textContent" ? "data-zh" : `data-zh-${property}`;
+          for (const element of root.querySelectorAll(`[${attribute}]`)) {
+            if (bindings.get(element)?.[property] !== undefined) continue;
+            const original = property === "textContent" ? element.textContent : element.getAttribute(property);
+            set(element, msg(element.getAttribute(attribute), original), property);
+          }
+        }
+      }
+
+      function updateHeadings(root, forSubmission = false) {
+        for (const cell of root.querySelectorAll("[data-ui-heading]")) {
+          const label = cell.dataset.uiHeading;
+          if (!["字段", "提取值", "来源文件", "原文片段", "暂无表格结果"].includes(label)) continue;
+          const unchanged = !cell.childElementCount && [label, english(label)].includes(cell.textContent);
+          if (unchanged) cell.textContent = forSubmission ? english(label) : text(label);
+          if (forSubmission || !unchanged) delete cell.dataset.uiHeading;
+        }
+      }
+
+      function refresh() {
+        document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
+        document.title = text("文档智能提取");
+        for (const selector of selectors) selector.value = language;
+        updateHeadings(document.getElementById("docEditor"));
+        for (const element of document.querySelectorAll("[data-ui]")) {
+          for (const [property, message] of Object.entries(bindings.get(element) || {})) {
+            render(element, property, message);
+          }
+        }
+      }
+
+      for (const selector of selectors) {
+        selector.addEventListener("change", () => {
+          language = selector.value === "zh" ? "zh" : "en";
+          try { localStorage.setItem(storageKey, language); } catch (_) {}
+          refresh();
+        });
+      }
+      refresh();
+      bind(document);
+      return { msg, english, chinese, text, choose, error, reason, failure, count, span, attr, set, bind, updateHeadings };
+    })();
+  </script>
+
   <script>
     const API_BASE = location.protocol === "file:" ? "http://127.0.0.1:8000" : location.origin;
     const tokenField = document.getElementById("a23AccessToken");
@@ -2926,7 +3375,7 @@
     function setLocalSession(active) {
       localSessionActive = active;
       tokenField.disabled = active;
-      tokenField.placeholder = active ? "已建立本机会话" : "输入服务访问令牌";
+      ui.set(tokenField, active ? "已建立本机会话" : "输入服务访问令牌", "placeholder");
       if (active) tokenField.value = "";
     }
 
@@ -2945,10 +3394,10 @@
 
     async function apiFetch(url, options = {}) {
       const endpoint = new URL(url, API_BASE);
-      if (endpoint.origin !== API_BASE) throw new Error("服务地址与当前页面不符");
+      if (endpoint.origin !== API_BASE) throw new Error(ui.text("服务地址与当前页面不符"));
       await localSessionSetup;
       const token = tokenField.value.trim();
-      if (!localSessionActive && !token) throw new Error("请先输入服务访问令牌");
+      if (!localSessionActive && !token) throw new Error(ui.text("请先输入服务访问令牌"));
       const headers = new Headers(options.headers);
       if (token) headers.set("Authorization", "Bearer " + token);
       const response = await window.fetch(endpoint, { ...options, headers, credentials: "include", redirect: "error" });
@@ -2956,7 +3405,7 @@
         setLocalSession(false);
         document.body.classList.add("llm-gateway-active");
         tokenField.focus();
-        throw new Error("访问令牌无效，请重新输入");
+        throw new Error(ui.text("访问令牌无效，请重新输入"));
       }
       return response;
     }
@@ -2965,12 +3414,12 @@
   <script>
     async function downloadResult(url) {
       const response = await apiFetch(url);
-      if (!response.ok) throw new Error("下载失败（HTTP " + response.status + "）");
+      if (!response.ok) throw ui.error(`下载失败（HTTP ${response.status}）`, `Download failed (HTTP ${response.status})`);
       const disposition = response.headers.get("Content-Disposition") || "";
       const encoded = disposition.match(/filename\*=UTF-8''([^;]+)/i);
       const plain = disposition.match(/filename="([^"]+)"/i);
       const anchor = document.createElement("a");
-      anchor.download = encoded ? decodeURIComponent(encoded[1]) : plain ? plain[1] : "提取结果";
+      anchor.download = encoded ? decodeURIComponent(encoded[1]) : plain ? plain[1] : "Extraction_Results";
       anchor.href = URL.createObjectURL(await response.blob());
       document.body.appendChild(anchor);
       anchor.click();
@@ -3185,7 +3634,7 @@
       const kind = getOutputTemplateKind(templateFile);
       if (kind === "unsupported") {
         const filename = templateFile && templateFile.name ? templateFile.name : "未知文件";
-        throw new Error(`输出样式文件仅支持 .xlsx 或 .docx：${filename}`);
+        throw ui.error(`输出样式文件仅支持 .xlsx 或 .docx：${filename}`, `Templates must be .xlsx or .docx files: ${templateFile?.name || "unknown file"}`);
       }
       return kind;
     }
@@ -3208,14 +3657,14 @@
       if (!templateFile) return;
       if (!downloadUrlLooksLikeKind(downloadUrl, kind)) {
         const filename = templateFile && templateFile.name ? templateFile.name : "未知模板";
-        throw new Error(`输出模板是 ${filename}，按规则应输出 ${getExpectedOutputExtension(kind)}，但后端返回了：${downloadUrl || "空下载地址"}`);
+        throw ui.error(`输出模板是 ${filename}，按规则应输出 ${getExpectedOutputExtension(kind)}，但后端返回了：${downloadUrl || "空下载地址"}`, `Expected ${getExpectedOutputExtension(kind)} for ${templateFile?.name || "unknown template"}. Server returned: ${downloadUrl || "no download URL"}`);
       }
     }
 
     function updateExportButtonByTemplate(templateFile, forcedKind = "") {
       if (!simpleExportBtn) return;
       const kind = forcedKind || getOutputTemplateKind(templateFile);
-      simpleExportBtn.textContent = String(kind || "").startsWith("docx") ? "导出 Word" : "导出 Excel";
+      ui.set(simpleExportBtn, String(kind || "").startsWith("docx") ? "导出 Word" : "导出 Excel");
     }
 
     function freezeActiveOutputTemplate(mode) {
@@ -3237,7 +3686,7 @@
 
     function explainDocxSourceWithoutTemplate(mode) {
       if (hasDocxSourceFile(mode) && !state[mode].styleFile) {
-        console.warn("左侧提交文件是 .docx，且未选择输出样式文件：本版前端会调用 /export/docx，默认输出 Word，不再回退到 /export/excel。");
+        console.warn("No template selected for the .docx input. Exporting to Word via /export/docx.");
       }
     }
 
@@ -3258,45 +3707,47 @@
     function renderSourceFiles(mode, refs) {
       const files = state[mode].sourceFiles;
       if (files.length === 0) {
-        refs.sourceMeta.textContent = "未选择文件";
+        ui.set(refs.sourceMeta, "未选择文件");
         refs.sourceList.innerHTML = "";
         syncFileInput(refs.sourceInput, []);
         return;
       }
 
-      refs.sourceMeta.textContent = `已加入 ${files.length} 个文件`;
+      ui.set(refs.sourceMeta, ui.msg(`已加入 ${files.length} 个文件`, `${ui.count(files.length, "file")} added`));
       refs.sourceList.innerHTML = files.map((file, index) => `
         <div class="file-chip">
           <div class="file-chip-left">
-            <div class="file-chip-name" title="${file.name}">${file.name}</div>
+            <div class="file-chip-name" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</div>
             <div class="file-chip-size">${formatSize(file.size)}</div>
           </div>
-          <button class="file-chip-remove" type="button" data-index="${index}" aria-label="删除文件">×</button>
+          <button class="file-chip-remove" type="button" data-index="${index}" aria-label="Remove file" data-zh-aria-label="删除文件">×</button>
         </div>
       `).join("");
+      ui.bind(refs.sourceList);
       syncFileInput(refs.sourceInput, files);
     }
 
     function renderStyleFile(mode, refs) {
       const file = state[mode].styleFile;
       if (!file) {
-        refs.styleMeta.textContent = "未选择样式文件";
+        ui.set(refs.styleMeta, "未选择样式文件");
         refs.styleList.innerHTML = "";
         refs.styleInput.value = "";
         if (mode === currentMode()) updateExportButtonByTemplate(null);
         return;
       }
 
-      refs.styleMeta.textContent = "已选择 1 个样式文件";
+      ui.set(refs.styleMeta, "已选择 1 个样式文件");
       refs.styleList.innerHTML = `
         <div class="file-chip">
           <div class="file-chip-left">
-            <div class="file-chip-name" title="${file.name}">${file.name}</div>
+            <div class="file-chip-name" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</div>
             <div class="file-chip-size">${formatSize(file.size)}</div>
           </div>
-          <button class="file-chip-remove" type="button" aria-label="删除样式文件">×</button>
+          <button class="file-chip-remove" type="button" aria-label="Remove template" data-zh-aria-label="删除样式文件">×</button>
         </div>
       `;
+      ui.bind(refs.styleList);
 
       const dt = new DataTransfer();
       dt.items.add(file);
@@ -3310,7 +3761,7 @@
 
       incoming.forEach(file => {
         if (!isSupportedSourceFile(file)) {
-          alert(`暂不支持该文件类型：${file.name}`);
+          alert(ui.choose(`暂不支持该文件类型：${file.name}`, `Unsupported file type: ${file.name}`));
           return;
         }
         const exists = state[mode].sourceFiles.some(
@@ -3451,7 +3902,7 @@
         if (rowBtn && traceDataList.contains(rowBtn)) {
           const indices = parseTraceRowIndices(rowBtn.dataset.traceRowIndices);
           if (shouldAllowTraceRowLocateForTraceIndices(indices)) locateTraceRowFromButton(rowBtn);
-          else if (traceStatus) traceStatus.textContent = getTraceLocatePolicyText("docx");
+          else if (traceStatus) ui.set(traceStatus, getTraceLocatePolicyText("docx"));
           return;
         }
 
@@ -3466,11 +3917,11 @@
         const item = currentTraceItems[Number(btn.dataset.traceIndex)];
         const isDataCell = btn.classList.contains("trace-data-btn") || btn.classList.contains("trace-cell-btn");
         if (!isDataCell && getTraceOriginalFileKind(item) === "docx") {
-          if (traceStatus) traceStatus.textContent = getTraceLocatePolicyText("docx");
+          if (traceStatus) ui.set(traceStatus, getTraceLocatePolicyText("docx"));
           return;
         }
         if (!shouldAllowTraceCellLocate(item)) {
-          if (traceStatus) traceStatus.textContent = getTraceLocatePolicyText("table");
+          if (traceStatus) ui.set(traceStatus, getTraceLocatePolicyText("table"));
           return;
         }
         locateTraceItem(btn.dataset.traceIndex, { fromCellLocate: isDataCell });
@@ -3542,11 +3993,11 @@
 
 
     function setDocStatus(message) {
-      if (docEditorStatus) docEditorStatus.textContent = message;
+      if (docEditorStatus) ui.set(docEditorStatus, message);
     }
 
     function setDocFlowStatus(message) {
-      if (docFlowStatus) docFlowStatus.textContent = message;
+      if (docFlowStatus) ui.set(docFlowStatus, message);
     }
 
     function updateDocUndoButton() {
@@ -3558,9 +4009,9 @@
         docUndoStack.length > 0
       );
       docUndoBtn.disabled = !canUndo;
-      docUndoBtn.title = canUndo
-        ? `撤销上一步编辑（Ctrl/⌘+Z），当前可撤销 ${docUndoStack.length} 步`
-        : "暂无可撤销操作";
+      ui.set(docUndoBtn, canUndo
+        ? ui.msg(`撤销上一步编辑（Ctrl/⌘+Z），当前可撤销 ${docUndoStack.length} 步`, `Undo (Ctrl/⌘+Z), ${ui.count(docUndoStack.length, "step")} available`)
+        : "暂无可撤销操作", "title");
     }
 
     function clearDocUndoStack() {
@@ -3586,7 +4037,7 @@
       }
       docUndoStack.push({
         html: htmlSnapshot,
-        reason: String(reason || "编辑"),
+        reason: reason || "编辑",
         timestamp: Date.now()
       });
       if (docUndoStack.length > DOC_UNDO_LIMIT) {
@@ -3615,6 +4066,7 @@
         return;
       }
       docEditor.innerHTML = snapshot.html || "";
+      ui.updateHeadings(docEditor);
       setAllDocTableCellsEditable(true);
       docUndoInputSessionActive = false;
       clearTableCellSelection();
@@ -3625,7 +4077,8 @@
       updateDocUndoButton();
       const firstCell = docEditor.querySelector("td,th");
       if (firstCell) firstCell.focus();
-      setDocStatus(`已撤销：${snapshot.reason || "上一步操作"}。`);
+      const reason = snapshot.reason || "上一步操作";
+      setDocStatus(ui.msg(`已撤销：${ui.chinese(reason)}。`, `Undone: ${ui.english(reason)}.`));
     }
 
     function parseDownloadFilename(url) {
@@ -3644,6 +4097,18 @@
 
     function canLoadResultInDocEditor(filename) {
       return /\.(xlsx|docx|doc|html|htm)$/i.test(String(filename || ""));
+    }
+
+    function fieldHeadings(count = 4) {
+      return ["字段", "提取值", "来源文件", "原文片段"].slice(0, count)
+        .map(label => `<th data-ui-heading="${label}">${ui.text(label)}</th>`).join("");
+    }
+
+    function editorHtmlForSubmission() {
+      if (!docEditor.querySelector("[data-ui-heading]")) return docEditor.innerHTML;
+      const copy = docEditor.cloneNode(true);
+      ui.updateHeadings(copy, true);
+      return copy.innerHTML;
     }
 
     function buildCurrentResultEditorHtml() {
@@ -3665,10 +4130,10 @@
             <td>${escapeHtml(row.location || "")}</td>
           </tr>
         `).join("");
-        return `<table class="result-edit-table"><thead><tr><th>字段</th><th>提取值</th><th>来源文件</th><th>原文片段</th></tr></thead><tbody>${rowsHtml}</tbody></table>`;
+        return `<table class="result-edit-table"><thead><tr>${fieldHeadings()}</tr></thead><tbody>${rowsHtml}</tbody></table>`;
       }
 
-      return `<table class="result-edit-table"><thead><tr><th>字段</th><th>提取值</th></tr></thead><tbody><tr><td></td><td></td></tr></tbody></table>`;
+      return `<table class="result-edit-table"><thead><tr>${fieldHeadings(2)}</tr></thead><tbody><tr><td></td><td></td></tr></tbody></table>`;
     }
     function ensurePreviewEditTable() {
       const host = docEditor || document.querySelector("#previewPanel .doc-editor-page");
@@ -4046,22 +4511,22 @@
       const selectedRows = getExplicitSelectedTableRows();
       const selectedCells = getExplicitSelectedTableCells();
       const parts = [];
-      if (selectedColumns.length) parts.push(`${selectedColumns.length} 列`);
-      if (selectedRows.length) parts.push(`${selectedRows.length} 行`);
-      if (selectedCells.length) parts.push(`${selectedCells.length} 个单元格`);
+      if (selectedColumns.length) parts.push(ui.msg(`${selectedColumns.length} 列`, ui.count(selectedColumns.length, "column")));
+      if (selectedRows.length) parts.push(ui.msg(`${selectedRows.length} 行`, ui.count(selectedRows.length, "row")));
+      if (selectedCells.length) parts.push(ui.msg(`${selectedCells.length} 个单元格`, ui.count(selectedCells.length, "cell")));
 
       if (parts.length > 1) {
-        setDocStatus(`已选中 ${parts.join("、")}。格式、清空等操作会只作用于当前选区。`);
+        setDocStatus(ui.msg(`已选中 ${parts.map(ui.chinese).join("、")}。格式、清空等操作会只作用于当前选区。`, `Selected ${parts.map(ui.english).join(", ")}. Formatting and clearing apply only to this selection.`));
       } else if (selectedCells.length > 1) {
-        setDocStatus(`已选中 ${selectedCells.length} 个局部单元格，可只修改这部分。Ctrl/⌘ 点击另一个单元格会追加当前锚点到该单元格之间的矩形区域。`);
+        setDocStatus(ui.msg(`已选中 ${selectedCells.length} 个局部单元格，可只修改这部分。Ctrl/⌘ 点击另一个单元格会追加当前锚点到该单元格之间的矩形区域。`, `${selectedCells.length} cells selected. Ctrl/⌘-click another cell to add a range from the anchor.`));
       } else if (selectedCells.length === 1) {
         setDocStatus("已选中 1 个单元格，并已作为矩形选择锚点。Ctrl/⌘ 点击另一个单元格会追加矩形区域。" );
       } else if (selectedColumns.length > 1) {
-        setDocStatus(`已选中 ${selectedColumns.length} 列，可批量删除、清空或统一排版。Ctrl/⌘ 点击表头可追加或取消整列。`);
+        setDocStatus(ui.msg(`已选中 ${selectedColumns.length} 列，可批量删除、清空或统一排版。Ctrl/⌘ 点击表头可追加或取消整列。`, `${selectedColumns.length} columns selected for deletion, clearing, or formatting. Ctrl/⌘-click a header to toggle a column.`));
       } else if (selectedColumns.length === 1) {
         setDocStatus("已选中 1 列。Ctrl/⌘ 点击其他表头可继续追加整列。" );
       } else if (selectedRows.length > 1) {
-        setDocStatus(`已选中 ${selectedRows.length} 行，可批量删除、清空或统一排版。Ctrl/⌘ 点击行头可追加或取消整行。`);
+        setDocStatus(ui.msg(`已选中 ${selectedRows.length} 行，可批量删除、清空或统一排版。Ctrl/⌘ 点击行头可追加或取消整行。`, `${selectedRows.length} rows selected for deletion, clearing, or formatting. Ctrl/⌘-click a row header to toggle a row.`));
       } else if (selectedRows.length === 1) {
         setDocStatus("已选中 1 行。Ctrl/⌘ 点击其他行头可继续追加整行。" );
       }
@@ -4156,13 +4621,13 @@
       if (!cells.length) return;
       pushDocUndoBeforeMutation(label || "格式调整");
       cells.forEach(cell => styleUpdater(cell));
-      setDocStatus(`${label}：已应用到 ${cells.length} 个单元格`);
+      setDocStatus(ui.msg(`${ui.chinese(label)}：已应用到 ${cells.length} 个单元格`, `${ui.english(label)} applied to ${ui.count(cells.length, "cell")}.`));
     }
 
     function runDocCommand(command, value = null) {
       const cmd = String(command || "");
       if (cmd === "fontName") {
-        applyStyleToSelectedCells(cell => { setCellCss(cell, "font-family", value || "宋体"); }, `字体 ${value || "宋体"}`);
+        applyStyleToSelectedCells(cell => { setCellCss(cell, "font-family", value || "宋体"); }, ui.msg(`字体 ${value || "宋体"}`, `Font ${ui.english(value || "宋体")}`));
         return;
       }
 
@@ -4173,7 +4638,7 @@
         justifyFull: "justify"
       };
       if (alignMap[cmd]) {
-        applyStyleToSelectedCells(cell => { setCellCss(cell, "text-align", alignMap[cmd]); }, `对齐 ${alignMap[cmd]}`);
+        applyStyleToSelectedCells(cell => { setCellCss(cell, "text-align", alignMap[cmd]); }, ui.msg(`对齐 ${alignMap[cmd]}`, `Align ${alignMap[cmd]}`));
         return;
       }
 
@@ -4192,7 +4657,7 @@
 
       if (!prepareDocSelection()) return;
       document.execCommand(command, false, value);
-      setDocStatus("已应用格式：" + command);
+      setDocStatus(ui.msg("已应用格式：" + command, "Formatting applied: " + command));
     }
 
     function setDocBlock() {
@@ -4201,7 +4666,7 @@
 
     function applyDocFontSize(size) {
       const pt = Number(size || 14);
-      applyStyleToSelectedCells(cell => { setCellCss(cell, "font-size", `${pt}pt`); }, `字号 ${pt}pt`);
+      applyStyleToSelectedCells(cell => { setCellCss(cell, "font-size", `${pt}pt`); }, ui.msg(`字号 ${pt}pt`, `Font size ${pt}pt`));
     }
 
     function applyDocTitleStyle() {
@@ -4286,7 +4751,7 @@
         const bodyRows = Array.from(table.querySelectorAll("tbody tr"));
         const rowsToSelect = bodyRows.length ? bodyRows : rows;
         rowsToSelect.forEach(tableRow => setRowSelected(tableRow, true));
-        setDocStatus(`已选中 ${rowsToSelect.length} 行，可批量删除、清空或统一排版。`);
+        setDocStatus(ui.msg(`已选中 ${rowsToSelect.length} 行，可批量删除、清空或统一排版。`, `${ui.count(rowsToSelect.length, "row")} selected for deletion, clearing, or formatting.`));
         return;
       }
 
@@ -4315,7 +4780,7 @@
           .forEach(targetRow => {
             targetRow.insertAdjacentElement("afterend", createBlankTableRow(table, colCount));
           });
-        setDocStatus(`已在 ${targetRows.length} 个选中行后分别新增空行。`);
+        setDocStatus(ui.msg(`已在 ${targetRows.length} 个选中行后分别新增空行。`, `Inserted a blank row after each selected row (${targetRows.length}).`));
         return;
       }
 
@@ -4338,7 +4803,7 @@
             });
           });
         clearTableCellSelection();
-        setDocStatus(selectedColIndexes.length ? `已在 ${targetColIndexes.length} 个选中列右侧分别新增空列。` : "已新增一列。" );
+        setDocStatus(selectedColIndexes.length ? ui.msg(`已在 ${targetColIndexes.length} 个选中列右侧分别新增空列。`, `Inserted a blank column after each selected column (${targetColIndexes.length}).`) : "已新增一列。");
         return;
       }
 
@@ -4358,7 +4823,7 @@
           .sort((a, b) => rows.indexOf(b) - rows.indexOf(a))
           .forEach(targetRow => targetRow.remove());
         lastSelectedTableRow = null;
-        setDocStatus(`已删除 ${targetRows.length} 行。`);
+        setDocStatus(ui.msg(`已删除 ${targetRows.length} 行。`, `Deleted ${ui.count(targetRows.length, "row")}.`));
         return;
       }
 
@@ -4383,7 +4848,7 @@
             });
           });
         clearTableCellSelection();
-        setDocStatus(selectedColIndexes.length ? `已删除 ${validColIndexes.length} 列。` : "已删除当前列。" );
+        setDocStatus(selectedColIndexes.length ? ui.msg(`已删除 ${validColIndexes.length} 列。`, `Deleted ${ui.count(validColIndexes.length, "column")}.`) : "已删除当前列。");
         return;
       }
 
@@ -4397,7 +4862,7 @@
         targetRows.forEach(targetRow => {
           getRowEditableCells(targetRow).forEach(selectedCell => { selectedCell.textContent = ""; });
         });
-        setDocStatus(`已清空 ${targetRows.length} 行。`);
+        setDocStatus(ui.msg(`已清空 ${targetRows.length} 行。`, `Cleared ${ui.count(targetRows.length, "row")}.`));
         return;
       }
 
@@ -4409,7 +4874,7 @@
         }
         pushDocUndoBeforeMutation("清空单元格");
         cells.forEach(selectedCell => { selectedCell.textContent = ""; });
-        setDocStatus(`已清空 ${cells.length} 个单元格。`);
+        setDocStatus(ui.msg(`已清空 ${cells.length} 个单元格。`, `Cleared ${ui.count(cells.length, "cell")}.`));
       }
     }
 
@@ -4417,24 +4882,24 @@
       const silent = Boolean(options && options.silent);
       const filename = parseDownloadFilename(currentDownloadUrl);
       if (!currentDownloadUrl) {
-        if (!silent) alert("当前没有可载入的结果表格。请先完成提取并生成表格文件。");
+        if (!silent) alert(ui.text("当前没有可载入的结果表格。请先完成提取并生成表格文件。"));
         return;
       }
       if (filename && !canLoadResultInDocEditor(filename)) {
-        if (!silent) alert("当前结果格式暂不支持在表格编辑器中载入，请先导出为 xlsx。" );
+        if (!silent) alert(ui.text("当前结果格式暂不支持在表格编辑器中载入，请先导出为 xlsx。"));
         return;
       }
 
       try {
         setDocStatus("正在载入主流程生成的结果表格...");
-        setDocFlowStatus("正在读取结果表格：" + (filename || "当前提取结果"));
+        setDocFlowStatus(ui.msg("正在读取结果表格：" + (filename || "当前提取结果"), "Loading table: " + (filename || "current results")));
         let editableHtml = "";
         let sourceMeta = { previewLimited: false, previewRows: 0, totalRows: 0, previewCols: 0, totalCols: 0 };
         if (filename) {
           const sourceApi = /\.xlsx$/i.test(filename) ? "/table/edit/source" : "/document/edit/source";
           const data = await apiJson(`${API_BASE}${sourceApi}?filename=${encodeURIComponent(filename)}`);
           if (!data || typeof data.html !== "string") {
-            throw new Error("后端未返回可编辑表格");
+            throw new Error(ui.text("后端未返回可编辑表格"));
           }
           editableHtml = data.html || "";
           sourceMeta = {
@@ -4468,10 +4933,12 @@
         if (currentDocumentEdit.previewLimited) {
           const rowPreviewText = currentDocumentEdit.totalRows ? `${currentDocumentEdit.previewRows}/${currentDocumentEdit.totalRows} 行` : "部分行";
           const colPreviewText = currentDocumentEdit.totalCols ? `${currentDocumentEdit.previewCols}/${currentDocumentEdit.totalCols} 列` : "部分列";
-          setDocStatus(`已载入结果表格预览：${filename || "当前提取结果"}（${rowPreviewText}，${colPreviewText}）`);
+          const rowInfo = currentDocumentEdit.totalRows ? `${currentDocumentEdit.previewRows}/${currentDocumentEdit.totalRows} rows` : "some rows";
+          const colInfo = currentDocumentEdit.totalCols ? `${currentDocumentEdit.previewCols}/${currentDocumentEdit.totalCols} columns` : "some columns";
+          setDocStatus(ui.msg(`已载入结果表格预览：${filename || "当前提取结果"}（${rowPreviewText}，${colPreviewText}）`, `Preview loaded: ${filename || "current results"} (${rowInfo}, ${colInfo})`));
           setDocFlowStatus("当前编辑区只载入了部分行用于预览。为避免导出不完整，请使用主流程“导出/下载”按钮下载完整结果；不要将该预览另存为最终文件。");
         } else {
-          setDocStatus(`已载入结果表格：${filename || "当前提取结果"}`);
+          setDocStatus(ui.msg(`已载入结果表格：${filename || "当前提取结果"}`, `Table loaded: ${filename || "current results"}`));
           setDocFlowStatus("已进入结果表格二次处理阶段。编辑完成后可保存为处理后文件。");
         }
 
@@ -4484,9 +4951,9 @@
         if (firstCell) firstCell.focus();
       } catch (error) {
         setDocEditorEnabled(false);
-        setDocStatus("载入失败：" + error.message);
+        setDocStatus(ui.failure("载入失败", "Load failed", error));
         setDocFlowStatus("载入失败。请确认后端已增加 /table/edit/source 与 /document/edit/source 接口，且结果文件仍在 test_files 目录中。");
-        if (!silent) alert("载入结果表格失败：" + error.message);
+        if (!silent) alert(ui.text(ui.failure("载入结果表格失败", "Could not load the results table", error)));
       }
     }
 
@@ -4659,7 +5126,7 @@
       if (!style || typeof style !== "object") return;
       if (docFontFamily && style.fontFamily) {
         const wanted = String(style.fontFamily).replace(/["']/g, "");
-        const option = Array.from(docFontFamily.options || []).find(opt => opt.value === wanted || opt.textContent === wanted);
+        const option = Array.from(docFontFamily.options || []).find(opt => opt.value === wanted || (opt.dataset.zh || opt.textContent) === wanted);
         if (option) docFontFamily.value = option.value;
       }
       if (docFontSize && style.fontSize) {
@@ -4749,27 +5216,26 @@
 
     async function runAiTableCommand() {
       if (!currentDocumentEdit.loaded || !docEditor || docEditor.contentEditable !== "true") {
-        alert("请先载入或生成结果表格。");
+        alert(ui.text("请先载入或生成结果表格。"));
         return;
       }
       const command = docAiCommandInput ? docAiCommandInput.value.trim() : "";
       if (!command) {
-        alert("请输入要调整表格的自然语言命令。");
+        alert(ui.text("请输入要调整表格的自然语言命令。"));
         if (docAiCommandInput) docAiCommandInput.focus();
         return;
       }
       const table = docEditor.querySelector("table");
       if (!table) {
-        alert("当前编辑区没有可调整的表格。");
+        alert(ui.text("当前编辑区没有可调整的表格。"));
         return;
       }
 
-      const previousButtonText = docAiCommandBtn ? docAiCommandBtn.textContent : "";
       const aiSelectionSnapshot = getCurrentTableSelectionSnapshot();
       try {
         if (docAiCommandBtn) {
           docAiCommandBtn.disabled = true;
-          docAiCommandBtn.textContent = "AI处理中...";
+          ui.set(docAiCommandBtn, "AI处理中...");
         }
         if (docAiCommandInput) docAiCommandInput.disabled = true;
         setDocStatus("AI 正在根据命令调整表格...");
@@ -4779,7 +5245,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             command,
-            html: docEditor.innerHTML,
+            html: editorHtmlForSubmission(),
             engine: getCurrentModel(currentMode()),
             llm_config: getSavedLLMGatewayConfig(),
             source_filename: currentDocumentEdit.sourceFilename,
@@ -4790,7 +5256,7 @@
         });
 
         const tableHtml = data.table_html || data.html || "";
-        if (!tableHtml) throw new Error("后端未返回调整后的表格");
+        if (!tableHtml) throw new Error(ui.text("后端未返回调整后的表格"));
         const currentTable = docEditor.querySelector("table");
         pushDocUndoBeforeMutation("AI调整");
         if (currentTable) {
@@ -4813,11 +5279,11 @@
         setDocStatus(data.message || "AI 已完成表格调整。请检查结果后保存下载。");
         setDocFlowStatus("AI 已按自然语言命令完成表格调整，预览区内容已更新。确认无误后可点击“保存并下载”。");
       } catch (error) {
-        setDocStatus("AI 调整失败：" + error.message);
-        alert("AI 调整表格失败：" + error.message);
+        setDocStatus(ui.failure("AI 调整失败", "AI edit failed", error));
+        alert(ui.text(ui.failure("AI 调整表格失败", "Could not apply AI edits", error)));
       } finally {
         if (docAiCommandBtn) {
-          docAiCommandBtn.textContent = previousButtonText || "AI调整";
+          ui.set(docAiCommandBtn, "AI调整");
           docAiCommandBtn.disabled = !currentDocumentEdit.loaded;
         }
         if (docAiCommandInput) {
@@ -4829,7 +5295,7 @@
 
     async function saveEditedDocumentToServer() {
       if (!currentDocumentEdit.loaded || !docEditor) {
-        alert("请先载入当前结果表格再保存。" );
+        alert(ui.text("请先载入当前结果表格再保存。"));
         return;
       }
 
@@ -4837,7 +5303,7 @@
         if (currentDocumentEdit.previewLimited) {
           const rowPreviewText = currentDocumentEdit.totalRows ? `${currentDocumentEdit.previewRows || "部分"}/${currentDocumentEdit.totalRows} 行` : "部分行";
           const colPreviewText = currentDocumentEdit.totalCols ? `${currentDocumentEdit.previewCols || "部分"}/${currentDocumentEdit.totalCols} 列` : "部分列";
-          throw new Error(`当前编辑区只载入了 ${rowPreviewText}、${colPreviewText} 的预览。请使用主流程“导出/下载”按钮下载完整结果；如确需编辑后保存，请先在后端设置 EXCEL_SOURCE_PREVIEW_ROWS=0、EXCEL_SOURCE_PREVIEW_COLS=0 并重新载入完整表格。`);
+          throw ui.error(`当前编辑区只载入了 ${rowPreviewText}、${colPreviewText} 的预览。请使用主流程“导出/下载”按钮下载完整结果；如确需编辑后保存，请先在后端设置 EXCEL_SOURCE_PREVIEW_ROWS=0、EXCEL_SOURCE_PREVIEW_COLS=0 并重新载入完整表格。`, "Only a partial preview is loaded. Use Export or Download for the full results. To edit and save the complete table, set EXCEL_SOURCE_PREVIEW_ROWS=0 and EXCEL_SOURCE_PREVIEW_COLS=0 on the server and reload.");
         }
         clearTableCellSelection();
         const selectedFormat = normalizeOutputFormat(outputFormatSelect ? outputFormatSelect.value : currentOutputFormat);
@@ -4846,13 +5312,13 @@
           : (activeOutputTemplateKind || getOutputTemplateKind(activeOutputTemplateFile));
         const expectedExtension = getExpectedOutputExtension(expectedKind);
         const selectedMeta = OUTPUT_FORMAT_META[expectedKind] || OUTPUT_FORMAT_META.xlsx;
-        setDocStatus(`正在保存为 ${selectedMeta.label || expectedExtension}...`);
+        setDocStatus(ui.msg(`正在保存为 ${selectedMeta.label || expectedExtension}...`, `Saving as ${ui.english(selectedMeta.label || expectedExtension)}…`));
         const res = await apiJson(`${API_BASE}/table/edit/save`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             source_filename: currentDocumentEdit.sourceFilename,
-            html: docEditor.innerHTML,
+            html: editorHtmlForSubmission(),
             task_ids: currentTaskIds,
             batch_id: currentBatchId,
             output_kind: expectedKind,
@@ -4864,18 +5330,18 @@
         currentDocumentEdit.savedFilename = res.filename || "";
         currentDocumentEdit.savedDownloadUrl = res.download_url ? `${API_BASE}${res.download_url}` : "";
         if (currentDocumentEdit.savedDownloadUrl && !downloadUrlLooksLikeKind(currentDocumentEdit.savedDownloadUrl, expectedKind)) {
-          throw new Error(`当前选择应输出为 ${expectedExtension}，但后端返回了：${currentDocumentEdit.savedDownloadUrl}`);
+          throw ui.error(`当前选择应输出为 ${expectedExtension}，但后端返回了：${currentDocumentEdit.savedDownloadUrl}`, `Expected ${expectedExtension}. Server returned: ${currentDocumentEdit.savedDownloadUrl}`);
         }
         if (currentDocumentEdit.savedDownloadUrl) {
           currentDownloadUrl = currentDocumentEdit.savedDownloadUrl;
           updateMenuAvailability();
           await downloadResult(currentDocumentEdit.savedDownloadUrl);
         }
-        setDocStatus("已保存为处理后表格：" + (res.filename || ""));
+        setDocStatus(ui.msg("已保存为处理后表格：" + (res.filename || ""), "Edited table saved: " + (res.filename || "")));
         setDocFlowStatus("表格编辑结果已回写到主程序结果文件链路，可在历史文件中再次下载。" );
       } catch (error) {
-        setDocStatus("保存失败：" + error.message);
-        alert("保存处理后表格失败：" + error.message);
+        setDocStatus(ui.failure("保存失败", "Save failed", error));
+        alert(ui.text(ui.failure("保存处理后表格失败", "Could not save the edited table", error)));
       }
     }
 
@@ -4885,11 +5351,11 @@
       runState = "idle";
 
       progressBar.style.width = "0%";
-      progressStatus.textContent = "未开始";
-      step1.textContent = "等待";
-      step2.textContent = "等待";
-      step3.textContent = "等待";
-      step4.textContent = "等待";
+      ui.set(progressStatus, "未开始");
+      ui.set(step1, "等待");
+      ui.set(step2, "等待");
+      ui.set(step3, "等待");
+      ui.set(step4, "等待");
 
       if (simpleProgressBar) simpleProgressBar.style.width = "0%";
       if (simpleProgressStatus) simpleProgressStatus.textContent = "0%";
@@ -4900,8 +5366,8 @@
 
     function refreshProgress() {
       const statusText =
-        runState === "running" ? `进行中 ${progress}%` :
-        runState === "paused" ? `已暂停 ${progress}%` :
+        runState === "running" ? ui.msg(`进行中 ${progress}%`, `In progress ${progress}%`) :
+        runState === "paused" ? ui.msg(`已暂停 ${progress}%`, `Paused ${progress}%`) :
         runState === "stopped" ? "已终止" :
         runState === "done" ? "已完成" :
         runState === "error" ? "解析失败" :
@@ -4913,11 +5379,11 @@
       const s4 = progress >= 100 ? "完成" : (progress >= 70 ? "处理中" : "等待");
 
       progressBar.style.width = `${progress}%`;
-      progressStatus.textContent = statusText;
-      step1.textContent = s1;
-      step2.textContent = s2;
-      step3.textContent = s3;
-      step4.textContent = s4;
+      ui.set(progressStatus, statusText);
+      ui.set(step1, s1);
+      ui.set(step2, s2);
+      ui.set(step3, s3);
+      ui.set(step4, s4);
 
       if (simpleProgressBar) simpleProgressBar.style.width = `${progress}%`;
       if (simpleProgressStatus) simpleProgressStatus.textContent = `${progress}%`;
@@ -4932,7 +5398,8 @@
       const res = await apiFetch(url, options);
       if (!res.ok) {
         const text = await res.text();
-        let message = text || `请求失败: ${res.status}`;
+        if (!text) throw ui.error(`请求失败: ${res.status}`, `Request failed (HTTP ${res.status})`);
+        let message = text;
         try {
           const parsed = JSON.parse(text);
           if (parsed && typeof parsed.detail === "string") {
@@ -5070,7 +5537,8 @@
       if (!historyFileList) return;
 
       if (!files.length) {
-        historyFileList.innerHTML = `<div class="history-empty">历史文件夹目录为空。</div>`;
+        historyFileList.innerHTML = `<div class="history-empty" data-zh="历史文件夹目录为空。">No files in history.</div>`;
+        ui.bind(historyFileList);
         return;
       }
 
@@ -5078,33 +5546,36 @@
         <div class="history-file-row">
           <div class="history-file-name" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</div>
           <div class="history-file-size">${formatHistorySize(file.size)}</div>
-          <button class="btn history-download-btn" type="button" data-file="${escapeHtml(file.name)}">再次下载</button>
-          <button class="btn danger history-delete-btn" type="button" data-file="${escapeHtml(file.name)}">删除</button>
+          <button class="btn history-download-btn" type="button" data-file="${escapeHtml(file.name)}" data-zh="再次下载">Download again</button>
+          <button class="btn danger history-delete-btn" type="button" data-file="${escapeHtml(file.name)}" data-zh="删除">Delete</button>
         </div>
       `).join("");
+      ui.bind(historyFileList);
     }
 
     async function loadHistoryFiles() {
       if (!historyStatus || !historyFileList) return;
 
-      historyStatus.textContent = "正在读取 test_file 文件目录...";
-      historyFileList.innerHTML = `<div class="history-empty">加载中...</div>`;
+      ui.set(historyStatus, "正在读取 test_file 文件目录...");
+      historyFileList.innerHTML = `<div class="history-empty" data-zh="加载中...">Loading…</div>`;
+      ui.bind(historyFileList);
 
       try {
         const payload = await apiJson(`${API_BASE}/test_file`);
         const files = normalizeHistoryFiles(payload);
         renderHistoryFiles(files);
-        historyStatus.textContent = `共 ${files.length} 个历史文件。`;
+        ui.set(historyStatus, ui.msg(`共 ${files.length} 个历史文件。`, `${ui.count(files.length, "file")} in history.`));
       } catch (error) {
-        historyStatus.textContent = "读取失败：后端需要提供 GET /test_file 接口，返回文件名和大小。";
-        historyFileList.innerHTML = `<div class="history-empty">${escapeHtml(error.message)}</div>`;
+        ui.set(historyStatus, "读取失败：后端需要提供 GET /test_file 接口，返回文件名和大小。");
+        historyFileList.innerHTML = `<div class="history-empty"></div>`;
+        ui.set(historyFileList.firstElementChild, error.message);
       }
     }
 
     async function downloadHistoryFile(fileName) {
       if (!fileName) return;
       try { await downloadResult(API_BASE + "/download/" + encodeURIComponent(fileName)); }
-      catch (err) { alert(err.message); }
+      catch (err) { alert(ui.text(ui.reason(err))); }
     }
 
     function getCurrentDownloadHistoryFiles() {
@@ -5139,7 +5610,7 @@
       });
 
       if (!fallbackRes.ok) {
-        throw new Error((await fallbackRes.text()) || firstError || "删除失败");
+        throw new Error((await fallbackRes.text()) || firstError || ui.text("删除失败"));
       }
 
       return true;
@@ -5153,7 +5624,7 @@
       const fallbackRes = await apiFetch(`${API_BASE}/test_file/clear`, { method: "POST" });
 
       if (!fallbackRes.ok) {
-        throw new Error((await fallbackRes.text()) || firstError || "一键删除失败");
+        throw new Error((await fallbackRes.text()) || firstError || ui.text("一键删除失败"));
       }
 
       return true;
@@ -5161,26 +5632,26 @@
 
     async function deleteHistoryFile(fileName) {
       if (!fileName) return;
-      if (!confirm(`确定删除 test_file/${fileName}？`)) return;
+      if (!confirm(ui.choose(`确定删除 test_file/${fileName}？`, `Delete test_file/${fileName}?`))) return;
 
-      historyStatus.textContent = `正在删除 ${fileName}...`;
+      ui.set(historyStatus, ui.msg(`正在删除 ${fileName}...`, `Deleting ${fileName}…`));
       try {
         await deleteHistoryFileRequest(fileName);
         await loadHistoryFiles();
       } catch (error) {
-        historyStatus.textContent = `删除失败：${error.message}`;
+        ui.set(historyStatus, ui.msg(`删除失败：${error.message}`, `Could not delete file: ${ui.english(error.message)}`));
       }
     }
 
     async function deleteAllHistoryFiles() {
-      if (!confirm("确定删除 test_file 目录下的全部历史文件？")) return;
+      if (!confirm(ui.choose("确定删除 test_file 目录下的全部历史文件？", "Delete all files in test_file?"))) return;
 
-      historyStatus.textContent = "正在删除全部历史文件...";
+      ui.set(historyStatus, "正在删除全部历史文件...");
       try {
         await deleteAllHistoryFilesRequest();
         await loadHistoryFiles();
       } catch (error) {
-        historyStatus.textContent = `一键删除失败：${error.message}`;
+        ui.set(historyStatus, ui.msg(`一键删除失败：${error.message}`, `Could not delete all files: ${ui.english(error.message)}`));
       }
     }
 
@@ -5204,14 +5675,7 @@
       const thead = table.querySelector("thead");
       const tbody = table.querySelector("tbody");
 
-      thead.innerHTML = `
-        <tr>
-          <th>字段</th>
-          <th>提取值</th>
-          <th>来源文件</th>
-          <th>原文片段</th>
-        </tr>
-      `;
+      thead.innerHTML = `<tr>${fieldHeadings()}</tr>`;
       tbody.innerHTML = rows.map(row => `
         <tr>
           <td contenteditable="true">${escapeHtml(row.field)}</td>
@@ -5228,7 +5692,7 @@
       const doc = result && result.source_document;
       if (!doc || typeof doc.html !== "string") return null;
       return {
-        fileName: doc.file_name || result.source_file || "源文档",
+        fileName: doc.file_name || result.source_file || ui.choose("源文档", "Source document"),
         html: doc.html || ""
       };
     }
@@ -5265,7 +5729,7 @@
     function buildFallbackTraceItemsFromRows(rows) {
       return (rows || []).map((row, idx) => ({
         id: `fallback-${idx}`,
-        field: row.field || row.source || `数据 ${idx + 1}`,
+        field: row.field || row.source || ui.choose(`数据 ${idx + 1}`, `Data ${idx + 1}`),
         value: row.value || row.location || "",
         quote: row.evidence || row.location || "",
         search_text: row.search_text || row.evidence || row.location || row.value || "",
@@ -5309,7 +5773,7 @@
       const rowMap = new Map();
       (items || []).forEach((item, idx) => {
         const rowIndex = traceItemHasRowIndex(item) ? Number(item.row_index) : idx;
-        const field = String(item?.field || item?.label || `字段${idx + 1}`).trim();
+        const field = String(item?.field || item?.label || ui.choose(`字段${idx + 1}`, `Field ${idx + 1}`)).trim();
         if (!field) return;
         if (!rowMap.has(rowIndex)) {
           rowMap.set(rowIndex, { rowIndex, cells: new Map() });
@@ -5741,16 +6205,24 @@
       const details = [
         `定位可信度：${meta.label}`,
         Number.isFinite(Number(meta.score)) ? `综合分 ${Math.round(Number(meta.score))}/100` : "",
-        meta.reason || "",
+        ui.chinese(meta.reason || ""),
         meta.margin !== null && meta.margin !== undefined ? `候选差 ${meta.margin}` : "",
         meta.rawScore !== null && meta.rawScore !== undefined ? `后端原始匹配分 ${Math.round(Number(meta.rawScore))}` : ""
       ].filter(Boolean);
-      return `<span class="trace-confidence-dot trace-confidence-${meta.level}" role="img" aria-label="${escapeHtml(`定位可信度：${meta.label}`)}" title="${escapeHtml(details.join("；"))}"></span>`;
+      const label = `Match confidence: ${ui.english(meta.label)}`;
+      const info = [label,
+        Number.isFinite(Number(meta.score)) ? `Score ${Math.round(Number(meta.score))}/100` : "",
+        ui.english(meta.reason || ""),
+        meta.margin != null ? `Match margin ${meta.margin}` : "",
+        meta.rawScore != null ? `Raw score ${Math.round(Number(meta.rawScore))}` : ""
+      ].filter(Boolean).join("; ");
+      return `<span class="trace-confidence-dot trace-confidence-${meta.level}" role="img" ${ui.attr("aria-label", details[0], label)} ${ui.attr("title", details.join("；"), info)}></span>`;
     }
 
     function renderTraceValueButton(traceIndex, item, extraClass = "trace-cell-btn") {
       const valueText = getTraceDisplayValue(item);
       const fieldText = item?.field || item?.source_file || `数据 ${Number(traceIndex) + 1}`;
+      const fieldLabel = item?.field || item?.source_file || `Data ${Number(traceIndex) + 1}`;
       const editedClass = item && item.__edited ? " trace-cell-edited" : "";
       const previewValueAttr = item && Object.prototype.hasOwnProperty.call(item, "__preview_display_value")
         ? ` data-trace-preview-value="${escapeHtml(String(item.__preview_display_value ?? ""))}"`
@@ -5758,7 +6230,7 @@
       const confidenceDot = renderTraceConfidenceDot(item);
       if (!shouldAllowTraceCellLocate(item)) {
         return `
-          <span class="trace-data-static${editedClass}" data-trace-index="${traceIndex}"${previewValueAttr} title="表格类原文件仅支持整行定位：${escapeHtml(fieldText)}">
+          <span class="trace-data-static${editedClass}" data-trace-index="${traceIndex}"${previewValueAttr} ${ui.attr("title", `表格类原文件仅支持整行定位：${fieldText}`, `Spreadsheets support row lookup only: ${fieldLabel}`)}>
             <span class="trace-data-value-wrap">
               <span class="trace-data-value">${escapeHtml(valueText)}</span>
               ${confidenceDot}
@@ -5767,7 +6239,7 @@
         `;
       }
       return `
-        <button class="${extraClass}${editedClass}" type="button" data-trace-index="${traceIndex}" data-trace-editable="value"${previewValueAttr} title="单击定位到原文对应内容，双击修改：${escapeHtml(fieldText)}">
+        <button class="${extraClass}${editedClass}" type="button" data-trace-index="${traceIndex}" data-trace-editable="value"${previewValueAttr} ${ui.attr("title", `单击定位到原文对应内容，双击修改：${fieldText}`, `Click to locate the source, double-click to edit: ${fieldLabel}`)}>
           <span class="trace-data-value-wrap">
             <span class="trace-data-value">${escapeHtml(valueText)}</span>
             ${confidenceDot}
@@ -5782,18 +6254,23 @@
     }
 
     function getTraceSourceSectionTitle(section, index) {
-      const title = section?.querySelector?.("h3")?.textContent?.trim();
+      const heading = section?.querySelector?.("h3");
+      const title = (heading?.dataset.zh || heading?.textContent)?.trim();
       return title || `表格/工作表 ${Number(index) + 1}`;
     }
 
     function getTraceSourceSectionDescriptors() {
       const sections = getTraceSourceSectionsForDataPaging();
-      return sections.map((section, index) => ({
-        index,
-        section,
-        title: getTraceSourceSectionTitle(section, index),
-        normText: normalizeTraceSearchText(section.textContent || "")
-      }));
+      return sections.map((section, index) => {
+        const heading = section.querySelector("h3");
+        const title = getTraceSourceSectionTitle(section, index);
+        const generated = !heading?.textContent.trim() || heading.dataset.zh;
+        return {
+          index, section, title,
+          englishTitle: generated ? englishTraceTitle(title) : title,
+          normText: normalizeTraceSearchText(section.textContent || "")
+        };
+      });
     }
 
 
@@ -5838,7 +6315,9 @@
       const defaultHeaderOnly = textNorm === normalizeTraceSearchText("字段 提取值 来源文件 原文片段")
         || textNorm === normalizeTraceSearchText("字段 提取值")
         || textNorm === normalizeTraceSearchText("字段提取值来源文件原文片段")
-        || textNorm === normalizeTraceSearchText("字段提取值");
+        || textNorm === normalizeTraceSearchText("字段提取值")
+        || textNorm === normalizeTraceSearchText("Field Extracted value Source file Source excerpt")
+        || textNorm === normalizeTraceSearchText("Field Extracted value");
       return Boolean(isEditorPlaceholder && defaultHeaderOnly);
     }
 
@@ -5879,6 +6358,7 @@
           sourceType: "preview",
           section: table,
           title: title || `预览表格 ${index + 1}`,
+          englishTitle: title || `Preview table ${index + 1}`,
           normText: normalizeTraceSearchText(table.textContent || ""),
           previewRowCount: getPreviewTableDataRowCount(table)
         };
@@ -5926,8 +6406,8 @@
       const title = descriptor.title || `预览表格 ${tableIndex + 1}`;
       return `
         <section class="trace-source-sheet trace-source-preview-sheet" data-source-table="${tableIndex}" data-preview-table-index="${tableIndex}">
-          <h3>${escapeHtml(title)}</h3>
-          <table class="trace-source-table trace-source-preview-table"><tbody>${rowsHtml || `<tr><td>该预览表格为空。</td></tr>`}</tbody></table>
+          <h3 data-zh="${escapeHtml(title)}">${escapeHtml(descriptor.englishTitle || `Preview table ${tableIndex + 1}`)}</h3>
+          <table class="trace-source-table trace-source-preview-table"><tbody>${rowsHtml || `<tr><td data-zh="该预览表格为空。">This preview table is empty.</td></tr>`}</tbody></table>
         </section>
       `;
     }
@@ -5935,11 +6415,11 @@
     function buildTraceSourceHtmlFromPreviewEditTables() {
       const descriptors = getTracePreviewTableDescriptors();
       if (!descriptors.length) return "";
-      const fileName = currentDocumentEdit.sourceFilename || currentSourceFile || currentTraceSourceName || "预览编辑表格";
+      const fileName = currentDocumentEdit.sourceFilename || currentSourceFile || currentTraceSourceName || ui.choose("预览编辑表格", "Table preview");
       const sectionsHtml = descriptors.map(renderPreviewTableAsTraceSourceSection).join("");
       return `
         <div class="trace-source-document trace-source-preview-document" data-source-file="${escapeHtml(fileName)}">
-          <div class="trace-source-title">${escapeHtml(fileName)}（直接使用预览编辑区表格）</div>
+          <div class="trace-source-title">${escapeHtml(fileName)}${ui.span("（直接使用预览编辑区表格）", " (from the table preview)")}</div>
           ${sectionsHtml}
         </div>
       `;
@@ -6081,6 +6561,7 @@
         kind: desc.sourceType === "preview" ? "preview" : "source",
         sourceIndex: desc.index,
         title: desc.title,
+        englishTitle: desc.englishTitle,
         basis: grouping.basis,
         basisLabel: grouping.label,
         previewTable: desc.sourceType === "preview" ? desc.section : null,
@@ -6162,22 +6643,32 @@
       return Math.max(1, Number(totalCount) || 1);
     }
 
+    function englishTraceTitle(title) {
+      return title.replace(/^第 (\d+) 页 \/ 共 (\d+) 页$/, "Page $1 of $2")
+        .replace(/^第 (\d+) 页 · 表格 (\d+)$/, "Page $1 · Table $2")
+        .replace(/^表格 (\d+)$/, "Table $1")
+        .replace(/^预览表格 (\d+)$/, "Preview table $1")
+        .replace(/^表格\/工作表 (\d+)$/, "Table/sheet $1");
+    }
+
     function renderTraceDataPager(groups, pageIndex, modeLabel = "行") {
       const totalPages = Math.max(1, groups.length);
       const safeIndex = Math.max(0, Math.min(Number(pageIndex) || 0, totalPages - 1));
       const current = groups[safeIndex] || groups[0] || { title: "全部提取数据", totalCount: 0 };
+      const unit = modeLabel === "行" ? "row" : "item";
+      const groupTitle = group => group.englishTitle || ui.english(group.title);
       const options = groups.map((group, idx) => {
         const countText = group.totalCount || 0;
-        return `<option value="${idx}"${idx === safeIndex ? " selected" : ""}>${escapeHtml(group.title)}（${countText} ${modeLabel}）</option>`;
+        return `<option value="${idx}"${idx === safeIndex ? " selected" : ""} data-zh="${escapeHtml(group.title)}（${countText} ${modeLabel}）">${escapeHtml(groupTitle(group))} (${ui.count(countText, unit)})</option>`;
       }).join("");
       const sourceText = current.kind === "unmatched" ? "未匹配数据页" : (current.basisLabel || "按表格/工作表分页");
       return `
-        <div class="trace-data-pager" aria-label="提取数据表按表格分页">
-          <span class="trace-data-pager-label">${sourceText}</span>
-          <button class="btn" type="button" data-trace-data-page="prev"${safeIndex <= 0 ? " disabled" : ""}>上一表格</button>
-          <select class="trace-data-page-select" aria-label="切换表格/工作表"${totalPages <= 1 ? " disabled" : ""}>${options}</select>
-          <button class="btn" type="button" data-trace-data-page="next"${safeIndex >= totalPages - 1 ? " disabled" : ""}>下一表格</button>
-          <span class="trace-data-pager-status">第 ${safeIndex + 1} / ${totalPages} 个表格/工作表：${escapeHtml(current.title)}，本页 ${current.totalCount || 0} ${modeLabel}</span>
+        <div class="trace-data-pager" aria-label="Browse extracted tables" data-zh-aria-label="提取数据表按表格分页">
+          <span class="trace-data-pager-label">${ui.span(sourceText)}</span>
+          <button class="btn" type="button" data-trace-data-page="prev"${safeIndex <= 0 ? " disabled" : ""} data-zh="上一表格">Previous</button>
+          <select class="trace-data-page-select" aria-label="Switch table or sheet" data-zh-aria-label="切换表格/工作表"${totalPages <= 1 ? " disabled" : ""}>${options}</select>
+          <button class="btn" type="button" data-trace-data-page="next"${safeIndex >= totalPages - 1 ? " disabled" : ""} data-zh="下一表格">Next</button>
+          <span class="trace-data-pager-status" data-zh="第 ${safeIndex + 1} / ${totalPages} 个表格/工作表：${escapeHtml(current.title)}，本页 ${current.totalCount || 0} ${modeLabel}">Table ${safeIndex + 1} of ${totalPages}: ${escapeHtml(groupTitle(current))} · ${ui.count(current.totalCount || 0, unit)}</span>
         </div>
       `;
     }
@@ -6309,19 +6800,20 @@
 
     function renderTraceRowLocateButton(label, traceIndices, rowPayload = null, rowUid = "") {
       const rowLocate = buildTraceRowLocateDataAttributes(traceIndices, rowPayload, rowUid);
+      const rowLabel = label.replace(/^第 (\d+) 行$/, "Row $1").replace(/^第 (\d+) 项$/, "Item $1");
       if (!shouldAllowTraceRowLocateForTraceIndices(rowLocate.uniqueIndices)) {
-        return `<span class="trace-row-locate-text" title="DOCX 原文件仅支持点击数据单元格定位">${escapeHtml(label)}</span>`;
+        return `<span class="trace-row-locate-text" data-zh-title="DOCX 原文件仅支持点击数据单元格定位" title="Click a data cell to locate text in a DOCX file" data-zh="${escapeHtml(label)}">${escapeHtml(rowLabel)}</span>`;
       }
       const attrText = rowLocate.attrText ? ` ${rowLocate.attrText}` : "";
       const title = rowLocate.uniqueIndices.length || rowLocate.payloadText ? "单击按整行定位并高亮原表格整行" : "该行暂无可定位原文数据";
-      return `<button class="trace-row-locate-btn" type="button"${attrText} title="${title}">${escapeHtml(label)}</button>`;
+      return `<button class="trace-row-locate-btn" type="button"${attrText} ${ui.attr("title", title)} data-zh="${escapeHtml(label)}">${escapeHtml(rowLabel)}</button>`;
     }
 
     function renderTraceRowLocateTrAttributes(traceIndices, rowPayload = null, rowUid = "") {
       const rowLocate = buildTraceRowLocateDataAttributes(traceIndices, rowPayload, rowUid);
       if (!shouldAllowTraceRowLocateForTraceIndices(rowLocate.uniqueIndices)) return "";
       if (!rowLocate.attrText && !rowLocate.payloadText) return "";
-      return ` class="trace-row-clickable" ${rowLocate.attrText} title="单击整行定位并高亮原表格整行"`;
+      return ` class="trace-row-clickable" ${rowLocate.attrText} data-zh-title="单击整行定位并高亮原表格整行" title="Click to locate and highlight the entire source row"`;
     }
 
     function renderPreviewCellForTracePage(cell) {
@@ -6402,7 +6894,13 @@
         : Array.from({ length: maxCols }, (_, idx) => `列 ${idx + 1}`);
       const lookup = buildPreviewTraceIndexLookup(allItems);
       const rowOffset = group && group.kind === "preview" ? getPreviewTableRowOffset(group.sourceIndex) : 0;
-      const thead = `<thead><tr><th class="trace-row-head">行号</th>${headerLabels.map(label => `<th>${escapeHtml(label)}</th>`).join("")}</tr></thead>`;
+      const headings = headerLabels.map((label, index) => {
+        const header = headerCells[index];
+        if (!header || !getPreviewCellText(header)) return `<th data-zh="${label}">Column ${index + 1}</th>`;
+        if (header.dataset.uiHeading) return `<th>${ui.span(header.dataset.uiHeading)}</th>`;
+        return `<th>${escapeHtml(label)}</th>`;
+      }).join("");
+      const thead = `<thead><tr><th class="trace-row-head" data-zh="行号">Row</th>${headings}</tr></thead>`;
       const tbody = dataRows.length ? dataRows.map((row, rowIdx) => {
         const cells = getDirectPreviewRowCells(row);
         const directRowTraceIndices = getTraceIndicesForGlobalResultRow(rowOffset + rowIdx);
@@ -6448,7 +6946,7 @@
         const rowUid = `preview:${group?.sourceIndex ?? 0}:${rowIdx}`;
         const trAttrs = renderTraceRowLocateTrAttributes(rowTraceIndices, rowPayload, rowUid);
         return `<tr${trAttrs}><td class="trace-row-head">${renderTraceRowLocateButton(`第 ${rowIdx + 1} 行`, rowTraceIndices, rowPayload, rowUid)}</td>${tds}</tr>`;
-      }).join("") : `<tr><td class="trace-row-head">—</td><td colspan="${Math.max(1, maxCols)}"><span class="trace-cell-empty">该预览表格没有数据行，但仍按预览编辑区表格顺序保留此页。</span></td></tr>`;
+      }).join("") : `<tr><td class="trace-row-head">—</td><td colspan="${Math.max(1, maxCols)}"><span class="trace-cell-empty" data-zh="该预览表格没有数据行，但仍按预览编辑区表格顺序保留此页。">This empty table keeps its place in the preview order.</span></td></tr>`;
       return `<table class="trace-data-table"><colgroup><col style="width:72px"></colgroup>${thead}<tbody>${tbody}</tbody></table>`;
     }
 
@@ -6470,7 +6968,7 @@
       const thead = `
         <thead>
           <tr>
-            <th class="trace-row-head">行号</th>
+            <th class="trace-row-head" data-zh="行号">Row</th>
             ${model.fields.map(field => `<th>${escapeHtml(field)}</th>`).join("")}
           </tr>
         </thead>
@@ -6498,7 +6996,7 @@
             ${cellsHtml}
           </tr>
         `;
-      }).join("") : `<tr><td class="trace-row-head">—</td><td colspan="${Math.max(1, model.fields.length)}"><span class="trace-cell-empty">该原文表格/工作表暂无对应提取数据。</span></td></tr>`;
+      }).join("") : `<tr><td class="trace-row-head">—</td><td colspan="${Math.max(1, model.fields.length)}"><span class="trace-cell-empty" data-zh="该原文表格/工作表暂无对应提取数据。">No extracted data for this source table or sheet.</span></td></tr>`;
       return `${renderTraceDataPager(groups, safePageIndex, "行")}<table class="trace-data-table"><colgroup><col style="width:72px"></colgroup>${thead}<tbody>${tbody}</tbody></table>`;
     }
 
@@ -6520,21 +7018,21 @@
         const rowUid = `flat:${group?.kind || "all"}:${group?.sourceIndex ?? -1}:${traceIndex}`;
         const trAttrs = renderTraceRowLocateTrAttributes(rowTraceIndices, rowPayload, rowUid);
         const actionHtml = getTraceOriginalFileKind(item) === "unknown"
-          ? `<button class="trace-locate-link" type="button" data-trace-index="${traceIndex}">定位</button>`
+          ? `<button class="trace-locate-link" type="button" data-trace-index="${traceIndex}" data-zh="定位">Locate</button>`
           : `<span class="trace-cell-empty">—</span>`;
         return `
           <tr${trAttrs}>
             <td class="trace-row-head">${renderTraceRowLocateButton(rowHint, rowTraceIndices, rowPayload, rowUid)}</td>
-            <td>${escapeHtml(fieldText)}</td>
+            <td>${item.field || item.source_file ? escapeHtml(fieldText) : ui.span(fieldText, `Data ${Number(traceIndex) + 1}`)}</td>
             <td>${renderTraceValueButton(traceIndex, { ...item, value: valueText }, "trace-data-btn")}</td>
             <td>${actionHtml}</td>
           </tr>
         `;
-      }).join("") : `<tr><td class="trace-row-head">—</td><td colspan="3"><span class="trace-cell-empty">该原文表格/工作表暂无对应提取数据。</span></td></tr>`;
+      }).join("") : `<tr><td class="trace-row-head">—</td><td colspan="3"><span class="trace-cell-empty" data-zh="该原文表格/工作表暂无对应提取数据。">No extracted data for this source table or sheet.</span></td></tr>`;
       return `
         ${renderTraceDataPager(groups, safePageIndex, "项")}
         <table class="trace-data-table trace-flat-table">
-          <thead><tr><th>序号</th><th>字段</th><th>提取值</th><th>操作</th></tr></thead>
+          <thead><tr><th data-zh="序号">No.</th><th data-zh="字段">Field</th><th data-zh="提取值">Extracted value</th><th data-zh="操作">Action</th></tr></thead>
           <tbody>${rows}</tbody>
         </table>
       `;
@@ -6555,7 +7053,8 @@
       if (!traceDataList) return;
       if (!currentTraceItems.length) {
         const previewOnlyHtml = renderTracePreviewOnlyTable();
-        traceDataList.innerHTML = previewOnlyHtml || `<div class="trace-empty">暂无可定位数据。</div>`;
+        traceDataList.innerHTML = previewOnlyHtml || `<div class="trace-empty" data-zh="暂无可定位数据。">No data to locate yet.</div>`;
+        ui.bind(traceDataList);
         updateTraceSearchControls();
         if (options.preserveSearch && traceSearchInput && traceSearchInput.value.trim()) {
           const matches = findTraceSearchMatches(traceSearchInput.value.trim());
@@ -6566,6 +7065,7 @@
       }
       const matrixHtml = renderTraceMatrixTable(currentTraceItems);
       traceDataList.innerHTML = matrixHtml || renderTraceFlatTable(currentTraceItems);
+      ui.bind(traceDataList);
       updateTraceSearchControls();
       if (options.preserveSearch && traceSearchInput && traceSearchInput.value.trim()) {
         const matches = findTraceSearchMatches(traceSearchInput.value.trim());
@@ -6577,6 +7077,7 @@
     function createTraceValueButtonElement(traceIndex, item, extraClass = "trace-cell-btn") {
       const template = document.createElement("template");
       template.innerHTML = renderTraceValueButton(traceIndex, item, extraClass).trim();
+      ui.bind(template.content);
       return template.content.firstElementChild;
     }
 
@@ -6670,7 +7171,7 @@
       syncTraceEditToCurrentResults(item, newValue);
       if (traceStatus) {
         const fieldText = item.field || item.label || "提取值";
-        traceStatus.textContent = `已修改：${fieldText} → ${newValue || "空值"}。单击该单元格仍可按原始来源定位。`;
+        ui.set(traceStatus, ui.msg(`已修改：${fieldText} → ${newValue || "空值"}。单击该单元格仍可按原始来源定位。`, `Edited ${item.field || item.label || "Extracted value"} → ${newValue || "empty"}. Click the cell to locate its original source.`));
       }
       return true;
     }
@@ -6681,7 +7182,7 @@
       const item = currentTraceItems[traceIndex];
       if (!item) return;
       if (!shouldAllowTraceCellLocate(item)) {
-        if (traceStatus) traceStatus.textContent = getTraceLocatePolicyText("table");
+        if (traceStatus) ui.set(traceStatus, getTraceLocatePolicyText("table"));
         return;
       }
 
@@ -6694,7 +7195,7 @@
       input.type = "text";
       input.className = "trace-edit-input";
       input.value = oldValue;
-      input.setAttribute("aria-label", "修改提取值");
+      ui.set(input, ui.msg("修改提取值", "Edit extracted value"), "aria-label");
 
       let done = false;
       const restoreButton = () => {
@@ -6715,7 +7216,7 @@
         if (done) return;
         done = true;
         restoreButton();
-        if (traceStatus) traceStatus.textContent = "已取消修改。";
+        if (traceStatus) ui.set(traceStatus, "已取消修改。");
       };
 
       parent.replaceChild(input, button);
@@ -6742,7 +7243,7 @@
     function getTraceDocxTableLabel(section, index) {
       const sourceDoc = section ? section.closest(".trace-source-document") : null;
       const sourceTitle = sourceDoc ? String(sourceDoc.querySelector(".trace-source-title")?.textContent || "").trim() : "";
-      const tableTitle = section ? String(section.querySelector("h3")?.textContent || `表格/工作表 ${Number(index) + 1}`).trim() : `表格/工作表 ${Number(index) + 1}`;
+      const tableTitle = section?.querySelector("h3")?.textContent.trim() || ui.choose(`表格/工作表 ${Number(index) + 1}`, `Table/sheet ${Number(index) + 1}`);
       return sourceTitle ? `${sourceTitle} · ${tableTitle}` : tableTitle;
     }
 
@@ -6801,7 +7302,8 @@
       currentTraceSourceName = bundle.sourceName || currentSourceFile || "";
 
       if (traceSourceView) {
-        traceSourceView.innerHTML = currentTraceSourceHtml || `<div class="trace-empty">后端尚未返回原文预览。新任务完成后会自动保存源文档定位信息。</div>`;
+        traceSourceView.innerHTML = currentTraceSourceHtml || `<div class="trace-empty" data-zh="后端尚未返回原文预览。新任务完成后会自动保存源文档定位信息。">No source preview yet. Source locations are saved when a task finishes.</div>`;
+        bindTraceSourceLabels();
         initializeTraceDocxTablePager({ resetPage: true });
       }
 
@@ -6818,9 +7320,10 @@
             : (originalKind === "pdf"
               ? "PDF 原文件：点击数据单元格或整行可跳转到页内原文/表格位置。"
               : "点击左侧数据可跳转至原文。双击数据单元格可修改内容。"));
-        traceStatus.textContent = currentTraceItems.length
-          ? `已生成 ${currentTraceItems.length} 个可定位数据。${policyText}${sourceText}`
-          : `暂无可定位数据。${sourceText}`;
+        const source = currentTraceSourceName ? ` Source: ${currentTraceSourceName}` : "";
+        ui.set(traceStatus, currentTraceItems.length
+          ? ui.msg(`已生成 ${currentTraceItems.length} 个可定位数据。${policyText}${sourceText}`, `${ui.count(currentTraceItems.length, "item")} with source locations. ${ui.english(policyText)}${source}`)
+          : ui.msg(`暂无可定位数据。${sourceText}`, `No data to locate yet.${source}`));
       }
 
       if (!traceDataList) return;
@@ -6832,9 +7335,32 @@
     }
 
 
+    function bindTraceSourceLabels() {
+      if (!currentTraceSourceHtml || traceSourceView.querySelector(".trace-source-preview-document")) ui.bind(traceSourceView);
+      for (const heading of traceSourceView.querySelectorAll(".trace-source-pdf-document h3, .trace-source-docx [data-source-table] > h3")) {
+        const original = heading.textContent.replace(/^Page (\d+) of (\d+)$/, "第 $1 页 / 共 $2 页")
+          .replace(/^Page (\d+) · Table (\d+)$/, "第 $1 页 · 表格 $2")
+          .replace(/^Table (\d+)$/, "表格 $1");
+        const translated = englishTraceTitle(original);
+        if (original !== translated) {
+          heading.dataset.zh = original;
+          ui.set(heading, ui.msg(original, translated));
+        }
+      }
+      const title = traceSourceView.querySelector(".trace-source-pdf-document > .trace-source-title");
+      if (title && /(?:（PDF 原文追溯）| \(PDF source\))$/.test(title.textContent)) {
+        const filename = title.textContent.replace(/(?:（PDF 原文追溯）| \(PDF source\))$/, "");
+        ui.set(title, ui.msg(`${filename}（PDF 原文追溯）`, `${filename} (PDF source)`));
+      }
+      for (const notice of traceSourceView.querySelectorAll(".trace-source-truncated, .trace-source-pdf-document > .trace-empty")) {
+        ui.set(notice, notice.textContent);
+      }
+    }
+
     function resetTraceSourceView() {
       if (!traceSourceView) return;
-      traceSourceView.innerHTML = currentTraceSourceHtml || `<div class="trace-empty">暂无原文预览。</div>`;
+      traceSourceView.innerHTML = currentTraceSourceHtml || `<div class="trace-empty" data-zh="暂无原文预览。">No source preview available.</div>`;
+      bindTraceSourceLabels();
       initializeTraceDocxTablePager();
     }
 
@@ -6885,9 +7411,9 @@
         if (el) el.disabled = !enabled;
       });
       if (traceSearchHint) {
-        traceSearchHint.textContent = enabled
+        ui.set(traceSearchHint, enabled
           ? "搜索范围：全部提取数据（包括未显示分页）。按 Enter 会选择最优候选，并联动左侧数据与右侧原文定位。"
-          : "暂无可搜索的提取数据表。完成新任务或载入预览编辑表格后会自动启用搜索。";
+          : "暂无可搜索的提取数据表。完成新任务或载入预览编辑表格后会自动启用搜索。");
       }
       if (!enabled) clearTraceSearchMatches();
     }
@@ -6966,7 +7492,7 @@
 
     function getTraceVisibleRowLabel(row, fallbackIndex) {
       const head = row?.querySelector?.(".trace-row-head");
-      const text = getTraceDataCellText(head).replace(/\s+/g, " ").trim();
+      const text = head?.querySelector("[data-zh]")?.dataset.zh || getTraceDataCellText(head).replace(/\s+/g, " ").trim();
       return text || `第 ${Number(fallbackIndex) + 1} 行`;
     }
 
@@ -7018,7 +7544,8 @@
               rowIndex,
               cellIndex,
               rowLabel: getTraceVisibleRowLabel(row, rowIndex),
-              fieldText: getTraceDataCellText(headerCell) || `第 ${cellIndex} 列`,
+              fieldText: headerCell?.dataset.zh || getTraceDataCellText(headerCell) || `第 ${cellIndex} 列`,
+              fieldEnglish: headerCell?.dataset.zh ? ui.english(headerCell.dataset.zh).replace(/^列 (\d+)$/, "Column $1") : getTraceDataCellText(headerCell) || `Column ${cellIndex}`,
               valueText: cellText,
               rowText,
               score
@@ -7036,6 +7563,7 @@
               cellIndex: 0,
               rowLabel: getTraceVisibleRowLabel(row, rowIndex),
               fieldText: "整行",
+              fieldEnglish: "Entire row",
               valueText: rowText,
               rowText,
               score: rowScore
@@ -7061,6 +7589,7 @@
           cellIndex: Number.isInteger(Number(item?.col_index)) ? Number(item.col_index) : 0,
           rowLabel: traceItemHasRowIndex(item) ? `第 ${Number(item.row_index) + 1} 行${item?.row_label ? ` · ${item.row_label}` : ""}` : `第 ${traceIndex + 1} 项`,
           fieldText: String(item?.field || item?.label || "匹配列"),
+          fieldEnglish: String(item?.field || item?.label || "Matched column"),
           valueText: String(item?.display_value ?? item?.value ?? item?.original_value ?? ""),
           score
         };
@@ -7089,11 +7618,16 @@
       });
     }
 
+    function englishSearchRow(label) {
+      return label.replace(/^第 (\d+) 行/, "Row $1").replace(/^第 (\d+) 项/, "Item $1");
+    }
+
     function renderTraceSearchResults(matches, query) {
       if (!traceSearchResults) return;
       currentTraceSearchVisibleMatches = matches || [];
       if (!matches.length) {
-        traceSearchResults.innerHTML = `<span class="trace-empty">未在左侧提取数据表中找到“${escapeHtml(query)}”。</span>`;
+        traceSearchResults.innerHTML = `<span class="trace-empty">${ui.span(`未在左侧提取数据表中找到“${query}”。`, `No results for “${query}” in the extracted data.`)}</span>`;
+        ui.bind(traceSearchResults);
         traceSearchResults.classList.remove("hidden");
         return;
       }
@@ -7101,14 +7635,17 @@
         const rowText = match.rowLabel || `第 ${Number(match.rowIndex) + 1} 行`;
         const fieldText = match.fieldText || "匹配列";
         const valueText = match.valueText || "";
+        const label = `${rowText} · ${fieldText}`;
+        const translated = `${englishSearchRow(rowText)} · ${match.fieldEnglish || match.fieldText || "Matched column"}`;
         return `
-          <button class="trace-search-result" type="button" data-visible-search-index="${visibleIndex}" title="点击定位左侧提取数据表：${escapeHtml(rowText)} · ${escapeHtml(fieldText)} → ${escapeHtml(valueText)}">
-            ${escapeHtml(rowText)} · ${escapeHtml(fieldText)}<strong>${escapeHtml(valueText)}</strong>
+          <button class="trace-search-result" type="button" data-visible-search-index="${visibleIndex}" ${ui.attr("title", `点击定位左侧提取数据表：${label} → ${valueText}`, `Locate in extracted data: ${translated} → ${valueText}`)}>
+            ${ui.span(label, translated)}<strong>${escapeHtml(valueText)}</strong>
           </button>
         `;
       }).join("");
-      const more = matches.length > 12 ? `<span class="trace-search-hint">另有 ${matches.length - 12} 个匹配项，请缩小关键词。</span>` : "";
+      const more = matches.length > 12 ? `<span class="trace-search-hint">${ui.span(`另有 ${matches.length - 12} 个匹配项，请缩小关键词。`, `${matches.length - 12} more. Refine your search.`)}</span>` : "";
       traceSearchResults.innerHTML = shown + more;
+      ui.bind(traceSearchResults);
       traceSearchResults.classList.remove("hidden");
     }
 
@@ -7125,7 +7662,7 @@
         target.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" });
       }
       if (traceStatus) {
-        traceStatus.textContent = `已定位左侧提取数据表：${match.rowLabel || "当前行"} · ${match.fieldText || "匹配列"} → ${match.valueText || ""}`;
+        ui.set(traceStatus, ui.msg(`已定位左侧提取数据表：${match.rowLabel || "当前行"} · ${match.fieldText || "匹配列"} → ${match.valueText || ""}`, `Located in extracted data: ${englishSearchRow(match.rowLabel || "Current row")} · ${match.fieldEnglish || match.fieldText || "Matched column"} → ${match.valueText || ""}`));
       }
     }
 
@@ -7134,7 +7671,7 @@
       const query = traceSearchInput ? traceSearchInput.value.trim() : "";
       if (!query) {
         clearTraceSearchMatches();
-        if (!silent && traceStatus) traceStatus.textContent = "请输入要搜索的提取数据，例如城市名、字段名或数值。";
+        if (!silent && traceStatus) ui.set(traceStatus, "请输入要搜索的提取数据，例如城市名、字段名或数值。");
         return [];
       }
       const matches = findTraceSearchMatches(query);
@@ -7142,11 +7679,11 @@
       renderTraceSearchResults(matches, query);
 
       if (!matches.length) {
-        if (traceStatus) traceStatus.textContent = `未在提取数据中找到：${query}`;
+        if (traceStatus) ui.set(traceStatus, ui.msg(`未在提取数据中找到：${query}`, `No matches in extracted data: ${query}`));
         return [];
       }
       if (traceStatus) {
-        traceStatus.textContent = `已找到 ${matches.length} 个匹配项：${query}。选择候选会联动左侧数据与右侧原文。`;
+        ui.set(traceStatus, ui.msg(`已找到 ${matches.length} 个匹配项：${query}。选择候选会联动左侧数据与右侧原文。`, `Matches for “${query}”: ${matches.length}. Select a match to locate it in the table and source document.`));
       }
       if (locateFirst) locateVisibleTraceSearchMatch(0);
       return matches;
@@ -8009,11 +8546,11 @@
       const normalized = Array.from(new Set((indices || []).map(Number).filter(idx => Number.isInteger(idx) && idx >= 0)));
       const rowPayload = options.rowPayload || null;
       if (!shouldAllowTraceRowLocateForTraceIndices(normalized)) {
-        if (traceStatus) traceStatus.textContent = getTraceLocatePolicyText("docx");
+        if (traceStatus) ui.set(traceStatus, getTraceLocatePolicyText("docx"));
         return;
       }
       if (!normalized.length && !rowPayload) {
-        if (traceStatus) traceStatus.textContent = "该行暂无可定位的原文数据。";
+        if (traceStatus) ui.set(traceStatus, "该行暂无可定位的原文数据。");
         return;
       }
       if (!options.keepPage && normalized.length) ensureTraceDataPageForTraceIndex(normalized[0]);
@@ -8054,13 +8591,14 @@
           const modeText = payloadRowTarget && payloadRowTarget === target
             ? "可见整行校验定位"
             : (rowIndexMappedTarget && rowIndexMappedTarget === target ? "源表行号映射定位" : "整行定位");
-          traceStatus.textContent = `已按${modeText}：第 ${options.rowLabel || "当前"} 行`;
+          const rowLabel = options.rowLabel && options.rowLabel !== "当前" ? `row ${options.rowLabel}` : "current row";
+          ui.set(traceStatus, ui.msg(`已按${modeText}：第 ${options.rowLabel || "当前"} 行`, `Located ${rowLabel} by ${ui.english(modeText)}.`));
         }
         return;
       }
 
       if (traceStatus) {
-        traceStatus.textContent = "未能可靠定位该整行：没有源行坐标，且可见整行指纹未找到唯一匹配。已停止跳转，避免误定位。";
+        ui.set(traceStatus, "未能可靠定位该整行：没有源行坐标，且可见整行指纹未找到唯一匹配。已停止跳转，避免误定位。");
       }
     }
 
@@ -8190,10 +8728,11 @@
         if (traceStatus) {
           const label = item.field || "提取数据";
           const value = item.value || item.search_text || "原文片段";
-          traceStatus.textContent = `${String(item.source_selector || item.source_block || "").trim() ? "已精确定位" : "已定位候选"}：${label} → ${value}`;
+          const exact = String(item.source_selector || item.source_block || "").trim();
+          ui.set(traceStatus, ui.msg(`${exact ? "已精确定位" : "已定位候选"}：${label} → ${value}`, `${exact ? "Exact match" : "Possible match"}: ${item.field || "Extracted data"} → ${item.value || item.search_text || "Source excerpt"}`));
         }
       } else if (traceStatus) {
-        traceStatus.textContent = "未能在原文预览中精确匹配该数据；可查看来源片段或尝试重新解析。";
+        ui.set(traceStatus, "未能在原文预览中精确匹配该数据；可查看来源片段或尝试重新解析。");
       }
     }
 
@@ -8217,7 +8756,7 @@
         currentSourceHeaderMap = rowModeItems[0].result.source_header_map || {};
 
         renderRowsTable(currentRowColumns, currentRowData);
-        activatePreviewEditTable(`已生成 ${currentRowData.length} 行、${currentRowColumns.length} 列结果，可直接预览和编辑。`);
+        activatePreviewEditTable(ui.msg(`已生成 ${currentRowData.length} 行、${currentRowColumns.length} 列结果，可直接预览和编辑。`, `${ui.count(currentRowData.length, "row")} and ${ui.count(currentRowColumns.length, "column")} ready to preview and edit.`));
 
         renderTraceLocator();
         return;
@@ -8233,7 +8772,7 @@
         renderTraceLocator([]);
         renderFieldsTable([]);
         const emptyBody = document.querySelector("#previewPanel tbody");
-        if (emptyBody) emptyBody.innerHTML = `<tr><td colspan="4">暂无表格结果</td></tr>`;
+        if (emptyBody) emptyBody.innerHTML = `<tr><td colspan="4" data-ui-heading="暂无表格结果">${ui.text("暂无表格结果")}</td></tr>`;
         setDocEditorEnabled(false);
         setDocStatus("暂无可编辑的表格结果。");
         return;
@@ -8242,7 +8781,7 @@
       renderTraceLocator(rows);
 
       renderFieldsTable(rows);
-      activatePreviewEditTable(`已生成 ${rows.length} 条字段结果，可直接预览和编辑。`);
+      activatePreviewEditTable(ui.msg(`已生成 ${rows.length} 条字段结果，可直接预览和编辑。`, `${ui.count(rows.length, "field")} ready to preview and edit.`));
     }
 
     function getPreviewTableData() {
@@ -8347,20 +8886,25 @@
       const resolvedMeta = OUTPUT_FORMAT_META[resolvedFormat] || OUTPUT_FORMAT_META.xlsx;
 
       if (outputCurrentFile) {
-        outputCurrentFile.textContent = filename || (currentDownloadUrl ? `已生成 ${resolvedMeta.label} 下载链接` : (hasTask ? "已有任务结果，可选择输出方式后生成下载文件。" : "暂无输出文件"));
+        ui.set(outputCurrentFile, filename ? ui.msg(filename, filename) : currentDownloadUrl
+          ? ui.msg(`已生成 ${resolvedMeta.label} 下载链接`, `Download link ready for ${ui.english(resolvedMeta.label)}`)
+          : hasTask ? ui.msg("已有任务结果，可选择输出方式后生成下载文件。", "Results ready. Choose an output format to create the file.")
+          : ui.msg("暂无输出文件", "No output file yet"));
       }
       if (outputLinkBox) {
-        outputLinkBox.textContent = currentDownloadUrl || "暂无下载链接。";
+        ui.set(outputLinkBox, ui.msg(currentDownloadUrl || "暂无下载链接。", currentDownloadUrl || "No download link yet."));
       }
       if (outputStatus) {
+        const format = ui.english(selectedMeta.label);
+        const target = selectedFormat === "auto" ? ` (${ui.english(resolvedMeta.label)})` : "";
         if (message) {
-          outputStatus.textContent = message;
+          ui.set(outputStatus, message);
         } else if (!hasTask) {
-          outputStatus.textContent = "提取完成后，可在这里选择输出格式并下载文件。";
+          ui.set(outputStatus, ui.msg("提取完成后，可在这里选择输出格式并下载文件。", "After extraction, choose a format and download your file here."));
         } else if (currentDownloadUrl) {
-          outputStatus.textContent = `当前可下载：${filename || currentDownloadUrl}。已选择 ${selectedMeta.label}${selectedFormat === "auto" ? `，将输出为 ${resolvedMeta.label}` : ""}。`;
+          ui.set(outputStatus, ui.msg(`当前可下载：${filename || currentDownloadUrl}。已选择 ${selectedMeta.label}${selectedFormat === "auto" ? `，将输出为 ${resolvedMeta.label}` : ""}。`, `Available: ${filename || currentDownloadUrl}. Selected: ${format}${target}.`));
         } else {
-          outputStatus.textContent = `任务结果已生成，请选择输出方式后点击“生成并下载”。当前选择：${selectedMeta.label}${selectedFormat === "auto" ? `（预计 ${resolvedMeta.label}）` : ""}。`;
+          ui.set(outputStatus, ui.msg(`任务结果已生成，请选择输出方式后点击“生成并下载”。当前选择：${selectedMeta.label}${selectedFormat === "auto" ? `（预计 ${resolvedMeta.label}）` : ""}。`, `Results ready. Choose a format and click Generate and download. Selected: ${format}${target}.`));
         }
       }
 
@@ -8376,28 +8920,28 @@
     async function handleOutputDownload() {
       try {
         if (!currentTaskIds.length) {
-          alert("当前没有可导出的结果。");
+          alert(ui.text("当前没有可导出的结果。"));
           return;
         }
         const format = normalizeOutputFormat(currentOutputFormat);
         updateOutputPanelState("正在生成下载链接...");
         await buildDownloadUrl(activeOutputMode || currentMode(), format);
         if (!currentDownloadUrl) {
-          alert("当前没有可导出的结果。");
+          alert(ui.text("当前没有可导出的结果。"));
           updateOutputPanelState();
           return;
         }
         updateOutputPanelState("已生成下载链接，正在打开文件。");
         await downloadResult(currentDownloadUrl);
       } catch (error) {
-        updateOutputPanelState("导出失败：" + error.message);
-        alert("导出失败：" + error.message);
+        updateOutputPanelState(ui.failure("导出失败", "Export failed", error));
+        alert(ui.text(ui.failure("导出失败", "Export failed", error)));
       }
     }
 
     async function copyOutputLink() {
       if (!currentDownloadUrl) {
-        alert("暂无可复制的下载链接。");
+        alert(ui.text("暂无可复制的下载链接。"));
         return;
       }
       try {
@@ -8416,7 +8960,7 @@
         }
         updateOutputPanelState("下载链接已复制。" );
       } catch (error) {
-        alert("复制失败：" + error.message);
+        alert(ui.text(ui.failure("复制失败", "Copy failed", error)));
       }
     }
 
@@ -8520,7 +9064,7 @@
               errMsg = firstErrorItem?.result?.details || "未知错误";
             }
 
-            alert(`解析失败：${errMsg}`);
+            alert(ui.text(ui.failure("解析失败", "Parsing failed", errMsg)));
             return;
           }
 
@@ -8551,7 +9095,7 @@
           clearInterval(pollTimer);
           runState = "error";
           refreshProgress();
-          alert("任务处理失败：" + error.message);
+          alert(ui.text(ui.failure("任务处理失败", "Task failed", error)));
         }
       }, 1500);
     }
@@ -8654,6 +9198,7 @@
           pushDocUndoState("手动编辑");
           docUndoInputSessionActive = true;
         }
+        delete cell.dataset.uiHeading;
       });
 
       docEditor.addEventListener("focusout", () => {
@@ -8686,7 +9231,7 @@
       const mode = currentMode();
       const files = state[mode].sourceFiles;
       if (files.length === 0) {
-        alert("请先提交文件。");
+        alert(ui.text("请先提交文件。"));
         return;
       }
 
@@ -8723,18 +9268,18 @@
       } catch (error) {
         runState = "error";
         refreshProgress();
-        alert("启动任务失败：" + error.message);
+        alert(ui.text(ui.failure("启动任务失败", "Could not start task", error)));
       }
     });
 
     pauseResumeBtn.addEventListener("click", () => {
       if (runState === "running") {
         runState = "paused";
-        pauseResumeBtn.textContent = "继续";
+        ui.set(pauseResumeBtn, "继续");
         refreshProgress();
       } else if (runState === "paused") {
         runState = "running";
-        pauseResumeBtn.textContent = "暂停";
+        ui.set(pauseResumeBtn, "暂停");
         refreshProgress();
       }
     });
@@ -8742,14 +9287,14 @@
     stopBtn.addEventListener("click", () => {
       clearInterval(pollTimer);
       runState = "stopped";
-      pauseResumeBtn.textContent = "暂停";
+      ui.set(pauseResumeBtn, "暂停");
       progress = 0;
       progressBar.style.width = "0%";
-      progressStatus.textContent = "已终止";
-      step1.textContent = "等待";
-      step2.textContent = "等待";
-      step3.textContent = "等待";
-      step4.textContent = "等待";
+      ui.set(progressStatus, "已终止");
+      ui.set(step1, "等待");
+      ui.set(step2, "等待");
+      ui.set(step3, "等待");
+      ui.set(step4, "等待");
       updateOutputPanelState("任务已终止。");
     });
 
@@ -8768,7 +9313,7 @@
       try {
         await buildDownloadUrl(activeOutputMode || currentMode());
         if (!currentDownloadUrl) {
-          alert("当前没有可导出的结果。");
+          alert(ui.text("当前没有可导出的结果。"));
           return;
         }
         if (activeOutputTemplateFile) {
@@ -8776,7 +9321,7 @@
         }
         await downloadResult(currentDownloadUrl);
       } catch (error) {
-        alert("导出失败：" + error.message);
+        alert(ui.text(ui.failure("导出失败", "Export failed", error)));
       }
     });
 
@@ -8795,10 +9340,10 @@
     if (outputOpenBtn) {
       outputOpenBtn.addEventListener("click", async () => {
         if (!currentDownloadUrl) {
-          alert("暂无可打开的输出文件。");
+          alert(ui.text("暂无可打开的输出文件。"));
           return;
         }
-        try { await downloadResult(currentDownloadUrl); } catch (err) { alert(err.message); }
+        try { await downloadResult(currentDownloadUrl); } catch (err) { alert(ui.text(ui.reason(err))); }
       });
     }
 
@@ -8859,9 +9404,9 @@
         }
         clearTraceSearchMatches();
         if (traceStatus) {
-          traceStatus.textContent = hasTraceSearchableDataTable()
+          ui.set(traceStatus, hasTraceSearchableDataTable()
             ? "已清空搜索。可继续搜索左侧提取数据表；右侧原文定位保持不变。"
-            : "暂无可搜索的提取数据表。";
+            : "暂无可搜索的提取数据表。");
         }
       });
     }
@@ -9011,7 +9556,7 @@
   function setStatus(message, type) {
     const { status } = els();
     if (!status) return;
-    status.textContent = message;
+    ui.set(status, message);
     status.className = `llm-gateway-status ${type || ""}`;
   }
 
@@ -9048,10 +9593,10 @@
 
   function validateConfig() {
     const cfg = getConfig();
-    if (!cfg.provider_type) throw new Error("请选择模型来源");
-    if (!cfg.provider) throw new Error("请填写 provider 标识");
-    if (!cfg.base_url) throw new Error("请填写模型服务 base_url");
-    if (!cfg.model) throw new Error("请填写模型名称 model");
+    if (!cfg.provider_type) throw new Error(ui.text("请选择模型来源"));
+    if (!cfg.provider) throw new Error(ui.text("请填写 provider 标识"));
+    if (!cfg.base_url) throw new Error(ui.text("请填写模型服务 base_url"));
+    if (!cfg.model) throw new Error(ui.text("请填写模型名称 model"));
     return cfg;
   }
 
@@ -9078,7 +9623,8 @@
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data.ok === false) {
-      throw new Error(data.error || data.detail || `保存本地配置失败：HTTP ${res.status}`);
+      if (data.error || data.detail) throw new Error(data.error || data.detail);
+      throw ui.error(`保存本地配置失败：HTTP ${res.status}`, `Could not save local settings (HTTP ${res.status}).`);
     }
 
     const saved = cacheServerConfig(data.config);
@@ -9097,7 +9643,8 @@
     if (!cfg) return;
     document.body.classList.remove("llm-gateway-active");
     updateCurrentModelChip();
-    setStatus(`已进入网站：${cfg.provider_type} / ${cfg.provider} / ${cfg.model}`, "ok");
+    const model = `${cfg.provider_type} / ${cfg.provider} / ${cfg.model}`;
+    setStatus(ui.msg(`已进入网站：${model}`, `Using ${model}`), "ok");
   }
 
   function showGateway() {
@@ -9113,8 +9660,10 @@
     const providerConfigs = (cfg && typeof cfg.provider_configs === "object") ? cfg.provider_configs : {};
     const activeProvider = cfg.provider || Object.keys(providerConfigs)[0] || "deepseek";
     const activeItem = providerConfigs[activeProvider] || cfg || {};
-    const text = activeProvider ? `${activeItem.provider_type || cfg.provider_type || "cloud"} / ${activeProvider} / ${activeItem.model || cfg.model || "未填写模型"}` : "未配置";
-    if (e.currentText) e.currentText.textContent = text;
+    const prefix = `${activeItem.provider_type || cfg.provider_type || "cloud"} / ${activeProvider} / `;
+    const model = activeItem.model || cfg.model;
+    const text = activeProvider ? ui.msg(prefix + (model || "未填写模型"), prefix + (model || "No model specified")) : "未配置";
+    if (e.currentText) ui.set(e.currentText, text);
 
     const modelSelect = document.getElementById("modelSelect");
     if (modelSelect) {
@@ -9124,7 +9673,9 @@
         keys.forEach(key => {
           const item = providerConfigs[key] || {};
           const label = item.label || (key === "deepseek" ? "DeepSeek" : key === "kimi" ? "Kimi" : key === "openai_compatible" ? "用户自定义" : key);
-          modelSelect.add(new Option(label, key));
+          const option = new Option(label, key);
+          if (["用户自定义", "OpenAI 兼容", "本地模型", "自定义本地"].includes(ui.chinese(label))) ui.set(option, label);
+          modelSelect.add(option);
         });
       } else if (cfg.provider) {
         const label = cfg.provider === "deepseek" ? "DeepSeek" : cfg.provider === "kimi" ? "Kimi" : cfg.provider;
@@ -9133,7 +9684,7 @@
         modelSelect.add(new Option("DeepSeek", "deepseek"));
       }
       modelSelect.value = activeProvider;
-      modelSelect.title = text;
+      ui.set(modelSelect, text, "title");
     }
   }
 
@@ -9141,7 +9692,7 @@
     const e = els();
     if (!e.providerGrid) return;
     e.providerGrid.innerHTML = "";
-    e.providerTitle.textContent = state.provider_type === "cloud" ? "云端供应商" : "本地模型服务";
+    ui.set(e.providerTitle, state.provider_type === "cloud" ? "云端供应商" : "本地模型服务");
     e.typeBadge.textContent = state.provider_type;
     e.cloudBtn.classList.toggle("active", state.provider_type === "cloud");
     e.localBtn.classList.toggle("active", state.provider_type === "local");
@@ -9150,7 +9701,12 @@
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `llm-gateway-provider ${item.provider === state.provider ? "active" : ""}`;
-      btn.innerHTML = `<strong>${item.name}</strong><span>${item.desc}</span>`;
+      const name = document.createElement("strong");
+      const description = document.createElement("span");
+      ui.set(name, item.name);
+      ui.set(description, item.desc);
+      btn.appendChild(name);
+      btn.appendChild(description);
       btn.addEventListener("click", () => selectPreset(item));
       e.providerGrid.appendChild(btn);
     });
@@ -9199,7 +9755,8 @@
     try {
       const cfg = validateConfig();
       const endpoint = `${cfg.api_base.replace(/\/$/, "")}/llm/test`;
-      setStatus(`正在真实测试模型连接：${cfg.provider_type} / ${cfg.provider} / ${cfg.model} ...`, "");
+      const model = `${cfg.provider_type} / ${cfg.provider} / ${cfg.model}`;
+      setStatus(ui.msg(`正在真实测试模型连接：${model} ...`, `Testing connection to ${model}…`), "");
 
       const res = await apiFetch(endpoint, {
         method: "POST",
@@ -9215,19 +9772,22 @@
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.ok === false) {
-        throw new Error(data.error || data.detail || `HTTP ${res.status}（请求地址：${endpoint}）`);
+        if (data.error || data.detail) throw new Error(data.error || data.detail);
+        throw ui.error(`HTTP ${res.status}（请求地址：${endpoint}）`, `HTTP ${res.status} (URL: ${endpoint})`);
       }
 
       if (revision !== state.revision) return false;
       state.testedRevision = revision;
-      setStatus(`真实测试通过：${cfg.provider_type} / ${cfg.provider} / ${cfg.model}`, "ok");
+      setStatus(ui.msg(`真实测试通过：${model}`, `Connection successful: ${model}`), "ok");
       return true;
     } catch (err) {
       if (revision !== state.revision) return false;
       state.testedRevision = null;
       const cfgForError = (() => { try { return getConfig(); } catch (_) { return {}; } })();
       const where = cfgForError.api_base ? `（后端地址：${cfgForError.api_base}）` : "";
-      setStatus(`真实测试失败：${err.message || String(err)}${where}`, "err");
+      const reason = ui.reason(err);
+      const server = cfgForError.api_base ? ` (server: ${cfgForError.api_base})` : "";
+      setStatus(ui.msg(`真实测试失败：${ui.chinese(reason)}${where}`, `Connection test failed: ${ui.english(reason)}${server}`), "err");
       return false;
     }
   }
@@ -9236,7 +9796,7 @@
     const apiBase = getGatewayApiBase();
     const res = await apiFetch(`${apiBase.replace(/\/$/, "")}/llm/config/status`, { method: "GET" });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "读取模型配置失败");
+    if (!res.ok) throw new Error(data.detail || ui.text("读取模型配置失败"));
     state.revision++;
     if (!data.exists || !data.config || !data.config.provider) {
       return false;
@@ -9249,7 +9809,8 @@
     state.testedRevision = state.revision;
     state.savedRevision = state.revision;
     document.body.classList.remove("llm-gateway-active");
-    setStatus(`已读取本地模型配置，跳过配置：${cfg.provider_type} / ${cfg.provider} / ${cfg.model}`, "ok");
+    const model = `${cfg.provider_type} / ${cfg.provider} / ${cfg.model}`;
+    setStatus(ui.msg(`已读取本地模型配置，跳过配置：${model}`, `Using saved model settings: ${model}`), "ok");
     return true;
   }
 
@@ -9257,7 +9818,7 @@
     const apiBase = getGatewayApiBase();
     try {
       const response = await apiFetch(`${apiBase.replace(/\/$/, "")}/llm/config`, { method: "DELETE" });
-      if (!response.ok) throw new Error("清除本地配置失败");
+      if (!response.ok) throw new Error(ui.text("清除本地配置失败"));
     } catch (err) {
       setStatus(err.message, "err");
       return;
@@ -9286,10 +9847,10 @@
     });
     e.testBtn.addEventListener("click", () => testConnection());
     e.saveBtn.addEventListener("click", async () => {
-      try { await saveConfig(); } catch (err) { setStatus(err.message || String(err), "err"); }
+      try { await saveConfig(); } catch (err) { setStatus(ui.reason(err), "err"); }
     });
     e.enterBtn.addEventListener("click", async () => {
-      try { await enterSite(); } catch (err) { setStatus(err.message || String(err), "err"); }
+      try { await enterSite(); } catch (err) { setStatus(ui.reason(err), "err"); }
     });
     e.resetBtn.addEventListener("click", () => resetDefault());
     if (e.reconfigureBtn) e.reconfigureBtn.addEventListener("click", showGateway);
@@ -9467,6 +10028,7 @@
     .a23-learning-field.full { grid-column:auto; }
     .a23-review-controls,.a23-review-manual { grid-template-columns:1fr; }
   }
+  html:lang(en) .a23-review-row-snapshot-table th.current::after { content: "Under review"; }
 </style>
 <script id="a23-learning-center-script">
 (() => {
@@ -9501,7 +10063,8 @@
     btn.className = "side-item";
     btn.type = "button";
     btn.dataset.panel = "learningPanel";
-    btn.innerHTML = '<div class="side-icon">◎</div><div class="side-text">系统学习</div>';
+    btn.innerHTML = '<div class="side-icon">◎</div><div class="side-text" data-zh="系统学习">Learning</div>';
+    ui.bind(btn);
     menu.insertBefore(btn, historyBtn);
 
     const panel = document.createElement("section");
@@ -9510,59 +10073,60 @@
     panel.innerHTML = `
       <div class="a23-learning-shell">
         <div class="a23-learning-hero">
-          <div><h2>系统学习中心</h2></div>
+          <div><h2 data-zh="系统学习中心">Learning center</h2></div>
           <div class="a23-learning-stats">
-            <div class="a23-learning-stat"><strong id="a23LearningTotal">0</strong><span>全部样本</span></div>
-            <div class="a23-learning-stat"><strong id="a23LearningVerified">0</strong><span>已确认</span></div>
-            <div class="a23-learning-stat"><strong id="a23LearningEnabled">0</strong><span>已启用</span></div>
-            <div class="a23-learning-stat attention"><strong id="a23LearningPending">0</strong><span>待复核证据</span></div>
+            <div class="a23-learning-stat"><strong id="a23LearningTotal">0</strong><span data-zh="全部样本">Total samples</span></div>
+            <div class="a23-learning-stat"><strong id="a23LearningVerified">0</strong><span data-zh="已确认">Verified</span></div>
+            <div class="a23-learning-stat"><strong id="a23LearningEnabled">0</strong><span data-zh="已启用">Enabled</span></div>
+            <div class="a23-learning-stat attention"><strong id="a23LearningPending">0</strong><span data-zh="待复核证据">Pending review</span></div>
           </div>
         </div>
         <div class="a23-learning-grid">
           <div class="a23-learning-card">
-            <div class="a23-learning-card-title">录入标准样本</div>
-            <div class="a23-learning-card-desc">标准结果必须是人工确认后的正确答案。原文证据不需要你逐项手工制作，系统先自动对齐，只要求人工处理黄色和红色项目。</div>
+            <div class="a23-learning-card-title" data-zh="录入标准样本">Add a reference sample</div>
+            <div class="a23-learning-card-desc" data-zh="标准结果必须是人工确认后的正确答案。原文证据不需要你逐项手工制作，系统先自动对齐，只要求人工处理黄色和红色项目。">Use results checked by a person. The system matches results to the source automatically. Only yellow and red matches need manual review.</div>
             <div class="a23-learning-file-grid">
-              <label class="a23-learning-file"><input id="a23LearningSource" type="file" accept=".docx,.xlsx,.pdf,.txt,.md,.csv,.html,.htm"><strong>① 标准原文</strong><span id="a23LearningSourceName">点击选择标准原文</span></label>
-              <label class="a23-learning-file"><input id="a23LearningTarget" type="file" accept=".xlsx,.csv,.docx,.json"><strong>② 人工确认标准结果</strong><span id="a23LearningTargetName">点击选择标准表格</span></label>
+              <label class="a23-learning-file"><input id="a23LearningSource" type="file" accept=".docx,.xlsx,.pdf,.txt,.md,.csv,.html,.htm"><strong data-zh="① 标准原文">① Reference document</strong><span id="a23LearningSourceName" data-zh="点击选择标准原文">Choose a reference document</span></label>
+              <label class="a23-learning-file"><input id="a23LearningTarget" type="file" accept=".xlsx,.csv,.docx,.json"><strong data-zh="② 人工确认标准结果">② Verified results</strong><span id="a23LearningTargetName" data-zh="点击选择标准表格">Choose a results table</span></label>
             </div>
             <div class="a23-learning-form">
-              <label class="a23-learning-field"><span>样本名称</span><input id="a23LearningName" placeholder="例如：2025城市经济标准样本"></label>
+              <label class="a23-learning-field"><span data-zh="样本名称">Sample name</span><input id="a23LearningName" placeholder="e.g. City economies, 2025" data-zh-placeholder="例如：2025城市经济标准样本"></label>
             </div>
-            <div class="a23-learning-actions"><button class="btn" id="a23LearningReset" type="button">清空</button><button class="btn primary" id="a23LearningSave" type="button">解析并建立标准样本</button></div>
+            <div class="a23-learning-actions"><button class="btn" id="a23LearningReset" type="button" data-zh="清空">Clear</button><button class="btn primary" id="a23LearningSave" type="button" data-zh="解析并建立标准样本">Create reference sample</button></div>
             <div class="a23-learning-status" id="a23LearningStatusText"></div>
           </div>
           <div class="a23-learning-card">
-            <div class="a23-learning-card-title">学习增强设置</div>
-            <div class="a23-learning-card-desc">默认关闭。关闭时不修改原有提取提示词；开启后仅检索“已确认 + 已启用 + 证据审核完成”的标准样本。</div>
-            <div class="a23-learning-setting-row"><div class="a23-learning-setting-copy"><strong>启用系统学习增强</strong><span>正式提取前检索已确认标准样本，并追加对应原文证据和标准结果作为示例。</span></div><label class="a23-learning-switch"><input id="a23LearningEnabledSwitch" type="checkbox"><i></i></label></div>
-            <div class="a23-learning-actions"><button class="btn primary" id="a23LearningSaveSettings" type="button">保存设置</button></div>
+            <div class="a23-learning-card-title" data-zh="学习增强设置">Learning settings</div>
+            <div class="a23-learning-card-desc" data-zh="默认关闭。关闭时不修改原有提取提示词；开启后仅检索“已确认 + 已启用 + 证据审核完成”的标准样本。">Off by default. When off, extraction prompts stay unchanged. When on, only verified, enabled samples with a completed evidence review are used.</div>
+            <div class="a23-learning-setting-row"><div class="a23-learning-setting-copy"><strong data-zh="启用系统学习增强">Enable learning</strong><span data-zh="正式提取前检索已确认标准样本，并追加对应原文证据和标准结果作为示例。">Before extraction, retrieve verified samples and include their source excerpts and results as examples.</span></div><label class="a23-learning-switch"><input id="a23LearningEnabledSwitch" type="checkbox"><i></i></label></div>
+            <div class="a23-learning-actions"><button class="btn primary" id="a23LearningSaveSettings" type="button" data-zh="保存设置">Save settings</button></div>
           </div>
         </div>
 
         <div class="a23-learning-card a23-review-card" id="a23LearningReviewCard">
           <div class="a23-review-head">
-            <div><div class="a23-learning-card-title">对应原文证据审核</div><div class="a23-learning-card-desc" id="a23ReviewDesc" style="margin-bottom:0">系统会优先展示需要人工处理的黄色和红色证据。</div></div>
-            <button class="btn" id="a23ReviewClose" type="button">收起审核</button>
+            <div><div class="a23-learning-card-title" data-zh="对应原文证据审核">Review source evidence</div><div class="a23-learning-card-desc" id="a23ReviewDesc" style="margin-bottom:0" data-zh="系统会优先展示需要人工处理的黄色和红色证据。">Yellow and red matches that need review appear first.</div></div>
+            <button class="btn" id="a23ReviewClose" type="button" data-zh="收起审核">Close review</button>
           </div>
           <div class="a23-review-summary" id="a23ReviewSummary"></div>
           <div class="a23-review-toolbar" id="a23ReviewToolbar">
-            <button class="a23-review-filter active" type="button" data-review-filter="pending">只看需复核</button>
-            <button class="a23-review-filter" type="button" data-review-filter="all">全部</button>
-            <button class="a23-review-filter" type="button" data-review-filter="medium">黄色</button>
-            <button class="a23-review-filter" type="button" data-review-filter="low">红色</button>
-            <button class="a23-review-filter" type="button" data-review-filter="high">绿色</button>
+            <button class="a23-review-filter active" type="button" data-review-filter="pending" data-zh="只看需复核">Pending only</button>
+            <button class="a23-review-filter" type="button" data-review-filter="all" data-zh="全部">All</button>
+            <button class="a23-review-filter" type="button" data-review-filter="medium" data-zh="黄色">Yellow</button>
+            <button class="a23-review-filter" type="button" data-review-filter="low" data-zh="红色">Red</button>
+            <button class="a23-review-filter" type="button" data-review-filter="high" data-zh="绿色">Green</button>
           </div>
           <div class="a23-review-list" id="a23ReviewList"></div>
-          <div class="a23-review-complete"><button class="btn primary" id="a23ReviewComplete" type="button" disabled>完成审核并设为已确认</button></div>
+          <div class="a23-review-complete"><button class="btn primary" id="a23ReviewComplete" type="button" disabled data-zh="完成审核并设为已确认">Finish review and verify</button></div>
           <div class="a23-learning-status" id="a23ReviewStatus"></div>
         </div>
 
         <div class="a23-learning-card">
-          <div class="history-toolbar" style="margin-bottom:10px"><div><div class="a23-learning-card-title">标准样本库</div><div class="a23-learning-card-desc" style="margin:0">标准表格负责“答案正确”，证据审核负责“答案来自哪里”。黄色和红色未确认前不会参与学习增强。</div></div><button class="btn" id="a23LearningRefresh" type="button">刷新样本</button></div>
-          <div class="a23-learning-sample-list" id="a23LearningList"><div class="a23-learning-empty">正在读取标准样本…</div></div>
+          <div class="history-toolbar" style="margin-bottom:10px"><div><div class="a23-learning-card-title" data-zh="标准样本库">Reference library</div><div class="a23-learning-card-desc" style="margin:0" data-zh="标准表格负责“答案正确”，证据审核负责“答案来自哪里”。黄色和红色未确认前不会参与学习增强。">The table gives the correct answers. Evidence shows where they came from. Yellow and red matches must be confirmed before use.</div></div><button class="btn" id="a23LearningRefresh" type="button" data-zh="刷新样本">Refresh samples</button></div>
+          <div class="a23-learning-sample-list" id="a23LearningList"><div class="a23-learning-empty" data-zh="正在读取标准样本…">Loading reference samples…</div></div>
         </div>
       </div>`;
+    ui.bind(panel);
     const proContainer = q("body .center");
     if (!proContainer) return;
     const actionRow = q("#startActionRow");
@@ -9571,15 +10135,15 @@
     const sourceInput=q("#a23LearningSource"), targetInput=q("#a23LearningTarget");
     const statusText=q("#a23LearningStatusText"), list=q("#a23LearningList");
     const reviewCard=q("#a23LearningReviewCard"), reviewList=q("#a23ReviewList"), reviewStatus=q("#a23ReviewStatus");
-    const setStatus=(msg,type="")=>{ statusText.textContent=msg||""; statusText.className=`a23-learning-status ${type}`; };
-    const setReviewStatus=(msg,type="")=>{ reviewStatus.textContent=msg||""; reviewStatus.className=`a23-learning-status ${type}`; };
-    const clearForm=()=>{ sourceInput.value=""; targetInput.value=""; q("#a23LearningSourceName").textContent="点击选择标准原文"; q("#a23LearningTargetName").textContent="点击选择标准表格"; q("#a23LearningName").value=""; setStatus(""); };
-    sourceInput.addEventListener("change",()=>{ const f=sourceInput.files[0]; q("#a23LearningSourceName").textContent=f?`${f.name} · ${(f.size/1024/1024).toFixed(2)} MB`:"点击选择标准原文"; if(f&&!q("#a23LearningName").value) q("#a23LearningName").value=f.name.replace(/\.[^.]+$/," ").trim(); });
-    targetInput.addEventListener("change",()=>{ const f=targetInput.files[0]; q("#a23LearningTargetName").textContent=f?`${f.name} · ${(f.size/1024/1024).toFixed(2)} MB`:"点击选择标准表格"; });
+    const setStatus=(msg,type="")=>{ ui.set(statusText,msg||""); statusText.className=`a23-learning-status ${type}`; };
+    const setReviewStatus=(msg,type="")=>{ ui.set(reviewStatus,msg||""); reviewStatus.className=`a23-learning-status ${type}`; };
+    const clearForm=()=>{ sourceInput.value=""; targetInput.value=""; ui.set(q("#a23LearningSourceName"),"点击选择标准原文"); ui.set(q("#a23LearningTargetName"),"点击选择标准表格"); q("#a23LearningName").value=""; setStatus(""); };
+    sourceInput.addEventListener("change",()=>{ const file=sourceInput.files[0]; ui.set(q("#a23LearningSourceName"),file?`${file.name} · ${(file.size/1024/1024).toFixed(2)} MB`:"点击选择标准原文"); if(file&&!q("#a23LearningName").value) q("#a23LearningName").value=file.name.replace(/\.[^.]+$/," ").trim(); });
+    targetInput.addEventListener("change",()=>{ const file=targetInput.files[0]; ui.set(q("#a23LearningTargetName"),file?`${file.name} · ${(file.size/1024/1024).toFixed(2)} MB`:"点击选择标准表格"); });
     q("#a23LearningReset").addEventListener("click", clearForm);
 
     async function loadSettings(){
-      try { const s=await req("/learning/settings"); q("#a23LearningEnabledSwitch").checked=Boolean(s.enabled); } catch(e){ setStatus(`学习设置接口未连接：${e.message}`,"error"); }
+      try { const settings=await req("/learning/settings"); q("#a23LearningEnabledSwitch").checked=Boolean(settings.enabled); } catch(error){ setStatus(ui.failure("学习设置接口未连接", "Learning settings unavailable", error),"error"); }
     }
     async function saveSettings(){
       try { await req("/learning/settings",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:q("#a23LearningEnabledSwitch").checked,require_evidence_review:true})}); setStatus(q("#a23LearningEnabledSwitch").checked?"系统学习增强已启用。":"系统学习增强已关闭；原提取流程保持原样。","ok"); } catch(e){ setStatus(e.message,"error"); }
@@ -9598,41 +10162,45 @@
       const currentField=String((ev&&ev.field)||"");
       const headers=columns.map(col=>{ const cur=String(col)===currentField; return `<th class="${cur?"current":""}">${esc(col)}</th>`; }).join("");
       const values=columns.map(col=>{ const cur=String(col)===currentField; const value=row&&Object.prototype.hasOwnProperty.call(row,col)?row[col]:""; return `<td class="${cur?"current":""}">${esc(value??"")}</td>`; }).join("");
-      return `<div class="a23-review-row-snapshot"><div class="a23-review-row-snapshot-head"><strong>第 ${rowIndex+1} 行 · 标准提取整行</strong><span>核对当前字段时同时查看该行全部提取结果</span></div><div class="a23-review-row-snapshot-scroll"><table class="a23-review-row-snapshot-table"><thead><tr>${headers}</tr></thead><tbody><tr>${values}</tr></tbody></table></div></div>`;
+      return `<div class="a23-review-row-snapshot"><div class="a23-review-row-snapshot-head"><strong data-zh="第 ${rowIndex+1} 行 · 标准提取整行">Row ${rowIndex+1} · Full reference row</strong><span data-zh="核对当前字段时同时查看该行全部提取结果">Check the current field against all results for this row</span></div><div class="a23-review-row-snapshot-scroll"><table class="a23-review-row-snapshot-table"><thead><tr>${headers}</tr></thead><tbody><tr>${values}</tr></tbody></table></div></div>`;
     }
 
     function renderReview(){
       const data=state.reviewData||{}, prov=data.provenance||[], sum=data.review||{};
-      q("#a23ReviewDesc").textContent=`${data.name||state.reviewSampleId} · 表格中的非空字段已自动回查原文。绿色自动通过，黄色/红色需要人工确认。`;
-      q("#a23ReviewSummary").innerHTML=`<span class="a23-review-chip"><i class="a23-review-dot high"></i>绿色 ${sum.high||0}</span><span class="a23-review-chip"><i class="a23-review-dot medium"></i>黄色 ${sum.medium||0}</span><span class="a23-review-chip"><i class="a23-review-dot low"></i>红色 ${sum.low||0}</span><span class="a23-review-chip">待复核 ${sum.pending_count||0}</span>`;
+      const sampleName=data.name||state.reviewSampleId;
+      ui.set(q("#a23ReviewDesc"),ui.msg(`${sampleName} · 表格中的非空字段已自动回查原文。绿色自动通过，黄色/红色需要人工确认。`, `${sampleName} · Nonempty fields were checked against the source. Green matches pass automatically. Confirm yellow and red matches manually.`));
+      q("#a23ReviewSummary").innerHTML=`<span class="a23-review-chip"><i class="a23-review-dot high"></i>${ui.span(`绿色 ${sum.high||0}`, `Green ${sum.high||0}`)}</span><span class="a23-review-chip"><i class="a23-review-dot medium"></i>${ui.span(`黄色 ${sum.medium||0}`, `Yellow ${sum.medium||0}`)}</span><span class="a23-review-chip"><i class="a23-review-dot low"></i>${ui.span(`红色 ${sum.low||0}`, `Red ${sum.low||0}`)}</span><span class="a23-review-chip" data-zh="待复核 ${sum.pending_count||0}">Pending ${sum.pending_count||0}</span>`;
       const filtered=prov.map((ev,index)=>({ev,index})).filter(({ev})=>{
         if(state.reviewFilter==="all") return true;
         if(state.reviewFilter==="pending") return Boolean(ev.needs_review) && !["confirmed","manual_confirmed"].includes(ev.review_status);
         return ev.confidence===state.reviewFilter;
       });
       if(!filtered.length){
-        reviewList.innerHTML=`<div class="a23-learning-empty">${state.reviewFilter==="pending"?(sum.pending_count?"没有符合当前筛选条件的待复核项。":"黄色和红色证据已全部完成复核。"):"当前没有此等级的证据。"}</div>`;
+        reviewList.innerHTML=`<div class="a23-learning-empty">${ui.span(state.reviewFilter==="pending"?(sum.pending_count?"没有符合当前筛选条件的待复核项。":"黄色和红色证据已全部完成复核。"):"当前没有此等级的证据。")}</div>`;
       } else {
         reviewList.innerHTML=filtered.map(({ev,index})=>{
           const level=ev.confidence||"low", pending=Boolean(ev.needs_review)&&!["confirmed","manual_confirmed"].includes(ev.review_status);
           const candidates=(ev.candidates||[]).map((c,ci)=>{
             const candidateText=String(c.source_text||"").trim();
             const score=Math.round(Number(c.score||0)*100);
-            return `<label class="a23-review-candidate"><input type="radio" name="a23-review-candidate-${index}" data-candidate-radio="${index}" value="${ci}" ${ci===0?"checked":""}><span class="a23-review-candidate-body"><span class="a23-review-candidate-meta"><strong>候选 ${ci+1}</strong><em class="a23-review-candidate-score">匹配 ${score}%</em></span><span class="a23-review-candidate-text">${candidateText?esc(candidateText):"（候选原文为空）"}</span></span></label>`;
+            return `<label class="a23-review-candidate"><input type="radio" name="a23-review-candidate-${index}" data-candidate-radio="${index}" value="${ci}" ${ci===0?"checked":""}><span class="a23-review-candidate-body"><span class="a23-review-candidate-meta"><strong data-zh="候选 ${ci+1}">Candidate ${ci+1}</strong><em class="a23-review-candidate-score" data-zh="匹配 ${score}%">Match ${score}%</em></span><span class="a23-review-candidate-text">${candidateText?esc(candidateText):ui.span("（候选原文为空）", "(Empty excerpt)")}</span></span></label>`;
           }).join("");
           const evidence=String(ev.source_text||"").trim();
           const rowSnapshot=renderReviewRowSnapshot(data,ev);
-          return `<div class="a23-review-item ${esc(level)}" data-evidence-index="${index}"><div class="a23-review-item-top"><div><div class="a23-review-field">第 ${Number(ev.row_index||0)+1} 行 · ${esc(ev.field||"")}</div><div class="a23-review-value">当前核对值：${esc(ev.value||"")}</div></div><span class="a23-review-state ${esc(level)}"><i class="a23-review-dot ${esc(level)}"></i>${confidenceLabel(level)} · ${Math.round(Number(ev.confidence_score||0)*100)}%</span></div>${rowSnapshot}<div class="a23-review-reason">${esc(ev.reason||"")} · ${reviewStatusLabel(ev.review_status)}</div><div class="a23-review-evidence ${evidence?"":"missing"}">${evidence?esc(evidence):"尚未找到可靠对应原文，请在下方人工填写正确原文片段。"}</div>${pending&&candidates?`<div class="a23-review-candidate-section"><div class="a23-review-candidate-title"><strong>自动候选原文</strong><span>候选内容完整换行显示；较长原文可在候选卡片内滚动查看</span></div><div class="a23-review-candidate-list">${candidates}</div><div class="a23-review-candidate-actions"><span class="a23-review-candidate-hint">选择最符合本行标准结果的对应原文，再确认。</span><button class="a23-learning-mini-btn primary" type="button" data-evidence-act="candidate" data-index="${index}">使用已选候选并确认</button></div></div>`:""}${pending?`<div class="a23-review-manual"><label class="a23-learning-field"><span>人工对应原文（自动结果不正确时填写）</span><textarea data-manual-text="${index}" placeholder="粘贴该字段在标准原文中的正确证据片段"></textarea></label><button class="a23-learning-mini-btn primary" type="button" data-evidence-act="manual" data-index="${index}">人工标注并确认</button></div><div class="a23-review-controls" style="grid-template-columns:1fr auto auto"><div class="a23-review-note">请先结合本行完整提取结果核对当前字段；当前证据正确可直接确认，若不正确请改用候选或人工原文。</div>${evidence?`<button class="a23-learning-mini-btn primary" type="button" data-evidence-act="confirm" data-index="${index}">确认当前证据</button>`:""}<button class="a23-learning-mini-btn danger" type="button" data-evidence-act="reject" data-index="${index}">标记证据有误</button></div>`:""}</div>`;
+          return `<div class="a23-review-item ${esc(level)}" data-evidence-index="${index}"><div class="a23-review-item-top"><div><div class="a23-review-field" data-zh="第 ${Number(ev.row_index||0)+1} 行 · ${esc(ev.field||"")}">Row ${Number(ev.row_index||0)+1} · ${esc(ev.field||"")}</div><div class="a23-review-value" data-zh="当前核对值：${esc(ev.value||"")}">Value to check: ${esc(ev.value||"")}</div></div><span class="a23-review-state ${esc(level)}"><i class="a23-review-dot ${esc(level)}"></i>${ui.span(confidenceLabel(level))} · ${Math.round(Number(ev.confidence_score||0)*100)}%</span></div>${rowSnapshot}<div class="a23-review-reason">${ui.span(ev.reason||"")} · ${ui.span(reviewStatusLabel(ev.review_status))}</div><div class="a23-review-evidence ${evidence?"":"missing"}">${evidence?esc(evidence):ui.span("尚未找到可靠对应原文，请在下方人工填写正确原文片段。", "No reliable match found. Enter the correct source excerpt below.")}</div>${pending&&candidates?`<div class="a23-review-candidate-section"><div class="a23-review-candidate-title"><strong data-zh="自动候选原文">Suggested source excerpts</strong><span data-zh="候选内容完整换行显示；较长原文可在候选卡片内滚动查看">Excerpts wrap automatically. Scroll within each card to read long passages.</span></div><div class="a23-review-candidate-list">${candidates}</div><div class="a23-review-candidate-actions"><span class="a23-review-candidate-hint" data-zh="选择最符合本行标准结果的对应原文，再确认。">Select the excerpt that best matches this reference row, then confirm.</span><button class="a23-learning-mini-btn primary" type="button" data-evidence-act="candidate" data-index="${index}" data-zh="使用已选候选并确认">Confirm selected excerpt</button></div></div>`:""}${pending?`<div class="a23-review-manual"><label class="a23-learning-field"><span data-zh="人工对应原文（自动结果不正确时填写）">Source excerpt (if the suggested match is incorrect)</span><textarea data-manual-text="${index}" placeholder="Paste the correct source excerpt for this field" data-zh-placeholder="粘贴该字段在标准原文中的正确证据片段"></textarea></label><button class="a23-learning-mini-btn primary" type="button" data-evidence-act="manual" data-index="${index}" data-zh="人工标注并确认">Confirm manual excerpt</button></div><div class="a23-review-controls" style="grid-template-columns:1fr auto auto"><div class="a23-review-note" data-zh="请先结合本行完整提取结果核对当前字段；当前证据正确可直接确认，若不正确请改用候选或人工原文。">Check this field against the full row. Confirm the current evidence, select another excerpt, or enter your own.</div>${evidence?`<button class="a23-learning-mini-btn primary" type="button" data-evidence-act="confirm" data-index="${index}" data-zh="确认当前证据">Confirm current evidence</button>`:""}<button class="a23-learning-mini-btn danger" type="button" data-evidence-act="reject" data-index="${index}" data-zh="标记证据有误">Mark as incorrect</button></div>`:""}</div>`;
         }).join("");
       }
       q("#a23ReviewComplete").disabled=Number(sum.pending_count||0)>0;
-      q("#a23ReviewComplete").textContent=Number(sum.pending_count||0)>0?`还有 ${sum.pending_count} 项待复核`:`完成审核并设为已确认`;
+      ui.bind(q("#a23ReviewSummary"));
+      ui.bind(reviewList);
+      ui.set(q("#a23ReviewComplete"),Number(sum.pending_count||0)>0?ui.msg(`还有 ${sum.pending_count} 项待复核`, `${ui.count(sum.pending_count,"item")} pending review`):"完成审核并设为已确认");
       qa("[data-review-filter]",q("#a23ReviewToolbar")).forEach(b=>b.classList.toggle("active",b.dataset.reviewFilter===state.reviewFilter));
     }
     async function loadReview(id, filter="pending"){
-      state.reviewSampleId=id; state.reviewFilter=filter; reviewCard.classList.add("show"); reviewList.innerHTML='<div class="a23-learning-empty">正在自动整理对应原文证据…</div>'; setReviewStatus("");
+      state.reviewSampleId=id; state.reviewFilter=filter; reviewCard.classList.add("show"); reviewList.innerHTML='<div class="a23-learning-empty" data-zh="正在自动整理对应原文证据…">Preparing source evidence…</div>'; setReviewStatus("");
+      ui.bind(reviewList);
       try { state.reviewData=await req(`/learning/samples/${encodeURIComponent(id)}/review`); renderReview(); reviewCard.scrollIntoView({behavior:"smooth",block:"start"}); }
-      catch(e){ reviewList.innerHTML=`<div class="a23-learning-empty">${esc(e.message)}</div>`; setReviewStatus(e.message,"error"); }
+      catch(error){ reviewList.innerHTML=`<div class="a23-learning-empty">${ui.span(error.message)}</div>`; ui.bind(reviewList); setReviewStatus(error.message,"error"); }
     }
     q("#a23ReviewClose").addEventListener("click",()=>reviewCard.classList.remove("show"));
     q("#a23ReviewToolbar").addEventListener("click",e=>{ const b=e.target.closest("[data-review-filter]"); if(!b)return; state.reviewFilter=b.dataset.reviewFilter; renderReview(); });
@@ -9658,7 +10226,7 @@
 
     async function mutateSample(id,action,value){
       try {
-        if(action==="delete"){ if(!confirm("确定删除该标准样本吗？原有提取任务不会受影响。")) return; await req(`/learning/samples/${encodeURIComponent(id)}`,{method:"DELETE"}); if(state.reviewSampleId===id){ reviewCard.classList.remove("show"); state.reviewSampleId=""; state.reviewData=null; } }
+        if(action==="delete"){ if(!confirm(ui.choose("确定删除该标准样本吗？原有提取任务不会受影响。", "Delete this reference sample? Existing extraction tasks will be unaffected."))) return; await req(`/learning/samples/${encodeURIComponent(id)}`,{method:"DELETE"}); if(state.reviewSampleId===id){ reviewCard.classList.remove("show"); state.reviewSampleId=""; state.reviewData=null; } }
         else if(action==="verify") await req(`/learning/samples/${encodeURIComponent(id)}/status`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({status:"verified"})});
         else if(action==="enabled") await req(`/learning/samples/${encodeURIComponent(id)}/enabled`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:value})});
         await loadSamples();
@@ -9669,21 +10237,22 @@
         const [data,stats]=await Promise.all([req("/learning/samples"),req("/learning/stats")]);
         q("#a23LearningTotal").textContent=stats.total||0; q("#a23LearningVerified").textContent=stats.verified||0; q("#a23LearningEnabled").textContent=stats.enabled||0; q("#a23LearningPending").textContent=stats.pending_evidence||0;
         const items=data.items||[];
-        if(!items.length){ list.innerHTML='<div class="a23-learning-empty">还没有标准样本。先上传一组“标准原文 + 人工确认标准结果”。</div>'; return; }
-        list.innerHTML=items.map(x=>{ const st=x.status||"candidate", cols=(x.target&&x.target.columns)||[], rows=(x.target&&x.target.rows)||[], qu=x.quality||{}, pending=Number(qu.pending_review_count||0); return `<div class="a23-learning-sample"><div class="a23-learning-sample-top"><div><div class="a23-learning-sample-name">${esc(x.name||x.sample_id)}</div><div class="a23-learning-sample-meta">${rows.length} 行 / ${cols.length} 列 · 对齐 ${Math.round(Number(qu.match_rate||0)*100)}%</div><div class="a23-learning-sample-meta">证据：<span style="color:#16723e">绿 ${qu.high_count||0}</span> · <span style="color:#9a6500">黄 ${qu.medium_count||0}</span> · <span style="color:#b42318">红 ${qu.low_count||0}</span>${pending?` · <strong style="color:#b42318">待复核 ${pending}</strong>`:" · 审核完成"}</div></div><span class="a23-learning-badge ${esc(st)}">${st==="verified"?"已确认":st==="rejected"?"已拒绝":"待确认"}</span></div><div class="a23-learning-sample-actions"><button class="a23-learning-mini-btn ${pending?"primary":""}" data-act="review" data-id="${esc(x.sample_id)}">${pending?`审核证据 (${pending})`:"查看证据"}</button>${st!=="verified"&&!pending?`<button class="a23-learning-mini-btn" data-act="verify" data-id="${esc(x.sample_id)}">设为已确认</button>`:""}<button class="a23-learning-mini-btn" data-act="enabled" data-enabled="${x.enabled?"0":"1"}" data-id="${esc(x.sample_id)}">${x.enabled?"停用":"启用"}</button><button class="a23-learning-mini-btn danger" data-act="delete" data-id="${esc(x.sample_id)}">删除</button></div></div>`; }).join("");
-      } catch(e){ list.innerHTML=`<div class="a23-learning-empty">学习接口未连接：${esc(e.message)}</div>`; }
+        if(!items.length){ list.innerHTML='<div class="a23-learning-empty" data-zh="还没有标准样本。先上传一组“标准原文 + 人工确认标准结果”。">No reference samples yet. Upload a reference document and verified results to get started.</div>'; return; }
+        list.innerHTML=items.map(x=>{ const st=x.status||"candidate", cols=(x.target&&x.target.columns)||[], rows=(x.target&&x.target.rows)||[], qu=x.quality||{}, pending=Number(qu.pending_review_count||0); return `<div class="a23-learning-sample"><div class="a23-learning-sample-top"><div><div class="a23-learning-sample-name">${esc(x.name||x.sample_id)}</div><div class="a23-learning-sample-meta" data-zh="${rows.length} 行 / ${cols.length} 列 · 对齐 ${Math.round(Number(qu.match_rate||0)*100)}%">${ui.count(rows.length, "row")} / ${ui.count(cols.length, "column")} · ${Math.round(Number(qu.match_rate||0)*100)}% matched</div><div class="a23-learning-sample-meta">${ui.span(`证据：`, `Evidence: `)}<span style="color:#16723e" data-zh="绿 ${qu.high_count||0}">Green ${qu.high_count||0}</span> · <span style="color:#9a6500" data-zh="黄 ${qu.medium_count||0}">Yellow ${qu.medium_count||0}</span> · <span style="color:#b42318" data-zh="红 ${qu.low_count||0}">Red ${qu.low_count||0}</span>${pending?` · <strong style="color:#b42318" data-zh="待复核 ${pending}">Pending ${pending}</strong>`:ui.span(" · 审核完成", " · Review complete")}</div></div><span class="a23-learning-badge ${esc(st)}">${ui.span(st==="verified"?"已确认":st==="rejected"?"已拒绝":"待确认")}</span></div><div class="a23-learning-sample-actions"><button class="a23-learning-mini-btn ${pending?"primary":""}" data-act="review" data-id="${esc(x.sample_id)}">${pending?ui.span(`审核证据 (${pending})`, `Review evidence (${pending})`):ui.span("查看证据", "View evidence")}</button>${st!=="verified"&&!pending?`<button class="a23-learning-mini-btn" data-act="verify" data-id="${esc(x.sample_id)}" data-zh="设为已确认">Mark as verified</button>`:""}<button class="a23-learning-mini-btn" data-act="enabled" data-enabled="${x.enabled?"0":"1"}" data-id="${esc(x.sample_id)}">${x.enabled?ui.span("停用", "Disable"):ui.span("启用", "Enable")}</button><button class="a23-learning-mini-btn danger" data-act="delete" data-id="${esc(x.sample_id)}" data-zh="删除">Delete</button></div></div>`; }).join("");
+      } catch(error){ list.innerHTML=`<div class="a23-learning-empty">${ui.span(`学习接口未连接：${error.message}`, `Learning service unavailable: ${ui.english(error.message)}`)}</div>`; }
+      finally { ui.bind(list); }
     }
     list.addEventListener("click",e=>{ const b=e.target.closest("button[data-act]"); if(!b)return; const id=b.dataset.id, act=b.dataset.act; if(act==="review") loadReview(id,"pending"); else if(act==="enabled") mutateSample(id,act,b.dataset.enabled==="1"); else mutateSample(id,act); });
     q("#a23LearningRefresh").addEventListener("click",loadSamples);
     q("#a23LearningSave").addEventListener("click",async()=>{
       const sf=sourceInput.files[0], tf=targetInput.files[0]; if(!sf||!tf){ setStatus("请选择标准原文和人工确认后的标准结果文件。","error"); return; }
       const fd=new FormData(); fd.append("source_file",sf); fd.append("target_file",tf); fd.append("sample_name",q("#a23LearningName").value.trim());
-      const saveBtn=q("#a23LearningSave"), old=saveBtn.textContent; saveBtn.disabled=true; saveBtn.textContent="正在自动对齐…"; setStatus("正在解析标准原文、标准表格，并自动建立每个字段与对应原文的证据关系…");
+      const saveBtn=q("#a23LearningSave"); saveBtn.disabled=true; ui.set(saveBtn,"正在自动对齐…"); setStatus("正在解析标准原文、标准表格，并自动建立每个字段与对应原文的证据关系…");
       try {
         const x=await req("/learning/samples",{method:"POST",body:fd}), qu=x.quality||{}, pending=Number(qu.pending_review_count||0);
-        setStatus(pending?`标准样本已建立：绿 ${qu.high_count||0} / 黄 ${qu.medium_count||0} / 红 ${qu.low_count||0}，还有 ${pending} 项需要人工复核。`:`标准样本已建立，证据全部满足自动通过条件。`,"ok");
+        setStatus(pending?ui.msg(`标准样本已建立：绿 ${qu.high_count||0} / 黄 ${qu.medium_count||0} / 红 ${qu.low_count||0}，还有 ${pending} 项需要人工复核。`, `Sample created. Green ${qu.high_count||0} / Yellow ${qu.medium_count||0} / Red ${qu.low_count||0}. Pending review: ${pending}.`):"标准样本已建立，证据全部满足自动通过条件。","ok");
         clearForm(); await loadSamples(); await loadReview(x.sample_id,pending?"pending":"all");
-      } catch(e){ setStatus(e.message,"error"); } finally { saveBtn.disabled=false; saveBtn.textContent=old; }
+      } catch(error){ setStatus(error.message,"error"); } finally { saveBtn.disabled=false; ui.set(saveBtn,"解析并建立标准样本"); }
     });
 
     function openLearning(){
@@ -9800,6 +10369,8 @@
     font-weight: 500;
   }
   #learningPanel.a23-learning-simple-ui .a23-learning-simple-details[open] > summary::after { content: "收起"; }
+  html:lang(en) #learningPanel.a23-learning-simple-ui .a23-learning-simple-details > summary::after { content: "Expand"; }
+  html:lang(en) #learningPanel.a23-learning-simple-ui .a23-learning-simple-details[open] > summary::after { content: "Collapse"; }
   #learningPanel.a23-learning-simple-ui .a23-learning-simple-details-body {
     padding: 0 11px 11px;
   }
@@ -9870,12 +10441,13 @@
     if (!panel.querySelector(".a23-learning-simple-flow")) {
       const flow = document.createElement("div");
       flow.className = "a23-learning-simple-flow";
-      flow.setAttribute("aria-label", "系统学习操作流程");
+      ui.set(flow, ui.msg("系统学习操作流程", "Learning workflow"), "aria-label");
       flow.innerHTML = `
-        <span class="a23-learning-simple-step">1 选择标准原文</span><span class="a23-learning-simple-arrow">→</span>
-        <span class="a23-learning-simple-step">2 选择标准结果</span><span class="a23-learning-simple-arrow">→</span>
-        <span class="a23-learning-simple-step">3 自动建立证据</span><span class="a23-learning-simple-arrow">→</span>
-        <span class="a23-learning-simple-step">4 只复核黄 / 红</span>`;
+        <span class="a23-learning-simple-step" data-zh="1 选择标准原文">1 Choose source</span><span class="a23-learning-simple-arrow">→</span>
+        <span class="a23-learning-simple-step" data-zh="2 选择标准结果">2 Choose results</span><span class="a23-learning-simple-arrow">→</span>
+        <span class="a23-learning-simple-step" data-zh="3 自动建立证据">3 Match evidence</span><span class="a23-learning-simple-arrow">→</span>
+        <span class="a23-learning-simple-step" data-zh="4 只复核黄 / 红">4 Review yellow and red</span>`;
+      ui.bind(flow);
       hero.insertAdjacentElement("afterend", flow);
     }
 
@@ -10106,9 +10678,10 @@
           emptyState.setAttribute("aria-live", "polite");
           emptyState.innerHTML = `
             <span class="trace-confidence-filter-empty-icon" aria-hidden="true"></span>
-            <p class="trace-confidence-filter-empty-title">当前筛选条件下暂无匹配行</p>
-            <div class="trace-confidence-filter-empty-desc">可勾选其他可信度，或切换上方表格 / 工作表继续查看。</div>
+            <p class="trace-confidence-filter-empty-title" data-zh="当前筛选条件下暂无匹配行">No rows match the current filters</p>
+            <div class="trace-confidence-filter-empty-desc" data-zh="可勾选其他可信度，或切换上方表格 / 工作表继续查看。">Select other confidence levels or switch tables or sheets.</div>
           `;
+          ui.bind(emptyState);
           traceDataList.appendChild(emptyState);
         }
       } else if (emptyState) {
