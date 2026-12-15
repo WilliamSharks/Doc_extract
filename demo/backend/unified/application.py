@@ -25,7 +25,7 @@ try:
         table_model_kwargs as _ai_adjust_model_kwargs,
     )
 except ImportError as exc:
-    raise ImportError("统一入口需要模型网关 backend.llm_gateway，请检查该模块及其依赖") from exc
+    raise ImportError("The application requires backend.llm_gateway. Check the module and its dependencies.") from exc
 
 from backend.embedded import excel_backend as _excel_backend
 from backend.embedded import docx_backend as _docx_backend
@@ -118,7 +118,7 @@ import openpyxl
 import docx
 import pandas as pd
 
-app = create_app(title="统一入口（按输入模板类型总分流）", local_sessions=True)
+app = create_app(title="Smart Document Extraction", local_sessions=True)
 
 
 # ==================== A23 系统学习中心 V1（增量模块） ====================
@@ -142,7 +142,7 @@ def _legacy_primary_parser(primary):
     def parse(file_path: str, engine: str = "DeepSeek", user_requirement: str = ""):
         # Preserve the existing parser choice for requests with an explicit model configuration.
         if _decode_llm_config(engine):
-            raise RuntimeError("已接收前置大模型配置，跳过旧主解析控制器并使用 OpenAI-compatible 配置")
+            raise RuntimeError("Using the supplied OpenAI-compatible settings instead of the legacy parser.")
         return primary(file_path, engine=engine, user_requirement=user_requirement)
     return parse
 
@@ -168,7 +168,7 @@ def _config_status():
     public = {}
     for name, cfg in configs.items():
         if _is_filesystem_path(name):
-            raise HTTPException(400, "供应商标识不能是文件路径")
+            raise HTTPException(400, "The provider ID cannot be a file path.")
         base = validate_base_url(cfg["base_url"], cfg["provider_type"])
         model = _public_model_name(cfg)
         public[name] = {
@@ -192,7 +192,7 @@ def _request_model_config(payload):
         config["llm_model"] = payload["model"]
     kwargs = _llm_config_to_kwargs(config)
     if _is_filesystem_path(kwargs["provider"]):
-        raise HTTPException(400, "供应商标识不能是文件路径")
+        raise HTTPException(400, "The provider ID cannot be a file path.")
     return kwargs
 
 
@@ -201,19 +201,19 @@ async def test_llm_connection(payload: dict = Body(...)):
     config = _request_model_config(payload)
     url = _chat_completions_url(config["base_url"], config["provider_type"])
     if not config["api_key"]:
-        return {"ok": False, "error": "云端 API 必须配置当前服务的 API Key"}
+        return {"ok": False, "error": "Enter the API key for this cloud service."}
     body = {"model": config["model"], "messages": [{"role": "user", "content": "请只回复 OK"}],
             "temperature": 0, "max_tokens": 32, "stream": False}
     try:
         with model_http_client(probe=True) as client:
             response = client.post(url, json=body, headers={"Authorization": "Bearer " + config["api_key"]})
         if not response.is_success:
-            return {"ok": False, "status_code": response.status_code, "error": "模型服务请求失败"}
+            return {"ok": False, "status_code": response.status_code, "error": "The model service request failed."}
         reply = response.json()["choices"][0]["message"]["content"]
         if not isinstance(reply, str) or not reply.strip():
-            return {"ok": False, "error": "模型服务未返回有效回复"}
+            return {"ok": False, "error": "The model service did not return a valid reply."}
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
-        return {"ok": False, "error": "连接失败或模型服务响应无效"}
+        return {"ok": False, "error": "Connection failed or the model service returned an invalid response."}
     return {"ok": True, "provider_type": config["provider_type"], "provider": config["provider"],
             "model": _public_model_name(config)}
 
@@ -224,7 +224,7 @@ async def serve_index_page():
     """Serve the front-end from the same FastAPI origin, so /llm/test and uploads use the right host."""
     index_path = PROJECT_ROOT / "demo.html"
     if not index_path.exists():
-        raise HTTPException(status_code=404, detail="未找到项目根目录的 demo.html，请将前端文件放在 main.py 同级目录")
+        raise HTTPException(status_code=404, detail="Missing demo.html. Place it in the same directory as main.py.")
     return FileResponse(str(index_path), media_type="text/html")
 
 
@@ -254,9 +254,9 @@ async def get_llm_config_status():
 async def save_llm_config(payload: dict = Body(...)):
     config = _request_model_config(payload)
     if not config["api_key"]:
-        raise HTTPException(400, "云端 API 必须配置当前服务的 API Key")
+        raise HTTPException(400, "Enter the API key for this cloud service.")
     save_provider(config)
-    return {"ok": True, "message": "大模型配置已保存", **_config_status()}
+    return {"ok": True, "message": "Model settings saved.", **_config_status()}
 
 
 @app.delete("/llm/config")
@@ -286,14 +286,14 @@ def use_main_pdf(template_file: UploadFile | None) -> bool:
 
 def _require_main_pdf():
     if main_pdf is None:
-        raise HTTPException(status_code=500, detail=f"PDF 分流模块 main_pdf 导入失败：{MAIN_PDF_IMPORT_ERROR}")
+        raise HTTPException(status_code=500, detail=f"Could not load the PDF module main_pdf: {MAIN_PDF_IMPORT_ERROR}")
     return main_pdf
 
 
 def _task_source_filename(task_id: str, db: Session) -> str:
     task = db.query(main_excel.ParseTask).filter(main_excel.ParseTask.task_id == task_id).first()
     if not task:
-        raise HTTPException(status_code=404, detail="任务不存在或已丢失")
+        raise HTTPException(status_code=404, detail="Task not found.")
     return str(getattr(task, "file_name", "") or getattr(task, "file_path", "") or "")
 
 
@@ -681,8 +681,9 @@ def _xlsx_to_editable_html_payload(file_path: Path) -> dict:
         if preview_limited:
             preview_note = (
                 f'<p style="color:#8a6d3b;background:#fff8e1;padding:8px 12px;border-radius:8px;">'
-                f'当前仅预览前 {max_rows} 行、前 {max_cols} 列；为避免输出不完整，不能把该预览另存为完整文件。'
-                f'请使用主流程“导出/下载”获取完整结果，或设置 EXCEL_SOURCE_PREVIEW_ROWS=0、EXCEL_SOURCE_PREVIEW_COLS=0 后重新载入完整表格再编辑保存。'
+                f'This preview only shows the first {max_rows} rows and {max_cols} columns. It cannot be saved as a complete file. '
+                'Export or download the full results, or set EXCEL_SOURCE_PREVIEW_ROWS=0 and EXCEL_SOURCE_PREVIEW_COLS=0 '
+                'and reload the full table before editing and saving.'
                 f'</p>'
             )
 
@@ -690,7 +691,7 @@ def _xlsx_to_editable_html_payload(file_path: Path) -> dict:
             table = f'<table border="1" cellspacing="0" cellpadding="6" style="border-collapse:collapse;width:100%;margin:12px 0">{"".join(rows_html)}</table>'
             html_text = f"<h1><strong>{_html_escape(file_path.name)}</strong></h1>\n{preview_note}{table}"
         else:
-            html_text = f"<h1>{_html_escape(file_path.name)}</h1><p>表格为空。</p>"
+            html_text = f"<h1>{_html_escape(file_path.name)}</h1><p>The table is empty.</p>"
 
         return {
             "html": html_text,
@@ -718,10 +719,14 @@ def _plain_or_html_file_to_editable_html(file_path: Path) -> str:
     return "\n".join(f"<p>{line or '<br>'}</p>" for line in paragraphs) or "<p><br></p>"
 
 
+def _edited_filename(source_filename: str, extension: str) -> str:
+    source_stem = Path(source_filename or "Extraction_Results").stem
+    safe_stem = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff]+", "_", source_stem).strip("_") or "Extraction_Results"
+    return f"Edited_{safe_stem}_{uuid.uuid4().hex[:8]}.{extension}"
+
+
 def _history_output_filename(source_filename: str = "") -> str:
-    source_stem = Path(source_filename or "提取结果").stem
-    safe_stem = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff]+", "_", source_stem).strip("_") or "提取结果"
-    return f"编辑处理_{safe_stem}_{uuid.uuid4().hex[:8]}.doc"
+    return _edited_filename(source_filename, "doc")
 
 
 def _wrap_word_compatible_html(body_html: str) -> str:
@@ -729,9 +734,9 @@ def _wrap_word_compatible_html(body_html: str) -> str:
 <html>
 <head>
   <meta charset="utf-8">
-  <title>文档编辑处理结果</title>
+  <title>Edited Document</title>
   <style>
-    body {{ font-family: "宋体", SimSun, "Microsoft YaHei", sans-serif; font-size: 16px; line-height: 1.8; }}
+    body {{ font-family: SimSun, "Microsoft YaHei", sans-serif; font-size: 16px; line-height: 1.8; }}
     h1, h2, h3 {{ font-weight: 700; line-height: 1.35; }}
     p {{ margin: 0 0 0.7em; }}
     table {{ border-collapse: collapse; width: 100%; margin: 12px 0; }}
@@ -759,7 +764,7 @@ async def list_test_files():
 async def delete_test_file(filename: str):
     target = _resolve_history_file(filename)
     target.unlink()
-    return {"message": "历史文件已删除", "filename": filename, "deleted": 1}
+    return {"message": "File deleted from history.", "filename": filename, "deleted": 1}
 
 
 @app.post("/test_file/delete")
@@ -781,17 +786,17 @@ async def clear_test_files():
                 deleted.append(item.name)
         except Exception as exc:
             if is_raw_debug_file(item.name):
-                failed.append({"error": "旧调试文件清理失败"})
+                failed.append({"error": "Could not remove old debug files."})
             else:
                 failed.append({"name": item.name, "error": str(exc)})
 
     if failed:
         raise HTTPException(
             status_code=500,
-            detail={"message": "部分历史文件删除失败", "deleted": deleted, "failed": failed},
+            detail={"message": "Some files could not be deleted from history.", "deleted": deleted, "failed": failed},
         )
 
-    return {"message": "历史文件已全部删除", "deleted": len(deleted), "files": deleted}
+    return {"message": "All files deleted from history.", "deleted": len(deleted), "files": deleted}
 
 
 @app.post("/test_file/clear")
@@ -956,19 +961,19 @@ def _a23_trace_confidence_metadata_prior(result_data: dict) -> dict:
             raw_score = 0.0
 
         if row_selector and cell_selector:
-            score, level, method, reason = 86, "high", "row_and_cell_selector", "后端已提供物理行和具体位置"
+            score, level, method, reason = 86, "high", "row_and_cell_selector", "Source row and location available"
         elif row_selector:
-            score, level, method, reason = 68, "medium", "row_selector", "后端已提供物理行定位"
+            score, level, method, reason = 68, "medium", "row_selector", "Source row available"
         elif cell_selector:
-            score, level, method, reason = 64, "medium", "cell_selector", "后端已提供具体位置定位"
+            score, level, method, reason = 64, "medium", "cell_selector", "Source location available"
         elif block_selector and has_page:
-            score, level, method, reason = 62, "medium", "page_text_block", "后端已提供页码和文本块定位"
+            score, level, method, reason = 62, "medium", "page_text_block", "Page number and text block location available"
         elif block_selector:
-            score, level, method, reason = 58, "medium", "text_block", "后端已提供文本块定位"
+            score, level, method, reason = 58, "medium", "text_block", "Text block location available"
         elif evidence:
-            score, level, method, reason = 34, "low", "text_evidence", "仅有文本证据，等待前端结合真实原文候选校准"
+            score, level, method, reason = 34, "low", "text_evidence", "Text evidence only, pending comparison with source candidates"
         else:
-            score, level, method, reason = 12, "low", "unlocated", "缺少明确定位元数据"
+            score, level, method, reason = 12, "low", "unlocated", "Missing location metadata"
 
         if raw_score >= 180:
             score += 8
@@ -1019,7 +1024,7 @@ async def save_result(data: dict, db: Session = Depends(main_excel.get_db)):
 async def save_batch_result(data: dict, db: Session = Depends(main_excel.get_db)):
     """Compatibility layer: keep the old front-end endpoint, save through the Excel batch store."""
     if not str(data.get("batch_id", "")).strip():
-        raise HTTPException(status_code=400, detail="缺少 batch_id")
+        raise HTTPException(status_code=400, detail="Missing batch_id.")
     return await main_excel.save_batch_aggregate(data=data, db=db)
 
 
@@ -1050,11 +1055,11 @@ def _add_result_table_to_docx(document, saved_data: dict, title: str = "") -> No
     if isinstance(saved_data, dict) and saved_data.get("mode") == "rows":
         rows = saved_data.get("rows", [])
         if not rows and saved_data.get("preview_rows"):
-            raise HTTPException(status_code=409, detail="当前结果只包含预览数据 preview_rows，不能用于生成完整 Word 表格；请重新解析源文件，确保保存完整 rows。")
+            raise HTTPException(status_code=409, detail="The results contain only preview_rows. Parse the source file again and save all rows before exporting to Word.")
         columns = saved_data.get("columns") or saved_data.get("template_headers") or _docx_union_columns(rows)
         columns = [str(c) for c in columns if str(c).strip()] or _docx_union_columns(rows)
         if not columns:
-            columns = ["结果"]
+            columns = ["Result"]
         table = document.add_table(rows=1, cols=len(columns))
         table.style = "Table Grid"
         for idx, col in enumerate(columns):
@@ -1068,7 +1073,7 @@ def _add_result_table_to_docx(document, saved_data: dict, title: str = "") -> No
     fields = saved_data.get("fields", {}) if isinstance(saved_data, dict) else {}
     table = document.add_table(rows=1, cols=4)
     table.style = "Table Grid"
-    headers = ["字段", "提取值", "来源文件", "原文片段"]
+    headers = ["Field", "Extracted value", "Source file", "Source excerpt"]
     for idx, header in enumerate(headers):
         table.rows[0].cells[idx].text = header
     if isinstance(fields, dict) and fields:
@@ -1083,7 +1088,7 @@ def _add_result_table_to_docx(document, saved_data: dict, title: str = "") -> No
                 cells[1].text = _docx_safe_text(info)
     else:
         row = table.add_row().cells
-        row[0].text = "暂无结果"
+        row[0].text = "No results"
 
 
 @app.get("/export/word")
@@ -1091,19 +1096,19 @@ def _add_result_table_to_docx(document, saved_data: dict, title: str = "") -> No
 async def export_docx(task_id: str, db: Session = Depends(main_excel.get_db)):
     task = db.query(main_excel.ParseTask).filter(main_excel.ParseTask.task_id == task_id).first()
     if not task or not task.result_json:
-        raise HTTPException(status_code=404, detail="任务不存在或暂无结果")
+        raise HTTPException(status_code=404, detail="Task not found or results not ready.")
     try:
         saved_data = json.loads(task.result_json)
     except Exception:
         saved_data = {}
 
-    output_path = history_path(f"{task_id}_台账.docx")
+    output_path = history_path(f"Extraction_Results_{task_id}.docx")
     document = docx.Document()
     _add_result_table_to_docx(document, saved_data)
     document.save(str(output_path))
     return FileResponse(
         str(output_path),
-        filename=f"提取结果_{task_id}.docx",
+        filename=output_path.name,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     )
 
@@ -1113,7 +1118,7 @@ async def export_docx(task_id: str, db: Session = Depends(main_excel.get_db)):
 async def export_docx_batch(task_ids: str, db: Session = Depends(main_excel.get_db)):
     id_list = [item.strip() for item in str(task_ids or "").split(",") if item.strip()]
     if not id_list:
-        raise HTTPException(status_code=400, detail="未提供任何任务 ID")
+        raise HTTPException(status_code=400, detail="No task IDs provided.")
 
     document = docx.Document()
     found = 0
@@ -1132,14 +1137,14 @@ async def export_docx_batch(task_ids: str, db: Session = Depends(main_excel.get_
         found += 1
 
     if found == 0:
-        raise HTTPException(status_code=404, detail="未找到任何有效的提取数据")
+        raise HTTPException(status_code=404, detail="No valid extracted data found.")
 
     batch_id = uuid.uuid4().hex[:8]
-    output_path = history_path(f"批量导出汇总_{batch_id}.docx")
+    output_path = history_path(f"Batch_Export_{batch_id}.docx")
     document.save(str(output_path))
     return FileResponse(
         str(output_path),
-        filename=f"批量导出汇总_{batch_id}.docx",
+        filename=output_path.name,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     )
 
@@ -1168,7 +1173,7 @@ def _task_result_to_rows(saved_data: dict, task_name: str = "") -> tuple[list[st
 def _export_task_ids_to_excel_response(task_ids: str, db: Session):
     id_list = _normalize_task_ids_value(task_ids)
     if not id_list:
-        raise HTTPException(status_code=400, detail="未提供任何任务 ID")
+        raise HTTPException(status_code=400, detail="No task IDs provided.")
 
     all_columns: list[str] = []
     all_rows: list[dict] = []
@@ -1188,12 +1193,12 @@ def _export_task_ids_to_excel_response(task_ids: str, db: Session):
             all_rows.append({col: row.get(col, "") for col in columns})
 
     if not all_rows:
-        raise HTTPException(status_code=404, detail="未找到任何有效的提取数据")
+        raise HTTPException(status_code=404, detail="No valid extracted data found.")
 
     if not all_columns:
         all_columns = _docx_union_columns(all_rows)
     df = pd.DataFrame([{col: row.get(col, "") for col in all_columns} for row in all_rows], columns=all_columns)
-    output_name = f"批量导出汇总_{uuid.uuid4().hex[:8]}.xlsx"
+    output_name = f"Batch_Export_{uuid.uuid4().hex[:8]}.xlsx"
     output_path = history_path(output_name)
     df.to_excel(output_path, index=False)
     return FileResponse(
@@ -1229,7 +1234,7 @@ async def export_excel_batch(
         # not need an extra /batch/save call before downloading.
         return _export_task_ids_to_excel_response(task_ids=task_ids, db=db)
 
-    raise HTTPException(status_code=400, detail="未提供 batch_id 或 task_ids")
+    raise HTTPException(status_code=400, detail="Provide batch_id or task_ids.")
 
 
 class _FirstTableHTMLParser(HTMLParser):
@@ -1307,10 +1312,10 @@ def _html_table_to_rows_and_styles(body_html: str) -> tuple[list[list[str]], lis
     rows = parser.rows
     styles = parser.styles
     if not rows:
-        raise HTTPException(status_code=400, detail="编辑内容中未找到可保存的表格")
+        raise HTTPException(status_code=400, detail="No table found to save.")
     max_cols = max((len(row) for row in rows), default=0)
     if max_cols <= 0:
-        raise HTTPException(status_code=400, detail="编辑表格为空，无法保存")
+        raise HTTPException(status_code=400, detail="Cannot save an empty table.")
     normalized_rows = [row + [""] * (max_cols - len(row)) for row in rows]
     normalized_styles = []
     for idx, style_row in enumerate(styles):
@@ -1763,11 +1768,11 @@ def _call_openai_compatible_chat(system_prompt: str, user_prompt: str, engine_na
     url = _chat_completions_url(config.get("base_url"), config.get("provider_type", "cloud"))
 
     if not api_key:
-        raise RuntimeError("未配置可用于 AI 表格调整的 API Key，请检查当前 provider 对应的 API Key")
+        raise RuntimeError("Enter the API key for the current provider to edit tables with AI.")
     if not model:
-        raise RuntimeError("未配置可用于 AI 表格调整的模型名称")
+        raise RuntimeError("Set a model name to edit tables with AI.")
     if not url:
-        raise RuntimeError("未配置可用于 AI 表格调整的 base_url")
+        raise RuntimeError("Set base_url to edit tables with AI.")
 
     request_body = {
         "model": model,
@@ -1782,10 +1787,10 @@ def _call_openai_compatible_chat(system_prompt: str, user_prompt: str, engine_na
         with model_http_client() as client:
             response = client.post(url, json=request_body, headers={"Authorization": f"Bearer {api_key}"})
         if not response.is_success:
-            raise RuntimeError(f"AI 接口请求失败 HTTP {response.status_code}")
+            raise RuntimeError(f"AI request failed (HTTP {response.status_code}).")
         return redact_model_text(str(response.json()["choices"][0]["message"]["content"] or "").strip(), config)
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
-        raise RuntimeError("AI 接口连接失败或响应无效") from exc
+        raise RuntimeError("Could not connect to the AI service or the response was invalid.") from exc
 
 
 def _call_ai_adjust_table(rows: list[list[str]], command: str, engine_name: str, selection: dict | None = None) -> dict:
@@ -1797,7 +1802,7 @@ def _call_ai_adjust_table(rows: list[list[str]], command: str, engine_name: str,
             "rows": rows,
             "style_updates": [],
             "title_style": local_title_style,
-            "message": "已按命令完成标题格式调整，表格内容保持不变。",
+            "message": "Title formatting updated. The table contents are unchanged.",
         }
 
     if local_style_updates and _is_pure_style_command(command):
@@ -1805,7 +1810,7 @@ def _call_ai_adjust_table(rows: list[list[str]], command: str, engine_name: str,
             "rows": rows,
             "style_updates": local_style_updates,
             "title_style": local_title_style,
-            "message": f"已按命令完成格式调整，共应用到 {len(local_style_updates)} 个目标。",
+            "message": f"Formatting applied to {len(local_style_updates)} targets.",
         }
 
     system_prompt = """
@@ -1816,7 +1821,7 @@ def _call_ai_adjust_table(rows: list[list[str]], command: str, engine_name: str,
 {
   "rows": [["表头1", "表头2"], ["数据1", "数据2"]],
   "style_updates": [],
-  "message": "简短说明"
+  "message": "Brief explanation in English"
 }
 
 强制规则：
@@ -1830,7 +1835,7 @@ def _call_ai_adjust_table(rows: list[list[str]], command: str, engine_name: str,
    - {"target":"col","col":1,"style":{"textAlign":"right"}}
    - {"target":"cell","row":3,"col":2,"style":{"fontWeight":"700"}}
 6. style 只允许 fontWeight、fontStyle、textDecoration、textAlign、backgroundColor、color、fontSize、fontFamily。
-7. 如果命令无法执行，返回原 rows，并在 message 中说明原因。
+7. 如果命令无法执行，返回原 rows，并在 message 中说明原因。仅 message 使用英文，不翻译表格内容。
 """.strip()
 
     user_payload = {
@@ -1841,7 +1846,7 @@ def _call_ai_adjust_table(rows: list[list[str]], command: str, engine_name: str,
 
     raw = _call_openai_compatible_chat(system_prompt=system_prompt, user_prompt=user_prompt, engine_name=engine_name)
     if not raw:
-        return {"rows": rows, "style_updates": local_style_updates, "message": "AI 没有返回内容，已保留原表。"}
+        return {"rows": rows, "style_updates": local_style_updates, "message": "No AI response. The original table has been kept."}
 
     try:
         parsed = main_excel.parse_llm_json(raw)
@@ -1851,7 +1856,7 @@ def _call_ai_adjust_table(rows: list[list[str]], command: str, engine_name: str,
             "rows": rows,
             "style_updates": local_style_updates,
             "title_style": local_title_style,
-            "message": "AI 返回内容不是合法 JSON，已保留原表。请把命令写得更明确后重试。",
+            "message": "Invalid JSON response. The original table has been kept. Try a more specific instruction.",
         }
 
     if isinstance(parsed, list):
@@ -1859,10 +1864,10 @@ def _call_ai_adjust_table(rows: list[list[str]], command: str, engine_name: str,
             "rows": _coerce_ai_table_rows(parsed, rows),
             "style_updates": local_style_updates,
             "title_style": local_title_style,
-            "message": "AI 已完成表格调整。",
+            "message": "AI edits complete.",
         }
     if not isinstance(parsed, dict):
-        return {"rows": rows, "style_updates": local_style_updates, "title_style": local_title_style, "message": "AI 返回格式无法识别，已保留原表。"}
+        return {"rows": rows, "style_updates": local_style_updates, "title_style": local_title_style, "message": "Unrecognized AI response. The original table has been kept."}
 
     candidate_rows = parsed.get("rows")
     if candidate_rows is None:
@@ -1872,20 +1877,16 @@ def _call_ai_adjust_table(rows: list[list[str]], command: str, engine_name: str,
         "rows": _coerce_ai_table_rows(candidate_rows, rows),
         "style_updates": _sanitize_ai_style_updates(parsed.get("style_updates") or parsed.get("styles")) + local_style_updates,
         "title_style": local_title_style,
-        "message": str(parsed.get("message") or "AI 已完成表格调整。").strip() or "AI 已完成表格调整。",
+        "message": str(parsed.get("message") or "AI edits complete.").strip() or "AI edits complete.",
     }
 
 
 def _table_edit_output_filename(source_filename: str = "") -> str:
-    source_stem = Path(source_filename or "提取结果").stem
-    safe_stem = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff]+", "_", source_stem).strip("_") or "提取结果"
-    return f"编辑处理_{safe_stem}_{uuid.uuid4().hex[:8]}.xlsx"
+    return _edited_filename(source_filename, "xlsx")
 
 
 def _table_edit_docx_output_filename(source_filename: str = "") -> str:
-    source_stem = Path(source_filename or "提取结果").stem
-    safe_stem = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff]+", "_", source_stem).strip("_") or "提取结果"
-    return f"编辑处理_{safe_stem}_{uuid.uuid4().hex[:8]}.docx"
+    return _edited_filename(source_filename, "docx")
 
 
 
@@ -2015,18 +2016,16 @@ def _assert_not_saving_partial_xlsx_preview(body_html: str, source_filename: str
         raise HTTPException(
             status_code=409,
             detail=(
-                f"当前编辑器提交了 {submitted_rows} 行，但源 Excel 共有 {total_rows} 行。"
-                "这通常表示正在把部分预览另存为完整文件，已阻止保存。"
-                "请使用主流程“导出/下载”下载完整结果，或设置 EXCEL_SOURCE_PREVIEW_ROWS=0 后重新载入完整表格再保存。"
+                f"The editor submitted {submitted_rows} of {total_rows} rows. Saving a partial preview is blocked. "
+                "Download the full results or set EXCEL_SOURCE_PREVIEW_ROWS=0 and reload the full table before saving."
             ),
         )
     if col_preview_was_limited and submitted_cols < total_cols:
         raise HTTPException(
             status_code=409,
             detail=(
-                f"当前编辑器提交了 {submitted_cols} 列，但源 Excel 共有 {total_cols} 列。"
-                "这通常表示正在把部分预览另存为完整文件，已阻止保存。"
-                "请使用主流程“导出/下载”下载完整结果，或设置 EXCEL_SOURCE_PREVIEW_COLS=0 后重新载入完整表格再保存。"
+                f"The editor submitted {submitted_cols} of {total_cols} columns. Saving a partial preview is blocked. "
+                "Download the full results or set EXCEL_SOURCE_PREVIEW_COLS=0 and reload the full table before saving."
             ),
         )
 
@@ -2220,7 +2219,7 @@ def _save_html_table_as_new_docx(body_html: str, source_filename: str = "") -> s
     rows, cell_styles = _html_table_to_rows_and_styles(body_html)
     max_cols = max((len(row) for row in rows), default=0)
     if max_cols <= 0:
-        raise HTTPException(status_code=400, detail="编辑表格为空，无法保存为 Word")
+        raise HTTPException(status_code=400, detail="Cannot save an empty table as a Word document.")
 
     document = docx.Document()
     table = document.add_table(rows=len(rows), cols=max_cols)
@@ -2243,7 +2242,7 @@ def _save_html_table_as_docx(body_html: str, source_filename: str = "") -> str:
     rows, cell_styles = _html_table_to_rows_and_styles(body_html)
     max_cols = max((len(row) for row in rows), default=0)
     if max_cols <= 0:
-        raise HTTPException(status_code=400, detail="编辑表格为空，无法保存为 Word")
+        raise HTTPException(status_code=400, detail="Cannot save an empty table as a Word document.")
 
     source_path = None
     if source_filename:
@@ -2257,7 +2256,7 @@ def _save_html_table_as_docx(body_html: str, source_filename: str = "") -> str:
         try:
             document = docx.Document(str(source_path))
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"无法打开原 DOCX 结果文件：{exc}") from exc
+            raise HTTPException(status_code=500, detail=f"Could not open the original DOCX file: {exc}") from exc
 
         _remove_unnecessary_docx_titles(document)
         target_table = _select_docx_table_for_rows(document, rows)
@@ -2283,7 +2282,7 @@ async def get_table_edit_source(filename: str):
     target = _resolve_history_file(filename)
     ext = target.suffix.lower()
     if ext != ".xlsx":
-        raise HTTPException(status_code=400, detail="当前表格编辑器仅支持 .xlsx 结果文件")
+        raise HTTPException(status_code=400, detail="The table editor only supports .xlsx results.")
     payload = _xlsx_to_editable_html_payload(target)
     return {
         "filename": target.name,
@@ -2308,22 +2307,22 @@ async def ai_adjust_table_edit(payload: dict = Body(...)):
     model_config = _ai_adjust_model_kwargs(engine_name)
     validate_base_url(model_config.get("base_url"), model_config.get("provider_type", "cloud"))
     if not command:
-        raise HTTPException(status_code=400, detail="请输入表格调整命令")
+        raise HTTPException(status_code=400, detail="Enter instructions for editing the table.")
     if not body_html:
-        raise HTTPException(status_code=400, detail="编辑内容为空，无法进行 AI 调整")
+        raise HTTPException(status_code=400, detail="The editor is empty. Load a table before using AI edits.")
 
     rows, existing_styles = _html_table_to_rows_and_styles(body_html)
     selection = payload.get("selection") if isinstance(payload.get("selection"), dict) else None
     try:
         adjusted = _call_ai_adjust_table(rows=rows, command=command, engine_name=engine_name, selection=selection)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"AI 表格调整失败：{exc}") from exc
+        raise HTTPException(status_code=500, detail=f"AI table edit failed: {exc}") from exc
 
     adjusted_rows = adjusted.get("rows") or rows
     style_updates = adjusted.get("style_updates") or []
     table_html = _rows_to_editable_table_html(adjusted_rows, style_updates, base_styles=existing_styles)
     return {
-        "message": adjusted.get("message") or "AI 已完成表格调整。",
+        "message": adjusted.get("message") or "AI edits complete.",
         "rows_count": max(len(adjusted_rows) - 1, 0),
         "cols_count": max((len(row) for row in adjusted_rows), default=0),
         "table_html": table_html,
@@ -2342,10 +2341,10 @@ async def save_table_edit(payload: dict = Body(...)):
     expected_extension = str(payload.get("expected_extension") or "").strip().lower()
     body_html = str(payload.get("html") or "").strip()
     if not body_html:
-        raise HTTPException(status_code=400, detail="编辑内容为空，无法保存")
+        raise HTTPException(status_code=400, detail="Cannot save an empty document.")
 
     if output_kind == "pdf" or expected_extension == ".pdf":
-        raise HTTPException(status_code=400, detail="当前版本已取消 PDF 输出，请选择 Excel 或 Word。")
+        raise HTTPException(status_code=400, detail="PDF output is unavailable. Select Excel or Word.")
 
     should_save_docx = (
         output_kind.startswith("docx")
@@ -2358,14 +2357,14 @@ async def save_table_edit(payload: dict = Body(...)):
     if should_save_docx:
         output_filename = _save_html_table_as_docx(body_html, source_filename)
         return {
-            "message": "表格编辑结果已保存为 Word 文件",
+            "message": "Edited table saved as a Word document.",
             "filename": output_filename,
             "download_url": f"/download/{output_filename}",
         }
 
     output_filename = _save_html_table_as_xlsx(body_html, source_filename)
     return {
-        "message": "表格编辑结果已保存为 Excel 文件",
+        "message": "Edited table saved as an Excel workbook.",
         "filename": output_filename,
         "download_url": f"/download/{output_filename}",
     }
@@ -2403,7 +2402,7 @@ async def get_document_edit_source(filename: str):
             "preview_limited": False,
         }
     else:
-        raise HTTPException(status_code=400, detail="当前结果文件格式暂不支持文档编辑")
+        raise HTTPException(status_code=400, detail="This file format does not support document editing.")
 
 
 @app.post("/document/edit/save")
@@ -2415,14 +2414,14 @@ async def save_document_edit(payload: dict = Body(...)):
 
     body_html = str(payload.get("html") or "").strip()
     if not body_html:
-        raise HTTPException(status_code=400, detail="编辑内容为空，无法保存")
+        raise HTTPException(status_code=400, detail="Cannot save an empty document.")
 
     output_filename = _history_output_filename(source_filename)
     output_path = history_path(output_filename)
     output_path.write_text("\ufeff" + _wrap_word_compatible_html(body_html), encoding="utf-8")
 
     return {
-        "message": "文档编辑结果已保存",
+        "message": "Edited document saved.",
         "filename": output_filename,
         "download_url": f"/download/{output_filename}",
     }

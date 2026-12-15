@@ -19,8 +19,9 @@ batch_summaries/
 
 # Windows release attachments, expanded payload and build inputs
 runtime/
-文档智能提取-安装程序.exe
-文档智能提取.zip
+Smart Document Extraction.exe
+Smart Document Extraction Setup.exe
+Smart Document Extraction.zip
 /windows-pack/dist/
 /windows-pack/build/
 /windows-pack/cache/

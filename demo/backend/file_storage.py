@@ -41,9 +41,9 @@ def history_dir():
     configured = Path(os.getenv('HISTORY_FILE_DIR') or 'test_files')
     base = (PROJECT_ROOT / configured).resolve()
     if PROJECT_ROOT.is_relative_to(base):
-        raise ValueError('历史目录不能包含项目根目录')
+        raise ValueError('The history directory cannot contain the project root.')
     if not configured.is_absolute() and not base.is_relative_to(PROJECT_ROOT):
-        raise ValueError('相对历史目录必须位于项目根目录内')
+        raise ValueError('Relative history paths must be inside the project directory.')
     base.mkdir(parents=True, exist_ok=True)
     return base
 
@@ -53,7 +53,7 @@ def safe_filename(value):
     reserved = ntpath.isreserved(name) if hasattr(ntpath, 'isreserved') else PureWindowsPath(name).is_reserved()
     if (not name or name.startswith('.') or name.endswith('.') or len(name.encode()) > 255
             or re.search(r'[/\\<>:"|?*\x00-\x1f\x7f]', name) or reserved):
-        raise HTTPException(400, '非法文件名')
+        raise HTTPException(400, 'Invalid file name.')
     return name
 
 
@@ -61,16 +61,16 @@ def anchored_path(directory, filename):
     base = Path(directory).resolve()
     candidate = base / safe_filename(filename)
     if candidate.is_symlink() or not candidate.resolve().is_relative_to(base):
-        raise HTTPException(400, '非法文件路径')
+        raise HTTPException(400, 'Invalid file path.')
     return candidate
 
 
 def history_path(filename, *, existing=False):
     path = anchored_path(history_dir(), filename)
     if is_raw_debug_file(path.name):
-        raise HTTPException(404, '文件不存在')
+        raise HTTPException(404, 'File not found.')
     if existing and not path.is_file():
-        raise HTTPException(404, '文件不存在')
+        raise HTTPException(404, 'File not found.')
     return path
 
 
@@ -103,14 +103,14 @@ def write_debug_raw(task_id, data, engine_name):
     try:
         directory = PROJECT_ROOT / 'debug_logs'
         if directory.is_symlink() or directory.resolve().is_relative_to(history_dir()):
-            raise ValueError('调试目录必须位于历史目录以外')
+            raise ValueError('The debug directory must be outside the history directory.')
         directory.mkdir(mode=0o700, exist_ok=True)
         path = anchored_path(directory, f'{task_id}_raw_llm.txt')
         content = task_result_json(data, engine_name)
         # Avoid persisting credential fields from a document or an echoed header, even
         # when the value differs from the credential used for this request.
         if re.search(r'\b(?:api[_-]?key|authorization|bearer)\b', content, re.I):
-            content = '[已隐藏含凭据的调试内容]'
+            content = '[Debug content containing credentials redacted]'
         fd, temp = mkstemp(dir=directory, prefix='.raw-')
         try:
             with os.fdopen(fd, 'w', encoding='utf-8') as stream:
@@ -119,7 +119,7 @@ def write_debug_raw(task_id, data, engine_name):
         finally:
             Path(temp).unlink(missing_ok=True)
     except (OSError, ValueError, HTTPException):
-        logging.getLogger(__name__).warning('未能写入私有模型调试文件')
+        logging.getLogger(__name__).warning('Could not write the private model debug file.')
 
 
 def stored_history_path(value):
@@ -132,25 +132,25 @@ def stored_history_path(value):
         valid_parent = (path.parent in {Path('.'), Path('test_files')}
                         or (PROJECT_ROOT / path.parent).resolve() == base)
     if not valid_parent or '..' in path.parts:
-        raise HTTPException(400, '非法历史文件路径')
+        raise HTTPException(400, 'Invalid history file path.')
     return anchored_path(base, path.name)
 
 
 def validate_upload(upload, allowed=SOURCE_TYPES):
     name = safe_filename(upload.filename)
     if is_raw_debug_file('_' + name):
-        raise HTTPException(400, '此文件名保留给内部调试')
+        raise HTTPException(400, 'This file name is reserved for internal use.')
     ext = Path(name).suffix.lower()
     mime = (upload.content_type or '').partition(';')[0].strip().lower()
     if ext not in allowed or (mime not in {'', 'application/octet-stream'} and mime not in _UPLOAD_MIME_TYPES[ext]):
-        raise HTTPException(415, '不支持的文件类型')
+        raise HTTPException(415, 'Unsupported file type.')
     stream = upload.file
     size = stream.seek(0, os.SEEK_END)
     stream.seek(0)
     if size == 0:
-        raise HTTPException(400, '上传文件为空')
+        raise HTTPException(400, 'The uploaded file is empty.')
     if size > max_upload_bytes():
-        raise HTTPException(413, '上传文件超过大小限制')
+        raise HTTPException(413, 'The file exceeds the upload size limit.')
     try:
         header = stream.read(1024)
         if ext in TEMPLATE_TYPES:
@@ -160,12 +160,12 @@ def validate_upload(upload, allowed=SOURCE_TYPES):
                     archive.getinfo('[Content_Types].xml')
                     archive.getinfo(member)
             except (BadZipFile, KeyError, UnicodeError, ValueError):
-                raise HTTPException(415, '文件内容与 Office 文档类型不符') from None
+                raise HTTPException(415, 'The file contents do not match the Office document type.') from None
         elif ext == '.pdf':
             if not header.startswith(b'%PDF-'):
-                raise HTTPException(415, '文件内容与 PDF 类型不符')
+                raise HTTPException(415, 'The file contents do not match the PDF format.')
         elif not header.startswith((b'\xff\xfe', b'\xfe\xff')) and re.search(rb'[\x00-\x08\x0e-\x1f]', header):
-            raise HTTPException(415, '文件内容与文本类型不符')
+            raise HTTPException(415, 'The file contents do not match the text format.')
     finally:
         stream.seek(0)
     return name
@@ -177,7 +177,7 @@ def copy_upload(upload, output):
     while chunk := upload.file.read(64 * 1024):
         total += len(chunk)
         if total > limit:
-            raise HTTPException(413, '上传文件超过大小限制')
+            raise HTTPException(413, 'The file exceeds the upload size limit.')
         output.write(chunk)
 
 
@@ -203,7 +203,7 @@ def save_upload(upload, prefix, allowed=SOURCE_TYPES):
 def store_sources(files, template=None):
     """Remove files from a rejected batch or an unsuccessful database transaction."""
     if not files or len(files) > max_batch_files():
-        raise HTTPException(400, '上传文件个数超出允许范围')
+        raise HTTPException(400, 'The number of uploaded files is outside the allowed range.')
     with ExitStack() as rollback:
         template_path = ''
         if template is not None:

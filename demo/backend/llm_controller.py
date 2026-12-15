@@ -13,7 +13,7 @@ from backend.llm_gateway import (
     normalize_provider_name,
     redact_model_text,
 )
-from backend.parser import extract_all_text
+from backend.parser import READ_ERROR, extract_all_text
 from backend.model_endpoint import model_request_errors, model_request_timeout
 from backend.generic_regex_rule_library import GenericRegexRuleLibrary, find_nearby_value_candidates
 
@@ -621,7 +621,7 @@ def _choose_model(engine: str, context_len: int) -> str:
             actual_model = "moonshot-v1-128k"
 
     if not actual_model:
-        raise RuntimeError("未配置可用模型名称")
+        raise RuntimeError("No model name configured.")
     return actual_model
 
 
@@ -736,23 +736,23 @@ def _extract_one_chunk(chunk_text: str, user_requirement: str, engine: str) -> s
 
 
 def analyze_document(file_path, engine="DeepSeek", user_requirement="请提取文档的核心关键信息"):
-    print(f"📄 1. 正在读取文件：{file_path} ...")
+    print(f"1. Reading file: {file_path}")
     document_text = extract_all_text(file_path)
-    if "[后端报错]" in document_text:
-        raise RuntimeError(f"文件读取失败：{document_text}")
+    if document_text.startswith(READ_ERROR):
+        raise RuntimeError(document_text)
 
     document_text = _clean_text(document_text)
     char_count = len(document_text)
-    print(f"✅ 文件读取成功，总字数：{char_count} 字。")
+    print(f"   Characters read: {char_count}")
 
-    print("⚙️ 2. 正在准备通用均衡分块...")
+    print("2. Splitting the document into chunks...")
     if PARA_USE_PROCESS_POOL:
         try:
             with ProcessPoolExecutor(max_workers=max(1, PARA_CPU_WORKERS)) as pool:
                 future = pool.submit(_prepare_chunks, document_text)
                 chunks = future.result()
         except Exception as e:
-            print(f"⚠️ 本地并行预处理失败：{e}，降级为单进程处理。")
+            print(f"Warning: Parallel preprocessing failed ({e}). Using a single process.")
             chunks = _prepare_chunks(document_text)
     else:
         chunks = _prepare_chunks(document_text)
@@ -760,11 +760,11 @@ def analyze_document(file_path, engine="DeepSeek", user_requirement="请提取�
     if not chunks:
         chunks = [document_text]
 
-    print(f"🧩 3. 分块完成，共 {len(chunks)} 块。")
+    print(f"3. Chunks prepared: {len(chunks)}")
     for i, chunk in enumerate(chunks, 1):
-        print(f"   - 第 {i} 块：{len(chunk)} 字")
+        print(f"   - Chunk {i}: {len(chunk)} characters")
 
-    print(f"🚀 4. 开始请求级执行，workers={PARA_REQUEST_WORKERS} ...")
+    print(f"4. Processing model requests (workers={PARA_REQUEST_WORKERS})...")
     # Start at most one chunk per worker. Queue time must not consume another chunk's deadline.
     chunk_timeout = model_request_timeout() + 5
     executor = ThreadPoolExecutor(max_workers=PARA_REQUEST_WORKERS)
@@ -791,10 +791,10 @@ def analyze_document(file_path, engine="DeepSeek", user_requirement="请提取�
                     ordered_results[idx] = future.result(timeout=max(0, deadline - monotonic()))
                 except TimeoutError:
                     timed_out = True
-                    raise TimeoutError(f"第 {idx + 1} 块模型请求超时") from None
+                    raise TimeoutError(f"Model request timed out for chunk {idx + 1}.") from None
                 except Exception as exc:
                     chunk_errors[idx] = type(exc).__name__
-                    print(f"⚠️ 第 {idx + 1} 块抽取失败：{type(exc).__name__}")
+                    print(f"Warning: Extraction failed for chunk {idx + 1}: {type(exc).__name__}")
     finally:
         # Running SDK calls have their own network timeout. Do not join a stuck worker here.
         executor.shutdown(wait=not timed_out, cancel_futures=True)
@@ -802,22 +802,22 @@ def analyze_document(file_path, engine="DeepSeek", user_requirement="请提取�
 
     if not raw_json_texts:
         if chunk_errors:
-            raise RuntimeError("主解析链路所有分块都失败：" + " | ".join(
+            raise RuntimeError("The primary parser failed on all chunks: " + " | ".join(
                 f"chunk{idx + 1}={msg}" for idx, msg in sorted(chunk_errors.items())
             ))
-        raise RuntimeError("主解析链路未产出任何结果，准备切换到 LangChain fallback")
+        raise RuntimeError("The primary parser returned no results. Trying the LangChain fallback.")
 
-    print("⚡ 5. 正在执行通用本地合并与格式归一...")
+    print("5. Merging and normalizing results locally...")
     merged_result = _merge_json_texts_locally(raw_json_texts)
     parsed_result = _safe_parse_json(merged_result)
 
     if parsed_result is None:
-        raise RuntimeError("主解析链路输出不是合法 JSON，准备切换到 LangChain fallback")
+        raise RuntimeError("The primary parser returned invalid JSON. Trying the LangChain fallback.")
 
     records = _flatten_records(parsed_result)
     if isinstance(parsed_result, list) and len(records) == 0:
-        raise RuntimeError("主解析链路输出为空数组，准备切换到 LangChain fallback")
+        raise RuntimeError("The primary parser returned an empty array. Trying the LangChain fallback.")
     if isinstance(parsed_result, dict) and not parsed_result:
-        raise RuntimeError("主解析链路输出为空对象，准备切换到 LangChain fallback")
+        raise RuntimeError("The primary parser returned an empty object. Trying the LangChain fallback.")
 
     return merged_result

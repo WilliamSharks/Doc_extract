@@ -1,29 +1,31 @@
-# 优化记录
+# Optimization notes
 
-以下数据来自本次离线合成基准，同一运行环境下分别执行原项目与优化版本；它们用于观察热点变化，不代表线上真实 LLM 总耗时。
+## Offline benchmarks
 
-| 场景 | 原版本 | 优化后 | 约提升 |
-|---|---:|---:|---:|
-| 正则候选提取 20 次（80 行文本） | 1.80 s | 0.85 s | 2.1× |
-| 学习证据对齐（120 证据块、25 行×4 字段） | 0.600 s | 0.098 s | 6.1× |
-| 学习样本匹配（120 样本，重复 60 次） | 0.272 s | 0.186 s | 1.5× |
+The original and optimized versions ran on the same system using synthetic inputs. These measurements cover individual operations. End-to-end processing time also depends on the model service.
 
-主要变化：
+| Operation | Original | Optimized | Approximate speedup |
+| --- | ---: | ---: | ---: |
+| Find candidates using regular expressions (20 runs on 80 lines of text) | 1.80 s | 0.85 s | 2.1× |
+| Align evidence in the Learning center (120 evidence blocks, 25 rows of 4 fields) | 0.600 s | 0.098 s | 6.1× |
+| Match reference samples (60 runs with 120 samples) | 0.272 s | 0.186 s | 1.5× |
 
-- 根目录 `main.py` 从约 1.15 万行降至 32 行；统一路由实现迁入 `backend/unified/application.py`，Excel/Word/PDF 后端分离到 `backend/embedded/`。
-- 默认规则正则只编译一次，`extract_candidates()` 由两次全文扫描降为一次。
-- 证据对齐把块级/行级规范化和数字解析提升到循环外，打分公式不变。
-- 学习样本避免每次检索都重读 JSON 并重新生成 token 集。
-- LLM 分块默认不再为单个 CPU 任务启动独立进程池。
-- XLSX 按 Sheet 逐个解析，降低峰值内存。
-- LLM gateway 去重并补齐统一入口实际需要的 encode/decode API。
+## Implementation changes
 
-回归验证包括：公开路由集合对照、三套 backend adapter 行为、Regex candidates、nearby candidates、provenance 完整 JSON、LLM 配置编解码和 XLSX 文本化输出。需要真实云端/本地模型的网络调用没有在离线环境执行。
+- Moving shared routes to `backend/unified/application.py` and the Excel, Word, and PDF parsers to `backend/embedded/` reduced the top-level `main.py` from about 11,500 lines to 32.
+- The default regular expressions compile once. `extract_candidates()` scans the full text once instead of twice.
+- Evidence alignment now normalizes blocks and rows and parses numbers before the inner loop. The scoring formula is unchanged.
+- Sample searches reuse cached JSON and token sets.
+- By default, document chunking no longer starts a process pool for a single CPU task.
+- The XLSX parser reads one worksheet at a time to reduce peak memory use.
+- The shared model gateway consolidates duplicate logic and provides the encoding and decoding functions required by the main application.
 
-## 2026-09-12 模块拆分回归修复
+Regression checks covered the public routes, all three parser adapters, regular expression matches, candidates near anchors, the full provenance JSON, model configuration encoding and decoding, and XLSX text output. The offline checks did not contact live cloud or local models.
 
-- 修复 Word 解析路由在拆分后仍引用未迁移的 `_a23_resolve_backend_engine`，导致 `/llm/parse` 抛出 `NameError`。
-- 同时修复 Word 后台异常分支遗漏的 `_decode_llm_config` 依赖。
-- 三套 embedded backend 改为显式引用统一 LLM gateway 中的模型解析能力，不再依赖 `main.py` 的隐式全局变量。
-- 新增静态未定义全局符号回归检查；Excel/Word/PDF 三套后端扫描均为 0 个未解析全局符号。
-- 对 `.docx` 的 `/upload` -> `/llm/parse` 调用链做了实际 TestClient 冒烟测试（屏蔽真实 LLM 后台调用），返回 HTTP 200。
+## September 12, 2026 — fixes after the module split
+
+- Fixed a `NameError` in `/llm/parse` caused by a reference to `_a23_resolve_backend_engine` that the Word parser could no longer resolve.
+- Restored the missing `_decode_llm_config` dependency in the Word background task's error handler.
+- All three embedded parsers now import model resolution functions explicitly from the shared gateway, removing their reliance on implicit globals in `main.py`.
+- Added a static regression check for undefined globals. The scan found no unresolved names in the Excel, Word, or PDF parsers.
+- A `TestClient` smoke test uploaded a `.docx` file through `/upload` and submitted it to `/llm/parse`. The request returned HTTP 200 with live background model calls disabled.

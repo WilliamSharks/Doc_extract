@@ -1,6 +1,8 @@
 import base64
 from concurrent.futures import Future
+from contextlib import redirect_stdout
 from contextvars import Context
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -212,7 +214,7 @@ class StabilityTests(unittest.TestCase):
         self.enterContext(patch.object(controller, 'PARA_USE_PROCESS_POOL', False))
         self.enterContext(patch.object(controller, 'PARA_REQUEST_WORKERS', 2))
         self.enterContext(patch.dict(os.environ, {'LLM_REQUEST_TIMEOUT': '2'}))
-        with self.assertRaisesRegex(TimeoutError, '分块|块模型请求超时'):
+        with self.assertRaisesRegex(TimeoutError, 'Model request timed out for chunk 1'):
             controller.analyze_document('offline')
         self.assertEqual(waits, [0])
         self.assertEqual(pool.submit.call_count, 2)
@@ -231,8 +233,11 @@ class StabilityTests(unittest.TestCase):
             self.assertEqual(json.loads(request.content)['model'], 'selected')
             self.assertTrue(secrets.compare_digest(request.headers['Authorization'], 'Bearer ' + transient))
             return completion(json.dumps([{'城市': '北京', '附注': transient + ' ' + marker}]))
-        with patch.object(httpx.HTTPTransport, 'handle_request', respond), patch.object(controller, 'PARA_USE_PROCESS_POOL', False):
+        with patch.object(httpx.HTTPTransport, 'handle_request', respond), patch.object(controller, 'PARA_USE_PROCESS_POOL', False), redirect_stdout(StringIO()) as progress:
             result = controller.analyze_document(str(path), ref, '城市')
+        self.assertIn('Chunk 1:', progress.getvalue())
+        self.assertIn('Merging and normalizing', progress.getvalue())
+        self.assertNotRegex(progress.getvalue(), r'[\u3400-\u9fff]')
         self.assertIn('北京', result)
         self.assertFalse(transient in result or llm_gateway.LLM_CONFIG_PREFIX in result)
 

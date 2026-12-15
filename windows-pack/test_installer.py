@@ -18,24 +18,27 @@ class DocumentationChecks(unittest.TestCase):
         readme = (v.SOURCE / 'README.md').read_text(encoding='utf-8').replace('`', '')
         intro, instructions = readme.split('\n## ', 1)
         first_section = instructions.split('\n## ', 1)[0]
-        windows = instructions.split('## Windows 便携版', 1)[0].split('## Linux 与开发环境启动', 1)[0]
+        windows, portable = instructions.split('## Portable version for Windows', 1)
         self.assertEqual(intro.splitlines()[0], '# ' + v.TITLE)
         for section, terms in (
-                (intro, ('本机运行', 'Excel', 'Word', 'PDF', '结构化抽取', '批量解析', '保存', '导出')),
-                (first_section, ('双击 ' + b.INSTALLER.name, r'%LOCALAPPDATA%\Programs\文档智能提取',
-                                 '不需要管理员权限', '避开 Program Files', '桌面和开始菜单', '一个「文档智能提取」图标')),
-                (windows, ('点击桌面或开始菜单', '服务就绪后', '自动打开 http://127.0.0.1:8000/',
-                           '不要用 file:// 打开 demo.html', '保持控制台窗口打开', '关闭窗口即停止服务',
-                           '8000 端口被占用', '先结束占用程序', '勿更改端口', '.a23_token',
-                           'A23_llm_config.local.json', 'A23_data.db', '保存在程序所在目录', '其他 AppData',
-                           '不会写入 .env', '首次启动会进入模型配置页', '已有可用配置', '直接进入主界面',
-                           '默认保留这些用户数据'))):
+                (intro, ('runs locally', 'Excel', 'Word', 'PDF', 'structured data', 'batch', 'save', 'export')),
+                (first_section, ('Double-click ' + b.INSTALLER.name, rf'%LOCALAPPDATA%\Programs\{v.TITLE}',
+                                 'No administrator rights', 'avoid Program Files', 'desktop', 'Start menu',
+                                 f'one **{v.TITLE}** shortcut')),
+                (windows, ('Click the desktop or Start menu shortcut', 'When the service is ready',
+                           'automatically opens http://127.0.0.1:8000/', 'Do not open demo.html with file://',
+                           'Keep the console window open', 'Closing it stops the service', 'port 8000 is in use',
+                           'close the program using it', 'Do not change the port', '.a23_token',
+                           'A23_llm_config.local.json', 'A23_data.db', 'in the program folder next to ' + v.EXE,
+                           'elsewhere in AppData', 'write them to .env', 'On first launch', 'model setup page',
+                           'working configuration', 'opens the main screen directly', 'defaults to English',
+                           'English and Chinese', 'Uninstalling also leaves your data')),
+                (portable, (v.ZIP_NAME, 'double-click ' + v.EXE, 'runtime', 'extracted folder'))):
             for term in terms:
                 with self.subTest(term=term):
-                    self.assertTrue(term in section, 'README 缺少对应使用说明')
-        if '文档智能提取.zip' in readme:
-            self.assertLess(readme.index(b.INSTALLER.name), readme.index('文档智能提取.zip'))
-        self.assertRegex(first_section, r'首次打开安装程序时[^。\n]*SmartScreen[^。\n]*未知应用[^。\n]*仍要运行[^。\n]*。')
+                    self.assertIn(term, section)
+        self.assertLess(readme.index(b.INSTALLER.name), readme.index(v.ZIP_NAME))
+        self.assertRegex(first_section, r'first time.*SmartScreen.*unrecognized app.*Run anyway')
 
     def test_documentation_has_no_credentials_or_examples(self):
         # Also reject short example keys, assignments and literal authentication headers.
@@ -44,23 +47,39 @@ class DocumentationChecks(unittest.TestCase):
             | \bbearer\s+[a-z0-9<][a-z0-9._/<>-]*
             | (?:api[_ -]?key|(?:a23_api_|access[_ -]?)?token|密钥|令牌)["'`]?\s*[:=：]\s*["'`]?[\w<.-]+
         ''')
-        for path in (v.SOURCE / 'README.md', v.BASE.parent / 'A23-windows-installer-impl-report.md'):
+        for path in (v.BASE.parent / 'README.md', v.SOURCE / 'README.md', v.SOURCE / 'ARCHITECTURE.md',
+                     v.SOURCE / 'OPTIMIZATION_NOTES.md', v.SOURCE / 'learning_data/README.txt'):
             with self.subTest(document=path.name):
                 data = path.read_bytes()
                 self.assertTrue(v.SECRET.search(data) is None and example.search(data.decode('utf-8')) is None,
                                 '文档含疑似凭据或示例值')
 
-    def test_about_matches_approved_text(self):
-        about = ('文档智能提取：在本机运行的智能文档结构化解析工具，支持 Excel、Word、PDF 的抽取、批量解析与导出。'
-                 'Windows 安装后从图标启动，访问令牌和模型配置保存在程序目录。')
-        report = (v.BASE.parent / 'A23-windows-installer-impl-report.md').read_text(encoding='utf-8')
-        self.assertEqual([line for line in report.splitlines() if line.startswith('> ')], ['> ' + about])
+    def test_readmes_match(self):
+        self.assertEqual((v.BASE.parent / 'README.md').read_bytes(), (v.SOURCE / 'README.md').read_bytes())
+
+    def test_english_launcher_and_setup(self):
+        self.assertEqual(v.TITLE, 'Smart Document Extraction')
+        self.assertEqual(b.SCRIPT.name, v.TITLE + '.nsi')
+        self.assertEqual(b.INSTALLER.name, v.TITLE + ' Setup.exe')
+        self.assertEqual(b.UNINSTALLER, 'Uninstall.exe')
+        script = b.SCRIPT.read_text(encoding='utf-8-sig')
+        self.assertEqual(re.findall(r'!insertmacro MUI_LANGUAGE "(.*?)"', script), ['English'])
+        for line in (f'!define PRODUCT "{v.TITLE}"', f'!define UNINSTALLER "{b.UNINSTALLER}"',
+                     '!define APP "${PRODUCT}.exe"', 'Caption "${PRODUCT} Setup"',
+                     'UninstallCaption "Uninstall ${PRODUCT}"', '!define MUI_FINISHPAGE_RUN_TEXT "Start ${PRODUCT}"'):
+            self.assertIn(line, script.splitlines())
+        launcher = v.BASE / 'launcher'
+        self.assertRegex((launcher / 'launcher.go').read_text(), rf'\bproduct\s*=\s*"{v.TITLE}"')
+        for path in (launcher / 'launcher.go', launcher / 'windows_amd64.go', b.SCRIPT):
+            with self.subTest(path=path.name):
+                self.assertNotRegex(path.read_text(encoding='utf-8'), r'[\u3400-\u9fff]')
 
     def test_repository_ignore_rules(self):
         ignored = {'.env', 'demo/.env.local', '.a23_token', 'demo/..a23_token.tmp', 'A23_llm_config.local.json',
                    'demo/.A23_llm_config.local.json.tmp', 'A23_data.db', 'A23_data.db-wal', 'demo/A23_data.db-shm',
                    'test_files/input', 'demo/learning_data/targets/a', 'runtime/python.exe', b.INSTALLER.name,
-                   'windows-pack/dist/' + b.INSTALLER.name, 'exports/runtime/python.exe', 'exports/' + b.INSTALLER.name,
+                   v.ZIP_NAME, v.EXE, 'windows-pack/dist/' + b.INSTALLER.name, 'exports/runtime/python.exe',
+                   'exports/' + b.INSTALLER.name,
                    'windows-pack/build/layout', 'windows-pack/cache/wheels/a', 'backend/__pycache__/module.pyc'}
         allowed = {'README.md', 'demo/README.md', '.env.example', 'demo/.env.example', 'learning_data/README.txt',
                    'demo/learning_data/README.txt', 'demo/backend/database.py', 'windows-pack/build_installer.py',
@@ -103,10 +122,10 @@ class InstallerChecks(unittest.TestCase):
     def test_independent_rebuild_matches_release(self):
         self.assertEqual(b.sha_file(self.rebuilt), b.sha_file(b.INSTALLER))
 
-    def test_readme_is_the_only_updated_product_file(self):
+    def test_installer_matches_portable_product_files(self):
         changed = {name for name in v.PRODUCT_FILES
                    if (self.extracted / name).read_bytes() != (b.PAYLOAD / name).read_bytes()}
-        self.assertEqual(changed, {'README.md'})
+        self.assertEqual(changed, set())
         self.assertEqual((self.extracted / 'README.md').read_bytes(), self.source['README.md'])
 
     def test_changed_zip_comment_invalidates_frozen_release(self):
@@ -129,10 +148,11 @@ class InstallerChecks(unittest.TestCase):
             b.check_nsis_pe(damaged)
 
     def test_compiled_ui_permissions_and_shortcuts(self):
-        self.assertEqual(b.INSTALLER.name, v.TITLE + '-安装程序.exe')
+        self.assertEqual(b.INSTALLER.name, v.TITLE + ' Setup.exe')
         registry = rf'Software\Microsoft\Windows\CurrentVersion\Uninstall\{v.TITLE}'
         for line in ('Unicode true', 'Target amd64-unicode', 'RequestExecutionLevel user',
-                     'SetCompressor /SOLID zlib', f'Name "{v.TITLE}"', f'UninstallCaption "{v.TITLE}"',
+                     'SetCompressor /SOLID zlib', f'Name "{v.TITLE}"', f'Caption "{v.TITLE} Setup"',
+                     f'UninstallCaption "Uninstall {v.TITLE}"',
                      rf'InstallDir "$LOCALAPPDATA\Programs\{v.TITLE}"',
                      f'InstallDirRegKey HKCU "{registry}" "InstallLocation"', 'SetShellVarContext current',
                      f'WriteRegStr HKCU "{registry}" "DisplayName" "{v.TITLE}"',
@@ -160,14 +180,14 @@ class InstallerChecks(unittest.TestCase):
             self.assertIn(f'PathIsPrefixW(w "{root}", w r0)', check)
         for instruction in ('GetFullPathNameW', 'GetFinalPathNameByHandleW', 'CreateDirectory "$INSTDIR"',
                             'GetTempFileName $0 "$INSTDIR"', 'FileOpen $1 "$0" w', 'FileWriteByte $1 65',
-                            'FileClose $1', 'Delete "$0"', '无法写入所选目录', 'Goto protected'):
+                            'FileClose $1', 'Delete "$0"', 'Cannot write to the selected folder', 'Goto protected'):
             self.assertIn(instruction, check)
         callback = re.search(r'^PageCallbacks \S+ \S+ (mui\.DirectoryLeave_\S+)$', self.script, re.M)
         self.assertIsNotNone(callback)
         self.assertIn(f'Function "{callback.group(1)}"\nCall "CheckDestination"', self.script)
         self.assertLess(self.install.index('Call CheckDestination'), self.install.index('SetOverwrite on'))
         self.assertLess(self.install.index('SetOverwrite on'), self.install.index('SetOutPath "$INSTDIR"'))
-        self.assertIn('已有用户数据和其他保留文件位于', ' '.join(self.remove))
+        self.assertIn('Your data and other files remain in this folder', ' '.join(self.remove))
 
     def test_shared_exclusions_reject_before_opening(self):
         def do_not_read():

@@ -1,1 +1,3 @@
-本目录由系统学习中心运行时维护。标准样本的完整原文、标准结果和证据审核记录会保存在此处。请勿将未人工确认的标准结果直接设为 verified。
+The Learning center maintains this folder while the app runs. It stores the full source documents, reference results, and evidence review records for your samples.
+
+Mark a reference result as verified only after a person has reviewed and confirmed it.

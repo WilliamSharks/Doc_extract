@@ -42,7 +42,7 @@ def access_token():
         return token
     with _locked(TOKEN_PATH):
         if TOKEN_PATH.is_symlink():
-            raise RuntimeError('令牌文件不能是符号链接')
+            raise RuntimeError('The token file cannot be a symbolic link.')
         if TOKEN_PATH.exists():
             TOKEN_PATH.chmod(0o600)
             token = TOKEN_PATH.read_text(encoding='utf-8').strip()
@@ -50,13 +50,13 @@ def access_token():
                 return token
         token = secrets.token_urlsafe(32)
         _write_private(TOKEN_PATH, token + '\n')
-        logging.getLogger("uvicorn.error").info('已写入本地令牌文件')
+        logging.getLogger("uvicorn.error").info('Local token file saved.')
         return token
 
 
 def read_model_settings():
     if CONFIG_PATH.is_symlink():
-        raise RuntimeError('本地模型配置不能是符号链接')
+        raise RuntimeError('The local model settings file cannot be a symbolic link.')
     try:
         with CONFIG_PATH.open(encoding='utf-8') as stream:
             return json.load(stream)

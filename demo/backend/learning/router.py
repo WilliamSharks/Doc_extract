@@ -99,8 +99,8 @@ async def create_learning_sample(
     source_file: UploadFile = File(...),
     target_file: UploadFile = File(...),
     sample_name: str = Form(""),
-    task_type: str = Form("通用结构化提取"),
-    schema_name: str = Form("默认结构"),
+    task_type: str = Form("General structured extraction"),
+    schema_name: str = Form("Default schema"),
     note: str = Form(""),
     status: str = Form("candidate"),
 ):
@@ -125,7 +125,7 @@ async def create_learning_sample(
     except LearningError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
-        raise HTTPException(status_code=500, detail="标准样本保存失败") from exc
+        raise HTTPException(status_code=500, detail="Could not save the reference sample.") from exc
     finally:
         for path in (source_tmp, target_tmp):
             if path:

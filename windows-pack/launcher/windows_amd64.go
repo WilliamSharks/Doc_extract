@@ -25,20 +25,20 @@ func moduleName() (string, error) {
 		buf := make([]uint16, size)
 		n, _, err := proc.Call(0, uintptr(unsafe.Pointer(&buf[0])), uintptr(size))
 		if n == 0 {
-			return "", fmt.Errorf("无法读取启动器路径（%w）。", err)
+			return "", fmt.Errorf("Could not read the launcher path (%w).", err)
 		}
 		if n < uintptr(size) {
 			return syscall.UTF16ToString(buf[:n]), nil
 		}
 	}
-	return "", fmt.Errorf("启动器路径超过 Windows 长度限制。")
+	return "", fmt.Errorf("The launcher path exceeds the Windows path length limit.")
 }
 
 func console() error {
 	title, _ := syscall.UTF16PtrFromString(product)
 	ok, _, err := kernel.NewProc("SetConsoleTitleW").Call(uintptr(unsafe.Pointer(title)))
 	if ok == 0 {
-		return fmt.Errorf("无法设置控制台标题（%w）。", err)
+		return fmt.Errorf("Could not set the console window title (%w).", err)
 	}
 	kernel.NewProc("SetConsoleOutputCP").Call(65001)
 	// ExitProcess closes our non-inheritable job handle even on forced teardown.
@@ -53,7 +53,7 @@ func console() error {
 	})
 	ok, _, err = kernel.NewProc("SetConsoleCtrlHandler").Call(callback, 1)
 	if ok == 0 {
-		return fmt.Errorf("无法注册控制台关闭处理（%w）。", err)
+		return fmt.Errorf("Could not register the console close handler (%w).", err)
 	}
 	return nil
 }
@@ -62,7 +62,7 @@ func startupLock() (func(), error) {
 	name, _ := syscall.UTF16PtrFromString(`Global\A23.Unified.Localhost.8000.Start`)
 	h, _, err := kernel.NewProc("CreateMutexW").Call(0, 0, uintptr(unsafe.Pointer(name)))
 	if h == 0 {
-		return nil, fmt.Errorf("无法建立启动互斥量（%w）。", err)
+		return nil, fmt.Errorf("Could not acquire the startup lock (%w).", err)
 	}
 	handle := syscall.Handle(h)
 	// Windows mutex ownership is tied to the OS thread, not the goroutine.
@@ -71,7 +71,7 @@ func startupLock() (func(), error) {
 	if waitErr != nil || (status != 0 && status != 0x80) { // WAIT_OBJECT_0 or WAIT_ABANDONED
 		syscall.CloseHandle(handle)
 		runtime.UnlockOSThread()
-		return nil, fmt.Errorf("等待另一个启动器超时或失败，请查看它的窗口（%d）。", status)
+		return nil, fmt.Errorf("The other launcher did not respond (status %d). Check its window and try again.", status)
 	}
 	return func() {
 		kernel.NewProc("ReleaseMutex").Call(h)
@@ -152,7 +152,7 @@ func createInJob(job syscall.Handle, cmd command) (syscall.ProcessInformation, e
 	var size uintptr
 	initList.Call(0, 1, 0, uintptr(unsafe.Pointer(&size)))
 	if size == 0 {
-		return pi, fmt.Errorf("无法确定进程属性表大小。")
+		return pi, fmt.Errorf("Could not determine the size of the process attribute list.")
 	}
 	list := make([]uintptr, (size+unsafe.Sizeof(size)-1)/unsafe.Sizeof(size))
 	var pins runtime.Pinner
@@ -189,12 +189,12 @@ func startBackend(root string) (*child, error) {
 	}
 	job, err := newJob()
 	if err != nil {
-		return nil, fmt.Errorf("无法建立进程作业（%w）。", err)
+		return nil, fmt.Errorf("Could not create a Windows job for the service (%w).", err)
 	}
 	pi, err := createInJob(job, cmd)
 	if err != nil {
 		syscall.CloseHandle(job)
-		return nil, fmt.Errorf("无法启动自带的 Python（%w）。", err)
+		return nil, fmt.Errorf("Could not start the bundled Python interpreter (%w).", err)
 	}
 	syscall.CloseHandle(pi.Thread)
 	done := make(chan error, 1)
@@ -208,7 +208,7 @@ func startBackend(root string) (*child, error) {
 			err = syscall.GetExitCodeProcess(pi.Process, &code)
 		}
 		if err == nil && code != 0 {
-			err = fmt.Errorf("退出码 %d", code)
+			err = fmt.Errorf("exit code %d", code)
 		}
 		done <- err
 	}()
@@ -234,12 +234,12 @@ type shellExecuteInfo struct {
 // Only this short-lived helper loads Shell32. The browser is outside the job.
 func shellOpenHome() error {
 	if checkHealth(context.Background(), directClient()) != healthy {
-		return fmt.Errorf("本机服务尚未就绪。")
+		return fmt.Errorf("The local service is not ready yet.")
 	}
 	buf := make([]uint16, 32768)
 	n, _, err := kernel.NewProc("GetSystemDirectoryW").Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
 	if n == 0 || n >= uintptr(len(buf)) {
-		return fmt.Errorf("无法定位 Windows 系统目录（%w）。", err)
+		return fmt.Errorf("Could not find the Windows system folder (%w).", err)
 	}
 	system := syscall.UTF16ToString(buf[:n])
 	shell := syscall.NewLazyDLL(filepath.Join(system, "shell32.dll"))
@@ -248,7 +248,7 @@ func shellOpenHome() error {
 	defer runtime.UnlockOSThread()
 	hr, _, _ := ole.NewProc("CoInitializeEx").Call(0, 6) // Apartment threaded; disable legacy OLE1 DDE.
 	if int32(hr) < 0 {
-		return fmt.Errorf("无法初始化默认浏览器（%#x）。", uint32(hr))
+		return fmt.Errorf("Could not initialize the default browser (%#x).", uint32(hr))
 	}
 	defer ole.NewProc("CoUninitialize").Call()
 	url, _ := syscall.UTF16PtrFromString(homeURL)
@@ -258,7 +258,7 @@ func shellOpenHome() error {
 	info.size = uint32(unsafe.Sizeof(info))
 	rc, _, err := shell.NewProc("ShellExecuteExW").Call(uintptr(unsafe.Pointer(&info)))
 	if rc == 0 {
-		return fmt.Errorf("默认浏览器启动失败（%w）。", err)
+		return fmt.Errorf("Could not start the default browser (%w).", err)
 	}
 	return nil
 }
@@ -283,7 +283,7 @@ func launch() error {
 		start:     func() (*child, error) { return startBackend(root) },
 		open: func(url string) error {
 			if url != homeURL {
-				return fmt.Errorf("无效的本机首页地址。")
+				return fmt.Errorf("The local home page address is invalid.")
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
@@ -308,7 +308,7 @@ func main() {
 	}
 	if err := launch(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprintln(os.Stderr, "按回车键关闭此窗口。")
+		fmt.Fprintln(os.Stderr, "Press Enter to close this window.")
 		bufio.NewReader(os.Stdin).ReadString('\n')
 		os.Exit(1)
 	}

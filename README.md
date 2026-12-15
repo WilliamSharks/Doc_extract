@@ -1,98 +1,87 @@
-# 文档智能提取
+# Smart Document Extraction
 
-文档智能提取 (Intelligent Document Extraction) is a structured document-parsing tool that runs on your own machine. It supports structured extraction and batch parsing for Excel, Word, and PDF. You can review, edit, and save the results, export them as Excel or Word, trace data back to its source, fill a template automatically, or use the learning center.
+Smart Document Extraction runs locally and extracts structured data from Excel, Word, and PDF files. Process a single document or a batch, trace values back to their source, and review, edit, or save the results. You can also export to Excel or Word, fill in templates, and manage examples in the Learning center.
 
-> This repository is the standalone local product and its source code. To use it directly in Codex, without installing this program first, go to the separate skill repository [WilliamSharks/Doc-extract-skill](https://github.com/WilliamSharks/Doc-extract-skill).
+## Install and start on Windows
 
-## Windows installation and startup
+1. Double-click `Smart Document Extraction Setup.exe`. The first time you open the installer, Windows SmartScreen may flag it as an unrecognized app. If you trust the source, select **More info** and then **Run anyway**.
+2. The default folder is `%LOCALAPPDATA%\Programs\Smart Document Extraction`. No administrator rights are required. To install elsewhere, choose a folder you can write to and avoid `Program Files`. Setup adds one **Smart Document Extraction** shortcut to the desktop and one to the Start menu.
+3. Click the desktop or Start menu shortcut. When the service is ready, your browser automatically opens `http://127.0.0.1:8000/`. Use this address. Do not open `demo.html` with `file://`.
 
-The Windows packages are provided in [Release v1.0.0](https://github.com/WilliamSharks/Doc_extract/releases/tag/v1.0.0) and are not distributed in this source repository. The installer is already attached to the current Release. The portable zip has not been uploaded as an attachment yet.
+Keep the console window open while you work. Closing it stops the service. If port 8000 is in use, close the program using it and click the shortcut again. Do not change the port.
 
-1. Download `文档智能提取-安装程序.exe` (the installer) from Release `v1.0.0` and double-click it. The first time you open the installer, Windows SmartScreen may say the app is unrecognized. Choose "Run anyway" (仍要运行).
-2. The default install directory is `%LOCALAPPDATA%\Programs\文档智能提取`. Administrator permission is not required. To install somewhere else, choose a directory you can write to, and avoid `Program Files`. After installation, the desktop and the Start menu each gain exactly one 「文档智能提取」 icon.
-3. Click the 「文档智能提取」 icon on the desktop or in the Start menu. When the service is ready, the browser opens `http://127.0.0.1:8000/` automatically. Use that address. Do not open `demo.html` with `file://`.
-4. The first launch opens the model configuration page. Test and save a model configuration, and you can start using the app. If a working configuration is already in place, startup goes straight to the main screen.
+## First run and local data
 
-Leave the console window open while you use the app. Closing the window stops the service. If you see a message that port 8000 is in use, quit the program that is using the port, then click the icon to start again. Do not change the port.
+On first launch, the model setup page opens. Test and save your model settings. If you already have a working configuration, the app opens the main screen directly.
 
-## Windows portable edition
+The interface defaults to English. Use the **Language** menu on the model setup page or in the main toolbar to switch between English and Chinese. Your browser remembers the selection for this site when local storage is available.
 
-1. Extract `文档智能提取.zip` (the portable zip) completely into a directory you can write to, such as the desktop, Documents, or a folder on drive D:. Keep `runtime` and the launcher in their relative positions.
-2. Double-click `文档智能提取.exe` in the extracted directory. The browser opens the same local address, `http://127.0.0.1:8000/`.
+The app stores the access token (`.a23_token`), model settings (`A23_llm_config.local.json`), and database (`A23_data.db`) in the program folder next to `Smart Document Extraction.exe`. It does not store them elsewhere in AppData or write them to `.env`. Upgrading in the same folder preserves these files. Uninstalling also leaves your data in that folder by default.
 
-Configuration and data are stored in the extracted directory. Double-clicking again opens the service that is already running.
+## Portable version for Windows
 
-## Tokens, configuration, and business data
+Extract all of `Smart Document Extraction.zip` to a writable location, such as your Desktop, Documents folder, or a folder on drive D. Open the `Smart Document Extraction` folder and double-click `Smart Document Extraction.exe`. Keep the `runtime` folder next to the launcher.
 
-The access token `.a23_token`, the model configuration `A23_llm_config.local.json`, and the business database `A23_data.db` are all stored in the program directory, next to `文档智能提取.exe`. The program does not write this data to any other AppData location, and it does not write it into `.env`.
+The browser opens `http://127.0.0.1:8000/`. The app stores settings and data in the extracted folder. Double-clicking the launcher again opens the running service.
 
-Upgrades keep these files. Uninstall leaves this user data in place by default. To change the model settings, click 「重新配置大模型」 (reconfigure the model) on the main screen to open the configuration page again.
+## Linux and development setup
 
----
-
-## Linux and development startup
-
-1. Install the dependencies and start the local service:
+Run these commands from the directory containing `main.py` (`demo/` in the source tree).
 
 ```bash
 pip install -r requirements.txt
 uvicorn main:app --host 127.0.0.1 --port 8000
 ```
 
-2. Open `http://127.0.0.1:8000/` or `http://localhost:8000/` in a browser on this machine. The home page creates an HttpOnly cookie session automatically.
-3. If a model configuration is available, you go straight to the main screen. On first use, test and save a model on the configuration page. 「重新配置大模型」 (reconfigure the model) on the main screen opens that page again.
+Open `http://127.0.0.1:8000/` or `http://localhost:8000/` on the same computer. The home page establishes a session using an HttpOnly cookie. After the initial setup, select **Reconfigure model** on the main screen to reopen the settings page.
 
-### Tokens and access control
+### Access and model settings
 
-A browser on the local network must enter the service access token by hand. A token typed into the page applies only to that page. The token comes from the startup environment variable `A23_API_TOKEN`. When that variable is not set, the service creates `.a23_token` in the project root and reuses it.
+Browsers connecting over a local network require a service access token. A token entered manually applies only to the current page. The service reads `A23_API_TOKEN` at startup. If it is unset, the service generates and reuses `.a23_token` in the application root (the directory containing `main.py`). API clients can use the `Bearer` scheme in the `Authorization` header or send the token in `X-A23-Token`. Interactive API documentation is disabled by default.
 
-An API client can send the token as a Bearer token in the `Authorization` header, or in the `X-A23-Token` header. API documentation is off by default.
+The model setup page saves settings to `A23_llm_config.local.json` in the application root. Clearing the saved configuration restores the initial settings from the process environment.
 
-### Model configuration, network allowlist, and storage
+- Cloud model hosts must match exactly. The defaults are `api.deepseek.com`, `api.moonshot.cn`, `api.moonshot.ai`, and `api.openai.com`. Use `A23_LLM_ALLOWED_HOSTS` to add hosts.
+- Local services can use `127.0.0.1`, `localhost`, or `[::1]`. Model requests use HTTP or HTTPS with redirects disabled.
+- The default browser origins are `http://127.0.0.1:8000` and `http://localhost:8000`. Use `A23_CORS_ORIGINS` to add origins. Separate multiple values in either setting with commas.
 
-The model configuration page saves settings to `A23_llm_config.local.json` in the project root. After the configuration in that file is removed, the service uses the initial configuration from the process environment.
+Existing DeepSeek and Kimi configurations remain supported. You can also use Ollama, LM Studio, vLLM, Xinference, and other OpenAI-compatible services. `backend/llm_gateway.py` implements the shared gateway. The top-level `llm_gateway.py` preserves older import paths.
 
-Cloud model addresses are matched by exact hostname. The hosts allowed by default are `api.deepseek.com`, `api.moonshot.cn`, `api.moonshot.ai`, and `api.openai.com`. A local service may use `127.0.0.1`, `localhost`, or `[::1]`. Model requests use HTTP or HTTPS, and redirects are disabled.
+### Files and database
 
-`A23_LLM_ALLOWED_HOSTS` adds further cloud hostnames, and `A23_CORS_ORIGINS` adds further frontend origins. Separate multiple values with commas. The two default frontend origins are HTTP port 8000 on local `127.0.0.1` and `localhost`.
+Uploads, exports, and file history default to `test_files/` in the application root. `HISTORY_FILE_DIR` accepts an absolute path or a subdirectory relative to that root. The default limits are 20 MiB per file and 20 source files per batch. Use `A23_MAX_UPLOAD_BYTES` and `A23_MAX_BATCH_FILES` to adjust the respective limits.
 
-Uploads, exports, and history files are kept in `test_files/` under the project root by default. `HISTORY_FILE_DIR` accepts an absolute path, or a subdirectory relative to the project root. The default limit is 20 MiB per file, and a batch allows at most 20 source files. Change those limits with `A23_MAX_UPLOAD_BYTES` and `A23_MAX_BATCH_FILES`.
-
-The database is written to `A23_data.db` in the project root by default. To override that location, set:
+The default SQLite database is `A23_data.db` in the application root. To use a different database, set `A23_DATABASE_URL` before starting the service.
 
 ```bash
-A23_DATABASE_URL=sqlite:///./your_data.db
+export A23_DATABASE_URL=sqlite:///./your_data.db
 ```
 
-Model configuration still accepts the older DeepSeek / Kimi calling style, and it also supports Ollama, LM Studio, vLLM, Xinference, and other OpenAI-compatible services. The shared implementation is `backend/llm_gateway.py`. The root `llm_gateway.py` is only a compatibility layer for the old import path.
+## Application structure
 
-## Current architecture
+| Path | Responsibility |
+| --- | --- |
+| `main.py` | Single HTTP entry point and compatibility layer for library functions |
+| `backend/unified/application.py` | Product routes, web interface, health check, and document routing |
+| `backend/embedded/` | Internal Excel, Word, and PDF parsers in `excel_backend.py`, `docx_backend.py`, and `pdf_backend.py` |
+| `backend/llm_controller.py` | Document chunking, rule-based extraction, concurrent model requests, and result merging |
+| `backend/llm_gateway.py` | Shared model configuration and client creation |
+| `backend/parser.py` | Text conversion for TXT, DOCX, and XLSX files |
+| `backend/generic_regex_rule_library.py` | Local pattern matching rules |
+| `backend/learning/` | Reference examples, evidence alignment, and few-shot learning |
+| `backend/database.py` | SQLAlchemy data layer |
 
-```text
-main.py                         # sole HTTP entry; forwards the unified app and legacy library functions
-backend/
-  unified/application.py        # product routes, project-root frontend, health check, and document routing
-  embedded/                     # three internal parser modules, only for library calls and compatibility tests
-    excel_backend.py            # Excel-specific backend
-    docx_backend.py             # Word-specific backend
-    pdf_backend.py              # PDF-specific backend
-  llm_controller.py             # document chunking, rule pre-extraction, LLM concurrency, and result merging
-  llm_gateway.py                # the only gateway for model configuration and clients
-  parser.py                     # TXT / DOCX / XLSX to text
-  generic_regex_rule_library.py # general local rule library
-  learning/                     # standard samples, evidence alignment, and few-shot learning
-  database.py                   # SQLAlchemy data layer
-```
+A valid access token or an established local session is required for `/upload`, `/llm/parse`, `/llm/parse/batch`, `/task/{task_id}/result`, `/save`, `/batch/save`, and the export, template filling, editing, Learning center, and model configuration routes. Older code can still access `main.excel_*`, `main.docx_*`, and `main.pdf_*`.
 
-Routes such as `/upload`, `/llm/parse`, `/llm/parse/batch`, `/task/{task_id}/result`, `/save`, `/batch/save`, export, automatic form fill, editing, the learning center, and LLM configuration accept a valid access token or an established local session. Compatibility proxies are still kept for the older attribute access `main.excel_* / main.docx_* / main.pdf_*`.
+## Regression tests and offline benchmarks
 
-## Regression tests and offline benchmark
+Run these commands from `demo/` in the source tree. The portable package omits the test suite and benchmark tools.
 
 ```bash
 python -m unittest discover -s tests -v
 python tools/benchmark_core.py
 ```
 
-The tests do not call a real language model. The full LLM path needs the dependencies in `requirements.txt` and a configured API or local model service.
+The tests do not call a live model. To exercise the full model workflow, install the dependencies in `requirements.txt` and configure a cloud API or a local model service.
 
-For the module split, the algorithm notes, and the compatibility details, see `ARCHITECTURE.md` and `OPTIMIZATION_NOTES.md`.
+See [Architecture](ARCHITECTURE.md) and [Optimization notes](OPTIMIZATION_NOTES.md) for implementation details, performance measurements, and compatibility information.

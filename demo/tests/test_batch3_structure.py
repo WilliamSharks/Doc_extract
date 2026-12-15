@@ -160,15 +160,17 @@ class StructureTests(unittest.TestCase):
 
                 with patch.object(database, 'write_with_retry', wraps=database.write_with_retry) as retry, \
                      patch.object(Session, 'commit', fail_first_commit), patch('backend.database.time.sleep') as backoff:
-                    self.assertEqual(client.post(path).json(), {'message': '已发送终止信号', 'task_id': task, 'status': 'cancelled'})
+                    self.assertEqual(client.post(path).json(), {'message': 'Stop request sent.', 'task_id': task, 'status': 'cancelled'})
                     retry.assert_called_once()
                     backoff.assert_called_once()
                 with database.SessionLocal() as db:
                     row = db.get(database.ParseTask, task)
                     self.assertEqual(row.status, 'cancelled')
-                    self.assertEqual(json.loads(row.result_json), {'cancelled': True, 'message': '用户已终止任务'})
-                self.assertEqual(client.post(path).json()['message'], '任务已处于终止状态')
-                self.assertEqual(client.post('/task/missing/cancel').status_code, 404)
+                    self.assertEqual(json.loads(row.result_json), {'cancelled': True, 'message': 'Task stopped by the user.'})
+                self.assertEqual(client.post(path).json()['message'], 'Task already stopped.')
+                missing = client.post('/task/missing/cancel')
+                self.assertEqual(missing.status_code, 404)
+                self.assertEqual(missing.json()['detail'], 'Task not found.')
 
     def test_cancellation_preserves_a_result_completed_before_retry(self):
         task = self.client.post('/upload', files={'file': ('finished.txt', b'offline')}).json()['task_id']
@@ -188,6 +190,6 @@ class StructureTests(unittest.TestCase):
         with patch('backend.database.time.sleep', side_effect=finish_task) as completed, \
              patch.object(Session, 'commit', fail_until_completed):
             response = self.client.post(f'/task/{task}/cancel')
-        self.assertEqual(response.json(), {'message': '任务已完成，不能终止', 'task_id': task, 'status': 'Completed'})
+        self.assertEqual(response.json(), {'message': 'The task has finished and cannot be stopped.', 'task_id': task, 'status': 'Completed'})
         with database.SessionLocal() as db:
             self.assertEqual(db.get(database.ParseTask, task).result_json, finished)

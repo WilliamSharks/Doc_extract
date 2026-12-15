@@ -134,7 +134,7 @@ def extract_source_text(path: Path) -> str:
         return html.unescape(raw)
     if ext == ".docx":
         if docx is None:
-            raise LearningError("缺少 python-docx，无法解析 DOCX 标准原文")
+            raise LearningError("Reading a reference DOCX document requires python-docx.")
         d = docx.Document(str(path))
         parts: list[str] = []
         for p in d.paragraphs:
@@ -142,7 +142,7 @@ def extract_source_text(path: Path) -> str:
             if t:
                 parts.append(t)
         for ti, table in enumerate(d.tables):
-            parts.append(f"[表格 {ti + 1}]")
+            parts.append(f"[Table {ti + 1}]")
             for row in table.rows:
                 values = [_cell_text(c.text) for c in row.cells]
                 if any(values):
@@ -150,12 +150,12 @@ def extract_source_text(path: Path) -> str:
         return "\n".join(parts)
     if ext == ".xlsx":
         if openpyxl is None:
-            raise LearningError("缺少 openpyxl，无法解析 XLSX 标准原文")
+            raise LearningError("Reading a reference XLSX document requires openpyxl.")
         wb = openpyxl.load_workbook(str(path), data_only=True, read_only=True)
         parts: list[str] = []
         try:
             for ws in wb.worksheets:
-                parts.append(f"[工作表] {ws.title}")
+                parts.append(f"[Sheet] {ws.title}")
                 for row in ws.iter_rows(values_only=True):
                     values = [_cell_text(v) for v in row]
                     if any(values):
@@ -167,15 +167,15 @@ def extract_source_text(path: Path) -> str:
         try:
             import pdfplumber
         except Exception as exc:
-            raise LearningError(f"缺少 pdfplumber，无法解析 PDF 标准原文：{exc}")
+            raise LearningError(f"Reading a reference PDF requires pdfplumber: {exc}")
         parts: list[str] = []
         with pdfplumber.open(str(path)) as pdf:
             for i, page in enumerate(pdf.pages):
                 text = page.extract_text() or ""
                 if text.strip():
-                    parts.append(f"[第 {i + 1} 页]\n{text}")
+                    parts.append(f"[Page {i + 1}]\n{text}")
         return "\n".join(parts)
-    raise LearningError(f"暂不支持作为标准原文的格式：{ext or '未知'}")
+    raise LearningError(f"Unsupported reference document format: {ext or 'unknown'}")
 
 
 def build_source_blocks(source_text: str, max_blocks: int = 5000) -> list[dict[str, Any]]:
@@ -241,16 +241,16 @@ def _matrix_to_rows(matrix: list[list[str]]) -> dict[str, Any]:
     matrix = [[_cell_text(v) for v in row] for row in matrix]
     matrix = [row for row in matrix if any(str(v).strip() for v in row)]
     if not matrix:
-        raise LearningError("标准结果表格为空")
+        raise LearningError("The reference table is empty.")
     header_idx = _detect_header_row(matrix)
     raw_headers = matrix[header_idx]
     last = max((i for i, v in enumerate(raw_headers) if str(v).strip()), default=-1)
     if last < 0:
-        raise LearningError("未识别到标准结果表头")
+        raise LearningError("No header found in the reference table.")
     headers: list[str] = []
     used: dict[str, int] = {}
     for i, value in enumerate(raw_headers[:last + 1]):
-        base = str(value or "").strip() or f"列{i + 1}"
+        base = str(value or "").strip() or f"Column {i + 1}"
         used[base] = used.get(base, 0) + 1
         headers.append(base if used[base] == 1 else f"{base}_{used[base]}")
     rows: list[dict[str, str]] = []
@@ -260,7 +260,7 @@ def _matrix_to_rows(matrix: list[list[str]]) -> dict[str, Any]:
             continue
         rows.append({headers[i]: _cell_text(vals[i]) for i in range(len(headers))})
     if not rows:
-        raise LearningError("标准结果只有表头，没有数据行")
+        raise LearningError("The reference table has headers but no data rows.")
     return {"columns": headers, "rows": rows, "header_row_index": header_idx}
 
 
@@ -268,7 +268,7 @@ def extract_target_table(path: Path) -> dict[str, Any]:
     ext = path.suffix.lower()
     if ext == ".xlsx":
         if openpyxl is None:
-            raise LearningError("缺少 openpyxl，无法解析 XLSX 标准结果")
+            raise LearningError("Reading reference results in XLSX format requires openpyxl.")
         wb = openpyxl.load_workbook(str(path), data_only=True, read_only=True)
         try:
             best: tuple[int, str, list[list[str]]] | None = None
@@ -278,7 +278,7 @@ def extract_target_table(path: Path) -> dict[str, Any]:
                 if best is None or non_empty > best[0]:
                     best = (non_empty, ws.title, matrix)
             if not best or best[0] <= 0:
-                raise LearningError("标准结果工作簿为空")
+                raise LearningError("The reference workbook is empty.")
             payload = _matrix_to_rows(best[2])
             payload["sheet_name"] = best[1]
             return payload
@@ -288,10 +288,10 @@ def extract_target_table(path: Path) -> dict[str, Any]:
         return _matrix_to_rows(list(csv.reader(_read_text_file(path).splitlines())))
     if ext == ".docx":
         if docx is None:
-            raise LearningError("缺少 python-docx，无法解析 DOCX 标准结果")
+            raise LearningError("Reading reference results in DOCX format requires python-docx.")
         d = docx.Document(str(path))
         if not d.tables:
-            raise LearningError("标准结果 DOCX 中没有表格")
+            raise LearningError("No table found in the reference DOCX file.")
         best_table = max(d.tables, key=lambda t: len(t.rows) * (len(t.columns) if t.rows else 0))
         return _matrix_to_rows([[_cell_text(c.text) for c in row.cells] for row in best_table.rows])
     if ext == ".json":
@@ -305,8 +305,8 @@ def extract_target_table(path: Path) -> dict[str, Any]:
         if isinstance(data, list) and data and all(isinstance(r, dict) for r in data):
             columns = list(dict.fromkeys(k for r in data for k in r.keys()))
             return {"columns": columns, "rows": [{c: _cell_text(r.get(c, "")) for c in columns} for r in data]}
-        raise LearningError("JSON 标准结果需为 rows 数组或对象数组")
-    raise LearningError(f"暂不支持作为标准结果的格式：{ext or '未知'}")
+        raise LearningError("Reference JSON must contain a rows array or be an array of objects.")
+    raise LearningError(f"Unsupported reference results format: {ext or 'unknown'}")
 
 
 def _number_variants(value: str) -> list[str]:
@@ -582,21 +582,21 @@ def _candidate_score(
 
 def _confidence_for(best: dict[str, Any] | None, second: dict[str, Any] | None) -> tuple[str, float, str]:
     if not best:
-        return "low", 0.0, "未找到可用原文证据"
+        return "low", 0.0, "No supporting source evidence found"
     score = float(best.get("score") or 0)
     second_score = float((second or {}).get("score") or 0)
     margin = score - second_score
     match_type = str(best.get("match_type") or "")
     # 只有强值命中且具有足够唯一性，才自动作为高可信。
     if score >= 0.86 and match_type in {"exact", "normalized_exact", "numeric_exact", "unit_conversion"} and margin >= 0.08:
-        return "high", score, "值命中且候选唯一性较高"
+        return "high", score, "The value has a distinctive match"
     if score >= 0.62:
         if match_type.startswith("unit_conversion"):
-            return "medium", score, "涉及单位换算或近似值，需要人工核对"
+            return "medium", score, "Check the unit conversion or approximate value manually"
         if margin < 0.08:
-            return "medium", score, "存在多个相近候选，需要人工确认"
-        return "medium", score, "匹配可信但未达到自动通过条件"
-    return "low", score, "未找到可靠对应原文，需人工标注"
+            return "medium", score, "Multiple similar matches require confirmation"
+        return "medium", score, "Likely match, below the automatic acceptance threshold"
+    return "low", score, "No reliable match. Enter an excerpt manually."
 
 
 def build_provenance(source_text: str, target: dict[str, Any], max_items: int = 1200) -> list[dict[str, Any]]:
@@ -796,7 +796,7 @@ class LearningService:
     def _sample_path(self, sample_id: str) -> Path:
         sid = re.sub(r"[^0-9a-zA-Z_\-]", "", str(sample_id or ""))
         if not sid:
-            raise LearningError("无效 sample_id")
+            raise LearningError("Invalid sample_id.")
         return self.samples_dir / f"{sid}.json"
 
     def _upgrade_sample(self, item: dict[str, Any], *, save: bool = False) -> dict[str, Any]:
@@ -879,11 +879,11 @@ class LearningService:
     def get_sample(self, sample_id: str) -> dict[str, Any]:
         path = self._sample_path(sample_id)
         if not path.exists():
-            raise LearningError("标准样本不存在")
+            raise LearningError("Reference sample not found.")
         with self._lock:
             data = self._load_sample_file(path)
             if not isinstance(data, dict):
-                raise LearningError("标准样本数据损坏")
+                raise LearningError("The reference sample is damaged.")
             return data
 
     def create_sample_from_paths(
@@ -902,7 +902,7 @@ class LearningService:
         source_text = extract_source_text(source_path)
         target = extract_target_table(target_path)
         if not source_text.strip():
-            raise LearningError("未能从标准原文提取有效文本")
+            raise LearningError("No usable text found in the reference document.")
         sample_id = "ls_" + uuid.uuid4().hex[:12]
         safe_source = f"{sample_id}_{_safe_name(source_name or source_path.name)}"
         safe_target = f"{sample_id}_{_safe_name(target_name or target_path.name)}"
@@ -918,8 +918,8 @@ class LearningService:
         sample = {
             "sample_id": sample_id,
             "name": str(sample_name or source_name or source_path.stem).strip()[:200],
-            "task_type": str(task_type or "通用结构化提取").strip()[:120],
-            "schema_name": str(schema_name or "默认结构").strip()[:120],
+            "task_type": str(task_type or "General structured extraction").strip()[:120],
+            "schema_name": str(schema_name or "Default schema").strip()[:120],
             "note": str(note or "").strip()[:2000],
             "status": "candidate",
             "requested_status": requested_status,
@@ -961,7 +961,7 @@ class LearningService:
             item = self.get_sample(sample_id)
             status = str(status or "").lower()
             if status not in {"verified", "candidate", "rejected"}:
-                raise LearningError("status 仅支持 verified/candidate/rejected")
+                raise LearningError("Status must be verified, candidate, or rejected.")
             if status == "verified":
                 return self.complete_review(sample_id)
             item["status"] = status
@@ -997,7 +997,7 @@ class LearningService:
                     evidence = ev
                     break
             if evidence is None:
-                raise LearningError("未找到该字段的证据记录")
+                raise LearningError("No evidence found for this field.")
             action = str(action or "confirm").lower()
             if candidate_index is not None:
                 candidates = evidence.get("candidates") or []
@@ -1021,7 +1021,7 @@ class LearningService:
                 evidence["matched"] = True
             if action in {"confirm", "manual_confirm"}:
                 if not str(evidence.get("source_text") or "").strip():
-                    raise LearningError("该字段还没有原文证据，请先填写对应原文再确认")
+                    raise LearningError("Enter the source excerpt for this field before confirming.")
                 evidence["review_status"] = "manual_confirmed" if manual_text or action == "manual_confirm" else "confirmed"
                 evidence["needs_review"] = False
                 evidence["review_note"] = str(review_note or "").strip()[:1000]
@@ -1034,7 +1034,7 @@ class LearningService:
                 evidence["needs_review"] = True
                 evidence["review_note"] = str(review_note or "").strip()[:1000]
             else:
-                raise LearningError("action 仅支持 confirm/manual_confirm/pending/reject")
+                raise LearningError("Action must be confirm, manual_confirm, pending, or reject.")
             item["review"].update(_review_summary(item.get("provenance") or []))
             if not item["review"]["complete"]:
                 item["review"].pop("completed_at", None)
@@ -1051,9 +1051,9 @@ class LearningService:
             item = self.get_sample(sample_id)
             summary = _review_summary(item.get("provenance") or [])
             if summary["pending_count"] > 0:
-                raise LearningError(f"仍有 {summary['pending_count']} 个黄/红证据待人工复核")
+                raise LearningError(f"Yellow or red matches pending review: {summary['pending_count']}.")
             if not summary["complete"]:
-                raise LearningError("尚无完整的已核对证据")
+                raise LearningError("No fully reviewed evidence yet.")
             item["review"] = {**summary, "policy": "high_auto_medium_low_manual", "completed_at": time.strftime("%Y-%m-%d %H:%M:%S")}
             if set_verified:
                 item["status"] = "verified"

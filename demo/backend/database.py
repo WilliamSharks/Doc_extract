@@ -20,7 +20,7 @@ _engine_kwargs = {}
 if make_url(SQLALCHEMY_DATABASE_URL).get_backend_name() == "sqlite":
     timeout = float(os.getenv("A23_SQLITE_TIMEOUT", "30"))
     if not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("A23_SQLITE_TIMEOUT 必须为有限的正数")
+        raise ValueError("A23_SQLITE_TIMEOUT must be a finite positive number.")
     _engine_kwargs["connect_args"] = {"check_same_thread": False, "timeout": timeout}
 engine = create_engine(SQLALCHEMY_DATABASE_URL, hide_parameters=True, **_engine_kwargs)
 if engine.dialect.name == "sqlite":
@@ -96,7 +96,7 @@ def update_task(db, task_id, status, result_json=None, *, unless_cancelled=False
 def cancel_parse_task(db, task_id) -> tuple[str | None, bool]:
     """Check the current status on every write attempt, including after a rollback."""
     status = func.lower(func.coalesce(ParseTask.status, ""))
-    result = json.dumps({"cancelled": True, "message": "用户已终止任务"}, ensure_ascii=False)
+    result = json.dumps({"cancelled": True, "message": "Task stopped by the user."}, ensure_ascii=False)
     stmt = (
         update(ParseTask)
         .where(ParseTask.task_id == task_id, status.not_in(("parsed", "completed", "cancelled")))

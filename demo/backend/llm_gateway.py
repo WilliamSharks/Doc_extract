@@ -41,11 +41,11 @@ def _private_api_key(config):
 
 def redact_model_text(text: str, config: dict) -> str:
     if LLM_CONFIG_PREFIX in text:
-        text = re.sub(r"__A23_LLM_CONFIG__:\s*[A-Za-z0-9_+/=\-]*", "[已隐藏配置]", text)
+        text = re.sub(r"__A23_LLM_CONFIG__:\s*[A-Za-z0-9_+/=\-]*", "[Configuration redacted]", text)
     api_key = _private_api_key(config)
     if api_key:
         escaped = json.dumps(api_key, ensure_ascii=False)[1:-1]
-        text = text.replace(escaped, "[已隐藏]").replace(api_key, "[已隐藏]")
+        text = text.replace(escaped, "[Redacted]").replace(api_key, "[Redacted]")
     return text
 
 
@@ -53,7 +53,7 @@ def task_error_message(exc, engine):
     try:
         return redact_model_text(str(exc), model_kwargs_from_engine(engine))
     except (ValueError, OSError, RuntimeError):
-        return "解析失败，模型配置不可用"
+        return "Parsing failed. Model settings are unavailable."
 
 
 def public_task_result(raw, *, error=False):
@@ -66,7 +66,7 @@ def public_task_result(raw, *, error=False):
         # Older workers stored upstream error bodies and raw previews together. Keep the
         # original record available locally without serving those diagnostics to clients.
         if not isinstance(details, dict) or "raw_preview" in details:
-            return json.dumps({"error": "解析失败"}, ensure_ascii=False)
+            return json.dumps({"error": "Parsing failed"}, ensure_ascii=False)
     return text
 
 
@@ -143,9 +143,9 @@ _PROVIDER_ENV = {
     "local": ("A23_LOCAL", ("LOCAL_LLM",)),
 }
 PROVIDER_LABELS = {
-    "deepseek": "DeepSeek", "kimi": "Kimi", "openai_compatible": "OpenAI 兼容",
-    "local": "本地模型", "ollama": "Ollama", "lmstudio": "LM Studio", "vllm": "vLLM",
-    "xinference": "Xinference", "custom": "自定义本地",
+    "deepseek": "DeepSeek", "kimi": "Kimi", "openai_compatible": "OpenAI-compatible",
+    "local": "Local model", "ollama": "Ollama", "lmstudio": "LM Studio", "vllm": "vLLM",
+    "xinference": "Xinference", "custom": "Custom local model",
 }
 
 
@@ -282,7 +282,7 @@ def decode_llm_config(engine_name: Any) -> Dict[str, Any] | None:
     if text_value.startswith(LLM_REF_PREFIX):
         config = _request_configs.get().get(text_value)
         if config is None:
-            raise InvalidModelConfig("模型配置引用无效或已过期")
+            raise InvalidModelConfig("Invalid or expired model configuration reference.")
         return dict(config)
     if not text_value.startswith(LLM_CONFIG_PREFIX):
         return None
@@ -295,7 +295,7 @@ def decode_llm_config(engine_name: Any) -> Dict[str, Any] | None:
             return parsed
     except (ValueError, RecursionError):
         pass
-    raise InvalidModelConfig("旧模型配置无效")
+    raise InvalidModelConfig("Invalid legacy model configuration.")
 
 
 def resolve_backend_engine(model: Any = "DeepSeek") -> str:
@@ -371,7 +371,7 @@ def _config_to_kwargs(config: Dict[str, Any]) -> Dict[str, str]:
     model = clean_llm_text(config.get("llm_model") or config.get("model") or config.get("model_name"), 200) or defaults["model"]
     base_url = validate_base_url(config.get("base_url") or defaults["base_url"], provider_type)
     if any(LLM_CONFIG_PREFIX.lower() in field.lower() for field in (provider, model, base_url)):
-        raise InvalidModelConfig("供应商、模型名和服务地址不能包含旧配置编码")
+        raise InvalidModelConfig("Remove legacy configuration codes from the provider, model name, and service URL.")
     api_key = clean_llm_text(config.get("api_key"), 2000)
     if not api_key and defaults.get("api_key"):
         saved_base = validate_base_url(defaults["base_url"], provider_type)
@@ -443,12 +443,12 @@ def build_openai_client(engine: Any) -> tuple[OpenAI, Dict[str, str]]:
     api_key = config.get("api_key") or ""
 
     if not base_url:
-        raise RuntimeError("缺少模型服务 base_url")
+        raise RuntimeError("The model service URL is missing.")
     if not model:
-        raise RuntimeError("缺少模型名称 model")
+        raise RuntimeError("The model name is missing.")
 
     if config.get("provider_type") != "local" and not api_key:
-        raise RuntimeError("缺少云端 API Key")
+        raise RuntimeError("The cloud API key is missing.")
 
     if config.get("provider_type") == "local" and not api_key:
         api_key = "local"

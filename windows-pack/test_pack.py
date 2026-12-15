@@ -5,6 +5,7 @@ import io
 import os
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import textwrap
@@ -31,7 +32,8 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual({p for p in files if p.startswith('backend/')},
                          {p.relative_to(v.SOURCE).as_posix() for p in (v.SOURCE/'backend').rglob('*.py')})
         for name, modified in (('.env.example', b'VARIABLE=filled\n'), ('.gitignore', b'*.db\n'),
-                               ('README.md', b'# wrong title\n'), ('demo.html', b'<title>legacy</title>')):
+                               ('README.md', b'# wrong title\n'), ('demo.html', b'<title>legacy</title>'),
+                               ('learning_data/README.txt', '中文说明'.encode())):
             with self.subTest(name=name), self.assertRaises(v.Invalid):
                 v.product_checks(dict(files, **{name: modified}))
 
@@ -67,20 +69,22 @@ class ReleaseChecks(unittest.TestCase):
             path.parent.mkdir(parents=True,exist_ok=True)
             path.write_bytes(data)
         (root/v.EXE).write_bytes((build.WORK/v.EXE).read_bytes())
-        archive = self.area/(v.TITLE+'.zip')
+        archive = self.area/v.ZIP_NAME
         build.archive_tree(root, archive)
         with self.assertRaisesRegex(v.Invalid, r'目录校验失败.*runtime/python.exe.*ZIP校验失败.*runtime/python.exe'):
             v.audit(root, archive)
 
     def test_clean_zip_product_starts_in_temporary_root(self):
-        root = self.area/'张 三'/'文档智能提取'
+        root = self.area/'张 三'/v.TITLE
         root.mkdir(parents=True)
-        with zipfile.ZipFile(v.BASE/'dist'/(v.TITLE+'.zip')) as archive:
+        with zipfile.ZipFile(v.BASE/'dist'/v.ZIP_NAME) as archive:
             for name in v.PRODUCT_FILES:
                 path = root/name
                 path.parent.mkdir(parents=True,exist_ok=True)
                 path.write_bytes(archive.read(v.TITLE+'/'+name))
         qa = v.BASE.parent/'qa-a23/venv/bin/python'
+        if not qa.is_file():
+            qa = sys.executable
         env = dict(PATH=os.defpath, TMPDIR=self.tmp.name, PYTHON_DOTENV_DISABLED='1', LC_ALL='C.UTF-8')
         code = '''
             import os, secrets, sys
@@ -99,7 +103,9 @@ class ReleaseChecks(unittest.TestCase):
                 with TestClient(main.app, **options) as browser:
                     health = browser.get('/health').json()
                     assert (health['module'], health['status']) == ('unified', 'healthy')
-                    assert '<title>文档智能提取</title>' in browser.get('/').text
+                    page = browser.get('/').text
+                    assert '<html lang="en">' in page and f'<title>{sys.argv[1]}</title>' in page
+                    assert '<option value="zh"' in page
                     assert browser.get(LOCAL_SESSION_PATH).json() == {'session_established':True, 'model_ready':False}
                     assert (root/'A23_data.db').is_file() and (root/'.a23_token').is_file()
                     assert not (root/'A23_llm_config.local.json').exists()
@@ -113,7 +119,7 @@ class ReleaseChecks(unittest.TestCase):
                 from backend.database import engine
                 engine.dispose()
         '''
-        result = subprocess.run([str(qa),'-I','-B','-c',textwrap.dedent(code)], cwd=root,env=env,
+        result = subprocess.run([str(qa),'-I','-B','-c',textwrap.dedent(code),v.TITLE], cwd=root,env=env,
                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=45)
         self.assertEqual(result.returncode,0,'ZIP 产品源码的隔离首启或本机会话验证失败')
 

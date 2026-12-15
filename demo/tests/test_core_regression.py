@@ -7,6 +7,7 @@ from pathlib import Path
 import symtable
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tests.isolated_runtime import api_client, load_test_app
 from openpyxl import Workbook
@@ -89,6 +90,56 @@ class LearningRegressionTests(unittest.TestCase):
 
 
 class ParserRegressionTests(unittest.TestCase):
+    def test_legacy_template_accepts_english_source_labels(self):
+        load_test_app()
+        from backend.embedded import excel_backend
+
+        row = {'Source sheet': '一月', '城市': '北京', 'Source page': '3'}
+        payload = {'columns': list(row), 'rows': [row]}
+        expected = {'来源工作表': '一月', '城市': '北京', '来源页码': '3'}
+        parsed = excel_backend.excel_parse_excel_with_llm(payload, 'source.xlsx', 'offline', '', list(expected), {})
+        self.assertEqual(parsed['rows'], [expected])
+        with patch.object(excel_backend, 'excel_ai_detect_row_structure', return_value={'table_type': 'wide'}):
+            filled, _ = excel_backend.excel_prepare_rows_for_template([row], list(expected), 'offline')
+        self.assertEqual(filled, [expected])
+        self.assertEqual(row['Source sheet'], '一月')
+
+    def test_multisheet_source_labels_preserve_user_headers(self):
+        load_test_app()
+        from backend.embedded.excel_backend import excel_extract_excel_rows
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'source.xlsx'
+            workbook = Workbook()
+            workbook.active.title = '一月'
+            workbook.active.append(['城市', '收入'])
+            workbook.active.append(['北京', 100])
+            for label in ('来源工作表', 'Source sheet'):
+                sheet = workbook.create_sheet(label)
+                sheet.append(['城市', label])
+                sheet.append(['武汉', '原始值'])
+            workbook.save(path)
+            workbook.close()
+            rows = excel_extract_excel_rows(str(path))['rows']
+            self.assertEqual(rows[0], {'Source sheet': '一月', '城市': '北京', '收入': '100'})
+            self.assertEqual(rows[1]['来源工作表'], '原始值')
+            self.assertEqual(rows[2]['Source sheet'], '原始值')
+            self.assertEqual(rows[2]['Source sheet (input)'], 'Source sheet')
+
+    def test_pdf_page_labels_preserve_extracted_fields(self):
+        load_test_app()
+        from backend.embedded import pdf_backend
+
+        pages = [{'page': 3, 'text': '城市 武汉 收入 1234'}]
+        self.enterContext(patch.object(pdf_backend, 'pdf__extract_pdf_pages_for_completeness', return_value=pages))
+        self.enterContext(patch.object(pdf_backend, 'pdf__extract_aligned_pdf_table_rows', return_value=([], {})))
+        model = self.enterContext(patch.object(pdf_backend, 'pdf__analyze_pdf_text_chunk_with_openai_sdk'))
+        for metadata, expected in (({}, {'Source page': '3-3'}), ({'来源页码': '3'}, {'来源页码': '3'})):
+            row = {'城市': '武汉', '收入': '1234'}
+            model.return_value = json.dumps([row | metadata])
+            result = pdf_backend.pdf_maybe_improve_pdf_completeness('source.pdf', 'source.pdf', 'offline', '', [], {}, {})
+            self.assertEqual(result['rows'], [row | expected])
+
     def test_xlsx_output_shape_is_compatible(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "sample.xlsx"
@@ -106,10 +157,18 @@ class ParserRegressionTests(unittest.TestCase):
 
 
 class DataWriterRegressionTests(unittest.TestCase):
+    def test_default_filename_and_invalid_json(self):
+        path_value, message = save_json_to_excel('{"城市":"武汉"}')
+        self.assertEqual(message, "Success")
+        output = Path(path_value)
+        self.addCleanup(output.unlink, missing_ok=True)
+        self.assertEqual(output.name, "Extraction_Results.xlsx")
+        self.assertEqual(save_json_to_excel(""), (None, "No valid JSON data found."))
+
     def test_output_is_kept_inside_project_test_files(self):
         filename = "_a23_writer_regression.xlsx"
         path_value, message = save_json_to_excel('prefix {"字段":"值"} suffix', filename)
-        self.assertEqual(message, "成功")
+        self.assertEqual(message, "Success")
         path = Path(path_value)
         try:
             self.assertTrue(path.exists())
@@ -158,6 +217,27 @@ class ArchitectureRegressionTests(unittest.TestCase):
 
 
 class RouterCompatibilityTests(unittest.TestCase):
+    def test_generated_names_and_legacy_title_cleanup(self):
+        load_test_app()
+        from backend.unified import application
+        from backend.embedded.excel_backend import excel__history_generated_file_name
+        from docx import Document
+
+        for filename in ("Smart_Extraction_Results_1.xlsx", "Extraction_Results_1.docx", "Batch_Export_1.xlsx",
+                         "1_Filled_example.xlsx", "Combined_Results_1_example.xlsx", "1_台账.xlsx", "1_已填充_示例.xlsx",
+                         "批量导出汇总_1.xlsx", "多源融合汇总_1_示例.xlsx"):
+            self.assertTrue(excel__history_generated_file_name(filename), filename)
+        self.assertFalse(excel__history_generated_file_name("template_1_user.xlsx"))
+        for generate in (application._history_output_filename, application._table_edit_output_filename,
+                         application._table_edit_docx_output_filename):
+            self.assertTrue(generate().startswith("Edited_Extraction_Results_"))
+            self.assertTrue(generate("报表.xlsx").startswith("Edited_报表_"))
+        document = Document()
+        for title in ("智能提取结果", "批量智能提取结果", "批量提取结果", "收入报告"):
+            document.add_paragraph(title)
+        application._remove_unnecessary_docx_titles(document)
+        self.assertEqual([paragraph.text for paragraph in document.paragraphs], ["收入报告"])
+
     def test_public_routes_remain_available(self):
         main = load_test_app()
         paths = {getattr(route, "path", "") for route in main.app.routes}

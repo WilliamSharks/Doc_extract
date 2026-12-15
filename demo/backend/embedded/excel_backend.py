@@ -24,7 +24,7 @@ from copy import copy as excel_copy
 from backend.database import cancel_parse_task, create_parse_tasks, update_task, get_db as excel_get_db, ParseTask as excel_ParseTask
 from backend.llm_controller import analyze_document as excel__primary_analyze_document
 import logging as excel_logging
-excel_app = create_app(title='A23 智能解析 API - 通用结构化填表版')
+excel_app = create_app(title='Smart Document Extraction - Template API')
 excel_logger = excel_logging.getLogger(__name__)
 
 def excel__read_file_for_langchain(file_path: str) -> str:
@@ -124,10 +124,10 @@ def excel__analyze_document_with_langchain(file_path: str, engine_name: str, use
         from langchain_core.prompts import ChatPromptTemplate
         from langchain_openai import ChatOpenAI
     except Exception as import_err:
-        raise RuntimeError(f'原有解析链路失败，且 LangChain 依赖不可用: {import_err}') from import_err
+        raise RuntimeError(f'The primary parser failed and LangChain is unavailable: {import_err}') from import_err
     model_kwargs = excel__langchain_model_kwargs(engine_name)
     if not model_kwargs.get('api_key'):
-        raise RuntimeError('原有解析链路失败，且未配置 LangChain 可用的 API Key')
+        raise RuntimeError('The primary parser failed and no API key is configured for LangChain.')
     document_text = excel__read_file_for_langchain(file_path)
     prompt = ChatPromptTemplate.from_messages([('system', '你是稳定、保守、可复现的文档结构化抽取助手。必须严格按用户要求和模板表头抽取；只输出合法 JSON；禁止解释、前言、备注、Markdown、代码块。不得凭空增删记录；同一输入重复运行时，记录粒度、字段名和记录数量应保持一致。'), ('human', '用户要求：\n{user_requirement}\n\n文件路径：{file_path}\n\n文档内容：\n{document_text}')])
     base_url = validate_base_url(model_kwargs['base_url'], model_kwargs['provider_type'])
@@ -148,7 +148,7 @@ def excel_analyze_document(file_path: str, engine: str='DeepSeek', user_requirem
         try:
             return excel__analyze_document_with_langchain(file_path=file_path, engine_name=engine, user_requirement=user_requirement)
         except Exception as fallback_err:
-            raise RuntimeError(f'主解析链路失败: {primary_err}; LangChain 兜底也失败: {fallback_err}') from fallback_err
+            raise RuntimeError(f'Primary parser failed: {primary_err}. LangChain fallback failed: {fallback_err}') from fallback_err
 excel_EXCEL_MAX_ROWS = int(excel_os.getenv('EXCEL_EXTRACT_MAX_ROWS', '0'))
 excel_EXCEL_PREVIEW_ROWS = int(excel_os.getenv('EXCEL_PREVIEW_ROWS', '50'))
 excel_EXCEL_HEADER_SCAN_LIMIT = int(excel_os.getenv('EXCEL_HEADER_SCAN_LIMIT', '200'))
@@ -196,8 +196,8 @@ def excel_get_full_rows_or_error(saved_data: excel_Dict[str, excel_Any]) -> exce
         return rows
     preview_rows = saved_data.get('preview_rows', []) if isinstance(saved_data, dict) else []
     if isinstance(preview_rows, list) and preview_rows:
-        raise excel_HTTPException(status_code=409, detail={'message': '当前结果只包含预览数据 preview_rows，不能用于全量导出或填表；请重新解析源文件，确保保存完整 rows。', 'preview_row_count': len(preview_rows)})
-    raise excel_HTTPException(status_code=404, detail='当前结果没有完整 rows 数据，无法全量导出或填表')
+        raise excel_HTTPException(status_code=409, detail={'message': 'The results contain only preview_rows. Parse the source file again and save all rows before exporting or filling a template.', 'preview_row_count': len(preview_rows)})
+    raise excel_HTTPException(status_code=404, detail='Full rows are required to export or fill a template.')
 excel_TRACE_DOCUMENT_HTML_LIMIT = int(excel_os.getenv('TRACE_DOCUMENT_HTML_LIMIT', '700000'))
 excel_TRACE_ITEM_LIMIT = int(excel_os.getenv('TRACE_ITEM_LIMIT', '800'))
 excel_TRACE_XLSX_MAX_SHEETS = int(excel_os.getenv('TRACE_XLSX_MAX_SHEETS', '5'))
@@ -239,7 +239,7 @@ def excel__trace_append_limited(parts: excel_List[str], html_text: str) -> bool:
     if excel_TRACE_DOCUMENT_HTML_LIMIT > 0:
         current_len = sum((len(p) for p in parts))
         if current_len + len(html_text) > excel_TRACE_DOCUMENT_HTML_LIMIT:
-            parts.append('<div class="trace-source-truncated">原文内容较长，定位页仅展示有限快照；提取结果和导出仍为全量。如需扩大定位范围，请适当调大 TRACE_DOCUMENT_HTML_LIMIT，不建议大文件设为 0。</div>')
+            parts.append('<div class="trace-source-truncated">Only part of this document is shown. Results and exports remain complete. To expand the preview, increase TRACE_DOCUMENT_HTML_LIMIT. Avoid setting it to 0 for large files.</div>')
             return False
     parts.append(html_text)
     return True
@@ -316,7 +316,7 @@ def excel__build_docx_trace_source(file_path: str, source_filename: str) -> exce
         if not excel__trace_append_limited(parts, f'<p data-source-block="{excel__trace_escape(selector)}" data-source-norm="{excel__trace_escape(norm)}">{excel__trace_escape(excel_text)}</p>'):
             break
     for table_idx, table in enumerate(document.tables):
-        if not excel__trace_append_limited(parts, f'<section class="trace-source-sheet" data-source-table="{table_idx}"><h3>表格 {table_idx + 1}</h3><table class="trace-source-table"><tbody>'):
+        if not excel__trace_append_limited(parts, f'<section class="trace-source-sheet" data-source-table="{table_idx}"><h3>Table {table_idx + 1}</h3><table class="trace-source-table"><tbody>'):
             break
         header_by_col: excel_Dict[int, str] = {}
         try:
@@ -340,7 +340,7 @@ def excel__build_docx_trace_source(file_path: str, source_filename: str) -> exce
                 if norm:
                     if norm not in cell_index:
                         cell_index[norm] = selector
-                    cell_index['__cells__'].append({'selector': selector, 'value': excel_text, 'norm': norm, 'row_text': row_text, 'row_norm': row_norm, 'sheet': f'表格 {table_idx + 1}', 'row': row_idx + 1, 'col': col_idx + 1, 'header': header_text, 'header_norm': excel__trace_norm(header_text)})
+                    cell_index['__cells__'].append({'selector': selector, 'value': excel_text, 'norm': norm, 'row_text': row_text, 'row_norm': row_norm, 'sheet': f'Table {table_idx + 1}', 'row': row_idx + 1, 'col': col_idx + 1, 'header': header_text, 'header_norm': excel__trace_norm(header_text)})
                 tag = 'th' if row_idx == 0 else 'td'
                 cells.append(f'<{tag} data-source-block="{excel__trace_escape(selector)}" data-source-cell="{excel__trace_escape(selector)}" data-source-row="{row_idx + 1}" data-source-col="{col_idx + 1}" data-source-norm="{excel__trace_escape(norm)}">{excel__trace_escape(excel_text)}</{tag}>')
             if not excel__trace_append_limited(parts, f'<tr data-source-row="t{table_idx}-r{row_idx}" data-source-row-norm="{excel__trace_escape(row_norm)}">{"".join(cells)}</tr>'):
@@ -380,7 +380,7 @@ def excel_build_source_trace_document(file_path: str, source_filename: str) -> e
             return excel__build_docx_trace_source(file_path, source_filename)
         return excel__build_text_trace_source(file_path, source_filename)
     except Exception as exc:
-        return {'html': f'<div class="trace-source-document" data-source-file="{excel__trace_escape(source_filename)}"><div class="trace-source-title">{excel__trace_escape(source_filename)}</div><p>原文预览生成失败：{excel__trace_escape(exc)}</p></div>', 'cell_index': {}, 'type': ext.lstrip('.') or 'unknown'}
+        return {'html': f'<div class="trace-source-document" data-source-file="{excel__trace_escape(source_filename)}"><div class="trace-source-title">{excel__trace_escape(source_filename)}</div><p>Could not generate the source preview: {excel__trace_escape(exc)}</p></div>', 'cell_index': {}, 'type': ext.lstrip('.') or 'unknown'}
 
 def excel__trace_is_numeric_like(value: excel_Any) -> bool:
     excel_text = str(value if value is not None else '').strip().replace(',', '').replace('，', '')
@@ -970,7 +970,7 @@ def excel_attach_trace_bundle_to_result(final_result: excel_Dict[str, excel_Any]
         final_result['source_document'] = {'file_name': source_filename, 'file_type': source_doc.get('type', ''), 'html': source_doc.get('html', '')}
         final_result['trace_items'] = excel_build_trace_items_for_result(final_result, source_filename, source_doc.get('cell_index', {}) or {})
     except Exception as exc:
-        final_result['source_document'] = {'file_name': source_filename, 'file_type': excel_os.path.splitext(str(file_path).lower())[1].lstrip('.'), 'html': f'<div class="trace-source-document"><p>原文定位信息生成失败：{excel__trace_escape(exc)}</p></div>'}
+        final_result['source_document'] = {'file_name': source_filename, 'file_type': excel_os.path.splitext(str(file_path).lower())[1].lstrip('.'), 'html': f'<div class="trace-source-document"><p>Could not locate the source: {excel__trace_escape(exc)}</p></div>'}
         final_result['trace_items'] = []
     return final_result
 excel_TABLE_FORMAT_FONT_NAMES = ['微软雅黑', 'Microsoft YaHei', '黑体', 'SimHei', '宋体', 'SimSun', '仿宋', 'FangSong', '楷体', 'KaiTi', '等线', 'Arial', 'Calibri', 'Times New Roman', '华文宋体', '华文黑体', '华文仿宋', '华文楷体']
@@ -1254,19 +1254,19 @@ def excel_is_task_cancelled(db: excel_Session, task_id: str) -> bool:
 async def excel_cancel_task(task_id: str, db: excel_Session=excel_Depends(excel_get_db)):
     status, changed = cancel_parse_task(db, task_id)
     if changed:
-        return {'message': '已发送终止信号', 'task_id': task_id, 'status': status}
+        return {'message': 'Stop request sent.', 'task_id': task_id, 'status': status}
     if status is None:
-        raise excel_HTTPException(status_code=404, detail='任务不存在')
+        raise excel_HTTPException(status_code=404, detail='Task not found.')
     if status.lower() == excel_CANCELLED_STATUS:
-        return {'message': '任务已处于终止状态', 'task_id': task_id, 'status': excel_CANCELLED_STATUS}
-    return {'message': '任务已完成，不能终止', 'task_id': task_id, 'status': status}
+        return {'message': 'Task already stopped.', 'task_id': task_id, 'status': excel_CANCELLED_STATUS}
+    return {'message': 'The task has finished and cannot be stopped.', 'task_id': task_id, 'status': status}
 
 def excel_parse_llm_json(raw_text: str) -> excel_JsonType:
     if raw_text is None:
-        raise ValueError('模型返回为空')
+        raise ValueError('The model returned no data.')
     excel_text = str(raw_text).replace('\ufeff', '').replace('\u200b', '').strip()
     if not excel_text:
-        raise ValueError('模型返回为空字符串')
+        raise ValueError('The model returned an empty string.')
 
     def _cleanup(s: str) -> str:
         s = s.strip()
@@ -1294,7 +1294,7 @@ def excel_parse_llm_json(raw_text: str) -> excel_JsonType:
                 return data
         except Exception:
             continue
-    raise ValueError('无法从模型输出中解析 JSON')
+    raise ValueError('Could not parse JSON from the model response.')
 
 def excel_build_enhanced_requirement(user_requirement: str) -> str:
     base_requirement = str(user_requirement or '').strip() or '请智能提取文档中的核心实体要素'
@@ -1518,6 +1518,9 @@ def excel_extract_excel_rows(file_path: str, max_rows: int=excel_EXCEL_MAX_ROWS)
             else:
                 data_rows = source_data_rows
                 sheet_truncated = False
+            sheet_label = 'Source sheet'
+            while sheet_label in non_empty_headers:
+                sheet_label += ' (input)'
             row_count = 0
             for row in data_rows:
                 item: excel_Dict[str, str] = {}
@@ -1532,9 +1535,9 @@ def excel_extract_excel_rows(file_path: str, max_rows: int=excel_EXCEL_MAX_ROWS)
                         columns_order.append(h)
                 if has_value:
                     if len(wb.sheetnames) > 1 and '来源工作表' not in item:
-                        item['来源工作表'] = sheet_name
-                        if '来源工作表' not in columns_order:
-                            columns_order.insert(0, '来源工作表')
+                        item[sheet_label] = sheet_name
+                        if sheet_label not in columns_order:
+                            columns_order.insert(0, sheet_label)
                     all_rows.append(item)
                     row_count += 1
             sheet_summaries.append({'sheet_name': sheet_name, 'header_row_index': best_header_idx + 1, 'row_count': row_count, 'source_row_count': len(source_data_rows), 'truncated': sheet_truncated, 'headers': non_empty_headers})
@@ -1553,7 +1556,7 @@ def excel_detect_structured_rows(parsed_data: excel_JsonType, filename: str) -> 
                 rows_source = candidate
                 break
     if rows_source is None:
-        raise ValueError('当前数据不是 rows 模式')
+        raise ValueError('Expected row data.')
     rows = []
     columns_order: excel_List[str] = []
     for item in rows_source:
@@ -1573,7 +1576,7 @@ def excel_detect_structured_rows(parsed_data: excel_JsonType, filename: str) -> 
 
 def excel_detect_field_mode(parsed_data: excel_JsonType, filename: str) -> dict:
     if not isinstance(parsed_data, dict):
-        raise ValueError('当前数据不是字段模式')
+        raise ValueError('Expected field data.')
     formatted_fields: excel_Dict[str, excel_Dict[str, str]] = {}
     for key, value_obj in parsed_data.items():
         safe_key = str(key).strip()
@@ -1718,7 +1721,11 @@ def excel_safe_remove_file(file_path: str, retries: int=5, delay: float=0.2) -> 
 
 def excel__history_generated_file_name(filename: str) -> bool:
     name = excel_os.path.basename(str(filename or ''))
-    return '已填充' in name or name.endswith('_台账.xlsx') or name.startswith('批量导出汇总_') or name.startswith('多源融合汇总_')
+    return (
+        '_Filled_' in name or '已填充' in name or name.endswith(('_台账.xlsx', '_台账.docx'))
+        or name.startswith(('Smart_Extraction_Results_', 'Extraction_Results_', 'Batch_Export_', 'Combined_Results_',
+                            'Edited_', '批量导出汇总_', '多源融合汇总_', '编辑处理_'))
+    )
 
 def excel__safe_history_path(file_path: str) -> str:
     try:
@@ -1730,10 +1737,10 @@ def excel_cleanup_uploaded_files_for_task(task_id: str, file_path: str='', templ
     """Delete user-uploaded working files after successful extraction.
 
     This intentionally keeps generated/downloadable files such as:
-    - {task_id}_已填充_*.xlsx / .docx
-    - {task_id}_台账.xlsx
-    - 批量导出汇总_*.xlsx
-    - 多源融合汇总_*.xlsx
+    - {task_id}_Filled_*.xlsx / .docx
+    - Smart_Extraction_Results_*.xlsx
+    - Batch_Export_*.xlsx
+    - Combined_Results_*.xlsx
     """
     safe_task_id = str(task_id or '').strip()
     deleted: excel_List[str] = []
@@ -1781,7 +1788,7 @@ def excel_retain_success_history_files(db: excel_Session=None) -> excel_Dict[str
     """Compatibility endpoint helper used by the professional history panel.
 
     It removes uploaded/temporary files for successful tasks, while preserving
-    generated result files for the “再次下载” button.
+    generated result files for the download button.
     """
     task_ids: excel_List[str] = []
     if db is not None:
@@ -1809,7 +1816,7 @@ def excel_retain_success_history_files(db: excel_Session=None) -> excel_Dict[str
         pass
     deleted = list(dict.fromkeys(deleted))
     skipped = list(dict.fromkeys(skipped))
-    return {'message': '已清理上传源文件，保留生成结果文件', 'deleted': deleted, 'skipped': skipped}
+    return {'message': 'Uploaded files removed. Generated results kept.', 'deleted': deleted, 'skipped': skipped}
 
 def excel_unique_non_empty(items: excel_List[str]) -> excel_List[str]:
     out: excel_List[str] = []
@@ -2204,10 +2211,23 @@ def excel_ai_map_labels_to_template(candidate_labels: excel_List[str], template_
         result.setdefault(l, '')
     return result
 
+def excel__template_source_labels(rows, columns, template_headers):
+    aliases = {
+        label: legacy for label, legacy in [('Source sheet', '来源工作表'), ('Source page', '来源页码')]
+        if label in columns and legacy in template_headers and legacy not in columns and label not in template_headers
+    }
+    if not aliases:
+        return rows, columns
+    return (
+        [{aliases.get(key, key): value for key, value in row.items()} for row in rows],
+        [aliases.get(column, column) for column in columns],
+    )
+
 def excel_normalize_rows_for_template(rows: excel_List[excel_Dict[str, excel_Any]], columns: excel_List[str], template_fields: excel_List[str], engine_name: str) -> excel_Dict[str, excel_Any]:
     diagnostics: excel_Dict[str, excel_Any] = {'table_type': 'unknown', 'structure': {}, 'source_to_template_map': {}, 'metric_to_template_map': {}, 'source_columns': [str(c).strip() for c in columns if str(c).strip()]}
     if not rows:
         return {'normalized_rows': [], 'diagnostics': diagnostics}
+    rows, columns = excel__template_source_labels(rows, columns, template_fields)
     structure = excel_ai_detect_row_structure(columns, rows, engine_name)
     diagnostics['structure'] = structure
     table_type = structure.get('table_type', 'wide')
@@ -2396,6 +2416,7 @@ def excel_parse_excel_with_llm(excel_payload: excel_Dict[str, excel_Any], filena
     rows = [x for x in excel_payload.get('rows', []) or [] if isinstance(x, dict)]
     columns = excel_payload.get('columns', []) or excel_union_row_columns(rows)
     if template_headers:
+        rows, columns = excel__template_source_labels(rows, columns, template_headers)
         header_map = excel_smart_match_labels(template_headers, columns, engine_name)
         normalized_rows: excel_List[excel_Dict[str, excel_Any]] = []
         for row in rows:
@@ -2426,7 +2447,7 @@ async def excel_upload_file(file: excel_UploadFile=excel_File(...), db: excel_Se
     with storage.store_sources([file]) as (sources, _):
         create_parse_tasks(db, sources, 'uploaded')
         task_id = sources[0][0]
-    return {'message': '上传成功并已持久化入库', 'task_id': task_id}
+    return {'message': 'File uploaded and saved.', 'task_id': task_id}
 
 @excel_app.post('/llm/parse/batch')
 async def excel_batch_parse_documents(background_tasks: excel_BackgroundTasks, files: excel_List[excel_UploadFile]=excel_File(...), model: str=excel_Form('DeepSeek'), user_requirement: str=excel_Form('请智能提取文档中的核心实体要素'), template_file: excel_UploadFile=excel_File(None), db: excel_Session=excel_Depends(excel_get_db)):
@@ -2438,7 +2459,7 @@ async def excel_batch_parse_documents(background_tasks: excel_BackgroundTasks, f
             background_tasks.add_task(excel_background_parse_task, task_id, path, engine_name, user_requirement, shared_template_path)
             response_tasks.append({'task_id': task_id, 'filename': name})
         create_parse_tasks(db, sources, 'processing', result_json='')
-    return {'message': f'成功接收 {len(files)} 份文件，已全部进入并发解析队列！', 'batch_id': batch_id, 'tasks': response_tasks}
+    return {'message': f'Files received and queued for processing: {len(files)}.', 'batch_id': batch_id, 'tasks': response_tasks}
 
 def excel_is_time_like_label(label: str) -> bool:
     n = excel_normalize_label(label)
@@ -2498,7 +2519,7 @@ def excel_background_parse_task(task_id: str, file_path: str, engine_name: str, 
         if excel_is_task_cancelled(db, task_id):
             return
         task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
-        filename = task.file_name if task else '未知文件'
+        filename = task.file_name if task else 'Unknown file'
         ext = excel_os.path.splitext(file_path)[1].lower()
         template_headers: excel_List[str] = []
         template_header_to_standard: excel_Dict[str, str] = {}
@@ -2744,7 +2765,7 @@ def excel_background_parse_task(task_id: str, file_path: str, engine_name: str, 
 async def excel_parse_document(background_tasks: excel_BackgroundTasks, task_id: str=excel_Form(...), model: str=excel_Form('DeepSeek'), user_requirement: str=excel_Form('请智能提取文档中的核心实体要素'), template_file: excel_UploadFile=excel_File(None), db: excel_Session=excel_Depends(excel_get_db)):
     task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
     if not task:
-        raise excel_HTTPException(status_code=404, detail='任务不存在或已丢失')
+        raise excel_HTTPException(status_code=404, detail='Task not found.')
     engine_name = _a23_resolve_backend_engine(model)
     source_path = str(storage.stored_history_path(task.file_path))
     template_path = ''
@@ -2757,17 +2778,17 @@ async def excel_parse_document(background_tasks: excel_BackgroundTasks, task_id:
         excel_safe_remove_file(template_path)
         raise
     background_tasks.add_task(excel_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path)
-    return {'message': '任务已放入后台队列', 'task_id': task_id, 'status': 'processing'}
+    return {'message': 'Task queued for processing.', 'task_id': task_id, 'status': 'processing'}
 
 @excel_app.get('/task/{task_id}/result')
 async def excel_get_task_result(task_id: str, db: excel_Session=excel_Depends(excel_get_db)):
     task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
     if not task:
-        raise excel_HTTPException(status_code=404, detail='任务不存在')
+        raise excel_HTTPException(status_code=404, detail='Task not found.')
     if task.status in ['uploaded', 'processing']:
-        return {'status': 'processing', 'message': '大模型正在后台异步解析中，请稍候...'}
+        return {'status': 'processing', 'message': 'The model is processing the document. Please wait...'}
     elif task.status == 'error':
-        return {'status': 'error', 'message': '解析失败', 'details': public_task_result(task.result_json, error=True)}
+        return {'status': 'error', 'message': 'Parsing failed', 'details': public_task_result(task.result_json, error=True)}
     elif task.status == excel_CANCELLED_STATUS:
         try:
             result_data = excel_json.loads(public_task_result(task.result_json))
@@ -2775,7 +2796,7 @@ async def excel_get_task_result(task_id: str, db: excel_Session=excel_Depends(ex
             result_data = {}
         result_data['status'] = excel_CANCELLED_STATUS
         result_data.setdefault('cancelled', True)
-        result_data.setdefault('message', '用户已终止任务')
+        result_data.setdefault('message', 'Task stopped by the user.')
         return result_data
     else:
         excel_cleanup_uploaded_files_by_task_id(task_id, db=db)
@@ -2788,38 +2809,38 @@ async def excel_save_result(data: dict, db: excel_Session=excel_Depends(excel_ge
     task_id = data.get('task_id')
     task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
     if not task:
-        raise excel_HTTPException(status_code=404, detail='任务不存在')
+        raise excel_HTTPException(status_code=404, detail='Task not found.')
     if data.get('mode') == 'rows':
         final_data = {'mode': 'rows', 'columns': data.get('columns', []), 'rows': data.get('rows', []), 'source_file': data.get('source_file', task.file_name), 'source_columns': data.get('source_columns', []), 'user_requirement': data.get('user_requirement', ''), 'format_instructions': data.get('format_instructions') or excel_parse_table_format_instructions(data.get('user_requirement', ''))}
     else:
         final_data = {'mode': 'fields', 'fields': data.get('fields', {}), 'user_requirement': data.get('user_requirement', ''), 'format_instructions': data.get('format_instructions') or excel_parse_table_format_instructions(data.get('user_requirement', ''))}
     update_task(db, task_id, 'completed', excel_json.dumps(final_data, ensure_ascii=False))
-    return {'message': '保存成功并已落库'}
+    return {'message': 'Results saved.'}
 
 @excel_app.post('/save/batch')
 async def excel_save_batch_result_deprecated():
-    raise excel_HTTPException(status_code=410, detail='接口已废弃，请改用 /batch/save 保存批量汇总结果')
+    raise excel_HTTPException(status_code=410, detail='This endpoint has been retired. Use /batch/save to save batch results.')
 
 @excel_app.post('/batch/save')
 async def excel_save_batch_aggregate(data: dict, db: excel_Session=excel_Depends(excel_get_db)):
     batch_id = str(data.get('batch_id', '')).strip()
     task_ids = data.get('task_ids', [])
     if not batch_id:
-        raise excel_HTTPException(status_code=400, detail='缺少 batch_id')
+        raise excel_HTTPException(status_code=400, detail='Missing batch_id.')
     if not isinstance(task_ids, list) or not task_ids:
-        raise excel_HTTPException(status_code=400, detail='未提供有效的 task_ids')
+        raise excel_HTTPException(status_code=400, detail='Provide valid task_ids.')
     if data.get('mode') == 'rows':
         final_data = {'mode': 'rows', 'columns': data.get('columns', []), 'rows': data.get('rows', []), 'source_file': data.get('source_file', ''), 'source_columns': data.get('source_columns', []), 'source_header_map': data.get('source_header_map', {}), 'user_requirement': data.get('user_requirement', ''), 'format_instructions': data.get('format_instructions') or excel_parse_table_format_instructions(data.get('user_requirement', ''))}
     else:
         final_data = {'mode': 'fields', 'fields': data.get('fields', {}), 'user_requirement': data.get('user_requirement', ''), 'format_instructions': data.get('format_instructions') or excel_parse_table_format_instructions(data.get('user_requirement', ''))}
     excel_upsert_batch_result(db, batch_id, task_ids, final_data)
-    return {'message': '批量汇总结果保存成功', 'batch_id': batch_id, 'saved_task_ids': task_ids}
+    return {'message': 'Batch results saved.', 'batch_id': batch_id, 'saved_task_ids': task_ids}
 
 @excel_app.get('/export/excel')
 async def excel_export_excel(task_id: str, db: excel_Session=excel_Depends(excel_get_db)):
     task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
     if not task or not task.result_json:
-        raise excel_HTTPException(status_code=404, detail='任务不存在或暂无可导出数据')
+        raise excel_HTTPException(status_code=404, detail='Task not found or no data available for export.')
     saved_data = excel_json.loads(task.result_json)
     if saved_data.get('mode') == 'rows':
         df = excel_pd.DataFrame(excel_get_full_rows_or_error(saved_data))
@@ -2827,18 +2848,18 @@ async def excel_export_excel(task_id: str, db: excel_Session=excel_Depends(excel
         fields = saved_data.get('fields', {})
         flat_data = {key: info.get('value', '') for key, info in fields.items() if isinstance(info, dict)}
         df = excel_pd.DataFrame([flat_data])
-    output_path = str(storage.history_path(f'{task_id}_台账.xlsx'))
+    output_path = str(storage.history_path(f'Smart_Extraction_Results_{task_id}.xlsx'))
     excel_save_dataframe_to_excel_with_format(df, output_path, user_requirement=str(saved_data.get('user_requirement', '') or ''), format_config=saved_data.get('format_instructions'))
-    return excel_FileResponse(output_path, filename=f'智能提取结果_{task_id}.xlsx')
+    return excel_FileResponse(output_path, filename=excel_os.path.basename(output_path))
 
 @excel_app.get('/export/excel/batch')
 async def excel_batch_export_excel(batch_id: str, db: excel_Session=excel_Depends(excel_get_db)):
     batch_id = str(batch_id).strip()
     if not batch_id:
-        raise excel_HTTPException(status_code=400, detail='未提供 batch_id')
+        raise excel_HTTPException(status_code=400, detail='Missing batch_id.')
     batch = excel_get_batch_result(db, batch_id)
     if not batch or not batch.get('result_json'):
-        raise excel_HTTPException(status_code=404, detail='批量汇总结果不存在')
+        raise excel_HTTPException(status_code=404, detail='Batch results not found.')
     saved_data = excel_json.loads(batch['result_json'])
     if saved_data.get('mode') == 'rows':
         df = excel_pd.DataFrame(excel_get_full_rows_or_error(saved_data))
@@ -2847,8 +2868,8 @@ async def excel_batch_export_excel(batch_id: str, db: excel_Session=excel_Depend
         flat_data = {key: info.get('value', '') for key, info in fields.items() if isinstance(info, dict)}
         df = excel_pd.DataFrame([flat_data])
     if df.empty:
-        raise excel_HTTPException(status_code=404, detail='暂无可导出数据')
-    output_path = str(storage.history_path(f'批量导出汇总_{str(excel_uuid.uuid4())[:8]}.xlsx'))
+        raise excel_HTTPException(status_code=404, detail='No data available for export.')
+    output_path = str(storage.history_path(f'Batch_Export_{str(excel_uuid.uuid4())[:8]}.xlsx'))
     excel_save_dataframe_to_excel_with_format(df, output_path, user_requirement=str(saved_data.get('user_requirement', '') or ''), format_config=saved_data.get('format_instructions'))
     return excel_FileResponse(output_path, filename=excel_os.path.basename(output_path))
 
@@ -2856,14 +2877,14 @@ async def excel_batch_export_excel(batch_id: str, db: excel_Session=excel_Depend
 async def excel_auto_fill_template(task_id: str=excel_Form(...), template_file: excel_UploadFile=excel_File(...), db: excel_Session=excel_Depends(excel_get_db)):
     task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
     if not task or not task.result_json:
-        raise excel_HTTPException(status_code=404, detail='任务不存在或暂无解析结果')
+        raise excel_HTTPException(status_code=404, detail='Task not found or results not ready.')
     saved_data = excel_json.loads(task.result_json)
     name = storage.safe_filename(template_file.filename)
     prefix = f'temp_{task_id}_{excel_uuid.uuid4().hex[:8]}'
     user_template_path = storage.save_upload(template_file, prefix, storage.TEMPLATE_TYPES)
     try:
         ext = excel_os.path.splitext(name)[1].lower()
-        output_filename = f'{task_id}_已填充_{name}'
+        output_filename = f'{task_id}_Filled_{name}'
         output_path = str(storage.history_path(output_filename))
         if ext == '.xlsx':
             if saved_data.get('mode') == 'rows':
@@ -2876,10 +2897,10 @@ async def excel_auto_fill_template(task_id: str=excel_Form(...), template_file: 
                 flat_data = {k: v.get('value', '') if isinstance(v, dict) else v for k, v in fields.items()}
                 fill_result = excel_autofill_excel_flex(user_template_path, output_path, {'mode': 'fields', 'flat_data': flat_data, 'user_requirement': saved_data.get('user_requirement', ''), 'format_instructions': saved_data.get('format_instructions')}, engine_name='DeepSeek')
             if fill_result['placeholder_hits'] == 0 and fill_result['header_hits'] == 0:
-                raise excel_HTTPException(status_code=400, detail={'message': '模板未命中占位符，也没有成功匹配可填充表头', 'diagnostics': fill_result})
+                raise excel_HTTPException(status_code=400, detail={'message': 'No placeholders or matching column headers found in the template.', 'diagnostics': fill_result})
         elif ext == '.docx':
             if saved_data.get('mode') == 'rows':
-                raise excel_HTTPException(status_code=400, detail='当前 DOCX 模板仅支持字段模式，不支持行表格模式')
+                raise excel_HTTPException(status_code=400, detail='This DOCX template requires field data. Row data is unsupported.')
             fields = saved_data.get('fields', {})
             flat_data = {k: v.get('value', '') if isinstance(v, dict) else v for k, v in fields.items()}
             doc = excel_docx.Document(user_template_path)
@@ -2899,36 +2920,36 @@ async def excel_auto_fill_template(task_id: str=excel_Form(...), template_file: 
                                 cell.text = cell.text.replace(placeholder, str(val))
                                 replace_hits += 1
             if replace_hits == 0:
-                raise excel_HTTPException(status_code=400, detail='DOCX 模板中未找到任何 {字段名} 占位符')
+                raise excel_HTTPException(status_code=400, detail='No {field} placeholders found in the DOCX template.')
             doc.save(output_path)
         else:
-            raise excel_HTTPException(status_code=400, detail='模板仅支持 .xlsx 或 .docx 格式')
+            raise excel_HTTPException(status_code=400, detail='Select an .xlsx or .docx template.')
     finally:
         excel_safe_remove_file(user_template_path)
-    return {'message': '用户模板自动填充成功！', 'download_url': f'/download/{output_filename}'}
+    return {'message': 'Template filled successfully.', 'download_url': f'/download/{output_filename}'}
 
 @excel_app.post('/autofill/batch')
 async def excel_batch_auto_fill_template(task_ids: str=excel_Form(...), template_file: excel_UploadFile=excel_File(...), db: excel_Session=excel_Depends(excel_get_db)):
     id_list = [t.strip() for t in task_ids.split(',') if t.strip()]
     if not id_list:
-        raise excel_HTTPException(status_code=400, detail='未提供任何任务 ID')
+        raise excel_HTTPException(status_code=400, detail='No task IDs provided.')
     task_results = []
     for t_id in id_list:
         task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == t_id).first()
         if task and task.result_json:
             task_results.append(excel_json.loads(task.result_json))
     if not task_results:
-        raise excel_HTTPException(status_code=404, detail='未找到任何有效的提取数据')
+        raise excel_HTTPException(status_code=404, detail='No valid extracted data found.')
     batch_task_id = str(excel_uuid.uuid4())[:8]
     clean_template_name = storage.safe_filename(template_file.filename)
-    output_filename = f'多源融合汇总_{batch_task_id}_{clean_template_name}'
+    output_filename = f'Combined_Results_{batch_task_id}_{clean_template_name}'
     output_path = str(storage.history_path(output_filename))
     user_template_path = storage.save_upload(template_file, f'batch_{batch_task_id}', {'.xlsx'})
     try:
         _, ext = excel_os.path.splitext(clean_template_name)
         ext = ext.lower()
         if ext != '.xlsx':
-            raise excel_HTTPException(status_code=400, detail='批量模板当前仅支持 .xlsx 格式')
+            raise excel_HTTPException(status_code=400, detail='Batch templates must be .xlsx files.')
         template_info = excel_extract_template_headers_from_workbook(user_template_path)
         template_fields = template_info.get('headers', [])
         if any((item.get('mode') == 'rows' for item in task_results)):
@@ -2943,7 +2964,7 @@ async def excel_batch_auto_fill_template(task_ids: str=excel_Form(...), template
                 merged_rows.extend(normalized.get('normalized_rows', []))
                 preprocess_diagnostics.append(normalized.get('diagnostics', {}))
             if not merged_rows:
-                raise excel_HTTPException(status_code=400, detail={'message': '未生成任何可写入模板的行数据', 'template_fields': template_fields, 'preprocess': preprocess_diagnostics})
+                raise excel_HTTPException(status_code=400, detail={'message': 'No rows were generated for the template.', 'template_fields': template_fields, 'preprocess': preprocess_diagnostics})
             fill_result = excel_autofill_excel_flex(user_template_path, output_path, {'mode': 'rows', 'rows': merged_rows, 'columns': template_fields, 'user_requirement': '\n'.join((str(item.get('user_requirement', '') or '') for item in task_results)), 'format_instructions': excel_parse_table_format_instructions('\n'.join((str(item.get('user_requirement', '') or '') for item in task_results)))}, engine_name='DeepSeek')
             fill_result['preprocess'] = preprocess_diagnostics
         else:
@@ -2956,10 +2977,10 @@ async def excel_batch_auto_fill_template(task_ids: str=excel_Form(...), template
                         merged_flat_data[k] = val
             fill_result = excel_autofill_excel_flex(user_template_path, output_path, {'mode': 'fields', 'flat_data': merged_flat_data, 'user_requirement': '\n'.join((str(item.get('user_requirement', '') or '') for item in task_results)), 'format_instructions': excel_parse_table_format_instructions('\n'.join((str(item.get('user_requirement', '') or '') for item in task_results)))}, engine_name='DeepSeek')
         if fill_result.get('placeholder_hits', 0) == 0 and fill_result.get('header_hits', 0) == 0:
-            raise excel_HTTPException(status_code=400, detail={'message': '模板未命中占位符，也没有成功匹配可填充表头', 'diagnostics': fill_result, 'template_fields': template_fields})
+            raise excel_HTTPException(status_code=400, detail={'message': 'No placeholders or matching column headers found in the template.', 'diagnostics': fill_result, 'template_fields': template_fields})
     finally:
         excel_safe_remove_file(user_template_path)
-    return {'message': '多源数据融合及跨文档填表成功！', 'download_url': f'/download/{output_filename}'}
+    return {'message': 'Results combined and template filled successfully.', 'download_url': f'/download/{output_filename}'}
 
 @excel_app.get('/favicon.ico')
 async def excel_favicon():

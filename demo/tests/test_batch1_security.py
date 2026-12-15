@@ -312,6 +312,21 @@ class SecurityRegressionTests(unittest.TestCase):
             self.assertEqual(self.client.post("/upload", files=wrong_mime).status_code, 415)
         self.assertFalse(self.files.exists() and list(self.files.iterdir()))
 
+    def test_batch_export_preserves_user_source_file_column(self):
+        from openpyxl import load_workbook
+        with api_client(self.main.docx_app) as client:
+            task_id = client.post('/upload', files={'file': ('one.txt', b'abc')}).json()['task_id']
+            row = {'Source file': '原文列', '城市': '北京'}
+            saved = client.post('/save', json={'task_id': task_id, 'mode': 'rows', 'columns': list(row), 'rows': [row]})
+            self.assertEqual(saved.status_code, 200)
+            response = client.get('/export/excel/batch', params={'task_ids': task_id})
+            self.assertEqual(response.status_code, 200)
+            self.assertIn('Batch_Export_', response.headers['content-disposition'])
+            workbook = load_workbook(io.BytesIO(response.content), read_only=True)
+            self.addCleanup(workbook.close)
+            self.assertEqual(list(workbook.active.values), [('Source file (input)', 'Source file', '城市'),
+                                                            ('one.txt', '原文列', '北京')])
+
     def test_batch_pdf_template_then_save_and_export(self):
         from openpyxl import load_workbook
         from docx import Document
@@ -328,6 +343,7 @@ class SecurityRegressionTests(unittest.TestCase):
         self.assertEqual(saved.status_code, 200)
         xlsx = self.client.get("/export/excel", params={"task_id": task_id})
         self.assertEqual(xlsx.status_code, 200)
+        self.assertIn(f'Smart_Extraction_Results_{task_id}.xlsx', xlsx.headers['content-disposition'])
         wb = load_workbook(io.BytesIO(xlsx.content), read_only=True)
         try:
             self.assertIn(("样本",), list(wb.active.values))
@@ -335,4 +351,5 @@ class SecurityRegressionTests(unittest.TestCase):
             wb.close()
         word = self.client.get("/export/word", params={"task_id": task_id})
         self.assertEqual(word.status_code, 200)
+        self.assertIn(f'Extraction_Results_{task_id}.docx', word.headers['content-disposition'])
         self.assertEqual(Document(io.BytesIO(word.content)).tables[0].rows[1].cells[0].text, "样本")
