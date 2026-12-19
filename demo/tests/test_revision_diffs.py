@@ -85,6 +85,96 @@ class RevisionDiffTests(unittest.TestCase):
         reverse = self.compare(from_version=2, to_version=1)
         self.assertEqual(reverse["cells"], [dict(row=2, field="Name", before="July", after="=June", changed=True)])
 
+    def test_windows_preserve_cells_for_both_directions_archives_and_fields(self):
+        self.edit("rows-id", 0, (0, "Amount", False), (0, "Paid", 0), (1, "Name", "Added"))
+        self.edit("rows-id", 1, (2, "Name", r"C:\private\new.txt"))
+        self.edit("fields-id", 0, (1, "=Fee", 0))
+        for key, start, end in (("rows-id", 0, 2), ("rows-id", 2, 0), ("rows-id", 1, 2),
+                                ("rows-id", 2, 2), ("fields-id", 0, 1)):
+            for only in (True, False):
+                with self.subTest(key=key, start=start, end=end, changed_only=only):
+                    query = dict(from_version=start, to_version=end, changed_only=only)
+                    full = self.compare(key, **query)
+                    self.assertNotIn("has_more", full)
+                    total = full["total"]
+                    for offset in (0, max(total - 2, 0), total + 1):
+                        page = self.compare(key, **query, window=True, offset=offset, limit=2)
+                        more = offset + 2 < total
+                        self.assertEqual((page["from_version"], page["to_version"]), (start, end))
+                        self.assertEqual(page["cells"], full["cells"][offset:offset + 2])
+                        self.assertIs(page["has_more"], more)
+                        self.assertEqual(page["total"], None if only and more else total)
+                        self.assertEqual(page["changed"], total if only and not more else None)
+
+    def test_row_windows_stop_at_lookahead_and_read_only_requested_rows(self):
+        from backend import result_pages
+        self.add("large", {"mode": "rows", "columns": ["Name", "Paid"],
+                           "rows": [{"Name": str(i), "Paid": False, "API Key": "private", "Hidden": i}
+                                    for i in range(1301)],
+                           "source_document": {"html": "private" * 160000}})
+        self.edit("large", 0, *((i, "Paid", 0) for i in (0, 1, 2, 3, 1300)))
+        visited = {False: 0, True: 0}
+        stream = result_pages.iter_rows
+
+        def tracked(db, task_id, original=False, **options):
+            for row in stream(db, task_id, original=original, **options):
+                visited[original] += 1
+                yield row
+
+        with patch.object(revision_history, "read_snapshot", side_effect=AssertionError("full result decoded")), \
+                patch.object(result_pages, "iter_rows", tracked):
+            first = self.compare("large", window=True, limit=2)
+            self.assertTrue(first["has_more"])
+            self.assertIsNone(first["changed"])
+            self.assertEqual([cell["row"] for cell in first["cells"]], [0, 1])
+            self.assertIs(first["cells"][0]["before"], False)
+            self.assertIs(type(first["cells"][0]["after"]), int)
+            self.assertEqual(visited, {False: 3, True: 3})
+            tail = self.compare("large", window=True, changed_only=False, offset=3899, limit=200)
+            self.assertEqual(tail["total"], 3903)
+            self.assertFalse(tail["has_more"])
+            self.assertEqual([cell["field"] for cell in tail["cells"]], ["Hidden", "Name", "Paid", "Hidden"])
+            self.assertEqual(visited, {False: 5, True: 5})
+            self.assertEqual(self.compare("large", window=True, offset=4, limit=1)["total"], 5)
+
+    def test_window_compares_secret_values_before_redacting_the_page(self):
+        label = "Bearer private-token"
+        self.add("masked", {"mode": "rows", "rows": [
+            {label: "__A23_LLM_CONFIG__:private", "token": "private"},
+            {label: {"value": False, "source_file": "private/path"}},
+        ]})
+        self.edit("masked", 0, (0, label, "__A23_LLM_CONFIG__:changed"), (1, label, 0))
+        full = self.compare("masked")
+        self.assertEqual(full["changed"], 2)
+        self.assertEqual(full["cells"][0]["before"], full["cells"][0]["after"])
+        for only in (False, True):
+            page = self.compare("masked", window=True, changed_only=only)
+            self.assertEqual(page["cells"], full["cells"])
+            self.assertTrue(page["cells"][0]["changed"])
+            self.assertIs(page["cells"][1]["before"], False)
+
+    def test_late_page_uses_the_requested_snapshot_after_concurrent_save(self):
+        from backend import result_pages
+        self.edit("rows-id", 0, (2, "Name", "First"))
+        read = result_pages.read_page
+        saved = False
+
+        def concurrent_save(*args, **kwargs):
+            nonlocal saved
+            page = read(*args, **kwargs)
+            if not saved:
+                saved = True
+                with self.factory() as writer:
+                    result_revisions.apply(writer, {"items": [{"task_id": "rows-id", "version": 1,
+                        "changes": [dict(row=2, field="Name", value="Second")]}]})
+            return page
+
+        with patch.object(result_pages, "read_page", concurrent_save):
+            page = self.compare(window=True, changed_only=False, offset=6, limit=1)
+        self.assertEqual(page["to_version"], 1)
+        self.assertEqual(page["cells"][0]["after"], "First")
+        self.assertEqual(self.compare(window=True)["cells"][0]["after"], "Second")
+
     def test_downloads_use_positions_and_values_without_source_data(self):
         self.edit("fields-id", 0, (1, "=Fee", "\t+SUM(A1)"))
         self.edit("rows-id", 0, (0, "Paid", True), (2, "Name", "=June"))
@@ -122,6 +212,8 @@ class RevisionDiffTests(unittest.TestCase):
         self.assertEqual(self.compare(from_version=2)["cells"][0]["before"], "1")
         for version in (1, 5):
             self.assertEqual(self.client.get("/task/rows-id/diff", params={"from_version": version}).status_code, 409)
+            self.assertEqual(self.client.get("/task/rows-id/diff",
+                                             params={"window": True, "from_version": version}).status_code, 409)
             self.export("rows-id", status=409, from_version=version)
         self.export("rows-id,missing", "csv", 404)
         self.export("rows-id,invalid", status=409)

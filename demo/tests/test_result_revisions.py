@@ -71,6 +71,79 @@ class ResultRevisionTests(unittest.TestCase):
             return [item['revision'] for item in response.json()['items']]
         return response.json()['detail']
 
+    def plan(self, *items, status=200):
+        response = self.client.post('/results/revisions/plan', json={'items': items})
+        self.assertEqual(response.status_code, status, response.text[:500])
+        if status == 200:
+            self.assertIn('no-store', response.headers['cache-control'])
+            return response.json()['items']
+
+    def test_read_only_merge_plan_preserves_unrelated_edits_and_rechecks_version_on_save(self):
+        first = edit('a', 'Remote', confirmed=[1])
+        first['changes'].append(dict(row=1, field='City', value='Paris'))
+        self.save(first)
+        local = edit('a', 'Local', confirmed=[0])
+        local['changes'].extend([dict(row=0, field='Paid', value='Yes'), dict(row=1, field='City', value='Paris')])
+        other = edit('b', 'Text', row=1)
+        self.save(local, other, status=409)
+        prepared, other_plan = self.plan(local, other)
+        self.assertEqual(prepared.pop('conflicts'), [{'row': 0, 'field': 'Amount', 'local': 'Local', 'server': 'Remote'}])
+        self.assertEqual(prepared.pop('skipped_reviews'), 1)
+        self.assertEqual(prepared['changes'], [dict(row=0, field='Paid', value='Yes')])
+        self.assertEqual(other_plan['version'], 0)
+        self.assertNotIn('revision', self.get('b'))
+        self.assertEqual(self.get()['revision']['version'], 1)
+        self.assertNotIn('source document', str(prepared))
+        self.assertNotIn('original quote', str(prepared))
+        self.save(prepared)
+        now = self.get()
+        self.assertEqual(now['rows'], [dict(Amount='Remote', Paid='Yes'), dict(Amount=0, City='Paris')])
+        self.assertEqual(now['revision']['confirmed'], [1])
+        self.assertEqual(now['revision']['pending'], [0])
+        self.save(prepared, other, status=409)
+        self.assertNotIn('revision', self.get('b'))
+
+    def test_merge_handles_wrapped_fields_typed_values_and_review_only_changes(self):
+        self.save(edit('b', False, row=1), edit('a', 'New city', row=1, field='City'))
+        vertical, detail = self.plan(edit('b', '0', row=1), dict(task_id='a', version=0,
+                                    review_delta={'confirmed': [0, 1]}))
+        self.assertEqual(vertical['conflicts'], [dict(row=1, field='Amount', local='0', server=False)])
+        self.assertIs(vertical['conflicts'][0]['server'], False)
+        self.assertEqual(detail['review_delta']['confirmed'], [0])
+        self.assertEqual(detail['skipped_reviews'], 1)
+        self.assertEqual(detail['changes'], [])
+        self.assertNotIn('proof.txt', str(vertical))
+        self.plan(edit('a', 'x', version=2), status=409)
+        self.plan(edit('a', 'x', field='missing'), status=400)
+        self.plan(edit('b', 'x', row=0), status=400)
+        self.plan(edit('a', 'x', row=-1), status=400)
+        self.plan(edit('a', 'x'), edit('a', 'y'), status=400)
+
+    def test_reconfirmation_survives_independent_edits_but_not_an_unseen_column_change(self):
+        self.save(dict(task_id='a', version=0, confirmed=[0], pending=[]))
+        local = edit('a', '10', version=1, review_delta={'confirmed': [0]})
+        self.save(edit('a', 'London', version=1, row=1, field='City', review_delta={'pending': [1]}))
+        plan, = self.plan(local)
+        self.assertEqual(plan['review_delta']['confirmed'], [0])
+        self.save(edit('a', True, version=2, field='Paid', review_delta={'confirmed': [0]}))
+        plan, = self.plan(local)
+        self.assertEqual(plan['review_delta']['confirmed'], [])
+        self.assertEqual(plan['skipped_reviews'], 1)
+        self.assertEqual(plan['changes'], local['changes'])
+        self.assertEqual(plan['conflicts'], [])
+
+    def test_merge_never_guesses_an_evicted_base_or_a_new_schema(self):
+        with patch.dict(os.environ, {'A23_REVISION_HISTORY_LIMIT': '1'}):
+            for version in range(3):
+                self.save(edit('a', str(version), version=version))
+            self.plan(edit('a', 'stale', version=1), status=409)
+        with self.factory() as db:
+            task = db.get(ParseTask, 'a')
+            task.result_json = json.dumps({'mode': 'fields', 'fields': {'Amount': 3}})
+            db.commit()
+        self.plan(edit('a', 'stale', version=2), status=409)
+        self.assertEqual(self.get()['revision']['version'], 3)
+
     def test_preserves_original_evidence_and_types_across_clients_and_restore(self):
         original = self.get(original=True)
         self.assertNotIn('revision', original)

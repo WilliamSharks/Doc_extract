@@ -20,6 +20,7 @@ os.environ.update({
     "A23_SQLITE_TIMEOUT": "30",
     "A23_REVISION_MAX_CHANGES": "10000",
     "A23_REVISION_HISTORY_LIMIT": "10",
+    "A23_RESULT_PAGE_SIZE": "100",
     "HISTORY_FILE_DIR": str(TEST_ROOT / "files"),
     "WRITE_DEBUG_RAW": "0",
     "LLM_REQUEST_TIMEOUT": "120",

@@ -32,7 +32,7 @@ ROOT_FILES = ('.env.example', '.gitignore', 'main.py', 'demo.html', 'llm_gateway
 MODULES = '''__init__ api_security batch_history data_writer database database_maintenance file_storage generic_date_normalizer
 generic_regex_rule_library llm_controller llm_gateway local_config model_endpoint model_limits model_usage parser
 template_matching excel_template word_template storage_cleanup usage_reports result_revisions result_exports
-revision_history revision_diffs
+revision_history revision_diffs result_pages revision_merge
 embedded/__init__ embedded/docx_backend embedded/excel_backend embedded/pdf_backend
 learning/__init__ learning/router learning/service unified/__init__ unified/application'''.split()
 PRODUCT_FILES = (*ROOT_FILES, *(f'backend/{m}.py' for m in MODULES), 'learning_data/README.txt')

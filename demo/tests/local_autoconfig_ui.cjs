@@ -1,169 +1,9 @@
 // Exercise the shipped page scripts without a network or a model.
 const assert = require('node:assert/strict');
-const { randomUUID } = require('node:crypto');
-const { readFileSync } = require('node:fs');
-const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
-
-const html = readFileSync(path.join(__dirname, '..', 'demo.html'), 'utf8');
-const scripts = Array.from(html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi), match => match[1]);
-const elementIds = new Set(Array.from(html.matchAll(/\bid="([\w-]+)"/g), match => match[1]));
-const cacheKey = 'a23.llm.gateway.config';
-const languageKey = 'a23.ui.language';
-const resumeKey = 'a23.batch.resume.v1';
-const sessionPath = '/auth/local-session';
-const statusPath = '/llm/config/status';
-const tick = () => new Promise(resolve => setImmediate(resolve));
-
-class Control extends EventTarget {
-  value = '';
-  dataset = {};
-  style = {};
-  querySelector() { return null; }
-  querySelectorAll() { return []; }
-  attributes = new Map();
-  setAttribute(name, value) { this.attributes.set(name, value); this[name] = value; }
-  getAttribute(name) { return this.attributes.get(name); }
-  disabled = false;
-  classes = new Set();
-  classList = {
-    contains: name => this.classes.has(name),
-    add: name => this.classes.add(name), remove: name => this.classes.delete(name),
-    toggle: (name, active) => active ? this.classes.add(name) : this.classes.delete(name)
-  };
-  add() {}
-  appendChild() {}
-  focus() {}
-}
-
-function storage(entries) {
-  const data = new Map(entries);
-  const writes = [];
-  return {
-    writes, getItem: key => data.get(key) ?? null, removeItem: key => data.delete(key),
-    setItem(key, value) { writes.push([key, value]); data.set(key, value); }
-  };
-}
-
-function model() {
-  const item = { provider_type: 'cloud', provider: 'kimi', base_url: 'https://api.moonshot.cn/v1',
-                 model: 'offline-model', label: 'Kimi', has_api_key: true };
-  return { ...item, internal_only: true, provider_configs: { kimi: { ...item, internal_only: true } } };
-}
-
-async function openPage(url, { config = model(), bootstrap = true, cookies = true, savedStorage,
-                               savedSession, readTask, readBatch, beforeGateway } = {}) {
-  const elements = new Map();
-  function field(id) {
-    if (!elementIds.has(id)) return null;
-    if (!elements.has(id)) elements.set(id, new Control());
-    return elements.get(id);
-  }
-  const body = new Control();
-  const markup = html.split('<script id="ui-language">')[0];
-  for (const match of markup.matchAll(/<input id="(sourceInput\w+)"[^>]+accept="([^"]+)"/g)) {
-    field(match[1]).accept = match[2];
-  }
-  for (const match of markup.matchAll(/<\w+ [^>]*id="([\w-]+)"[^>]*data-zh="([^"]+)">([^<]+)</g)) {
-    const element = field(match[1]);
-    element.setAttribute('data-zh', match[2]);
-    element.textContent = match[3];
-  }
-  for (const match of markup.matchAll(/<\w+\s+[^>]*id="([\w-]+)"[^>]*\s(placeholder|data-placeholder)="([^"]+)" data-zh-\2="([^"]+)"/g)) {
-    field(match[1]).setAttribute(match[2], match[3]);
-    field(match[1]).setAttribute(`data-zh-${match[2]}`, match[4]);
-  }
-  body.classList.add('llm-gateway-active');
-  const location = new URL(url);
-  const manualToken = randomUUID(), modelKey = randomUUID();
-  const local = savedStorage || storage([[cacheKey, JSON.stringify({ provider: 'obsolete', api_key: modelKey })]]);
-  const session = savedSession || storage([['a23.access.token', manualToken]]);
-  const calls = [];
-  let cookieIssued = false;
-  const ready = () => Boolean(config && (config.provider_type === 'local' || config.has_api_key));
-  const reply = (status, data) => ({ ok: status === 200, status, json: async () => data });
-
-  async function fetch(input, options) {
-    const endpoint = new URL(input, location);
-    const bearer = new Headers(options.headers).get('Authorization');
-    const route = endpoint.pathname;
-    calls.push({ route, method: options.method || 'GET', hasBearer: Boolean(bearer),
-                 hasBody: Boolean(options.body), credentials: options.credentials });
-    if (route === sessionPath) {
-      assert.equal(endpoint.origin, location.origin);
-      cookieIssued = bootstrap && cookies && options.credentials === 'include';
-      return reply(bootstrap ? 200 : 401, { session_established: bootstrap, model_ready: ready() });
-    }
-    if (!(cookieIssued && options.credentials === 'include') && bearer !== 'Bearer ' + manualToken) {
-      return reply(401, { detail: 'A valid access token is required.' });
-    }
-    if (route === statusPath) return reply(200, { exists: !!config, model_ready: ready(), config });
-    if (readBatch && /^\/batches\/[^/]+$/.test(route)) return reply(200, await readBatch(route.split('/')[2]));
-    if (readTask && /^\/task\/[^/]+\/result$/.test(route)) return reply(200, await readTask(route.split('/')[2]));
-    if (route === '/llm/test') return reply(200, { ok: true });
-    if (route === '/llm/config/save') {
-      const input = JSON.parse(options.body);
-      assert.ok(input.api_key === modelKey || (config && !input.api_key));
-      const saved = { provider: input.provider, provider_type: input.provider_type, model: input.model,
-                      base_url: input.base_url, has_api_key: true };
-      config = { ...saved, provider_configs: { [saved.provider]: saved } };
-      return reply(200, { ok: true, exists: true, model_ready: true, config });
-    }
-    if (route === '/llm/config' && options.method === 'DELETE') {
-      config = null;
-      return reply(200, { ok: true });
-    }
-    throw new Error('未预期的请求路径 ' + route);
-  }
-
-  const document = {
-    querySelector: () => null,
-    body, documentElement: {}, getElementById: field, createElement: () => new Control(),
-    querySelectorAll: selector => [...elements.values()].filter(control => control.attributes.has(selector.slice(1, -1))),
-    get cookie() { throw new Error('页面不应读取会话 Cookie'); },
-    set cookie(value) { throw new Error('页面不应写入会话 Cookie'); }
-  };
-  class DataTransfer {
-    files = [];
-    items = { add: file => this.files.push(file) };
-  }
-  const dialogs = [];
-  const page = { URL, URLSearchParams, Headers, Blob, Option: Control, DataTransfer, fetch, location, localStorage: local, sessionStorage: session, document,
-    alert: message => dialogs.push(message), confirm: message => { dialogs.push(message); return false; } };
-  page.window = page;
-  vm.createContext(page);
-  for (const symbol of ['const resultQuality = (', 'const ui = (', 'function apiFetch(', 'function refreshProgress(', 'function bindGateway(']) {
-    const script = scripts.find(code => code.includes(symbol));
-    assert.ok(script);
-    if (symbol === 'function bindGateway(') beforeGateway?.(page);
-    vm.runInContext(script, page);
-  }
-  await tick();
-  return {
-    apiFetch: page.apiFetch, field, calls, local, session, manualToken, modelKey, document, dialogs,
-    evaluate: code => vm.runInContext(code, page),
-    select(id, value) { field(id).value = value; field(id).dispatchEvent(new Event('change')); },
-    inGateway: () => body.classes.has('llm-gateway-active'),
-    async click(id) { field(id).dispatchEvent(new Event('click')); await tick(); },
-    type(id, value) { field(id).value = value; field(id).dispatchEvent(new Event('input')); },
-    checkStorage() {
-      assert.equal(session.getItem('a23.access.token'), null);
-      for (const [key, value] of [...local.writes, ...session.writes]) {
-        if (key === languageKey) {
-          assert.ok(value === 'en' || value === 'zh');
-          continue;
-        }
-        assert.equal(key, cacheKey);
-        for (const privateValue of [manualToken, modelKey, '"api_key"', 'internal_only']) {
-          assert.ok(!value.includes(privateValue));
-        }
-      }
-      const cached = local.getItem(cacheKey) || '{}';
-      assert.ok(!cached.includes('obsolete') && !cached.includes('"api_key"'));
-    }
-  };
-}
+const {html, cacheKey, resumeKey, sessionPath, statusPath, tick, model, storage, openPage,
+  reviewEditor, revisionPage, draftItems} = require('./review_fixture.cjs');
 
 test('model setup defaults to English and remembers both language choices across reloads', async () => {
   assert.match(html, /<html lang="en">/);
@@ -2943,69 +2783,6 @@ test('single file field checks preserve zero and false, calendar boundaries, val
 
 // Supply table DOM nodes to the shipped preview handlers. Clone serialization includes
 // all data attributes so the test catches leaking review marks and hidden rows.
-async function reviewEditor(items, options = {}) {
-  const p = await openPage('http://localhost/', options);
-  const editor = p.field('docEditor');
-  const rows = [], headers = [], selected = [];
-  const cell = value => Object.assign(new Control(), {textContent: String(value ?? '')});
-  function fill(columns, values) {
-    headers.splice(0, headers.length, ...columns.map(cell));
-    rows.splice(0, rows.length, ...values.map(values => Object.assign(new Control(), {cells: values.map(cell)})));
-    rows.forEach((tr, i) => {
-      tr.rowIndex = i + 1;
-      tr.cells.forEach((c, j) => {
-        c.parentElement = tr;
-        c.cellIndex = j;
-        Object.defineProperty(c, 'innerHTML', {
-          get() { return this.textContent; }, set(value) { this.textContent = value; }
-        });
-      });
-    });
-  }
-  const table = {
-    querySelectorAll(selector) { return selector === 'tbody tr' ? rows : selector === 'thead th' ? headers : []; },
-    querySelector(selector) { return rows.find(row => selector === 'tbody tr[data-qorigin="' + row.dataset.qorigin + '"]'); }
-  };
-  editor.querySelector = selector => selector === 'table' ? table : editor.querySelectorAll(selector)[0];
-  editor.querySelectorAll = selector => {
-    if (selector.includes('data-qorigin')) return rows;
-    if (selector === '[data-qmark]') return rows.flatMap(row => row.cells).filter(cell => cell.dataset.qmark);
-    return [];
-  };
-  editor.cloneNode = () => {
-    const copy = structuredClone(rows.map(row => ({
-      dataset:row.dataset, cells: row.cells.map(c => ({dataset:c.dataset, value:c.textContent}))
-    })));
-    return {
-      querySelectorAll: selector => selector.includes('data-qorigin') ? copy.flatMap(row => [row, ...row.cells]) : [],
-      get innerHTML() { return JSON.stringify(copy); }
-    };
-  };
-  Object.assign(p.evaluate('window'), {
-    samples: items, setTimeout(callback) { callback(); }, clearTimeout() {},
-    renderRowsTable(columns, data) { fill(columns, data.map(row => columns.map(col => row[col]))); },
-    renderFieldsTable(data) { fill(['field','value','source','location'], data.map(r => [r.field,r.value,r.source,r.location])); },
-    startCellDirectEdit(cell) { selected.push(cell); }
-  });
-  p.evaluate('currentResults = samples; renderResults()');
-  function action(dataset) {
-    const list = p.field('qualityIssues');
-    list.dataset = dataset;
-    list.dispatchEvent(new Event('click'));
-  }
-  return {...p, rows, headers, selected,
-    only(value) { p.field('qualityOnly').checked = value; p.select('qualityOnly', ''); },
-    edit(row, col, value) {
-      rows[row].cells[col].textContent = value;
-      p.evaluate('window').getSelection = () => ({anchorNode:{closest: () => rows[row]}});
-      editor.dispatchEvent(new Event('input'));
-    },
-    confirmRow(index) { action({qconfirm:String(index)}); },
-    locate(index) { action({qfocus:String(index)}); },
-    list: () => p.field('qualityIssues').innerHTML
-  };
-}
-
 test('review queue locates and confirms corrected rows, reopens on edits and saves a complete unmarked table under filtering', async () => {
   const samples = [{task_id:'a', result:{mode:'rows', source_file:'<source>.xlsx', rows:[
     {Name:'A', Amount:'0'}, {Name:'B', Amount:'bad'}, {Name:'C', Amount:5}
@@ -3118,11 +2895,6 @@ test('large result review defers the editor, pages issues and confines confirmat
   p.evaluate('renderResults()');
   assert.match(p.field('qualitySummary').textContent, /219 rows to review · 0 confirmed/);
 });
-
-function revisionPage(p, api) {
-  Object.assign(p.evaluate('window'), {apiJson:api, confirm:()=>true});
-  p.evaluate('currentTaskIds = currentResults.map(i => i.task_id); runState="done"; activeRun={jobs:currentResults.map(item=>({...item}))};');
-}
 
 function savedRevision(item) {
   const {task_id, version, confirmed = [], pending = [], rules_key = '', changes = []} = item;
@@ -3490,6 +3262,291 @@ test('paged vertical fields preserve evidence, offscreen trace edits and unfilte
   assert.doesNotMatch(JSON.stringify(draft),/excerpt/);
 });
 
+function draftDocument(id='draft', version=0) {
+  return {task_id:id, result:{status:'completed',mode:'rows',source_file:id+'.txt',
+    rows:[{Name:'Alice',Amount:'7'},{Name:'Bob',Amount:'9'}],
+    source_document:{html:'do not store this evidence'},
+    ...(version ? {revision:{version,confirmed:[],pending:[],rules_key:'',history:[]}} : {})}};
+}
+
+test('local drafts flush the last keystroke on page exit, recover values and decisions across batch order and clear on save',async()=>{
+  const local = storage([]);
+  const first = await reviewEditor([draftDocument('a'),draftDocument('b',4)],{savedStorage:local});
+  first.edit(2,1,'80');
+  first.confirmRow(2);
+  const callbacks=[];
+  first.evaluate('window').setTimeout = fn => callbacks.push(fn);
+  first.edit(3,0,'<last>');
+  first.evaluate('window').dispatchEvent(new Event('pagehide'));
+  const [item]=draftItems(local);
+  assert.equal(item.task_id,'b');
+  assert.equal(item.version,4);
+  assert.deepEqual(item.changes,[{row:0,field:'Amount',value:'80'},{row:1,field:'Name',value:'<last>'}]);
+  assert.deepEqual(item.review_delta,{confirmed:[0],pending:[1],cleared:[]});
+  assert.doesNotMatch(JSON.stringify(item),/do not store|Alice|Bob|\.txt/);
+  assert.equal((await reviewEditor([draftDocument('z')],{savedStorage:local})).evaluate('revisionDrafts.pending()'),false);
+  const p = await reviewEditor([draftDocument('b',4),draftDocument('a')],{savedStorage:local});
+  assert.equal(p.rows[0].cells[1].textContent,'7');
+  assert.equal(p.evaluate('revisionDrafts.pending()'),true);
+  assert.match(p.field('revisionDraftPick').innerHTML,/b\.txt.*v4/);
+  const saves=[];
+  revisionPage(p,async (url,options)=>{
+    const [draft]=JSON.parse(options.body).items;
+    saves.push(draft);
+    return {items:[savedRevision({...draft, ...draft.review_delta})]};
+  });
+  await p.click('revisionDraftRestore');
+  assert.equal(saves.length,0);
+  assert.equal(p.rows[0].cells[1].textContent,'80');
+  assert.equal(p.rows[1].cells[0].textContent,'<last>');
+  assert.equal(p.rows[2].cells[1].textContent,'7');
+  assert.match(p.list(),/Confirmed/);
+  assert.equal(draftItems(local).length,1);
+  assert.equal(p.evaluate('revisionDrafts.pending()'),false);
+  await p.click('revisionSave');
+  assert.deepEqual(saves,[item]);
+  assert.deepEqual(draftItems(local),[]);
+  assert.equal(p.evaluate('resultRevisions.dirty()'),false);
+  p.checkStorage();
+});
+
+test('draft discard is explicit and isolated by writer, version and task, and storage failure does not block saving', async()=>{
+  const local = storage([]);
+  const open = () => reviewEditor([draftDocument()],{savedStorage:local});
+  const [p,q] = await Promise.all([open(),open()]);
+  p.edit(1,0,'Tab A');
+  q.edit(1,0,'Tab B');
+  assert.equal(draftItems(local).length,2);
+  revisionPage(p,async (_,o)=>({items:JSON.parse(o.body).items.map(savedRevision)}));
+  await p.click('revisionSave');
+  assert.equal(draftItems(local).length,1);
+  assert.equal(draftItems(local)[0].changes[0].value,'Tab B');
+  const r = await open();
+  await r.click('revisionDraftDiscard');
+  assert.equal(draftItems(local).length,1);
+  r.evaluate('window').confirm = () => true;
+  await r.click('revisionDraftDiscard');
+  assert.deepEqual(draftItems(local),[]);
+  assert.equal(r.evaluate('revisionDrafts.pending()'),false);
+  const s = await open();
+  local.setItem = () => {throw Error('storage full');};
+  s.edit(0,1,'999');
+  assert.match(s.field('revisionDraftStatus').textContent,/unavailable or full/);
+  revisionPage(s,async (_,o)=>({items:JSON.parse(o.body).items.map(savedRevision)}));
+  await s.click('revisionSave');
+  assert.equal(s.evaluate('currentResults[0].result.rows[0].Amount'),'999');
+  assert.equal(s.evaluate('resultRevisions.dirty()'),false);
+});
+
+test('a successful save rotates a draft containing only edits made while the request was in flight',async()=>{
+  const local = storage([]);
+  const p = await reviewEditor([draftDocument()],{savedStorage:local});
+  let finish;
+  revisionPage(p,(_,opts)=>new Promise(resolve=>{
+    finish=()=>resolve({items:JSON.parse(opts.body).items.map(savedRevision)});
+  }));
+  p.edit(0,1,'10');
+  await p.click('revisionSave');
+  p.edit(1,1,'11');
+  finish();
+  await tick();
+  const drafts=draftItems(local);
+  assert.equal(drafts.length,1);
+  assert.equal(drafts[0].version,1);
+  assert.deepEqual(drafts[0].changes,[{row:1,field:'Amount',value:'11'}]);
+  assert.equal(p.evaluate('resultRevisions.dirty()'),true);
+});
+
+function conflictPlan(draft, version=2) {
+  return {task_id:draft.task_id,version,rules_key:'',skipped_reviews:1,
+    changes:draft.changes.filter(c=>c.row===1),
+    conflicts:draft.changes.filter(c=>c.row===0).map(c=>({row:0,field:c.field,local:c.value,
+      server:c.field==='Name'?'<server>':'15'})),
+    review_delta:{confirmed:[],pending:[],cleared:[]}};
+}
+
+test('a 409 opens per-cell conflict choices, keeps non-conflicting edits and merges only selected values at the new version',async()=>{
+  const docs = [draftDocument('a',1),draftDocument('b')];
+  const p=await reviewEditor(docs);
+  const calls=[];
+  const latest=draftDocument('a',2).result;
+  latest.rows=[{Name:'<server>',Amount:'15'},{Name:'Other edit',Amount:'9'}];
+  revisionPage(p,async (url,o)=>{
+    const path=new URL(url).pathname;
+    const item=o.body && JSON.parse(o.body).items[0];
+    calls.push({path,item});
+    if (path==='/results/revisions/plan') return {items:[conflictPlan(item)]};
+    if (path==='/task/a/result') return latest;
+    if (item.version===1) throw Object.assign(new Error('This result has changed. Reload it before saving.'),{status:409});
+    return {items:[savedRevision({...item,pending:[0,1]})]};
+  });
+  p.edit(0,0,'<local>');
+  p.edit(0,1,'61');
+  p.edit(1,1,'62');
+  await p.click('revisionSave');
+  assert.deepEqual(calls.map(c=>c.path),['/results/revisions','/results/revisions/plan']);
+  assert.match(p.field('revisionMergeCells').innerHTML,/&lt;local&gt;.*&lt;server&gt;/s);
+  assert.doesNotMatch(p.field('revisionMergeCells').innerHTML,/<local>|<server>/);
+  assert.match(p.field('revisionMergeSummary').textContent,/2 conflicts.*1 other edit/);
+  assert.ok(p.field('revisionMergeApply').disabled);
+  p.select('languageSelect','zh');
+  assert.match(p.field('revisionMergeCells').innerHTML,/保留本地.*采用服务端/s);
+  await p.click('revisionMergeLocal');
+  p.field('revisionMergeCells').dataset={choice:'server',cellIndex:'0'};
+  await p.click('revisionMergeCells');
+  assert.equal(p.field('revisionMergeApply').disabled,false);
+  await p.click('revisionMergeApply');
+  assert.equal(calls.length,4);
+  assert.equal(calls[3].item.version,2);
+  assert.deepEqual(calls[3].item.changes,[{row:1,field:'Amount',value:'62'},{row:0,field:'Amount',value:'61'}]);
+  assert.deepEqual(docs[0].result.rows,[{Name:'<server>',Amount:'61'},{Name:'Other edit',Amount:'62'}]);
+  assert.equal(docs[0].result.revision.version,3);
+  assert.equal(docs[1].result.rows[0].Amount,'7');
+  assert.deepEqual(draftItems(p.local),[]);
+  assert.equal(p.evaluate('revisionMerge.active()'),false);
+});
+
+test('stale drafts are never silently applied, a second version race reopens choices, all-server creates no revision',async()=>{
+  const local=storage([]);
+  const old=await reviewEditor([draftDocument('a')],{savedStorage:local});
+  old.edit(0,1,'old draft');
+  const doc=draftDocument('a',2);
+  const p=await reviewEditor([doc],{savedStorage:local});
+  const calls=[];
+  let version=2;
+  revisionPage(p,async(url,options)=>{
+    const path=new URL(url).pathname;
+    calls.push(path);
+    if (path==='/results/revisions/plan') return {items:[conflictPlan(JSON.parse(options.body).items[0],version)]};
+    assert.equal(path,'/task/a/result');
+    version=3;
+    const result=draftDocument('a',3).result;
+    result.rows[0].Amount='15';
+    return result;
+  });
+  await p.click('revisionDraftRestore');
+  assert.equal(p.rows[0].cells[1].textContent,'7');
+  assert.equal(p.evaluate('revisionMerge.active()'),true);
+  await p.click('revisionMergeLocal');
+  await p.click('revisionMergeApply');
+  assert.equal(calls.filter(path=>path.endsWith('/plan')).length,2);
+  assert.equal(p.field('revisionMergeApply').disabled,true);
+  assert.equal(draftItems(local).length,1);
+  await p.click('revisionMergeServer');
+  await p.click('revisionMergeApply');
+  assert.equal(doc.result.revision.version,3);
+  assert.equal(doc.result.rows[0].Amount,'15');
+  assert.equal(calls.includes('/results/revisions'),false);
+  assert.equal(draftItems(local).length,0);
+});
+
+test('windowed change pages accept unknown totals and do not disable downloads or skip the last page', async()=>{
+  const p=await reviewEditor([comparisonDocument('one')]);
+  revisionPage(p,async url=>{
+    const req=new URL(url);
+    if (req.pathname.endsWith('/versions')) return availableVersions(3,2,1,0);
+    assert.equal(req.searchParams.get('window'),'true');
+    const all=req.searchParams.get('changed_only')==='false';
+    const more=req.searchParams.get('offset')==='0';
+    return {from_version:0,to_version:3, changed:all||more?null:51,total:all?200:more?null:51,has_more:more,
+      cells:Array.from({length:more?50:1},(_,row)=>({row,field:'A',before:1,after:2,changed:true}))};
+  });
+  await p.click('revisionDiffToggle');
+  assert.match(p.field('revisionDiffSummary').textContent,/1–50.*more available/);
+  assert.equal(p.field('revisionDiffSingleCsv').disabled,false);
+  await p.click('revisionDiffNext');
+  assert.equal(p.field('revisionDiffNext').disabled,true);
+  assert.match(p.field('revisionDiffSummary').textContent,/51 cells changed/);
+  p.field('revisionDiffOnly').checked=false;
+  p.select('revisionDiffOnly','');
+  await tick();
+  assert.match(p.field('revisionDiffSummary').textContent,/50 changed on this page.*200 cells total/);
+});
+
+test('the read-only large result view compares saved versions without requesting the full result',async()=>{
+  const p=await serverPreview(['one','two']);
+  await p.reply('/task/one/result',pagedRows());
+  await p.reply('/task/two/result',pagedRows());
+  p.select('resultPageFile','1');
+  await p.click('resultPageCompare');
+  await p.reply('/task/two/versions',availableVersions(2,1,0));
+  assert.equal(p.requests[0].searchParams.get('window'),'true');
+  await p.reply('/task/two/diff',{from_version:0,to_version:2,total:1,changed:1,has_more:false,
+    cells:[{row:199,field:'Amount',before:3,after:4,changed:true}]});
+  assert.match(p.field('revisionDiffGrid').innerHTML,/#200 · Amount/);
+  assert.equal(p.field('revisionPanel').classes.has('hidden'),false);
+  await p.click('revisionDiffRollback');
+  assert.equal(p.requests.length,0);
+  assert.equal(p.evaluate('currentRowData.length'),0);
+  p.select('resultPageFile','0');
+  assert.equal(p.field('revisionPanel').classes.has('hidden'),true);
+  assert.equal(p.field('revisionDiffGrid').innerHTML,'');
+  assert.equal(p.evaluate('resultPager.active()'),true);
+});
+
+test('vertical drafts address the original field position and never copy evidence or trust damaged coordinates',async()=>{
+  const local=storage([]);
+  const sample=()=>[{task_id:'fields',result:{mode:'fields',status:'completed',fields:{
+    Name:'Customer',Amount:{value:'bad',quote:'local private quote',source_file:'private.docx'}}}}];
+  const p=await reviewEditor(sample(),{savedStorage:local});
+  p.edit(1,1,'9.00');
+  p.confirmRow(1);
+  const [draft]=draftItems(local);
+  assert.deepEqual(draft.changes,[{row:1,field:'Amount',value:'9.00'}]);
+  assert.doesNotMatch(JSON.stringify(draft),/private|Customer|quote/);
+  const key=local.writes.find(([k])=>k.startsWith('a23.revision.draft.v1:'))[0];
+  const valid=local.getItem(key);
+  local.setItem(key,'{');
+  const damaged=await reviewEditor(sample(),{savedStorage:local});
+  assert.equal(damaged.field('revisionDraftRestore').disabled,true);
+  local.setItem(key,JSON.stringify({at:Date.now(),item:{...draft,
+    changes:[...draft.changes,{row:9,field:'Missing',value:'x'}]}}));
+  const invalid=await reviewEditor(sample(),{savedStorage:local});
+  await invalid.click('revisionDraftRestore');
+  assert.equal(invalid.rows[1].cells[1].textContent,'bad');
+  assert.equal(invalid.evaluate('resultRevisions.dirty()'),false);
+  assert.match(invalid.field('revisionStatus').textContent,/incompatible/i);
+  local.setItem(key,valid);
+  const recovered=await reviewEditor(sample(),{savedStorage:local});
+  await recovered.click('revisionDraftRestore');
+  assert.equal(recovered.rows[1].cells[1].textContent,'9.00');
+  assert.equal(recovered.rows[1].cells[3].textContent,'local private quote');
+  assert.match(recovered.list(),/Confirmed/);
+  assert.deepEqual(draftItems(local),[draft]);
+});
+
+test('a delayed merge plan cannot overwrite fresh input and unconfirmed choices cannot be saved',async()=>{
+  const p=await reviewEditor([draftDocument('a',1)]);
+  let reply;
+  const calls=[];
+  revisionPage(p,async(url,o)=>{
+    const [item]=JSON.parse(o.body).items;
+    calls.push(item);
+    if (url.endsWith('/plan')) return new Promise(resolve=>{reply=()=>resolve({items:[conflictPlan(item)]});});
+    throw Object.assign(new Error('This result has changed. Reload it before saving.'),{status:409});
+  });
+  p.edit(0,1,'8');
+  await p.click('revisionSave');
+  p.edit(0,1,'9');
+  reply();
+  await tick();
+  assert.equal(p.evaluate('revisionMerge.active()'),false);
+  assert.equal(draftItems(p.local)[0].changes[0].value,'9');
+  assert.match(p.field('revisionStatus').textContent,/changed during comparison/);
+  await p.click('revisionSave');
+  reply();
+  await tick();
+  assert.equal(p.evaluate('revisionMerge.active()'),true);
+  await p.click('revisionMergeApply');
+  await p.click('revisionSave');
+  assert.equal(calls.length,4);
+  assert.equal(p.evaluate('revisionMerge.active()'),true);
+  await p.click('revisionMergeCancel');
+  assert.equal(p.evaluate('revisionMerge.active()'),false);
+  assert.equal(p.rows[0].cells[1].textContent,'9');
+  assert.equal(draftItems(p.local).length,1);
+});
+
 test('server messages and location labels switch between English and Chinese', async () => {
   const page = await openPage('http://localhost/');
   const message = 'ui.text("Task not found.")';
@@ -3749,7 +3806,7 @@ test('version comparison loads on demand, escapes cells, pages all values and ex
   await p.click('revisionDiffToggle');
   assert.deepEqual(requests.map(r=>r.pathname),['/task/two/versions','/task/two/diff']);
   assert.deepEqual(Object.fromEntries(requests[1].searchParams),{
-    from_version:'0', to_version:'3', changed_only:'true', offset:'0', limit:'50'
+    from_version:'0', to_version:'3', changed_only:'true', offset:'0', limit:'50', window:'true'
   });
   const grid = p.field('revisionDiffGrid');
   assert.match(grid.innerHTML,/&lt;Amount&gt;.*\n.*&lt;script&gt;x&lt;\/script&gt;.*>0</);
@@ -3993,4 +4050,274 @@ test('oversized batch comparison keeps individual downloads available without si
   await p.click('revisionDiffSingleJson');
   assert.equal(downloads.length,1);
   assert.equal(downloads[0].searchParams.get('task_ids'),'task0');
+});
+
+function pagedRows(offset = 0, {version = 2, total = 305, limit = 10, full = false} = {}) {
+  const result = {mode:'rows', status:'completed', columns:['Name','Amount','result_page'],
+    rows:Array.from({length:full ? total : Math.min(limit,total-offset)},(_,i) =>
+      ({Name:'<City '+(i+offset)+'>', Amount:i+offset, result_page:'cell value'})),
+    usage:{requests:1,total_tokens:26}, revision:{version,confirmed:[],pending:[]}};
+  if (!full) result.result_page = {offset,limit,total,version};
+  return result;
+}
+
+async function serverPreview(ids = ['one'], {simple = false, template = false, draft = false} = {}) {
+  const p = await reviewEditor([]);
+  const requests = [], downloads = [];
+  Object.assign(p.evaluate('window'), {
+    sampleIds:ids, FormData, setInterval(callback) { return callback; }, clearInterval() {},
+    apiJson(url,options = {}) {
+      const {pathname,searchParams} = new URL(url);
+      return new Promise((resolve,reject) => requests.push({path:pathname,searchParams,options,body:options.body,resolve,reject}));
+    },
+    downloadResult(url) { downloads.push(new URL(url)); }
+  });
+  if (simple) await p.click('simpleModeBtn');
+  if (draft) {
+    const key = 'a23.revision.draft.v1:'+encodeURIComponent(p.evaluate('API_BASE'))+':one:2:writer';
+    const item = {task_id:'one',version:2,rules_key:'',changes:[{row:304,field:'Name',value:'draft text'}],confirmed:[],pending:[304]};
+    p.local.setItem(key,JSON.stringify({at:Date.now(),item}));
+  }
+  p.evaluate('activeRun = {mode:currentMode(),pauseVersion:0,jobs:sampleIds.map(task_id=>({task_id,name:task_id+".pdf"}))}; resetRunResults(currentMode())');
+  if (template) p.evaluate('const style = new FormData(); style.append("file",new Blob(["empty"]),"report.xlsx"); activeOutputTemplateFile = style.get("file")');
+  p.evaluate('runState = "running"; pollTasks(currentMode(),activeRun,true)');
+  async function reply(path, result) {
+    const request = requests.shift();
+    assert.equal(request?.path,path);
+    if (result instanceof Error) request.reject(result);
+    else request.resolve(result);
+    await tick();
+  }
+  return {...p,requests,downloads,reply,grid:()=>p.field('resultPageGrid').innerHTML};
+}
+
+test('server preview keeps the first page read-only, loads only requested ranges and exports the full task', async () => {
+  const p = await serverPreview();
+  assert.equal(p.requests[0].options.headers['X-A23-Preview'],'1');
+  await p.reply('/task/one/result',pagedRows());
+  assert.equal(p.requests.length,0);
+  assert.equal(p.evaluate('runState'),'done');
+  assert.ok(p.field('previewPanel').classes.has('show'));
+  assert.ok(!p.field('tracePanel').classes.has('show'));
+  assert.ok(p.field('previewPanel').classes.has('result-readonly'));
+  assert.ok(p.field('revisionPanel').classes.has('hidden'));
+  assert.ok(p.field('resultPageDraft').classes.has('hidden'));
+  assert.equal(p.evaluate('currentDocumentEdit.loaded || currentRowData.length'),0);
+  assert.match(p.grid(),/&lt;City 0&gt;.*>0<.*cell value/);
+  assert.doesNotMatch(p.grid(),/<City|City 10/);
+  assert.match(p.field('resultPageRange').textContent,/Rows 1–10 \/ 305.*31 pages/);
+  p.field('resultPageJump').value = '32';
+  await p.click('resultPageGo');
+  assert.match(p.field('resultPageStatus').textContent,/between 1 and 31/);
+  p.field('resultPageJump').value = '31';
+  await p.click('resultPageGo');
+  assert.deepEqual(Object.fromEntries(p.requests[0].searchParams),{offset:'300',limit:'10',version:'2'});
+  await p.click('resultPageNext');
+  assert.equal(p.requests.length,1);
+  await p.reply('/task/one/result/page',pagedRows(300));
+  assert.match(p.grid(),/City 304/);
+  assert.match(p.field('resultPageRange').textContent,/Rows 301–305 \/ 305/);
+  assert.ok(p.field('resultPageNext').disabled);
+  assert.equal(p.evaluate('activeRun.jobs[0].result.result_page.offset'),0);
+  assert.equal(p.evaluate('activeRun.jobs[0].result.usage.total_tokens'),26);
+  assert.equal(p.evaluate('currentResults[0].result.usage'),undefined);
+  assert.equal(p.evaluate('currentResults[0].result.rows[0].Name'),'<City 0>');
+  p.select('languageSelect','zh');
+  assert.match(p.field('resultPageRange').textContent,/行 301–305.*31 页/);
+  assert.match(p.grid(),/City 304/);
+  await p.click('resultPageExport');
+  assert.equal(p.downloads[0].pathname,'/export/excel');
+  assert.equal(p.downloads[0].searchParams.get('task_id'),'one');
+  p.field('resultPageJump').value = '1';
+  await p.click('resultPageGo');
+  assert.match(p.grid(),/City 0/);
+  assert.equal(p.requests.length,0);
+  assert.equal(p.evaluate('currentRowData.length'),0);
+  assert.doesNotMatch(JSON.stringify([...p.local.writes,...p.session.writes]),/City 0|cell value/);
+});
+
+test('server preview supports wide and mixed files, including small local results, and rejects stale page replies', async () => {
+  const p = await serverPreview(['wide','small','fields'],{simple:true});
+  const wide = pagedRows();
+  wide.columns = [...wide.columns,...Array.from({length:40},(_,i)=>'column '+i)];
+  wide.rows[0]['column 39'] = false;
+  await p.reply('/task/wide/result',wide);
+  await p.reply('/task/small/result',{mode:'rows',status:'parsed',rows:Array.from({length:52},(_,i)=>({Part:'item'+i}))});
+  const fields = {mode:'fields',status:'parsed',fields:{'<name>':{value:'Alice'},Count:0},result_page:{offset:0,limit:2,total:3,version:0}};
+  await p.reply('/task/fields/result',fields);
+  assert.equal(p.requests.length,0);
+  assert.ok(!p.field('resultPageSimple').classes.has('hidden'));
+  await p.click('resultPageSimple');
+  assert.equal(p.evaluate('currentMode()'),'pro');
+  assert.equal((p.grid().match(/role="columnheader"/g)||[]).length,21);
+  await p.click('resultPageRight');
+  await p.click('resultPageRight');
+  assert.match(p.grid(),/column 39.*>false</);
+  await p.click('resultPageNext');
+  const late = p.requests.shift();
+  p.select('resultPageFile','1');
+  assert.match(p.grid(),/item49/);
+  await p.click('resultPageNext');
+  assert.match(p.grid(),/item51/);
+  assert.equal(p.requests.length,0);
+  p.select('resultPageFile','2');
+  late.resolve(pagedRows(10));
+  await tick();
+  assert.match(p.grid(),/&lt;name&gt;.*Alice.*Count.*>0</);
+  assert.doesNotMatch(p.grid(),/City 10|<name>/);
+  await p.click('resultPageNext');
+  assert.deepEqual(Object.fromEntries(p.requests[0].searchParams),{offset:'2',limit:'2',version:'0'});
+  await p.reply('/task/fields/result/page',{...fields,fields:{Done:{value:false}},result_page:{...fields.result_page,offset:2}});
+  assert.match(p.grid(),/Done.*>false</);
+  await p.click('resultPageExport');
+  assert.equal(p.downloads[0].searchParams.get('task_ids'),'wide,small,fields');
+  assert.equal(p.evaluate('currentRowData.length'),0);
+});
+
+test('server preview retries read failures, rejects conflicting pages and refreshes before entering full review', async () => {
+  const p = await serverPreview();
+  await p.reply('/task/one/result',pagedRows());
+  await p.click('resultPageNext');
+  await p.reply('/task/one/result/page',new Error('offline'));
+  assert.match(p.field('resultPageStatus').textContent,/Could not load preview.*offline/);
+  await p.click('resultPageRetry');
+  await p.reply('/task/one/result/page',Object.assign(new Error('changed'),{status:409}));
+  assert.match(p.field('resultPageStatus').textContent,/changed on the server/);
+  assert.ok(p.field('resultPageFull').disabled);
+  p.select('languageSelect','zh');
+  assert.match(p.field('resultPageRetry').textContent,/读取最新版本/);
+  await p.click('resultPageRetry');
+  assert.equal(p.requests[0].options.headers['X-A23-Preview'],'1');
+  await p.reply('/task/one/result',pagedRows(0,{version:3}));
+  assert.match(p.field('resultPageVersion').textContent,/版本 3/);
+  await p.click('resultPageFull');
+  await p.click('resultPageFull');
+  assert.equal(p.requests.length,1);
+  assert.equal(p.requests[0].options.headers,undefined);
+  await p.reply('/task/one/result',pagedRows(0,{version:4,full:true}));
+  assert.ok(p.evaluate('resultPager.active()'));
+  assert.equal(p.evaluate('currentRowData.length'),0);
+  await p.click('resultPageRetry');
+  await p.reply('/task/one/result',pagedRows(0,{version:4}));
+  await p.click('resultPageFull');
+  await p.reply('/task/one/result',pagedRows(0,{version:4,full:true}));
+  assert.equal(p.evaluate('resultPager.active()'),false);
+  assert.equal(p.evaluate('currentResults[0].result.revision.version'),4);
+  assert.equal(p.evaluate('currentRowData.length'),305);
+  assert.equal(p.evaluate('qualityReview.paged()'),true);
+  assert.ok(!p.field('previewPanel').classes.has('result-readonly'));
+  assert.ok(!p.field('revisionPanel').classes.has('hidden'));
+  assert.equal(p.requests.length,0);
+});
+
+test('server preview source lookup commits the batch atomically, retains small files and ignores a replaced run', async () => {
+  const p = await serverPreview(['one','small','two']);
+  await p.reply('/task/one/result',pagedRows());
+  await p.reply('/task/small/result',{mode:'rows',status:'parsed',rows:[{Name:'small file'}]});
+  await p.reply('/task/two/result',pagedRows());
+  p.evaluate('showPanel("tracePanel")');
+  assert.equal(p.requests.length,1);
+  await p.reply('/task/one/result',pagedRows(0,{full:true}));
+  await p.reply('/task/two/result',new Error('not available'));
+  assert.match(p.field('resultPageStatus').textContent,/Could not load full results/);
+  assert.equal(p.evaluate('currentResults[0].result.rows.length'),10);
+  assert.equal(p.evaluate('currentRowData.length'),0);
+  await p.click('resultPageRetry');
+  await p.reply('/task/one/result',pagedRows(0,{full:true}));
+  await p.reply('/task/two/result',pagedRows(0,{full:true}));
+  assert.ok(p.field('tracePanel').classes.has('show'));
+  assert.equal(p.evaluate('currentRowData.length'),611);
+  assert.equal(p.evaluate('currentResults[1].result.rows[0].Name'),'small file');
+  assert.equal(p.evaluate('currentResults[0].result.usage'),undefined);
+  const newer = await serverPreview();
+  await newer.reply('/task/one/result',pagedRows());
+  await newer.click('resultPageFull');
+  newer.evaluate('activeRun = null; resetRunResults("pro")');
+  await newer.reply('/task/one/result',pagedRows(0,{full:true}));
+  assert.equal(newer.evaluate('currentResults.length'),0);
+  assert.equal(newer.evaluate('currentRowData.length'),0);
+  assert.equal(newer.grid(),'');
+  assert.ok(newer.field('resultPageSimple').classes.has('hidden'));
+});
+
+test('server preview submits only task IDs for template mapping and download without hydrating the editor', async () => {
+  const p = await serverPreview(['one'],{template:true});
+  await p.reply('/task/one/result',pagedRows());
+  assert.equal(p.requests.length,1);
+  assert.equal(p.requests[0].path,'/autofill/preview');
+  assert.equal(p.requests[0].body.get('task_ids'),'one');
+  assert.ok(!Array.from(p.requests[0].body.values()).some(value => String(value).includes('City')));
+  await confirmTemplate(p);
+  assert.equal(p.requests[0].path,'/autofill');
+  assert.equal(p.requests[0].body.get('task_id'),'one');
+  await p.reply('/autofill',{download_url:'/download/filled.xlsx'});
+  assert.equal(p.requests.length,0);
+  assert.ok(p.evaluate('resultPager.active()'));
+  assert.equal(p.evaluate('currentRowData.length'),0);
+  assert.equal(p.downloads[0].pathname,'/download/filled.xlsx');
+});
+
+test('server preview advertises local drafts but defers restoration until the full results are available', async () => {
+  const p = await serverPreview(['one'],{draft:true});
+  await p.reply('/task/one/result',pagedRows());
+  assert.ok(!p.field('resultPageDraft').classes.has('hidden'));
+  assert.equal(p.evaluate('revisionDrafts.pending()'),false);
+  assert.doesNotMatch(p.grid(),/draft text/);
+  p.evaluate('showPanel("tracePanel")');
+  await p.reply('/task/one/result',pagedRows(0,{full:true}));
+  assert.equal(p.evaluate('revisionDrafts.pending()'),true);
+  assert.ok(p.field('previewPanel').classes.has('show'));
+  assert.equal(p.evaluate('currentResults[0].result.rows[304].Name'),'<City 304>');
+  assert.equal(p.evaluate('currentRowData.length'),305);
+});
+
+test('server preview loads editable template data only on request and pauses for unresolved drafts', async () => {
+  for (const draft of [false,true]) {
+    const p = await serverPreview(['one'],{template:true,draft});
+    await p.reply('/task/one/result',pagedRows());
+    await confirmTemplate(p,true);
+    assert.equal(p.requests.length,1);
+    assert.equal(p.requests[0].options.headers,undefined);
+    await p.reply('/task/one/result',pagedRows(0,{full:true}));
+    assert.equal(p.evaluate('currentRowData.length'),305);
+    if (draft) {
+      await p.click('mappingPreviewFilled');
+      assert.equal(p.evaluate('revisionDrafts.pending()'),true);
+      assert.ok(!p.field('revisionDraftBox').classes.has('hidden'));
+    } else {
+      await p.reply('/autofill',{download_url:'/download/filled.xlsx'});
+      await p.reply('/table/edit/source',{html:'<table><tr><td>filled result</td></tr></table>'});
+      assert.equal(p.evaluate('qualityReview.showingTemplate()'),true);
+      assert.equal(p.evaluate('currentDocumentEdit.sourceFilename'),'filled.xlsx');
+    }
+    assert.equal(p.requests.length,0);
+  }
+});
+
+test('server preview preserves a valid page on incomplete responses and remembers version conflicts per file', async () => {
+  const p = await serverPreview(['one','two']);
+  await p.reply('/task/one/result',pagedRows());
+  await p.reply('/task/two/result',pagedRows());
+  await p.click('resultPageNext');
+  await p.reply('/task/one/result/page',pagedRows(10));
+  await p.click('resultPageNext');
+  const short = pagedRows(20);
+  short.rows.pop();
+  await p.reply('/task/one/result/page',short);
+  assert.match(p.field('resultPageStatus').textContent,/Incomplete result page/);
+  assert.match(p.grid(),/City 10/);
+  await p.click('resultPageRetry');
+  await p.reply('/task/one/result/page',pagedRows(20,{version:3}));
+  assert.match(p.grid(),/City 10/);
+  p.select('resultPageFile','1');
+  await p.click('resultPageFull');
+  assert.equal(p.field('resultPageFile').value,'0');
+  assert.match(p.field('resultPageStatus').textContent,/changed on the server/);
+  assert.equal(p.requests.length,0);
+  await p.click('resultPageRetry');
+  await p.reply('/task/one/result',pagedRows(0,{version:3}));
+  await p.click('resultPageFull');
+  await p.reply('/task/one/result',pagedRows(0,{version:3}));
+  assert.match(p.field('resultPageStatus').textContent,/Could not load full results/);
+  assert.equal(p.evaluate('currentRowData.length'),0);
 });

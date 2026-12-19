@@ -1,6 +1,7 @@
 // Use the served page's session and API scripts. The server mocks the model transport.
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
+const {reviewEditor, revisionPage, storage, draftItems} = require('./review_fixture.cjs');
 
 const port = Number(process.argv[2]);
 assert.ok(Number.isInteger(port) && port > 0 && port <= 65535);
@@ -30,13 +31,14 @@ async function loadApi() {
       async fetch(url, options) {
         assert.equal(options.credentials, 'include');
         assert.equal(options.redirect, 'error');
-        if (new URL(url, origin).pathname === '/results/revisions') {
+        if (['/results/revisions', '/results/revisions/plan'].includes(new URL(url, origin).pathname)) {
           const body = JSON.parse(options.body);
           assert.deepEqual(Object.keys(body), ['items']);
           for (const item of body.items) {
             if (item.review_delta) {
-              assert.deepEqual(Object.keys(item).sort(), ['review_delta', 'task_id', 'version']);
-              assert.deepEqual(item.review_delta, {confirmed: [1]});
+              assert.ok(Object.keys(item).every(key => ['changes', 'review_delta', 'rules_key', 'task_id', 'version'].includes(key)));
+              assert.ok(Object.keys(item.review_delta).every(key => ['confirmed', 'pending', 'cleared'].includes(key)));
+              assert.ok((item.changes || []).every(change => Object.keys(change).sort().join() === 'field,row,value'));
               continue;
             }
             assert.deepEqual(Object.keys(item).sort(),
@@ -73,8 +75,8 @@ async function loadApi() {
   async function api(path, options, status = 200) {
     const result = await page.apiFetch(path, options);
     assert.equal(result.status, status, path + ' returned HTTP ' + result.status);
-    if (status === 200 && (['/storage/preview', '/storage/vacuum'].includes(path) ||
-        /\/(versions|diff)(\/export)?(\?|$)/.test(path))) {
+    if (status === 200 && (['/storage/preview', '/storage/vacuum', '/results/revisions/plan'].includes(path) ||
+        /\/(versions|diff|result\/page)(\/export)?(\?|$)/.test(path))) {
       assert.match(result.headers.get('cache-control') || '', /\bno-store\b/i);
     }
     if (status === 200 && path.startsWith('/export/')) {
@@ -85,7 +87,7 @@ async function loadApi() {
     }
     return result.headers.get('content-type').startsWith('text/csv') ? result.text() : result.json();
   }
-  return {api, quality, business};
+  return {api, quality, business, apiFetch:page.apiFetch};
 }
 
 async function waitUntilSettled(api, path) {
@@ -331,19 +333,133 @@ async function checkCompaction(api, saved) {
   assert.deepEqual(await api('/usage/today'), spent);
 }
 
+async function checkLargeResult(api, apiFetch) {
+  // Seed a real uploaded task without spending model requests. Both tabs start
+  // from the same version and edit cells on two different pages.
+  const upload = new FormData();
+  upload.append('file', new Blob(['rows'], {type: 'text/plain'}), 'large.txt');
+  const {task_id} = await api('/upload', {method: 'POST', body: upload});
+  const path = '/task/' + task_id;
+  const result = path + '/result';
+  const rows = Array.from({length: 450}, (_, i) => ({city: 'City ' + i, amount: i}));
+  await api('/save', jsonPost({task_id, mode: 'rows', columns: ['city', 'amount'], rows}));
+  const preview = await api(result, {headers: {'X-A23-Preview': '1'}});
+  assert.equal(preview.result_page.total, rows.length);
+  assert.equal(preview.result_page.version, 0);
+  assert.ok(preview.rows.length > 0 && preview.rows.length <= 200);
+  assert.deepEqual(preview.rows, rows.slice(0, preview.rows.length));
+  const page = result + '/page?offset=298&limit=4&version=';
+  assert.deepEqual((await api(page + '0')).rows, rows.slice(298, 302));
+
+  const first = {task_id, version: 0, review_delta: {confirmed: [3, 299]}, changes: [
+    {row: 3, field: 'city', value: 'Server edit'}, {row: 299, field: 'amount', value: 4242}
+  ]};
+  const second = {task_id, version: 0, review_delta: {confirmed: [300]}, changes: [
+    {row: 299, field: 'amount', value: 999}, {row: 300, field: 'city', value: 'Local edit'}
+  ]};
+  const post = (item, status) => api('/results/revisions', jsonPost({items: [item]}), status);
+  await post(first);
+  await post(second, 409);
+  await api(page + '0', undefined, 409);
+  const plan = (await api('/results/revisions/plan', jsonPost({items: [second]}))).items[0];
+  assert.equal(plan.version, 1);
+  assert.deepEqual(plan.conflicts, [{row: 299, field: 'amount', local: 999, server: 4242}]);
+  assert.deepEqual(plan.changes, [second.changes[1]]);
+  assert.deepEqual(plan.review_delta.confirmed, [300]);
+  const latest = await api(result);
+  assert.equal(latest.rows.length, rows.length);
+  assert.equal(latest.revision.version, plan.version);
+  assert.equal(latest.rows[299].amount, 4242);
+  assert.equal(latest.rows[300].city, rows[300].city);
+
+  const changes = plan.changes.concat(plan.conflicts.map(({row, field, local}) => ({row, field, value: local})));
+  await post({task_id, version: plan.version, changes, review_delta: plan.review_delta});
+  const merged = await api(result);
+  assert.equal(merged.revision.version, 2);
+  assert.deepEqual(merged.revision.confirmed, [3, 300]);
+  assert.deepEqual(merged.revision.pending, [299]);
+  assert.equal(merged.rows[3].city, 'Server edit');
+  assert.equal(merged.rows[299].amount, 999);
+  assert.equal(merged.rows[300].city, 'Local edit');
+  const slice = await api(page + '2');
+  assert.deepEqual(slice.rows, merged.rows.slice(298, 302));
+  assert.deepEqual(slice.revision.confirmed, [300]);
+  assert.deepEqual(slice.revision.pending, [299]);
+  assert.deepEqual((await api(page + '2&original=true')).rows, rows.slice(298, 302));
+
+  const diff = path + '/diff?window=true&to_version=2&limit=2';
+  const leading = await api(diff);
+  assert.equal(leading.has_more, true);
+  assert.equal(leading.total, null);
+  assert.equal(leading.changed, null);
+  assert.deepEqual(leading.cells.map(cell => cell.row), [3, 299]);
+  const tail = await api(diff + '&offset=2');
+  assert.equal(tail.has_more, false);
+  assert.equal(tail.total, 3);
+  assert.equal(tail.changed, 3);
+  assert.deepEqual(tail.cells.map(cell => cell.row), [300]);
+  const all = await api(diff + '&changed_only=false&offset=599');
+  assert.equal(all.total, rows.length * 2);
+  assert.equal(all.changed, null);
+  assert.deepEqual(all.cells.map(cell => cell.after), [999, 'Local edit']);
+
+  // Reopen the editor with the same browser store, then race a real server
+  // write. Use the served client's authenticated transport for the UI actions.
+  const local = storage([]);
+  async function editor() {
+    const p = await reviewEditor([{task_id, result:await api(result)}], {origin, savedStorage:local});
+    revisionPage(p, p.evaluate('apiJson'));
+    p.evaluate('window').apiFetch = apiFetch;
+    await p.click('qualityOpen');
+    return p;
+  }
+  const before = await editor();
+  before.edit(1, 0, 'Draft city');
+  before.edit(2, 1, '20');
+  assert.equal(draftItems(local).length, 1);
+  const tab = await editor();
+  assert.ok(tab.evaluate('revisionDrafts.pending()'));
+  await tab.click('revisionDraftRestore');
+  assert.equal(tab.rows[1].cells[0].textContent, 'Draft city');
+  assert.equal((await api(result)).revision.version, 2);
+  await post({task_id, version:2, review_delta:{pending:[1,10]}, changes:[
+    {row:1, field:'city', value:'Server city'}, {row:10, field:'city', value:'Concurrent city'}
+  ]});
+  async function clickAndSettle(id) {
+    await tab.click(id);
+    const until = Date.now() + 8000;
+    while (tab.evaluate('resultRevisions.busy()') && Date.now() < until) {
+      await new Promise(resolve=>setTimeout(resolve,10));
+    }
+    assert.equal(tab.evaluate('resultRevisions.busy()'),false);
+  }
+  await clickAndSettle('revisionSave');
+  assert.match(tab.field('revisionMergeCells').innerHTML,/Draft city.*Server city/s);
+  await tab.click('revisionMergeServer');
+  await clickAndSettle('revisionMergeApply');
+  const final = await api(result);
+  assert.equal(final.revision.version, 4);
+  assert.equal(final.rows[1].city, 'Server city');
+  assert.equal(final.rows[2].amount, '20');
+  assert.equal(final.rows[10].city, 'Concurrent city');
+  assert.deepEqual(final.revision.confirmed, [3,300]);
+  assert.deepEqual(draftItems(local),[]);
+}
+
 async function run() {
   for (const path of ['/llm/config/status', '/usage/today', '/usage/history', '/usage/export', '/tasks', '/storage/preview',
-                      '/export/csv', '/export/json', '/task/missing/versions', '/task/missing/diff', '/results/diff/export']) {
+                      '/export/csv', '/export/json', '/task/missing/versions', '/task/missing/diff', '/results/diff/export',
+                      '/task/missing/result/page']) {
     const denied = await localFetch(path);
     assert.equal(denied.status, 401);
     await denied.json();
   }
-  for (const path of ['/storage/vacuum', '/results/revisions', '/results/restore', '/results/rollback']) {
+  for (const path of ['/storage/vacuum', '/results/revisions', '/results/revisions/plan', '/results/restore', '/results/rollback']) {
     const unauthorized = await localFetch(path, {method: 'POST'});
     assert.equal(unauthorized.status, 401);
     await unauthorized.json();
   }
-  const {api, quality, business} = await loadApi();
+  const {api, quality, business, apiFetch} = await loadApi();
   const form = new FormData();
   form.append('file', new Blob(['document'], { type: 'text/plain' }), 'smoke.txt');
   const { task_id: id } = await api('/upload', { method: 'POST', body: form });
@@ -439,6 +555,7 @@ async function run() {
   const ids = await checkUsageAndRetry(api, submit);
   const saved = await checkQuality(api, quality, business, ids);
   await checkHistory(api, saved);
+  await checkLargeResult(api, apiFetch);
   await checkCompaction(api, saved);
   await checkRestore(api, saved);
 }

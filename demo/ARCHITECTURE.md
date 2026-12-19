@@ -49,6 +49,21 @@ The configuration API uses `backend/local_config.py` to read and write `A23_llm_
 
 For matches near an anchor, the library still runs the rules separately in each anchor window. This preserves how earlier versions handled candidates at window boundaries.
 
+### On-demand result and difference pages
+
+* Polls opt in with `X-A23-Preview: 1` on `GET /task/{task_id}/result`. Large completed extractions return a read-only first page with `result_page` containing `offset`, `limit`, `total` and current `version`. The thresholds are more than 300 rows or fields, 6,000 cells or 1 MiB of stored JSON. Small results and unfinished tasks keep their usual response. Without the header the full interface stays unchanged.
+* Authenticated `GET /task/{task_id}/result/page` accepts a zero-based `offset`, `limit` from 1 to 200, optional expected `version` and optional `original=true`. `A23_RESULT_PAGE_SIZE` sets the default (10–200, fallback 100). A stale current version returns HTTP 409. Positions remain task-local. Source HTML, raw excerpts and full trace arrays are excluded. Review indices belong to the requested range.
+* `backend/result_pages.py` reads metadata and projected rows in one database snapshot. SQLite 3.38+ with JSON support can project values without sending the full stored document to Python. Sparse column discovery can still scan all rows. Other engines and older SQLite installations may decode a full result before slicing.
+* The read-only preview keeps first pages and the active page. Wide tables display 20 columns at once. Opening the editor, locating sources or editing a filled template loads missing full documents sequentially and verifies versions before replacing the batch. Direct exports and template downloads use task identifiers.
+* `GET /task/{task_id}/diff?window=true` returns `has_more` and up to the requested number of cells. In changes-only mode the scan stops after finding the next change. Counts remain null until the last page. All-cell mode has a known total and omits the global change count. The default interface still reports both counts. SQLite comparisons of original and current row tables use projected reads. Intermediate versions and field lists can require full reconstruction.
+
+### Drafts and concurrent edits
+
+* `revisionDrafts` uses browser local storage with the prefix `a23.revision.draft.v1:`, service origin, task ID, base version and a per-editor writer ID. Each record contains a timestamp and one revision request item. Business values are readable by that browser profile. Source documents, search evidence and authentication settings are excluded. Tab recovery metadata is stored separately.
+* A 450 ms debounce groups edits. Hiding or leaving the page flushes pending value and review changes when the browser delivers the event. A restored draft is reapplied by local coordinates after explicit selection. Storage errors are visible and leave server saves available. A successful write clears the matching draft and shifts any edits still in progress to the acknowledged version.
+* A stale save or older draft can request `POST /results/revisions/plan` with the same payload as the revision writer. `backend/revision_merge.py` uses one read transaction to compare base, latest and proposed values by type and coordinate. It returns independent edits, conflicting local/server values, safe review changes and the current version. It rejects unavailable bases and incompatible layouts. Concurrent review decisions and edits to other columns cannot silently gain a local confirmation.
+* The user chooses individual or bulk resolutions before any write. The browser reads fresh result data, checks versions again and submits selected edits through the existing atomic writer. A second race invalidates prior choices. If every changed cell already matches or the server wins all conflicts and there are no other edits, loading the latest results requires no extra version.
+
 ### Browser-side result checks
 
 * `resultQuality` in `demo.html` projects successful single and batch results into rows with task-local schemas. Field-only results use a vertical field/value layout. Mixed batches contribute one row per field-only document. Template input and original task payloads are independent of this projection.

@@ -1145,13 +1145,32 @@ def _a23_trace_confidence_metadata_prior(result_data: dict) -> dict:
 
 
 @app.get("/task/{task_id}/result")
-async def get_task_result(task_id: str, response: Response, original: bool = False, db: Session = Depends(main_excel.get_db)):
+async def get_task_result(task_id: str, request: Request, response: Response, original: bool = False, db: Session = Depends(main_excel.get_db)):
     response.headers["Cache-Control"] = "private, no-store"
+    if request.headers.get("X-A23-Preview") == "1":
+        from backend import result_pages
+        page = await run_in_threadpool(result_pages.response_page, db, task_id, original=original, automatic=True)
+        if page is not None:
+            return page
     result = await main_excel.get_task_result(task_id=task_id, db=db, original=original)
     if not isinstance(result, dict):
         return result
     batch_history.add_task_observations(db, task_id, result)
     return _a23_trace_confidence_metadata_prior(result)
+
+
+@app.get("/task/{task_id}/result/page")
+def get_result_page(
+    task_id: str, response: Response,
+    offset: int = Query(0, ge=0, le=2**63 - 1),
+    limit: int | None = Query(None, ge=1, le=200),
+    version: int | None = Query(None, ge=0, le=2**63 - 1),
+    original: bool = False, db: Session = Depends(main_excel.get_db),
+):
+    from backend import result_pages
+    response.headers["Cache-Control"] = "private, no-store"
+    return result_pages.response_page(db, task_id, offset=offset, limit=limit, version=version, original=original)
+
 
 @app.post("/task/{task_id}/cancel")
 async def cancel_task(task_id: str, db: Session = Depends(main_excel.get_db), queued_only: bool = False):
@@ -1169,6 +1188,14 @@ async def revise_results(request: Request, db: Session = Depends(main_excel.get_
     from backend import result_revisions
     payload = await result_revisions.read_request(request)
     return await run_in_threadpool(result_revisions.apply, db, payload)
+
+
+@app.post("/results/revisions/plan")
+async def plan_revision_merge(request: Request, response: Response, db: Session = Depends(main_excel.get_db)):
+    from backend import result_revisions, revision_merge
+    response.headers["Cache-Control"] = "private, no-store"
+    payload = await result_revisions.read_request(request)
+    return await run_in_threadpool(revision_merge.plan, db, payload)
 
 
 @app.post("/results/restore")
@@ -1464,11 +1491,11 @@ def compare_versions(task_id: str, response: Response,
                      from_version: int = Query(0, ge=0, lt=2**63),
                      to_version: int | None = Query(None, ge=0, lt=2**63),
                      changed_only: bool = True, offset: int = Query(0, ge=0),
-                     limit: int = Query(50, ge=1, le=200),
+                     limit: int = Query(50, ge=1, le=200), window: bool = False,
                      db: Session = Depends(main_excel.get_db, scope="function")):
     from backend import revision_diffs
     response.headers["Cache-Control"] = "private, no-store"
-    return revision_diffs.compare(db, task_id, from_version, to_version, changed_only, offset, limit)
+    return revision_diffs.compare(db, task_id, from_version, to_version, changed_only, offset, limit, window=window)
 
 
 @app.get("/results/diff/export")

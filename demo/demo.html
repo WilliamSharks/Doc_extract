@@ -621,6 +621,23 @@
     #qualityTablePager { margin: 8px 0; padding: 10px 12px; background: #f3f7fa; border-radius: 10px; font-size: 13px; }
     #qualityTablePager input { width: 70px; padding: 6px; border: 1px solid var(--line); border-radius: 6px; }
     #qualityTablePager p { flex-basis: 100%; margin: 0; color: var(--sub); }
+    #previewPanel.result-readonly > :not(.history-toolbar, #resultPagePanel, #revisionPanel),
+    #previewPanel.result-readonly #revisionPanel > :not(#revisionDiffPanel),
+    #previewPanel.result-readonly #revisionDiffRollbackLine,
+    #previewPanel.result-readonly #docFlowStatus { display: none !important; }
+    #resultPagePanel .quality-line { margin-bottom: 10px; }
+    #resultPagePanel input, #resultPagePanel select { padding: 6px; border: 1px solid var(--line); border-radius: 6px; max-width: 100%; }
+    #resultPageJump { width: 86px; }
+    #resultPageStatus, #resultPageDraft { color: #8a4800; }
+    #resultPageRange { font-variant-numeric: tabular-nums; }
+    #resultPageScroll { max-height: min(62vh, 720px); overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+    #resultPageGrid { display: table; width: 100%; font-size: 13px; }
+    #resultPageGrid [role="row"] { display: table-row; }
+    #resultPageGrid [role="row"]:nth-child(odd) { background: #f6f9fd; }
+    #resultPageGrid [role="row"] > div { display: table-cell; min-width: 110px; max-width: 34rem; white-space: pre-wrap; padding: 7px 10px; border-bottom: 1px solid var(--line); }
+    #resultPageGrid [role="row"] > div:first-child { position: sticky; left: 0; min-width: 55px; width: 55px; background: #eef3f9; font-variant-numeric: tabular-nums; }
+    #resultPageGrid [role="columnheader"] { position: sticky; top: 0; background: #eef3f9; font-weight: 600; z-index: 1; }
+    #resultPageGrid [role="columnheader"]:first-child { z-index: 2; }
     #revisionPanel { border-left: 3px solid var(--accent); }
     #revisionPanel .quality-line + .quality-line { margin-top: 9px; }
     #revisionPanel select { max-width: 100%; padding: 6px; border: 1px solid var(--line); border-radius: 6px; }
@@ -628,6 +645,14 @@
     #revisionHistory { font-size: 13px; white-space: pre-line; color: var(--sub); }
     #revisionOriginalTable td, #revisionOriginalTable th { padding: 6px 10px; text-align: left; white-space: pre-wrap; min-width: 110px; }
     #revisionStatus.dirty { color: #894300; font-weight: 600; }
+    #revisionDraftBox, #revisionMergePanel { border-left: 4px solid #bc7708; background: #fff9ef; }
+    #revisionDraftPick { min-width: 0; max-width: 100%; padding: 6px; }
+    #revisionDraftStatus { font-size: 13px; color: var(--sub); }
+    #revisionMergeCells { max-height: 360px; overflow: auto; margin: 10px 0; }
+    #revisionMergeCells .merge-cell { display:grid; grid-template-columns:minmax(120px,1fr) repeat(2,minmax(140px,1.2fr)); gap: 8px; padding: 8px; align-items: start; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+    #revisionMergeCells button { white-space: pre-wrap; text-align:left; overflow-wrap:anywhere; }
+    #revisionMergeCells button[aria-pressed="true"] { outline: 2px solid var(--accent); background: #e7f7ff; }
+    @media (max-width: 640px) { #revisionMergeCells .merge-cell { grid-template-columns: minmax(0, 1fr); } }
     #revisionDiffPanel { margin: 10px 0; padding: 12px; border-radius: 8px; background: #f5f8fc; }
     #revisionDiffPanel .quality-line { margin-top: 8px; }
     #revisionDiffStatus, #revisionDiffWarning { margin: 6px 0; color: #894300; }
@@ -2818,6 +2843,15 @@
 
       <div class="center">
         <div id="exportNotice" role="alert" class="hidden"></div>
+        <div id="revisionDraftBox" class="quality-box hidden">
+          <div class="quality-line">
+            <label for="revisionDraftPick" data-zh="此浏览器有未保存的草稿">Unsaved drafts in this browser</label>
+            <select id="revisionDraftPick"></select>
+            <button type="button" class="btn primary" id="revisionDraftRestore" data-zh="恢复草稿">Restore draft</button>
+            <button type="button" class="btn danger" id="revisionDraftDiscard" data-zh="丢弃草稿">Discard draft</button>
+          </div>
+          <span id="revisionDraftInfo" role="status"></span>
+        </div>
         <div class="quality-box quality-line hidden" id="qualityNotice">
           <span id="qualitySummary" role="status"></span>
           <span id="revisionHint" class="hidden" data-zh="修订未保存">Unsaved revisions</span>
@@ -3035,6 +3069,7 @@
             <button class="btn" id="simpleStopBtn" type="button" data-zh="停止跟踪">Stop tracking</button>
             <button class="btn danger" id="simpleCancelBtn" type="button" disabled data-zh="取消未完成任务">Cancel unfinished tasks</button>
             <button class="btn hidden" id="simpleExportBtn" type="button" data-zh="导出文件">Export file</button>
+            <button class="btn hidden" id="resultPageSimple" type="button" data-zh="查看分页结果">View paged results</button>
           </div>
         </section>
 
@@ -3193,6 +3228,42 @@
               </div>
             </div>
 
+            <section class="quality-box hidden" id="resultPagePanel" aria-label="Read-only preview" data-zh-aria-label="只读分页预览">
+              <div class="quality-line">
+                <span data-zh="只读分页预览">Read-only preview</span>
+                <button class="btn" type="button" id="resultPageExport" data-zh="导出完整结果">Export full results</button>
+                <button class="btn" type="button" id="resultPageCompare" aria-expanded="false" aria-controls="revisionDiffPanel" data-zh="对比已保存版本">Compare saved versions</button>
+                <button class="btn primary" type="button" id="resultPageFull" data-zh="完整编辑与复核">Edit and review all results</button>
+              </div>
+              <div class="quality-line">
+                <label for="resultPageFile" data-zh="预览文件">Preview file</label>
+                <select id="resultPageFile"></select>
+                <span id="resultPageVersion"></span>
+              </div>
+              <div class="quality-line">
+                <span id="resultPageRange" role="status"></span>
+                <button class="btn" type="button" id="resultPagePrev" data-zh="上一页">Previous</button>
+                <button class="btn" type="button" id="resultPageNext" data-zh="下一页">Next</button>
+                <label for="resultPageJump" data-zh="页码">Page</label>
+                <input id="resultPageJump" type="number" min="1" step="1">
+                <button class="btn" type="button" id="resultPageGo" data-zh="跳转">Go</button>
+              </div>
+              <div class="quality-line hidden" id="resultPageColumns">
+                <span id="resultPageColumnRange"></span>
+                <button class="btn" type="button" id="resultPageLeft" data-zh="上一组列">Previous columns</button>
+                <button class="btn" type="button" id="resultPageRight" data-zh="下一组列">Next columns</button>
+              </div>
+              <div class="quality-line">
+                <span id="resultPageStatus" role="status"></span>
+                <button class="btn hidden" type="button" id="resultPageRetry" data-zh="重试">Retry</button>
+              </div>
+              <p id="resultPageDraft" class="hidden" data-zh="当前结果有本地草稿。进入完整编辑与复核后，可选择恢复或丢弃草稿。">Local drafts are available. Open full editing and review to restore or discard them.</p>
+              <div id="resultPageScroll" tabindex="0">
+                <div id="resultPageGrid" role="table" aria-label="Current page" data-zh-aria-label="当前页数据"></div>
+              </div>
+              <p data-zh="翻页仅加载所需数据。导出和模板填充使用服务端保存的全部结果。编辑、复核和文档定位会加载全部文件，可能需要更长时间。">Pages load on demand. Exports and templates use all saved results. Editing, review and source lookup load all files and may take longer.</p>
+            </section>
+
             <details id="businessPanel" class="quality-box">
               <summary><span data-zh="业务规则集">Business rules</span> · <span id="businessActive"></span></summary>
               <p data-zh="按字段名精确匹配。保存和导入不会自动启用。启用后会检查当前和后续提取结果，直到停用。仅在本浏览器保存规则定义，请勿填写敏感数据。">Match exact field names. Saving or importing does not activate a set. Once applied, it checks current and future results until disabled. Definitions stay in this browser. Keep sensitive data out of rules.</p>
@@ -3281,6 +3352,24 @@
                 <span id="revisionStatus" role="status"></span>
                 <button type="button" class="btn primary" id="revisionSave" data-zh="保存修订与复核状态">Save revisions and reviews</button>
               </div>
+              <div id="revisionDraftStatus" role="status"></div>
+              <section id="revisionMergePanel" class="quality-box hidden" aria-labelledby="revisionMergeTitle">
+                <strong id="revisionMergeTitle" data-zh="合并最新修订">Merge with latest revisions</strong>
+                <p id="revisionMergeSummary" role="status"></p>
+                <div class="quality-line" id="revisionMergeActions">
+                  <button type="button" class="btn" id="revisionMergeLocal" data-zh="全部保留本地">Keep all local</button>
+                  <button type="button" class="btn" id="revisionMergeServer" data-zh="全部采用服务端">Use all server values</button>
+                  <button type="button" class="btn" id="revisionMergePrev" data-zh="上一页">Previous</button>
+                  <span id="revisionMergePage"></span>
+                  <button type="button" class="btn" id="revisionMergeNext" data-zh="下一页">Next</button>
+                </div>
+                <div id="revisionMergeCells"></div>
+                <div class="quality-line">
+                  <span data-zh="未冲突的修改会一起保留。合并后，请复核受影响的行。">Non-conflicting edits are preserved. Review affected rows after merging.</span>
+                  <button type="button" class="btn" id="revisionMergeCancel" data-zh="取消合并">Cancel merge</button>
+                  <button type="button" class="btn primary" id="revisionMergeApply" data-zh="按选择合并并保存">Merge and save choices</button>
+                </div>
+              </section>
               <div class="quality-line">
                 <label for="revisionFile" data-zh="原始结果与修改记录">Original results and history</label>
                 <select id="revisionFile"></select>
@@ -3315,7 +3404,7 @@
                     <button type="button" class="btn" id="revisionDiffSingleCsv" data-zh="单文件 CSV">File CSV</button>
                     <button type="button" class="btn" id="revisionDiffSingleJson" data-zh="单文件 JSON">File JSON</button>
                   </div>
-                  <div class="quality-line">
+                  <div class="quality-line" id="revisionDiffRollbackLine">
                     <label for="revisionDiffTarget" data-zh="将当前文件回滚到">Roll this file back to</label>
                     <select id="revisionDiffTarget"></select>
                     <button type="button" class="btn danger" id="revisionDiffRollback" data-zh="回滚到所选版本">Roll back to selected version</button>
@@ -4142,6 +4231,11 @@
         "请使用不超过 32,767 个字符的普通单元格值。": "Use plain cell values of at most 32,767 characters.",
         "本次修改过多，请减少修改量后保存。": "Too many result changes. Save a smaller selection.",
         "此结果已有新版本，请刷新后再保存。": "This result has changed. Reload it before saving.",
+        "此结果已有新版本，请刷新后再翻页。": "This result has changed. Reload it before requesting another page.",
+        "需要完整提取结果才能读取此页。": "A complete extraction result is required to load this page.",
+        "读取结果分页失败，请稍后重试。": "Could not load the result page. Try again later.",
+        "结果的行列结构已变化，无法安全合并。请保留本地草稿并检查最新结果。": "The result layout changed. Keep the local draft and check the latest result before merging.",
+        "暂时无法对比待保存的修订，请稍后重试。": "Could not compare pending revisions. Try again later.",
         "只能修订提取完成且数据完整的结果。": "Only complete extraction results can be revised.",
         "没有可还原的原始提取结果。": "No original result is available to restore.",
         "无法保存结果修改，请稍后重试。": "Could not save result changes. Try again later.",
@@ -5501,6 +5595,11 @@
 
     function showPanel(panelId) {
       if (!body.classList.contains("pro-mode")) return;
+      if (panelId === "tracePanel" && resultPager.active()) {
+        showPanel("previewPanel");
+        void resultPager.complete("trace");
+        return;
+      }
 
       [inputPanel, progressPanel, tracePanel, previewPanel, outputPanel, historyPanel].forEach(panel => {
         if (panel) panel.classList.remove("show");
@@ -11628,6 +11727,7 @@
       }
 
       function clear() {
+        revisionDrafts.flush();
         stopTimer();
         segmentSize = segment = editSequence = 0;
         visible = [];
@@ -11918,7 +12018,6 @@
 
       function onEdit(event) {
         if (!mounted) return;
-        resultRevisions.changed();
         const node = event?.target === docEditor ? window.getSelection?.()?.anchorNode : event?.target;
         const tr = (node?.closest ? node : node?.parentElement)?.closest?.("tr");
         const i = rowNumbers.get(tr);
@@ -11926,9 +12025,11 @@
         // just the edited row, plus affected duplicate and total references.
         if (i === undefined || tr.cells.length !== names.length) {
           recheck();
+          resultRevisions.changed();
           return;
         }
         edits.add(i);
+        resultRevisions.changed();
         stopTimer();
         if (typeof setTimeout !== "function") return flush();
         timer = setTimeout(flush, 150);
@@ -12100,6 +12201,53 @@
         return Array.from(items.values());
       }
 
+      function recover(item) {
+        flush();
+        const task = taskData.get(item.task_id);
+        const invalid = () => { throw ui.error("草稿与当前结果不兼容，未载入。", "Draft incompatible with these results. Nothing was loaded."); };
+        if (!mounted || template || !task || item.version !== task.version || layoutChanged) invalid();
+        // Resolve task-local coordinates before touching any live value. A batch
+        // can have a different order, or contain vertical and horizontal results.
+        const positions = new Map(), values = new Map(), decisions = new Map();
+        source.forEach((record, index) => {
+          if (record.taskId === item.task_id) localRows(record).forEach(row => positions.set(row, index));
+        });
+        for (const {row,field,value} of item.changes) {
+          const i = positions.get(row), record = source[i];
+          if (!record || !known.get(record.schema).has(field) ||
+              (task.mode !== "rows" && !record.vertical && record.schema[row]?.name !== field)) invalid();
+          if (!values.has(i)) values.set(i, {...rows[i].data});
+          Object.defineProperty(values.get(i), field, {value, enumerable:true, configurable:true, writable:true});
+        }
+        const review = item.review_delta || item;
+        const sameRules = item.rules_key === rulesKey;
+        for (const state of ["cleared","confirmed","pending"]) {
+          for (const row of review[state] || []) {
+            const i = positions.get(row);
+            if (i === undefined) invalid();
+            decisions.set(i, sameRules ? state : "pending");
+          }
+        }
+        for (const [i, data] of values) {
+          changeRow(i, {...rows[i], data});
+          if (segmentSize) continue;
+          const cells = bodyRows[i].cells;
+          if (rows[i].vertical) cells[1].textContent = data[rows[i].schema[0].name] ?? "";
+          else for (const {name} of rows[i].schema) cells[byName.get(name)].textContent = data[name] ?? "";
+        }
+        for (const [i, state] of decisions) {
+          const entry = entries.get(i);
+          if (entry) pendingOrigins.delete(entry.key);
+          entries.delete(i);
+          pending.delete(i);
+          updateEntry(i, state === "cleared" ? null : {manual:true, confirmed:state === "confirmed"});
+          touch(i);
+        }
+        if (segmentSize) drawPage(segment, true);
+        else paint();
+        return sameRules;
+      }
+
       function saved(items, snapshot) {
         for (const {task_id, revision} of items) {
           Object.assign(taskData.get(task_id), {version:revision.version, rulesKey:revision.rules_key || "",
@@ -12111,10 +12259,283 @@
         }
       }
 
-      return { begin, clear, attach, recheck, onEdit, allowBulkEdit, badge, traceChanged, rulesChanged, payload, saved,
+      return { begin, clear, attach, recheck, onEdit, allowBulkEdit, badge, traceChanged, rulesChanged, payload, saved, recover,
         mountPages, paged:() => !!segmentSize, lockedCell, allRowsHtml, undoReview, undoCell,
         snapshot: () => new Map(Array.from(touched, ([i, stamp]) => [i, {stamp, data:rows[i].data}])),
         showingTemplate: () => template };
+    })();
+
+    const revisionDrafts = (() => {
+      const el = name => document.getElementById("revisionDraft" + name);
+      const prefix = "a23.revision.draft.v1:" + encodeURIComponent(API_BASE) + ":";
+      const owned = new Map();
+      let available = [], writer, timer, scheduled = false, active = false;
+      const keyOf = item => prefix + item.task_id + ":" + item.version + ":" + writer;
+      const allowed = (data, keys) => data && typeof data === "object" && !Array.isArray(data) &&
+        Object.keys(data).every(key => keys.includes(key));
+      const integer = n => Number.isSafeInteger(n) && n >= 0;
+      function validate(item) {
+        if (!allowed(item, ["task_id","version","rules_key","changes","confirmed","pending","review_delta"]) ||
+            typeof item.task_id !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(item.task_id) || !integer(item.version) ||
+            typeof item.rules_key !== "string" || !/^[a-zA-Z0-9_-]{0,64}$/.test(item.rules_key) ||
+            !Array.isArray(item.changes)) return false;
+        const seen = new Set();
+        for (const change of item.changes) {
+          if (!allowed(change, ["row","field","value"]) || !integer(change.row) ||
+              typeof change.field !== "string" || !change.field || typeof change.value !== "string") return false;
+          const id = change.row + ":" + change.field;
+          if (seen.has(id)) return false;
+          seen.add(id);
+        }
+        const review = item.review_delta || item;
+        if (item.review_delta && (!allowed(review, ["confirmed","pending","cleared"]) ||
+            "confirmed" in item || "pending" in item)) return false;
+        const ids = new Set();
+        for (const state of ["confirmed","pending","cleared"]) {
+          if (state === "cleared" && !item.review_delta) continue;
+          if (!Array.isArray(review[state])) return false;
+          for (const row of review[state]) {
+            if (!integer(row) || ids.has(row)) return false;
+            ids.add(row);
+          }
+        }
+        return true;
+      }
+      function storageIssue() {
+        ui.set(el("Status"), ui.msg("浏览器草稿存储不可用或空间不足，请及时保存到服务端。",
+          "Browser draft storage is unavailable or full. Save to the server promptly."));
+      }
+      function find(results, firstOnly = false) {
+        const tasks = new Map(results.map(task => [task.task_id, task]));
+        const list = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const key = localStorage.key(i);
+          if (!key?.startsWith(prefix) || owned.has(key)) continue;
+          const [id, version, owner] = key.slice(prefix.length).split(":");
+          if (!tasks.has(id) || !/^\d+$/.test(version) || !owner) continue;
+          if (firstOnly) return true;
+          const raw = localStorage.getItem(key);
+          let data;
+          try { data = JSON.parse(raw); } catch (_) {}
+          const item = data?.item;
+          const valid = validate(item) && item.task_id === id && item.version === Number(version) && integer(data.at);
+          list.push({key, raw, id, version, task:tasks.get(id), item:valid ? item : null, at:valid ? data.at : 0});
+        }
+        return firstOnly ? false : list.sort((a,b) => b.at - a.at);
+      }
+      const selected = () => available[Number(el("Pick").value) || 0];
+      function draw() {
+        el("Box").classList.toggle("hidden", !available.length);
+        const d = selected();
+        if (!d) return;
+        el("Pick").innerHTML = available.map((entry, i) => {
+          const file = entry.task.result.source_file || entry.id;
+          const time = entry.at ? " · " + new Date(entry.at).toLocaleString(ui.choose("zh-CN","en-US")) : "";
+          return '<option value="' + i + '">' + escapeHtml(file + " · v" + entry.version + time) + '</option>';
+        }).join("");
+        el("Pick").value = String(available.indexOf(d));
+        el("Restore").disabled = !d.item;
+        const v = d.task.result.revision?.version || 0;
+        el("Info").textContent = !d.item ? ui.choose("草稿格式异常，无法恢复。", "This draft is damaged and cannot be restored.") :
+          v !== d.item.version ? ui.choose("当前为 v" + v + "。恢复前需对比版本，确认后才合并保存。",
+            "Current version v" + v + ". Compare the versions before confirming a merge and save.") :
+          ui.choose("此草稿仅在本机，恢复后请保存到服务端。", "This draft is local. Save it to the server after restoring.");
+      }
+      function scan() {
+        if (!active) return;
+        try { available = find(currentResults); } catch (_) { storageIssue(); }
+        el("Pick").value = "0";
+        draw();
+      }
+      function cancelTimer() {
+        if (timer != null) clearTimeout(timer);
+        scheduled = false;
+        timer = null;
+      }
+      function clear() {
+        cancelTimer();
+        active = false;
+        owned.clear();
+        available = [];
+        el("Pick").innerHTML = "";
+        ui.set(el("Status"), "");
+        draw();
+      }
+      function begin() {
+        active = true;
+        // Independent writers avoid overwriting a second tab's unsaved work.
+        writer = window.crypto?.randomUUID?.() || Date.now().toString(36) + Math.random().toString(36).slice(2);
+        scan();
+      }
+      function remove(entry) {
+        if (localStorage.getItem(entry.key) !== entry.raw) return false;
+        localStorage.removeItem(entry.key);
+        return true;
+      }
+      function capture(items) {
+        cancelTimer();
+        if (!active) return;
+        try {
+          const keep = new Set();
+          for (const item of items) {
+            const key = keyOf(item);
+            const raw = JSON.stringify({at:Date.now(),item});
+            localStorage.setItem(key, raw);
+            keep.add(key);
+            owned.set(key, {key, raw});
+          }
+          for (const [key, old] of owned) {
+            if (!keep.has(key)) { remove(old); owned.delete(key); }
+          }
+          ui.set(el("Status"), items.length ?
+            ui.msg("已自动保存在此浏览器，尚未提交到服务端。", "Draft saved in this browser. Changes have not been submitted.") : "");
+          return true;
+        } catch (_) { storageIssue(); return false; }
+      }
+      function flush() {
+        if (!active || !scheduled) return;
+        cancelTimer();
+        try { capture(qualityReview.payload()); }
+        catch (_) {
+          ui.set(el("Status"), ui.msg("草稿只支持提取值和复核状态。排版与结构修改请另存文件。",
+            "Drafts cover extracted values and reviews. Save layout and structural edits separately."));
+        }
+      }
+      function schedule() {
+        if (!active) return;
+        cancelTimer();
+        scheduled = true;
+        if (typeof setTimeout === "function") timer = setTimeout(flush, 450);
+      }
+      function finish(entry) {
+        if (entry) {
+          try { remove(entry); } catch (_) { storageIssue(); }
+        }
+        scan();
+      }
+      el("Pick").addEventListener("change", draw);
+      el("Discard").addEventListener("click", () => {
+        const d = selected();
+        if (!d || resultRevisions.busy() || !confirm(ui.choose("确定丢弃选中的本机草稿？此操作无法撤销。",
+            "Discard the selected local draft? This cannot be undone."))) return;
+        revisionMerge.clear();
+        finish(d);
+      });
+      el("Restore").addEventListener("click", () => {
+        const d = selected();
+        if (!d?.item || resultRevisions.busy()) return;
+        try {
+          if (localStorage.getItem(d.key) !== d.raw) return scan();
+        } catch (_) { storageIssue(); return; }
+        resultRevisions.restoreDraft(d);
+      });
+      for (const id of ["languageSelect","llmGatewayLanguageSelect"]) {
+        document.getElementById(id).addEventListener("change", draw);
+      }
+      window.addEventListener?.("pagehide", flush);
+      document.addEventListener?.("visibilitychange", () => { if (document.hidden) flush(); });
+      function hasAny(results) {
+        try { return find(results, true); } catch (_) { return false; }
+      }
+      return {clear, begin, schedule, flush, capture, finish, hasAny, pending:() => !!available.length};
+    })();
+
+    const revisionMerge = (() => {
+      const el = name => document.getElementById("revisionMerge" + name);
+      const size = 20;
+      let state = null;
+      function clear() {
+        state = null;
+        el("Panel").classList.add("hidden");
+        el("Cells").innerHTML = el("Summary").textContent = "";
+      }
+      function draw() {
+        if (!state) return;
+        const {cells, page, choices, items, skipped} = state;
+        const missing = choices.filter(x => !x).length;
+        const safe = items.reduce((count, item) => count + item.changes.length, 0);
+        el("Summary").textContent = ui.choose(
+          "有 " + cells.length + " 格冲突，待选择 " + missing + " 格。另有 " + safe + " 格可直接合并。" +
+            (skipped ? skipped + " 项复核决定因服务端变更未沿用。" : ""),
+          ui.count(cells.length,"conflict") + " · " + missing + " undecided · " + safe + " other edits to merge." +
+            (skipped ? " Server changes prevented reuse of " + skipped + " review decisions." : ""));
+        el("Actions").classList.toggle("hidden", !cells.length);
+        const pages = Math.ceil(cells.length / size);
+        el("Page").textContent = (page + 1) + " / " + pages;
+        el("Prev").disabled = !page;
+        el("Next").disabled = page + 1 >= pages;
+        el("Apply").disabled = !!missing || !!state.applying;
+        el("Cells").innerHTML = cells.slice(page * size, (page + 1) * size).map((cell, j) => {
+          const index = page * size + j;
+          const label = escapeHtml(cell.file) + " · v" + cell.version + " · #" + (cell.row + 1) + " · " + escapeHtml(cell.field);
+          const button = (key, title) => {
+            const text = cell[key] == null ? ui.choose("无值","No value") : JSON.stringify(cell[key]);
+            return '<button type="button" class="btn" data-cell-index="' + index + '" data-choice="' + key +
+              '" aria-pressed="' + (choices[index] === key) + '">' + title + "\n" + escapeHtml(text) + '</button>';
+          };
+          return '<div class="merge-cell"><strong>' + label + '</strong>' +
+            button("local",ui.choose("保留本地","Keep local")) + button("server",ui.choose("采用服务端","Use server")) + '</div>';
+        }).join("");
+      }
+      function open(items, drafts, entry) {
+        if (items?.length !== drafts.length || !drafts.every((d,i) => {
+          const item = items[i];
+          return item?.task_id === d.task_id && Number.isSafeInteger(item.version) && item.version >= d.version &&
+            Array.isArray(item.changes) && Array.isArray(item.conflicts);
+        })) throw ui.error("无法核对合并版本，请重试。","Could not verify the merge versions. Try again.");
+        const files = new Map(currentResults.map(({task_id,result}) => [task_id, result.source_file || task_id]));
+        const cells = items.flatMap(item => item.conflicts.map(cell => ({...cell, version:item.version, file:files.get(item.task_id)})));
+        state = {items, drafts, entry, cells, page:0, choices:new Array(cells.length).fill(null),
+          skipped:items.reduce((n,item) => n + (item.skipped_reviews || 0),0)};
+        el("Panel").classList.remove("hidden");
+        draw();
+        el("Panel").scrollIntoView?.({block:"nearest"});
+      }
+      function resolution() {
+        let index = 0;
+        const result = [];
+        for (const {conflicts, skipped_reviews, ...item} of state.items) {
+          const changes = item.changes.slice();
+          for (const {row, field, local} of conflicts) {
+            if (state.choices[index++] === "local") changes.push({row, field, value:local});
+          }
+          if (changes.length || !item.review_delta || Object.values(item.review_delta).some(rows => rows.length)) {
+            result.push({...item,changes});
+          }
+        }
+        return result;
+      }
+      el("Cells").addEventListener("click", e => {
+        if (!state || state.applying) return;
+        const {cellIndex, choice} = e.target.dataset;
+        if (!state.cells[cellIndex] || !["local","server"].includes(choice)) return;
+        state.choices[cellIndex] = choice;
+        draw();
+      });
+      for (const choice of ["Local","Server"]) el(choice).addEventListener("click", () => {
+        if (!state || state.applying) return;
+        state.choices.fill(choice.toLowerCase());
+        draw();
+      });
+      for (const [name, step] of [["Prev",-1],["Next",1]]) el(name).addEventListener("click", () => {
+        if (!state || el(name).disabled) return;
+        state.page += step;
+        draw();
+        el("Cells").scrollTop = 0;
+      });
+      el("Cancel").addEventListener("click", () => { if (!state?.applying) clear(); });
+      el("Apply").addEventListener("click", async () => {
+        if (!state || el("Apply").disabled || resultRevisions.busy()) return;
+        const current = state;
+        current.applying = true;
+        draw();
+        try { await resultRevisions.merge(current, resolution()); }
+        finally { if (state === current) { current.applying = false; draw(); } }
+      });
+      for (const id of ["languageSelect","llmGatewayLanguageSelect"]) {
+        document.getElementById(id).addEventListener("change", draw);
+      }
+      return {open, clear, active:() => !!state};
     })();
 
     let resetRevisionComparison = () => {};
@@ -12154,6 +12575,8 @@
 
       function clear() {
         operation = original = null;
+        revisionDrafts.clear();
+        revisionMerge.clear();
         dirty = enabled = false;
         editNumber = 0;
         el("Original").classList.add("hidden");
@@ -12172,11 +12595,17 @@
         el("File").value = "0";
         history();
         ui.set(el("Status"), ui.msg("已载入服务端结果。", "Server results loaded."));
+        revisionDrafts.begin();
       }
 
       function changed() {
         if (!enabled) return;
         editNumber++;
+        revisionDrafts.schedule();
+        if (revisionMerge.active()) {
+          revisionMerge.clear();
+          ui.set(el("Status"), ui.msg("编辑已变化。请重新保存以核对冲突。","Edits changed. Save again to recheck conflicts."));
+        }
         if (dirty) return;
         dirty = true;
         controls();
@@ -12241,10 +12670,17 @@
 
       async function save() {
         if (operation || !enabled || activeRun?.exporting) return false;
+        if (revisionMerge.active()) {
+          ui.set(el("Status"), ui.msg("请先完成或取消当前合并。","Finish or cancel the current merge first."));
+          el("MergePanel").scrollIntoView?.({block:"nearest"});
+          return false;
+        }
         const token = operation = {}, generation = editNumber;
+        let drafts;
         controls();
         try {
-          const drafts = qualityReview.payload();
+          drafts = qualityReview.payload();
+          revisionDrafts.capture(drafts);
           const snapshot = qualityReview.snapshot();
           if (!drafts.length) {
             qualityReview.saved([], snapshot);
@@ -12260,6 +12696,9 @@
           response.forEach(({task_id, revision}, i) => syncSaved(tasks.get(task_id), drafts[i], revision));
           qualityReview.saved(response, snapshot);
           dirty = generation !== editNumber;
+          if (dirty) { revisionDrafts.schedule(); revisionDrafts.flush(); }
+          else revisionDrafts.capture([]);
+          revisionDrafts.finish();
           if (!dirty && docUndoStack.every(step => step.row !== undefined)) clearDocUndoStack();
           invalidateOutput();
           if (drafts.some(item => item.changes.length)) {
@@ -12274,8 +12713,120 @@
             ui.msg("修订与复核状态已保存。", "Revisions and reviews saved."));
           return !dirty;
         } catch (error) {
+          if (error.status === 409 && drafts?.length && operation === token && generation === editNumber) {
+            await compareDrafts(token, generation, drafts);
+            return false;
+          }
           if (operation === token) ui.set(el("Status"), ui.failure("保存修订失败", "Could not save revisions", error));
           return false;
+        } finally {
+          if (operation === token) { operation = null; controls(); }
+        }
+      }
+
+      function openEditor() {
+        if (currentMode() !== "pro") setMode("pro");
+        if (!previewPanel.classList.contains("show")) showPanel("previewPanel");
+        el("Panel").scrollIntoView?.({block:"nearest"});
+      }
+
+      async function compareDrafts(token, generation, drafts, entry = null) {
+        ui.set(el("Status"), ui.msg("正在核对服务端最新修订…","Checking the latest server revisions…"));
+        try {
+          const plan = await apiJson(API_BASE + "/results/revisions/plan", {
+            method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({items:drafts})
+          });
+          if (operation !== token) return;
+          if (editNumber !== generation) {
+            ui.set(el("Status"), ui.msg("对比期间编辑已变化，请重新保存。","Edits changed during comparison. Save again."));
+            return;
+          }
+          openEditor();
+          revisionMerge.open(plan.items, drafts, entry);
+          ui.set(el("Status"), ui.msg("服务端有新版本。请核对合并内容后再保存。",
+            "A newer version is available. Review the merge before saving."));
+        } catch (error) {
+          if (operation === token) ui.set(el("Status"), ui.failure("无法核对新版本，已保留本地编辑",
+            "Could not compare versions. Your local edits are retained. Reload or retry", error));
+        }
+      }
+
+      async function restoreDraft(entry) {
+        if (operation || !enabled || activeRun?.exporting) return;
+        openEditor();
+        if (dirty || docUndoStack.length) {
+          ui.set(el("Status"), ui.msg("请先保存当前编辑，再恢复另一份草稿。","Save current edits before restoring another draft."));
+          return;
+        }
+        revisionMerge.clear();
+        const token = operation = {};
+        controls();
+        try {
+          if (entry.item.version !== (entry.task.result.revision?.version || 0)) {
+            return await compareDrafts(token, editNumber, [entry.item], entry);
+          }
+          const sameRules = qualityReview.recover(entry.item);
+          changed();
+          if (revisionDrafts.capture(qualityReview.payload())) revisionDrafts.finish(entry);
+          ui.set(el("Status"), sameRules ? ui.msg("已恢复本机草稿，请核对后保存。","Local draft restored. Review and save your changes.") :
+            ui.msg("已恢复草稿。校验规则已变化，请重新复核。","Draft restored. The rules changed. Check the affected rows again."));
+        } catch (error) {
+          ui.set(el("Status"), ui.failure("无法恢复草稿","Could not restore draft",error));
+        } finally {
+          if (operation === token) { operation = null; controls(); }
+        }
+      }
+
+      async function merge(state, resolved) {
+        if (operation || !enabled || activeRun?.exporting) return;
+        const token = operation = {}, generation = editNumber;
+        const stale = () => operation !== token || editNumber !== generation;
+        const choice = selected();
+        controls();
+        ui.set(el("Status"), ui.msg("正在核对版本并合并…","Checking versions and merging…"));
+        try {
+          // Prepare fresh editor data before writing. A failed read leaves the
+          // draft and the original table untouched, even for multi-file saves.
+          const fresh = new Map();
+          for (const item of state.items) {
+            const result = await apiJson(API_BASE + "/task/" + encodeURIComponent(item.task_id) + "/result", {cache:"no-store"});
+            if (stale()) return;
+            if (!taskSucceeded({result}) || result.result_page) throw ui.error("无法读取完整结果。","Could not load the complete result.");
+            if ((result.revision?.version || 0) !== item.version) {
+              throw Object.assign(new Error("This result has changed. Reload it before saving."), {status:409});
+            }
+            fresh.set(item.task_id, result);
+          }
+          const response = resolved.length ? await submit("revisions", resolved) : [];
+          if (stale()) {
+            if (operation === token) ui.set(el("Status"), ui.msg("合并已提交，页面还有新修改。请再次保存以核对新版本。",
+              "Merge submitted. New edits are still on this page. Save again to check the latest version."));
+            return;
+          }
+          response.forEach(({task_id,revision}, i) => syncSaved({result:fresh.get(task_id)},resolved[i],revision));
+          for (const task of currentResults) {
+            if (!fresh.has(task.task_id)) continue;
+            task.result = fresh.get(task.task_id);
+            const job = activeRun?.jobs?.find(job => job.task_id === task.task_id);
+            if (job) job.result = task.result;
+          }
+          revisionDrafts.capture([]);
+          revisionDrafts.finish(state.entry);
+          invalidateOutput();
+          resetDocEditorForNewResult();
+          renderResults();
+          el("File").value = String(currentResults.indexOf(choice));
+          history();
+          ui.set(el("Status"), resolved.length ? ui.msg("合并已保存，已载入最新结果。","Merge saved. Latest results loaded.") :
+            ui.msg("已采用服务端结果，没有额外写入。","Server results loaded. No extra revision was needed."));
+        } catch (error) {
+          if (stale()) return;
+          if (error.status === 409) {
+            revisionMerge.clear();
+            await compareDrafts(token, generation, state.drafts, state.entry);
+          } else {
+            ui.set(el("Status"), ui.failure("合并失败，本地编辑仍保留","Merge failed. Local edits are retained",error));
+          }
         } finally {
           if (operation === token) { operation = null; controls(); }
         }
@@ -12311,6 +12862,7 @@
               "Restored on the server. Save the newer page edits separately and refresh."));
             return;
           }
+          revisionDrafts.capture([]);
           installResult(item, {...result, status:"completed", revision:response.revision});
           ui.set(el("Status"), ui.msg("已还原原始提取结果，复核状态已清除。", "Original values restored and reviews cleared."));
         } catch (error) {
@@ -12442,19 +12994,23 @@
         });
       }
       window.addEventListener?.("beforeunload", event => {
+        revisionDrafts.flush();
         if (dirty || operation) { event.preventDefault(); event.returnValue = ""; }
       });
       function mayLeave() {
-        return !operation && (!dirty || confirm(ui.choose("当前有未保存的修订，确定放弃并切换任务？",
-          "Discard unsaved revisions and switch tasks?")));
+        revisionDrafts.flush();
+        return !operation && (!dirty || confirm(ui.choose("修订尚未提交到服务端。请确认本机草稿已保存，仍要切换任务吗？",
+          "Changes have not been submitted. Check that the local draft was saved. Switch tasks anyway?")));
       }
-      return {begin, clear, changed, rollback, rulesKey, beforeExport, beforeEditedDownload, download, mayLeave, busy:() => !!operation, dirty:() => dirty};
+      return {begin, clear, changed, rollback, rulesKey, beforeExport, beforeEditedDownload, download, mayLeave, restoreDraft, merge,
+        busy:() => !!operation, dirty:() => dirty};
     })();
 
     const revisionCompare = (() => {
       const el = suffix => document.getElementById("revisionDiff" + suffix);
-      const selected = () => currentResults[Number(document.getElementById("revisionFile").value) || 0];
-      const savedVersion = item => item.result.revision?.version || 0;
+      const previewToggle = document.getElementById("resultPageCompare");
+      const selected = () => resultPager.active() ? resultPager.selected() : currentResults[Number(document.getElementById("revisionFile").value) || 0];
+      const savedVersion = item => resultPager.active() ? resultPager.version() : item.result.revision?.version || 0;
       const pageSize = 50, batchLimit = 100;
       let view = null;
 
@@ -12497,9 +13053,9 @@
         for (const key of ["Refresh","Pair","Only"]) el(key).disabled = disabled;
         el("BatchCsv").disabled = el("BatchJson").disabled = disabled || currentResults.length > batchLimit;
         el("Target").disabled = el("Rollback").disabled = disabled || v.latest !== v.local;
-        el("SingleCsv").disabled = el("SingleJson").disabled = disabled || !v.page?.changed;
+        el("SingleCsv").disabled = el("SingleJson").disabled = disabled || !v.page || v.page.changed === 0;
         el("Prev").disabled = disabled || !v.page || !v.offset;
-        el("Next").disabled = disabled || !v.page || v.offset + pageSize >= v.page.total;
+        el("Next").disabled = disabled || !v.page || !(v.page.has_more ?? v.offset + pageSize < v.page.total);
       }
 
       function displayText(value) {
@@ -12523,6 +13079,13 @@
         const page = pages ? " · " + (v.offset / pageSize + 1) + " / " + pages : "";
         el("Summary").textContent = ui.choose("变更 " + changed + " 格 · 筛选结果 " + total + " 格",
           ui.count(changed, "cell") + " changed · " + ui.count(total, "cell") + " in view") + page;
+        if (changed == null) {
+          const range = (v.offset + 1) + "–" + (v.offset + cells.length);
+          el("Summary").textContent = v.only ?
+            ui.choose("变更项 " + range + " · 还有更多", "Changes " + range + " · more available") :
+            ui.choose("本页变更 " + cells.filter(c => c.changed).length + " 格 · 共 " + total + " 格",
+              cells.filter(c => c.changed).length + " changed on this page · " + total + " cells total") + page;
+        }
         if (!cells.length) return;
         const headers = [ui.choose("行与字段", "Row and field"), ui.choose("之前", "Before") + " · v" + v.from,
           ui.choose("之后", "After") + " · v" + v.to];
@@ -12540,6 +13103,8 @@
           drawPage(view);
           return;
         }
+        if (view?.readonly) document.getElementById("revisionPanel").classList.add("hidden");
+        previewToggle.setAttribute("aria-expanded", "false");
         view = null;
         el("Toggle").setAttribute("aria-expanded", "false");
         el("Panel").classList.add("hidden");
@@ -12554,13 +13119,15 @@
         v.page = null;
         drawPage(v);
         ui.set(el("Status"), ui.msg("正在对比版本…", "Comparing versions…"));
-        const params = new URLSearchParams({from_version:v.from, to_version:v.to, changed_only:v.only, offset, limit:pageSize});
+        const params = new URLSearchParams({from_version:v.from, to_version:v.to, changed_only:v.only, offset, limit:pageSize, window:true});
         try {
           const page = await apiJson(taskUrl(v) + "/diff?" + params, {cache:"no-store"});
           if (!current(v) || request !== v.request) return;
           if (page?.from_version !== v.from || page.to_version !== v.to || !Array.isArray(page.cells) ||
               page.cells.length > pageSize || page.cells.some(cell => !Number.isSafeInteger(cell?.row) || cell.row < 0) ||
-              !Number.isSafeInteger(page.changed) || !Number.isSafeInteger(page.total) || page.changed < 0 || page.total < page.changed) {
+              !(Number.isSafeInteger(page.changed) && Number.isSafeInteger(page.total) && page.changed >= 0 && page.total >= page.changed ||
+                page.changed === null && typeof page.has_more === "boolean" && (v.only ?
+                  page.total === null && page.has_more : Number.isSafeInteger(page.total) && page.total >= 0))) {
             throw ui.error("差异数据无效，请刷新版本。", "Invalid comparison data. Refresh versions.");
           }
           v.page = page;
@@ -12574,8 +13141,13 @@
       async function open() {
         const item = selected();
         if (!item || resultRevisions.busy() || view?.busy || view?.loading) return;
-        const v = view = {item, local:savedVersion(item), run:activeRun, only:true, loading:true};
+        const v = view = {item, local:savedVersion(item), run:activeRun, only:true, loading:true, readonly:resultPager.active()};
         el("Panel").classList.remove("hidden");
+        if (v.readonly) {
+          previewToggle.setAttribute("aria-expanded","true");
+          document.getElementById("revisionPanel").classList.remove("hidden");
+          el("Panel").scrollIntoView?.({block:"nearest"});
+        }
         el("Toggle").setAttribute("aria-expanded", "true");
         drawVersions(v);
         drawPage(v);
@@ -12616,7 +13188,7 @@
 
       async function rollback() {
         const v = view;
-        if (!current(v) || v.busy || v.latest !== v.local || !v.versions?.has(v.target) || v.target >= v.local) return;
+        if (!current(v) || v.readonly || v.busy || v.latest !== v.local || !v.versions?.has(v.target) || v.target >= v.local) return;
         v.busy = true;
         controls(v);
         try {
@@ -12629,7 +13201,7 @@
       async function download(batch, format) {
         const v = view;
         if (!current(v) || v.loading || v.busy || !hasExportableResults() || v.run?.exporting || resultRevisions.busy() ||
-            (batch ? currentResults.length < 2 || currentResults.length > batchLimit : !v.page?.changed)) return;
+            (batch ? currentResults.length < 2 || currentResults.length > batchLimit : !v.page || v.page.changed === 0)) return;
         const ids = (batch ? currentResults : [v.item]).map(item => item.task_id);
         const params = new URLSearchParams({task_ids:ids.join(","), format});
         if (!batch) {
@@ -12651,6 +13223,7 @@
         }
       }
 
+      previewToggle.addEventListener("click", () => view ? reset(true) : open());
       el("Toggle").addEventListener("click", () => view ? reset(true) : open());
       el("Close").addEventListener("click", () => reset(true));
       el("Refresh").addEventListener("click", open);
@@ -12950,6 +13523,273 @@
       if (current >= 0) el("Sets").value = String(current);
     })();
 
+    // Keep read-only server pages separate from the editable document and its review indexes.
+    const resultPager = (() => {
+      const el = key => document.getElementById("resultPage" + key);
+      const localLimit = 50, width = 20;
+      let view = null;
+      const current = v => !!v && v === view && v.items === currentResults && v.run === activeRun;
+      const url = item => API_BASE + "/task/" + encodeURIComponent(item.task_id) + "/result";
+      function count(page) {
+        if (page.mode === "rows") return Array.isArray(page.rows) ? page.rows.length : null;
+        return page.fields && typeof page.fields === "object" && !Array.isArray(page.fields) ? Object.keys(page.fields).length : null;
+      }
+      const invalid = () => ui.error("分页结果不完整，请重新读取。", "Incomplete result page. Reload to try again.");
+      function checkPage(result, offset = 0, first = null) {
+        const info = result?.result_page;
+        if (!taskSucceeded({result}) || !info || !["rows", "fields"].includes(result.mode) ||
+            info.offset !== offset || !Number.isSafeInteger(info.limit) ||
+            info.limit < 1 || info.limit > 200 || !Number.isSafeInteger(info.total) || info.total < offset ||
+            !Number.isSafeInteger(info.version) || info.version < 0 ||
+            count(result) !== Math.min(info.limit, info.total - offset) ||
+            (result.mode === "rows" && result.rows.some(row => row != null && (typeof row !== "object" || Array.isArray(row))))) throw invalid();
+        if (first && (first.mode !== result.mode || info.limit !== first.result_page.limit ||
+            info.version !== first.result_page.version || info.total !== first.result_page.total)) {
+          throw Object.assign(invalid(), {status:409});
+        }
+      }
+      function clear() {
+        resetRevisionComparison(true);
+        view = null;
+        previewPanel.classList.remove("result-readonly");
+        el("Panel").classList.add("hidden");
+        el("Simple").classList.add("hidden");
+        el("Grid").innerHTML = el("File").innerHTML = "";
+        ui.set(el("Status"), "");
+      }
+      function notice(v, message = "", retry = null, refresh = false) {
+        v.retry = retry;
+        ui.set(el("Status"), message);
+        el("Retry").classList.toggle("hidden", !retry);
+        ui.set(el("Retry"), refresh ? ui.msg("读取最新版本", "Load latest version") : ui.msg("重试", "Retry"));
+      }
+      function controls(v) {
+        const blocked = !!v.request || v.loadingAll || !!v.stale || !v.page;
+        el("File").disabled = v.loadingAll || v.items.length === 1;
+        el("Full").disabled = blocked;
+        el("Prev").disabled = blocked || !v.offset;
+        el("Next").disabled = blocked || v.offset + v.limit >= v.total;
+        el("Jump").disabled = el("Go").disabled = blocked || v.pages <= 1;
+        el("Left").disabled = blocked || !v.left;
+        el("Right").disabled = blocked || v.left + width >= v.columns;
+      }
+      function valueHtml(cell) {
+        const value = cell && typeof cell === "object" ? cell.value : cell;
+        return '<div role="cell">' + escapeHtml(value ?? "") + '</div>';
+      }
+      function draw(v) {
+        const page = v.page;
+        if (!page) return controls(v);
+        const vertical = page.mode !== "rows", {limit, offset, total} = v;
+        const data = vertical ? Object.entries(page.fields || {}) : page.rows || [];
+        const rows = page.result_page ? data : data.slice(offset, offset + limit);
+        let names = [ui.choose("字段", "Field"), ui.choose("值", "Value")];
+        if (!vertical) {
+          const keys = new Set(resultQuality.columns(page));
+          for (const row of data) for (const key of Object.keys(row || {})) keys.add(key);
+          names = [...keys];
+        }
+        // A single sparse row may have thousands of possible headers.
+        v.columns = names.length;
+        if (v.left >= v.columns) v.left = 0;
+        names = names.slice(v.left, v.left + width);
+        const columns = (v.left + 1) + "–" + (v.left + names.length) + " / " + v.columns;
+        el("Columns").classList.toggle("hidden", v.columns <= width);
+        el("ColumnRange").textContent = ui.choose("列 ", "Columns ") + columns;
+        const version = page.result_page?.version ?? page.revision?.version ?? 0;
+        el("Version").textContent = ui.choose("已保存版本 ", "Saved version ") + version;
+        const span = (total ? offset + 1 : 0) + "–" + (offset + rows.length) + " / " + total;
+        el("Range").textContent = ui.choose((vertical ? "字段 " : "行 ") + span + " · 共 " + v.pages + " 页",
+          (vertical ? "Fields " : "Rows ") + span + " · " + ui.count(v.pages, "page"));
+        el("Jump").value = String(1 + offset / limit);
+        el("Jump").max = String(v.pages);
+        el("Grid").innerHTML = '<div role="row"><div role="columnheader">#</div>' +
+          names.map(name => '<div role="columnheader">' + escapeHtml(name) + '</div>').join("") + '</div>' +
+          rows.map((row, i) => '<div role="row"><div role="rowheader">' + (offset + i + 1) + '</div>' +
+            (vertical ? row : names.map(name => row && Object.hasOwn(row, name) ? row[name] : null))
+              .map(valueHtml).join("") + '</div>').join("");
+        el("Scroll").scrollLeft = el("Scroll").scrollTop = 0;
+        controls(v);
+      }
+      function select(v, index) {
+        resetRevisionComparison(true);
+        v.index = index;
+        el("File").value = String(index);
+        v.request = null;
+        v.stale = v.conflicts.has(index);
+        v.offset = v.left = 0;
+        v.page = v.first[index];
+        notice(v);
+        try {
+          if (v.page.result_page != null) checkPage(v.page);
+          v.total = v.page.result_page?.total ?? count(v.page) ?? 0;
+          v.limit = v.page.result_page?.limit || localLimit;
+          v.pages = Math.max(1, Math.ceil(v.total / v.limit));
+          draw(v);
+          if (v.stale) showConflict(v);
+        } catch (error) {
+          v.page = null;
+          el("Grid").innerHTML = "";
+          el("Columns").classList.add("hidden");
+          el("Range").textContent = el("Version").textContent = "";
+          controls(v);
+          notice(v, ui.failure("无法读取预览", "Could not read preview", error), () => load(v, 0, true));
+        }
+      }
+      function begin() {
+        if (current(view)) return true;
+        if (view) clear();
+        if (!currentResults.some(item => item.result?.result_page != null)) return false;
+        const v = view = {run:activeRun, items:currentResults, first:currentResults.map(item => item.result),
+          conflicts:new Set(), loadingAll:false};
+        const names = currentTaskFilenames();
+        el("File").innerHTML = v.items.map(({task_id, result}, i) => '<option value="' + i + '">' +
+          escapeHtml(names[i] || result.source_file || task_id) + '</option>').join("");
+        previewPanel.classList.add("result-readonly");
+        el("Panel").classList.remove("hidden");
+        el("Simple").classList.remove("hidden");
+        el("Draft").classList.toggle("hidden", !revisionDrafts.hasAny(currentResults));
+        select(v, 0);
+        return true;
+      }
+      function conflict(v, index) {
+        v.conflicts.add(index);
+        if (index !== v.index) return select(v, index);
+        v.stale = true;
+        v.request = null;
+        controls(v);
+        showConflict(v);
+      }
+      function showConflict(v) {
+        notice(v, ui.msg("此文件已在服务端更新。请读取最新版本后继续。原有预览保持不变。",
+          "This file has changed on the server. Load the latest version to continue. The previous preview is still shown."),
+          () => load(v, 0, true), true);
+      }
+      async function load(v, offset, refresh = false) {
+        if (!current(v) || v.request || v.loadingAll || (!refresh && (v.stale || !v.page))) return;
+        const first = v.first[v.index];
+        if (!refresh && (!first.result_page || offset === 0)) {
+          v.offset = offset;
+          v.page = first;
+          notice(v);
+          draw(v);
+          return;
+        }
+        const request = v.request = {};
+        const valid = () => current(v) && v.request === request;
+        controls(v);
+        notice(v, ui.msg("正在读取预览…", "Loading preview…"));
+        try {
+          const endpoint = url(v.items[v.index]);
+          const reply = refresh ?
+            await apiJson(endpoint, {headers:{"X-A23-Preview":"1"}, cache:"no-store"}) :
+            await apiJson(endpoint + "/page?" + new URLSearchParams({offset,limit:v.limit,version:first.result_page.version}), {cache:"no-store"});
+          if (!valid()) return;
+          if (!taskSucceeded({result:reply})) throw invalid();
+          const page = resultPayload(reply);
+          if (refresh) {
+            if (page.result_page != null) checkPage(page);
+            else if (count(page) == null) throw invalid();
+            v.first[v.index] = page;
+            v.conflicts.delete(v.index);
+            select(v, v.index);
+          } else {
+            checkPage(page, offset, first);
+            v.offset = offset;
+            v.page = page;
+            notice(v);
+            draw(v);
+          }
+        } catch (error) {
+          if (!valid()) return;
+          if (error.status === 409) conflict(v, v.index);
+          else notice(v, ui.failure("读取预览失败", "Could not load preview", error), () => load(v, offset, refresh));
+        } finally {
+          if (valid()) { v.request = null; controls(v); }
+        }
+      }
+      async function complete(destination) {
+        const v = view;
+        if (!current(v) || v.loadingAll || v.stale || !v.page) return false;
+        if (v.conflicts.size) {
+          select(v, v.conflicts.values().next().value);
+          return false;
+        }
+        v.request = null;
+        v.loadingAll = true;
+        controls(v);
+        // Commit only after every missing file has loaded with its previewed version.
+        const results = [];
+        let index = 0;
+        try {
+          for (; index < v.items.length; index++) {
+            const {task_id} = v.items[index], first = v.first[index], info = first.result_page;
+            let result = first;
+            if (info != null) {
+              checkPage(first);
+              const progress = (index + 1) + " / " + v.items.length;
+              notice(v, ui.msg("正在载入完整结果 " + progress + "…", "Loading full results " + progress + "…"));
+              const reply = await apiJson(url(v.items[index]), {cache:"no-store"});
+              if (!current(v)) return false;
+              if (!taskSucceeded({result:reply}) || reply.result_page != null) throw invalid();
+              if ((reply.revision?.version || 0) !== info.version) throw Object.assign(invalid(), {status:409});
+              result = resultPayload(reply);
+              if (!result.mode) result.mode = result.fields ? "fields" : "rows";
+              if (result.mode !== first.mode || count(result) !== info.total) throw invalid();
+            }
+            results.push({task_id, result});
+          }
+        } catch (error) {
+          if (!current(v)) return false;
+          v.loadingAll = false;
+          if (error.status === 409) conflict(v, index);
+          else {
+            controls(v);
+            notice(v, ui.failure("完整结果载入失败", "Could not load full results", error), () => complete(destination));
+          }
+          return false;
+        }
+        if (!current(v)) return false;
+        clear();
+        currentResults = results;
+        renderResults();
+        if (destination === "trace" && !revisionDrafts.pending() && previewPanel.classList.contains("show")) showPanel("tracePanel");
+        return true;
+      }
+      function jump() {
+        const v = view;
+        if (!current(v) || el("Go").disabled) return;
+        const page = Number(el("Jump").value);
+        if (!Number.isSafeInteger(page) || page < 1 || page > v.pages) {
+          notice(v, ui.msg("请输入 1 到 " + v.pages + " 之间的整数页码。", "Enter a whole page number between 1 and " + v.pages + "."));
+          return;
+        }
+        void load(v, (page - 1) * v.limit);
+      }
+      el("File").addEventListener("change", () => {
+        const index = Number(el("File").value);
+        if (current(view) && !view.loadingAll && Number.isInteger(index) && view.items[index]) select(view, index);
+      });
+      el("Jump").addEventListener("keydown", event => { if (event.key === "Enter") { event.preventDefault(); jump(); } });
+      el("Go").addEventListener("click", jump);
+      for (const [key, sign] of [["Prev",-1],["Next",1],["Left",-1],["Right",1]]) {
+        el(key).addEventListener("click", () => {
+          if (!current(view) || el(key).disabled) return;
+          if (key === "Prev" || key === "Next") void load(view, view.offset + sign * view.limit);
+          else { view.left += sign * width; draw(view); }
+        });
+      }
+      el("Full").addEventListener("click", () => complete("edit"));
+      el("Simple").addEventListener("click", () => { if (current(view)) { setMode("pro"); showPanel("previewPanel"); } });
+      el("Retry").addEventListener("click", () => { if (current(view)) view.retry?.(); });
+      el("Export").addEventListener("click", () => handleOutputDownload("auto"));
+      for (const id of ["languageSelect","llmGatewayLanguageSelect"]) {
+        document.getElementById(id).addEventListener("change", () => { if (current(view)) draw(view); });
+      }
+      return {begin, clear, complete, active:() => current(view), selected:() => view.items[view.index],
+        version:() => view.first[view.index].result_page?.version ?? view.first[view.index].revision?.version ?? 0};
+    })();
+
     function renderResultPreview(rowCount, columnCount, render) {
       // Defer the editor, including its first page, while users browse sources
       // or export in simple mode.
@@ -12963,6 +13803,7 @@
 
     function renderResults() {
       pendingResultPreview = null;
+      if (resultPager.begin()) return;
 
       const rowModeItems = currentResults.filter(item => item.result && item.result.mode === "rows");
       if (rowModeItems.length > 0) {
@@ -13523,6 +14364,7 @@
       }
 
       simpleExportBtn.disabled = !hasTask || Boolean(activeRun?.exporting);
+      document.getElementById("resultPageExport").disabled = simpleExportBtn.disabled;
       mappingUI("Sheet").disabled = Boolean(activeRun?.exporting);
       if (hasTask && mappingReview?.targets && mappingReview.busy !== Boolean(activeRun?.exporting)) {
         renderTemplateMapping();
@@ -13540,6 +14382,15 @@
     async function handleOutputDownload(format = currentOutputFormat, previewOnly = false) {
       const run = activeRun;
       if (!hasExportableResults() || !run || run.exporting) return;
+      if (previewOnly && resultPager.active()) {
+        showPanel("previewPanel");
+        if (!await resultPager.complete("edit") || run !== activeRun || run.exporting) return;
+      }
+      if (previewOnly && revisionDrafts.pending()) {
+        showPanel("previewPanel");
+        document.getElementById("revisionDraftBox").scrollIntoView?.({block:"nearest"});
+        return;
+      }
       if (resultRevisions.busy()) return;
       if (resultRevisions.dirty() && (!await resultRevisions.beforeExport() || run !== activeRun || run.exporting)) return;
       if (needsOutputTemplate(run)) {
@@ -13661,7 +14512,7 @@
       updateOutputPanelState();
 
       const generatedFilename = parseDownloadFilename(currentDownloadUrl);
-      if (loadPreview && body.classList.contains("pro-mode") && generatedFilename && canLoadResultInDocEditor(generatedFilename)) {
+      if (loadPreview && !resultPager.active() && body.classList.contains("pro-mode") && generatedFilename && canLoadResultInDocEditor(generatedFilename)) {
         await loadCurrentResultIntoDocEditor({ silent: true });
       }
     }
@@ -13984,19 +14835,21 @@
       }
     }
 
+    function resultPayload(result) {
+      // Strip only response metadata. Identically named user fields inside rows/fields are data.
+      const { queue_scope, queue_position, batch_position, elapsed_seconds, error_category, usage, batch_usage, daily_usage, ...payload } = result;
+      return payload;
+    }
+
     function publishResults(run, jobs) {
       currentTaskIds = jobs.map(job => job.task_id);
-      currentResults = jobs.map(({ task_id, result }) => {
-        // Strip only response metadata. Identically named user fields inside rows/fields are data.
-        const { queue_scope, queue_position, batch_position, elapsed_seconds, error_category, usage, batch_usage, daily_usage, ...payload } = result;
-        return { task_id, result: payload };
-      });
+      currentResults = jobs.map(({ task_id, result }) => ({task_id, result:resultPayload(result)}));
       renderResults();
       run.approved = jobs.length < run.jobs.length ? currentTaskIds.slice() : null;
       progress = 100;
       runState = "done";
       refreshProgress();
-      if (currentMode() === "pro") showPanel("tracePanel");
+      if (currentMode() === "pro") showPanel(resultPager.active() ? "previewPanel" : "tracePanel");
     }
 
     exportSuccessfulBtn.addEventListener("click", async () => {
@@ -14067,7 +14920,7 @@
           const results = await Promise.all(run.jobs.map(async job => {
             if (job.result) return job.result;
             try {
-              const result = await apiJson(`${API_BASE}/task/${encodeURIComponent(job.task_id)}/result`);
+              const result = await apiJson(`${API_BASE}/task/${encodeURIComponent(job.task_id)}/result`, {headers:{"X-A23-Preview":"1"}});
               if (!pendingPhase(result?.status) && !["parsed", "completed"].includes(result?.status) && !isFailedStatus(result?.status)) {
                 throw ui.error("服务未返回有效的任务状态。", "The server returned an invalid task status.");
               }
@@ -14285,6 +15138,7 @@
     });
 
     function resetRunResults(mode) {
+      resultPager.clear();
       resetTemplateMapping();
       extractionStarted = true;
       resetProgressView();

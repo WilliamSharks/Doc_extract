@@ -8,9 +8,11 @@ from tempfile import SpooledTemporaryFile
 
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from backend import result_exports, revision_history, storage_cleanup
+from backend import result_exports, result_pages, revision_history, storage_cleanup
+from backend.database import ResultRevision
 from backend.llm_gateway import redact_model_text
 
 
@@ -97,19 +99,66 @@ def _business_field(name):
     return label not in _INTERNAL and not label.endswith(_CREDENTIAL_SUFFIXES)
 
 
+class _PagedRows:
+    """Read a continuous slice for the full view, or stream rows for the change filter."""
+    def __init__(self, db, task_id, page, original):
+        self.db, self.task_id, self.original = db, task_id, original
+        self.total = page["result_page"]["total"]
+
+    def __len__(self):
+        return self.total
+
+    def __iter__(self):
+        # Preserve the unmasked business values until _cell compares them.
+        return result_pages.iter_rows(self.db, self.task_id, original=self.original, raw=True)
+
+    def read(self, first, last):
+        if first >= self.total:
+            return []
+        return list(result_pages.iter_rows(self.db, self.task_id, original=self.original, raw=True,
+                                           offset=first, limit=last - first + 1))
+
+
+def _paged_pair(db, task_id, start, end):
+    """Only the baseline and current SQLite rows support direct projection."""
+    # Decide from the version number alone. A historical comparison should
+    # never require reading the current extraction or its source document.
+    latest = db.scalar(select(ResultRevision.version).where(ResultRevision.task_id == task_id)) or 0
+    end = latest if end is None else end
+    if not {start, end} <= {0, latest}:
+        return None
+    pages = {}
+    for version in dict.fromkeys((start, end)):
+        # A zero-width internal read returns shape and columns only.
+        page = result_pages.read_page(db, task_id, version=latest, original=version != latest, limit=0, raw=True)
+        if page.get("mode") != "rows" or not page["result_page"]["total"]:
+            return None
+        pages[version] = page
+    columns = dict.fromkeys(pages[start]["columns"])
+    columns.update(dict.fromkeys(pages[end]["columns"]))
+    left = _PagedRows(db, task_id, pages[start], start != latest)
+    right = left if start == end else _PagedRows(db, task_id, pages[end], end != latest)
+    return start, left, end, right, columns
+
+
 class _Comparison:
-    def __init__(self, db, task_id, start, end):
-        self.end, new, _ = revision_history.read_snapshot(db, task_id, end)
-        if start == self.end:
-            self.start, old = start, new
+    def __init__(self, db, task_id, start, end, *, window=False):
+        pair = _paged_pair(db, task_id, start, end) if window and db.get_bind().dialect.name == "sqlite" else None
+        if pair:
+            self.start, self.old, self.end, self.new, columns = pair
+            self.vertical = False
         else:
-            self.start, old, _ = revision_history.read_snapshot(db, task_id, start)
-        self.vertical = old.get("mode", "fields") == "fields"
-        if self.vertical != (new.get("mode", "fields") == "fields"):
-            raise HTTPException(409, _LAYOUT)
-        columns = {}
-        self.old = _rows(old, columns)
-        self.new = self.old if old is new else _rows(new, columns)
+            self.end, new, _ = revision_history.read_snapshot(db, task_id, end)
+            if start == self.end:
+                self.start, old = start, new
+            else:
+                self.start, old, _ = revision_history.read_snapshot(db, task_id, start)
+            self.vertical = old.get("mode", "fields") == "fields"
+            if self.vertical != (new.get("mode", "fields") == "fields"):
+                raise HTTPException(409, _LAYOUT)
+            columns = {}
+            self.old = _rows(old, columns)
+            self.new = self.old if old is new else _rows(new, columns)
         self.names = [name for name in columns if _business_field(name)]
         if not self.names:
             raise HTTPException(409, _LAYOUT)
@@ -148,26 +197,47 @@ class _Comparison:
                 if cell["changed"]:
                     yield cell
 
-    def cell_at(self, index):
-        row, column = divmod(index, len(self.names))
-        left = self.old[row] if row < len(self.old) else None
-        right = self.new[row] if row < len(self.new) else None
-        return self._cell(row, self.names[column], left or {}, right or {})
+    def visible_cells(self, offset, limit):
+        stop = min(offset + limit, self.size)
+        if offset >= stop:
+            return []
+        width = len(self.names)
+        first, last = offset // width, (stop - 1) // width
+        if isinstance(self.old, _PagedRows):
+            left = self.old.read(first, last)
+            right = left if self.old is self.new else self.new.read(first, last)
+        else:
+            left, right = self.old[first:last + 1], self.new[first:last + 1]
+        cells = []
+        for i in range(offset, stop):
+            row, column = divmod(i, width)
+            pos = row - first
+            before = left[pos] if pos < len(left) else None
+            after = right[pos] if pos < len(right) else None
+            cells.append(self._cell(row, self.names[column], before or {}, after or {}))
+        return cells
 
 
-def compare(db, task_id, start, end, changed_only, offset, limit):
+def compare(db, task_id, start, end, changed_only, offset, limit, *, window=False):
     with _snapshot(db):
-        view = _Comparison(db, task_id, start, end)
+        view = _Comparison(db, task_id, start, end, window=window)
+        page = dict(from_version=view.start, to_version=view.end)
+        if window and not changed_only:
+            return dict(page, total=view.size, changed=None, has_more=offset + limit < view.size,
+                        cells=view.visible_cells(offset, limit))
         changed = 0
         cells = []
         for item in view.changed_cells():
+            if window and changed == offset + limit:
+                return dict(page, changed=None, total=None, has_more=True, cells=cells)
             if changed_only and offset <= changed < offset + limit:
                 cells.append(item)
             changed += 1
         if not changed_only:
-            cells = [view.cell_at(i) for i in range(offset, min(offset + limit, view.size))]
-        return dict(from_version=view.start, to_version=view.end, changed=changed,
-                    total=changed if changed_only else view.size, cells=cells)
+            cells = view.visible_cells(offset, limit)
+        if window:
+            page["has_more"] = False
+        return dict(page, changed=changed, total=changed if changed_only else view.size, cells=cells)
 
 
 class _Download(StreamingResponse):

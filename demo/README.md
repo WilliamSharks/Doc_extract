@@ -128,21 +128,35 @@ Recent operations include successful, blocked and failed compactions. The report
 - Source lookup pages large result tables. Searching can locate a row on a different page. Exports use the full selected results.
 - Check partial export notices for skipped files and their reasons. Template fills also report omitted records, missing fields, and protected values. If an export fails, correct the mapping or template and retry the export from the completed results.
 
+### Preview large results
+
+For results over 300 rows or fields, 6,000 cells or 1 MiB of saved JSON, the browser requests a read-only first page. Select a file, jump to a page or move across wide tables in groups of 20 columns. **Compare saved versions** loads differences on demand. **Export full results**, template mapping and template downloads use complete saved results even when only one page is visible.
+
+Set `A23_RESULT_PAGE_SIZE` to 10–200 rows or fields before starting the service. The default is 100, including when the setting is invalid. If the file changes while you browse, choose **Load latest version**. **Edit and review all results**, source lookup and opening a filled template for editing load the complete results for all files. Allow extra time and memory for this step.
+
 ### Review extracted results
 
 1. Choose **Review extracted results** after a single extraction or batch. The page checks the available results locally, without model requests or confidence scores. Open **Only show rows needing review** to focus on flagged rows.
 2. Check the reason and select **Locate** to edit the cell. Orange outlines indicate pending review. A corrected row stays on the list until you choose **Confirm review**. Green outlines indicate confirmed rows. Turn the filter off to reopen a row or use table-wide tools.
-3. Choose **Save revisions and reviews** to save changed values and confirmations across the current files together. Wait for the saved message before refreshing. If another editor has changed a task, the server rejects the whole save. Preserve any unsaved changes separately and reload the latest results before trying again.
+3. Choose **Save revisions and reviews** to save changed values and confirmations across the current files together. Wait for the server confirmation. If another editor has changed a task, the service rejects the whole save and the page offers a comparison.
 4. Choose a file to see its version and recent changes. **View original** opens a read-only copy of the extraction before its first revision. **Restore original** asks for confirmation, restores the selected file and clears its review decisions. Previously downloaded files are unchanged.
 5. Use the **Excel**, **CSV** or **JSON** buttons in the review panel for all saved results. Normal Excel and Word template fills also read the latest saved values. The review filter never limits the export. Pending rows are included. The CSV uses UTF-8 with a BOM and protects formula-like strings with a leading apostrophe. The JSON file contains `columns` and `rows`, preserving unedited value types.
 
 Revisions address existing value cells. Edits to a cell are stored as text. To keep formatting, change the table layout or edit a filled workbook, use **Save and download**. For ordinary value edits this saves revisions first. A separate file can preserve layout changes that cannot be written back to the original fields. Review markers are excluded from downloads.
 
-Large results open in pages of up to 150 rows. Edit values on any page, jump to a row from the review list or undo a value edit across pages. Saves include edited cells and review decisions across all pages, including hidden rows. The browser skips unchanged files. Changing the review rules can require a fresh list of review decisions. Choose **Expand full table** before using formatting, structural tools or AI adjustments. Expansion uses more memory.
+The full editor displays large results in pages of up to 150 rows. Edit values on any page, jump to a row from the review list or undo a value edit across pages. Saves include edited cells and review decisions across all pages, including hidden rows. The browser skips unchanged files. Changing the review rules can require a fresh list of review decisions. Choose **Expand full table** before using formatting, structural tools or AI adjustments. Expansion uses more memory.
 
 The service accepts up to 10,000 changed cells per task by default. Set `A23_REVISION_MAX_CHANGES` to a whole number from 1 to 100,000 to adjust this limit. Invalid settings use the default. A single save accepts at most 100 tasks, 100,000 changes and 16 MiB of JSON.
 
 Checks flag empty detail rows, later copies of an identical row, missing core values and unrecognized amount, number or date formats. They use recognized English and Chinese headers, including names, IDs, amounts, quantities and dates, plus explicit required markers. Each file supplies its own headers. Dates should use a year-first format such as `2024-02-29`. Unusual formats and legitimate repeated rows may need manual confirmation. A clean check cannot establish that a value agrees with its source.
+
+### Restore local drafts and resolve conflicts
+
+The editor automatically saves changed values and review decisions in this browser after a short pause. Drafts are separate for each service, task, base version and editing session. On reopening the task, choose **Restore draft** to inspect unsaved edits or **Discard draft** to remove the selected copy. A matching draft stays local until you save. A successful save clears that copy and keeps newer edits made during the request. Edits in other tabs remain separate.
+
+Drafts can contain sensitive business values in plain text. Use a trusted browser profile. Clearing site data deletes local drafts. If storage is unavailable or full, the page warns you to save to the server. Layout changes, formatting, AI changes to table structure and filled templates require a separate file. Local drafts do not affect downloads.
+
+If the server has a newer version, the service compares your edits with the saved base and current values. Cells edited differently by both sides require a choice. Select **Keep local** or **Use server** for each cell, or set all choices together and adjust exceptions. **Merge and save choices** keeps independent changes and checks versions again. An intervening save requires another comparison. Review any affected rows. An expired base or incompatible layout prevents a safe merge and leaves the draft available.
 
 ### Compare, download and recover saved changes
 
@@ -215,6 +229,7 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `backend/database.py`, `backend/database_maintenance.py` | SQLAlchemy data layer, SQLite health counters and guarded manual compaction |
 | `backend/result_revisions.py`, `backend/result_exports.py` | Versioned edits, original snapshots, review history and streamed CSV and JSON downloads |
 | `backend/revision_history.py`, `backend/revision_diffs.py` | Retained versions, rollback, cell comparisons and change downloads |
+| `backend/result_pages.py`, `backend/revision_merge.py` | Version-checked preview pages and three-way merge planning |
 | `backend/model_endpoint.py`, `backend/model_limits.py` | Model transport, request concurrency, spacing and bounded retries |
 | `backend/model_usage.py`, `backend/usage_reports.py` | Usage counters, budgets, warnings, trends, exports and retention |
 | `backend/batch_history.py` | Ordered batch records, retention, recovery, and retry checks |

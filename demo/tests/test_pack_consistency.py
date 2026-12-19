@@ -38,6 +38,8 @@ class WindowsPackConsistencyTests(unittest.TestCase):
                     tuple(name for name in files if name != 'backend/result_exports.py'),
                     tuple(name for name in files if name != 'backend/revision_history.py'),
                     tuple(name for name in files if name != 'backend/revision_diffs.py'),
+                    tuple(name for name in files if name != 'backend/revision_merge.py'),
+                    tuple(name for name in files if name != 'backend/result_pages.py'),
                     files + ('main.py',), files + ('MAIN.py',)):
             with self.subTest(size=len(bad)), patch.object(verify, 'PRODUCT_FILES', bad):
                 with self.assertRaises(verify.Invalid):
@@ -99,6 +101,7 @@ class WindowsPackConsistencyTests(unittest.TestCase):
                         b'A23_DAILY_REQUEST_BUDGET', b'A23_DAILY_TOKEN_BUDGET',
                         b'A23_BUDGET_WARNING_PERCENT', b'A23_USAGE_RETENTION_DAYS', b'A23_SQLITE_TIMEOUT',
                         b'A23_REVISION_MAX_CHANGES', b'A23_REVISION_HISTORY_LIMIT',
+                        b'A23_RESULT_PAGE_SIZE',
                         b'A23_STORAGE_RETENTION_DAYS', b'A23_TEMP_RETENTION_HOURS'):
             self.assertIn(setting + b'=', self.files['.env.example'].splitlines())
             self.assertIn(setting, readme)

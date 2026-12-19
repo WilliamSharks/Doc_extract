@@ -149,6 +149,6 @@ def create_app(*, title, local_sessions=False, lifespan=None):
 
     app.add_middleware(CORSMiddleware, allow_origins=_origins(), allow_credentials=True,
                        allow_methods=['GET', 'HEAD', 'POST', 'DELETE', 'PUT', 'PATCH'],
-                       allow_headers=['Authorization', 'X-A23-Token', 'Content-Type'],
+                       allow_headers=['Authorization', 'X-A23-Token', 'Content-Type', 'X-A23-Preview'],
                        expose_headers=['Content-Disposition', EXPORT_SUMMARY_HEADER])
     return app
