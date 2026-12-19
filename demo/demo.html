@@ -3412,7 +3412,7 @@
   </script>
 
   <script>
-    async function downloadResult(url) {
+    async function downloadResult(url, run = null) {
       const response = await apiFetch(url);
       if (!response.ok) throw ui.error(`下载失败（HTTP ${response.status}）`, `Download failed (HTTP ${response.status})`);
       const disposition = response.headers.get("Content-Disposition") || "";
@@ -3420,7 +3420,9 @@
       const plain = disposition.match(/filename="([^"]+)"/i);
       const anchor = document.createElement("a");
       anchor.download = encoded ? decodeURIComponent(encoded[1]) : plain ? plain[1] : "Extraction_Results";
-      anchor.href = URL.createObjectURL(await response.blob());
+      const blob = await response.blob();
+      if (run && run !== activeRun) return;
+      anchor.href = URL.createObjectURL(blob);
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
@@ -3498,7 +3500,7 @@
     let currentBatchId = "";
     let currentResults = [];
     let currentDownloadUrl = "";
-    let pollTimer = null;
+    let activeRun = null;
     let currentResultMode = "fields";
     let currentRowColumns = [];
     let currentRowData = [];
@@ -4238,6 +4240,7 @@
         loaded: false
       };
       if (docEditor) docEditor.innerHTML = "";
+      if (docAiCommandBtn) ui.set(docAiCommandBtn, "AI调整");
       lastSelectedTableRow = null;
       clearDocUndoStack();
       setDocEditorEnabled(false);
@@ -4879,6 +4882,8 @@
     }
 
     async function loadCurrentResultIntoDocEditor(options = {}) {
+      const run = activeRun;
+      const sourceUrl = currentDownloadUrl;
       const silent = Boolean(options && options.silent);
       const filename = parseDownloadFilename(currentDownloadUrl);
       if (!currentDownloadUrl) {
@@ -4898,6 +4903,7 @@
         if (filename) {
           const sourceApi = /\.xlsx$/i.test(filename) ? "/table/edit/source" : "/document/edit/source";
           const data = await apiJson(`${API_BASE}${sourceApi}?filename=${encodeURIComponent(filename)}`);
+          if (run !== activeRun || sourceUrl !== currentDownloadUrl) return;
           if (!data || typeof data.html !== "string") {
             throw new Error(ui.text("后端未返回可编辑表格"));
           }
@@ -4950,6 +4956,7 @@
         const firstCell = docEditor.querySelector("td,th");
         if (firstCell) firstCell.focus();
       } catch (error) {
+        if (run !== activeRun || sourceUrl !== currentDownloadUrl) return;
         setDocEditorEnabled(false);
         setDocStatus(ui.failure("载入失败", "Load failed", error));
         setDocFlowStatus("载入失败。请确认后端已增加 /table/edit/source 与 /document/edit/source 接口，且结果文件仍在 test_files 目录中。");
@@ -5215,6 +5222,7 @@
     }
 
     async function runAiTableCommand() {
+      const run = activeRun;
       if (!currentDocumentEdit.loaded || !docEditor || docEditor.contentEditable !== "true") {
         alert(ui.text("请先载入或生成结果表格。"));
         return;
@@ -5255,6 +5263,7 @@
           })
         });
 
+        if (run !== activeRun) return;
         const tableHtml = data.table_html || data.html || "";
         if (!tableHtml) throw new Error(ui.text("后端未返回调整后的表格"));
         const currentTable = docEditor.querySelector("table");
@@ -5279,14 +5288,15 @@
         setDocStatus(data.message || "AI 已完成表格调整。请检查结果后保存下载。");
         setDocFlowStatus("AI 已按自然语言命令完成表格调整，预览区内容已更新。确认无误后可点击“保存并下载”。");
       } catch (error) {
+        if (run !== activeRun) return;
         setDocStatus(ui.failure("AI 调整失败", "AI edit failed", error));
         alert(ui.text(ui.failure("AI 调整表格失败", "Could not apply AI edits", error)));
       } finally {
-        if (docAiCommandBtn) {
+        if (run === activeRun && docAiCommandBtn) {
           ui.set(docAiCommandBtn, "AI调整");
           docAiCommandBtn.disabled = !currentDocumentEdit.loaded;
         }
-        if (docAiCommandInput) {
+        if (run === activeRun && docAiCommandInput) {
           docAiCommandInput.disabled = !currentDocumentEdit.loaded;
           if (!docAiCommandInput.disabled) docAiCommandInput.focus();
         }
@@ -5294,7 +5304,8 @@
     }
 
     async function saveEditedDocumentToServer() {
-      if (!currentDocumentEdit.loaded || !docEditor) {
+      const run = activeRun;
+      if (!hasExportableResults() || !currentDocumentEdit.loaded || !docEditor) {
         alert(ui.text("请先载入当前结果表格再保存。"));
         return;
       }
@@ -5327,6 +5338,7 @@
           })
         });
 
+        if (run !== activeRun) return;
         currentDocumentEdit.savedFilename = res.filename || "";
         currentDocumentEdit.savedDownloadUrl = res.download_url ? `${API_BASE}${res.download_url}` : "";
         if (currentDocumentEdit.savedDownloadUrl && !downloadUrlLooksLikeKind(currentDocumentEdit.savedDownloadUrl, expectedKind)) {
@@ -5335,11 +5347,13 @@
         if (currentDocumentEdit.savedDownloadUrl) {
           currentDownloadUrl = currentDocumentEdit.savedDownloadUrl;
           updateMenuAvailability();
-          await downloadResult(currentDocumentEdit.savedDownloadUrl);
+          await downloadResult(currentDocumentEdit.savedDownloadUrl, run);
+          if (run !== activeRun) return;
         }
         setDocStatus(ui.msg("已保存为处理后表格：" + (res.filename || ""), "Edited table saved: " + (res.filename || "")));
         setDocFlowStatus("表格编辑结果已回写到主程序结果文件链路，可在历史文件中再次下载。" );
       } catch (error) {
+        if (run !== activeRun) return;
         setDocStatus(ui.failure("保存失败", "Save failed", error));
         alert(ui.text(ui.failure("保存处理后表格失败", "Could not save the edited table", error)));
       }
@@ -5349,19 +5363,8 @@
     function resetProgressView() {
       progress = 0;
       runState = "idle";
-
-      progressBar.style.width = "0%";
-      ui.set(progressStatus, "未开始");
-      ui.set(step1, "等待");
-      ui.set(step2, "等待");
-      ui.set(step3, "等待");
-      ui.set(step4, "等待");
-
-      if (simpleProgressBar) simpleProgressBar.style.width = "0%";
-      if (simpleProgressStatus) simpleProgressStatus.textContent = "0%";
-      if (simpleExportBtn) simpleExportBtn.classList.add("hidden");
       if (simpleProgressPanel) simpleProgressPanel.classList.add("hidden");
-      updateOutputPanelState();
+      refreshProgress();
     }
 
     function refreshProgress() {
@@ -5373,24 +5376,26 @@
         runState === "error" ? "解析失败" :
         "未开始";
 
-      const s1 = progress >= 10 ? "完成" : (runState === "running" ? "处理中" : "等待");
-      const s2 = progress >= 35 ? "完成" : (progress >= 10 ? "处理中" : "等待");
-      const s3 = progress >= 70 ? "完成" : (progress >= 35 ? "处理中" : "等待");
-      const s4 = progress >= 100 ? "完成" : (progress >= 70 ? "处理中" : "等待");
+      const active = runState === "running" || runState === "paused";
+      startBtn.disabled = active;
+      pauseResumeBtn.disabled = !active || progress === 0;
+      ui.set(pauseResumeBtn, runState === "paused" ? "继续" : "暂停");
+      stopBtn.disabled = simpleStopBtn.disabled = !active;
 
       progressBar.style.width = `${progress}%`;
       ui.set(progressStatus, statusText);
-      ui.set(step1, s1);
-      ui.set(step2, s2);
-      ui.set(step3, s3);
-      ui.set(step4, s4);
+      const stages = [10, 35, 70, 100];
+      const currentStep = stages.findIndex(limit => progress < limit);
+      const stepStatus = runState === "running" ? "处理中" :
+        runState === "paused" || runState === "error" ? statusText : "等待";
+      [step1, step2, step3, step4].forEach((step, index) => {
+        ui.set(step, progress >= stages[index] ? "完成" : index === currentStep ? stepStatus : "等待");
+      });
 
       if (simpleProgressBar) simpleProgressBar.style.width = `${progress}%`;
-      if (simpleProgressStatus) simpleProgressStatus.textContent = `${progress}%`;
-
-      if (runState === "done" && body.classList.contains("simple-mode") && simpleExportBtn) {
-        simpleExportBtn.classList.remove("hidden");
-      }
+      if (simpleProgressStatus) ui.set(simpleProgressStatus,
+        runState === "stopped" || runState === "error" ? statusText : `${progress}%`);
+      simpleExportBtn.classList.toggle("hidden", !hasExportableResults());
       updateOutputPanelState();
     }
 
@@ -5413,7 +5418,7 @@
       return res.json();
     }
 
-    async function startBackendFlow(mode) {
+    async function startBackendFlow(mode, run) {
       const files = state[mode].sourceFiles;
       const styleFile = freezeActiveOutputTemplate(mode);
       explainDocxSourceWithoutTemplate(mode);
@@ -5428,7 +5433,8 @@
           body: uploadForm
         });
 
-        currentTaskIds = [uploadRes.task_id];
+        if (run !== activeRun) return;
+        if (!uploadRes?.task_id) throw ui.error("服务未返回任务编号。", "The server returned no task ID.");
 
         const parseForm = new FormData();
         parseForm.append("task_id", uploadRes.task_id);
@@ -5442,6 +5448,7 @@
           method: "POST",
           body: parseForm
         });
+        if (run === activeRun) currentTaskIds = [uploadRes.task_id];
       } else {
         const batchForm = new FormData();
         files.forEach(file => batchForm.append("files", file));
@@ -5456,7 +5463,11 @@
           body: batchForm
         });
 
-        currentTaskIds = (batchRes.tasks || []).map(item => item.task_id);
+        if (run !== activeRun) return;
+        if (!Array.isArray(batchRes?.tasks) || !batchRes.tasks.length || batchRes.tasks.some(item => !item?.task_id)) {
+          throw ui.error("服务未返回有效的批量任务编号。", "The server returned invalid batch task IDs.");
+        }
+        currentTaskIds = batchRes.tasks.map(item => item.task_id);
         currentBatchId = batchRes.batch_id || "";
       }
     }
@@ -8877,8 +8888,12 @@
       updateOutputPanelState();
     }
 
+    function hasExportableResults() {
+      return runState === "done" && currentTaskIds.length > 0;
+    }
+
     function updateOutputPanelState(message = "") {
-      const hasTask = currentTaskIds.length > 0;
+      const hasTask = hasExportableResults();
       const filename = parseDownloadFilename(currentDownloadUrl);
       const selectedFormat = normalizeOutputFormat(currentOutputFormat);
       const resolvedFormat = resolveRequestedOutputFormat(selectedFormat);
@@ -8908,34 +8923,38 @@
         }
       }
 
-      if (outputDownloadBtn) outputDownloadBtn.disabled = !hasTask || runState === "running" || runState === "paused";
-      if (outputOpenBtn) outputOpenBtn.disabled = !currentDownloadUrl;
-      if (outputCopyLinkBtn) outputCopyLinkBtn.disabled = !currentDownloadUrl;
+      simpleExportBtn.disabled = !hasTask || Boolean(activeRun?.exporting);
+      if (outputDownloadBtn) outputDownloadBtn.disabled = simpleExportBtn.disabled;
+      if (outputOpenBtn) outputOpenBtn.disabled = !hasTask || !currentDownloadUrl;
+      if (outputCopyLinkBtn) outputCopyLinkBtn.disabled = !hasTask || !currentDownloadUrl;
 
       document.querySelectorAll(".output-format-card").forEach(card => {
         card.classList.toggle("active", card.dataset.outputFormat === selectedFormat);
       });
     }
 
-    async function handleOutputDownload() {
+    async function handleOutputDownload(format = currentOutputFormat) {
+      const run = activeRun;
+      if (!hasExportableResults() || !run || run.exporting) return;
+      run.exporting = true;
       try {
-        if (!currentTaskIds.length) {
-          alert(ui.text("当前没有可导出的结果。"));
-          return;
-        }
-        const format = normalizeOutputFormat(currentOutputFormat);
         updateOutputPanelState("正在生成下载链接...");
         await buildDownloadUrl(activeOutputMode || currentMode(), format);
+        if (run !== activeRun) return;
         if (!currentDownloadUrl) {
           alert(ui.text("当前没有可导出的结果。"));
           updateOutputPanelState();
           return;
         }
         updateOutputPanelState("已生成下载链接，正在打开文件。");
-        await downloadResult(currentDownloadUrl);
+        await downloadResult(currentDownloadUrl, run);
       } catch (error) {
+        if (run !== activeRun) return;
         updateOutputPanelState(ui.failure("导出失败", "Export failed", error));
         alert(ui.text(ui.failure("导出失败", "Export failed", error)));
+      } finally {
+        run.exporting = false;
+        if (run === activeRun) updateOutputPanelState();
       }
     }
 
@@ -8965,41 +8984,29 @@
     }
 
     async function buildDownloadUrl(mode, requestedFormat = "auto") {
+      if (!hasExportableResults()) return;
+      const run = activeRun;
       const requested = normalizeOutputFormat(requestedFormat);
       const resolvedFormat = resolveRequestedOutputFormat(requested);
       const styleFile = activeOutputTemplateFile || state[mode].styleFile || null;
       const outputTemplateKind = styleFile ? assertSupportedOutputTemplate(styleFile) : activeOutputTemplateKind;
       updateExportButtonByTemplate(styleFile, outputTemplateKind);
 
-      if (!currentTaskIds.length) {
-        currentDownloadUrl = "";
-        updateOutputPanelState();
-        return;
-      }
-
       const shouldUseTemplate = Boolean(styleFile && (requested === "auto" || isTemplateCompatibleWithFormat(styleFile, requested)));
 
       if (shouldUseTemplate) {
         const form = new FormData();
-        if (currentTaskIds.length === 1) {
-          form.append("task_id", currentTaskIds[0]);
-          form.append("template_file", styleFile);
-          const res = await apiJson(`${API_BASE}/autofill`, {
-            method: "POST",
-            body: form
-          });
-          currentDownloadUrl = `${API_BASE}${res.download_url}`;
-          assertDownloadUrlMatchesTemplate(currentDownloadUrl, outputTemplateKind, styleFile);
-        } else {
-          form.append("task_ids", currentTaskIds.join(","));
-          form.append("template_file", styleFile);
-          const res = await apiJson(`${API_BASE}/autofill/batch`, {
-            method: "POST",
-            body: form
-          });
-          currentDownloadUrl = `${API_BASE}${res.download_url}`;
-          assertDownloadUrlMatchesTemplate(currentDownloadUrl, outputTemplateKind, styleFile);
-        }
+        const batch = currentTaskIds.length > 1;
+        form.append(batch ? "task_ids" : "task_id", currentTaskIds.join(","));
+        form.append("template_file", styleFile);
+        const res = await apiJson(`${API_BASE}/autofill${batch ? "/batch" : ""}`, {
+          method: "POST",
+          body: form
+        });
+        if (run !== activeRun) return;
+        const downloadUrl = res?.download_url ? `${API_BASE}${res.download_url}` : "";
+        assertDownloadUrlMatchesTemplate(downloadUrl, outputTemplateKind, styleFile);
+        currentDownloadUrl = downloadUrl;
       } else if (requested === "auto" && !styleFile && outputTemplateKind === "docx_default") {
         currentDownloadUrl = buildDirectExportUrl("docx");
       } else {
@@ -9016,15 +9023,27 @@
       }
     }
 
-    async function pollTasks(mode) {
+    function stopTracking() {
+      if (runState !== "running" && runState !== "paused") return;
+      clearInterval(activeRun.timer);
+      activeRun = null;
+      runState = "stopped";
+      progress = 0;
+      refreshProgress();
+      updateOutputPanelState("任务已终止。");
+    }
 
-      clearInterval(pollTimer);
-      runState = "running";
+    function pollTasks(mode, run) {
       progress = 5;
       refreshProgress();
 
-      pollTimer = setInterval(async () => {
-        if (runState !== "running") return;
+      let pending = false;
+      run.timer = setInterval(async () => {
+        if (run !== activeRun || runState !== "running" || pending) return;
+        pending = true;
+        // Even a quick pause and resume invalidates the outstanding response.
+        const pauseVersion = run.pauseVersion;
+        const stale = () => run !== activeRun || pauseVersion !== run.pauseVersion;
 
         try {
           const settled = await Promise.all(currentTaskIds.map(async (taskId) => {
@@ -9032,7 +9051,11 @@
             return { task_id: taskId, result };
           }));
 
-          currentResults = settled;
+          if (stale()) return;
+          if (settled.some(item => item.result.status === "cancelled")) {
+            stopTracking();
+            return;
+          }
 
           const total = settled.length;
           let doneCount = 0;
@@ -9045,7 +9068,7 @@
           });
 
           if (errorCount > 0) {
-            clearInterval(pollTimer);
+            clearInterval(run.timer);
             runState = "error";
             refreshProgress();
 
@@ -9072,30 +9095,35 @@
           refreshProgress();
 
           if (doneCount === total) {
-            clearInterval(pollTimer);
+            clearInterval(run.timer);
+            currentResults = settled;
+            renderResults();
             progress = 100;
             runState = "done";
+            run.exporting = true;
             refreshProgress();
-            if (mode === "pro") {
-              showPanel("tracePanel");
-            }
-            renderResults();
-            await buildDownloadUrl(mode);
-            if (mode === "pro") {
-              await retainSuccessfulHistoryFiles();
-            }
-
-            if (mode === "pro") {
-              showPanel("tracePanel");
-            } else {
-              simpleExportBtn.classList.remove("hidden");
+            if (mode === "pro") showPanel("tracePanel");
+            try {
+              await buildDownloadUrl(mode);
+              if (!stale() && mode === "pro") await retainSuccessfulHistoryFiles();
+            } catch (error) {
+              if (!stale()) {
+                const message = ui.failure("提取已完成，但导出失败", "Extraction complete. Export failed", error);
+                alert(ui.text(message) + ui.choose("。可重新导出，无需再次提取。", " You can retry without extracting again."));
+              }
+            } finally {
+              run.exporting = false;
+              if (!stale()) updateOutputPanelState();
             }
           }
         } catch (error) {
-          clearInterval(pollTimer);
+          if (stale()) return;
+          clearInterval(run.timer);
           runState = "error";
           refreshProgress();
           alert(ui.text(ui.failure("任务处理失败", "Task failed", error)));
+        } finally {
+          pending = false;
         }
       }, 1500);
     }
@@ -9228,6 +9256,7 @@
     });
 
     startBtn.addEventListener("click", async () => {
+      if (startBtn.disabled) return;
       const mode = currentMode();
       const files = state[mode].sourceFiles;
       if (files.length === 0) {
@@ -9235,6 +9264,8 @@
         return;
       }
 
+      const run = { pauseVersion: 0 };
+      activeRun = run;
       try {
         extractionStarted = true;
         updateMenuAvailability();
@@ -9254,6 +9285,7 @@
         currentSourceFile = "";
         currentSourceColumns = [];
         currentSourceHeaderMap = {};
+        renderTraceLocator();
 
         if (mode === "pro") {
           showPanel("progressPanel");
@@ -9263,9 +9295,12 @@
           simpleExportBtn.classList.add("hidden");
         }
 
-        await startBackendFlow(mode);
-        await pollTasks(mode);
+        runState = "running";
+        refreshProgress();
+        await startBackendFlow(mode, run);
+        if (run === activeRun) pollTasks(mode, run);
       } catch (error) {
+        if (run !== activeRun) return;
         runState = "error";
         refreshProgress();
         alert(ui.text(ui.failure("启动任务失败", "Could not start task", error)));
@@ -9273,57 +9308,24 @@
     });
 
     pauseResumeBtn.addEventListener("click", () => {
+      if (pauseResumeBtn.disabled) return;
       if (runState === "running") {
+        activeRun.pauseVersion++;
         runState = "paused";
-        ui.set(pauseResumeBtn, "继续");
         refreshProgress();
       } else if (runState === "paused") {
         runState = "running";
-        ui.set(pauseResumeBtn, "暂停");
         refreshProgress();
       }
     });
 
-    stopBtn.addEventListener("click", () => {
-      clearInterval(pollTimer);
-      runState = "stopped";
-      ui.set(pauseResumeBtn, "暂停");
-      progress = 0;
-      progressBar.style.width = "0%";
-      ui.set(progressStatus, "已终止");
-      ui.set(step1, "等待");
-      ui.set(step2, "等待");
-      ui.set(step3, "等待");
-      ui.set(step4, "等待");
-      updateOutputPanelState("任务已终止。");
-    });
-
+    stopBtn.addEventListener("click", stopTracking);
     simpleStopBtn.addEventListener("click", () => {
-      clearInterval(pollTimer);
-      runState = "stopped";
-      progress = 0;
-      simpleExportBtn.classList.add("hidden");
-      simpleProgressBar.style.width = "0%";
-      if (simpleProgressStatus) simpleProgressStatus.textContent = "0%";
+      stopTracking();
       simpleProgressPanel.classList.add("hidden");
-      updateOutputPanelState("任务已终止。");
     });
 
-    simpleExportBtn.addEventListener("click", async () => {
-      try {
-        await buildDownloadUrl(activeOutputMode || currentMode());
-        if (!currentDownloadUrl) {
-          alert(ui.text("当前没有可导出的结果。"));
-          return;
-        }
-        if (activeOutputTemplateFile) {
-          assertDownloadUrlMatchesTemplate(currentDownloadUrl, activeOutputTemplateKind, activeOutputTemplateFile);
-        }
-        await downloadResult(currentDownloadUrl);
-      } catch (error) {
-        alert(ui.text(ui.failure("导出失败", "Export failed", error)));
-      }
-    });
+    simpleExportBtn.addEventListener("click", () => handleOutputDownload("auto"));
 
     if (outputFormatSelect) {
       outputFormatSelect.addEventListener("change", () => setOutputFormat(outputFormatSelect.value));
@@ -9334,7 +9336,7 @@
     });
 
     if (outputDownloadBtn) {
-      outputDownloadBtn.addEventListener("click", handleOutputDownload);
+      outputDownloadBtn.addEventListener("click", () => handleOutputDownload());
     }
 
     if (outputOpenBtn) {

@@ -11,7 +11,7 @@ import textwrap
 import unittest
 from unittest.mock import patch
 
-from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app
+from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app, offline_network
 from backend import database, llm_gateway, local_config
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -26,7 +26,7 @@ class StructureTests(unittest.TestCase):
         self.enterContext(patch.object(local_config, 'CONFIG_PATH', root / 'models.json'))
         self.enterContext(patch.dict(os.environ, {'HISTORY_FILE_DIR': str(root / 'history')}))
         self.client = self.enterContext(api_client(self.main.app))
-        self.enterContext(patch('socket.socket.connect', side_effect=AssertionError('只允许离线测试')))
+        self.enterContext(offline_network())
 
     def test_unused_module_is_absent_from_the_application(self):
         self.assertIsNone(importlib.util.find_spec('backend.rag_engine'))

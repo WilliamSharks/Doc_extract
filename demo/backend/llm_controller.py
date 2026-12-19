@@ -13,7 +13,7 @@ from backend.llm_gateway import (
     normalize_provider_name,
     redact_model_text,
 )
-from backend.parser import READ_ERROR, extract_all_text
+from backend.parser import READ_ERROR, extract_all_text, require_document_text
 from backend.model_endpoint import model_request_errors, model_request_timeout
 from backend.generic_regex_rule_library import GenericRegexRuleLibrary, find_nearby_value_candidates
 
@@ -741,7 +741,7 @@ def analyze_document(file_path, engine="DeepSeek", user_requirement="请提取�
     if document_text.startswith(READ_ERROR):
         raise RuntimeError(document_text)
 
-    document_text = _clean_text(document_text)
+    document_text = require_document_text(_clean_text(document_text))
     char_count = len(document_text)
     print(f"   Characters read: {char_count}")
 

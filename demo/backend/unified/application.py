@@ -102,6 +102,7 @@ from backend.file_storage import (
 )
 from backend.local_config import PROJECT_ROOT, delete_model_settings, save_provider
 from backend.model_endpoint import model_http_client, validate_base_url
+from backend.parser import DocumentReadError, read_text_file
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 from pathlib import Path
@@ -710,8 +711,10 @@ def _xlsx_to_editable_html_payload(file_path: Path) -> dict:
 
 
 def _plain_or_html_file_to_editable_html(file_path: Path) -> str:
-    raw = file_path.read_bytes()
-    text = raw.decode("utf-8", errors="ignore")
+    try:
+        text = read_text_file(file_path)
+    except DocumentReadError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if "<html" in text.lower() or "<body" in text.lower():
         match = re.search(r"<body[^>]*>(.*?)</body>", text, flags=re.I | re.S)
         return match.group(1).strip() if match else text
@@ -1154,7 +1157,11 @@ def _task_result_to_rows(saved_data: dict, task_name: str = "") -> tuple[list[st
     if not isinstance(saved_data, dict):
         return [], []
     if saved_data.get("mode") == "rows":
-        rows = [row for row in saved_data.get("rows", []) if isinstance(row, dict)]
+        # A filter may legitimately produce zero rows. A preview without the
+        # full data must block the export, as it does for a single workbook.
+        rows = []
+        if saved_data.get("rows") or saved_data.get("preview_rows"):
+            rows = [row for row in main_excel.get_full_rows_or_error(saved_data) if isinstance(row, dict)]
         columns = saved_data.get("columns") or _docx_union_columns(rows)
         columns = [str(c).strip() for c in columns if str(c).strip()] or _docx_union_columns(rows)
         return columns, rows
@@ -1225,6 +1232,12 @@ async def export_excel_batch(
     resolved_batch_id = str(batch_id or "").strip()
     if not resolved_batch_id and task_ids:
         resolved_batch_id = _find_batch_id_by_task_ids(db, task_ids)
+    elif resolved_batch_id and task_ids:
+        # Parsing assigns an ID before /batch/save creates the aggregate.
+        # Only fall back for a missing record, never for errors exporting a saved one.
+        saved = db.get(BatchResult, resolved_batch_id)
+        if saved is None:
+            resolved_batch_id = ""
 
     if resolved_batch_id:
         return await main_excel.batch_export_excel(batch_id=resolved_batch_id, db=db)

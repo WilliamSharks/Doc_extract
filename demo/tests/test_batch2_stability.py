@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app
+from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app, offline_network
 
 import httpx
 from backend import file_storage, llm_gateway, local_config
@@ -42,7 +42,7 @@ class StabilityTests(unittest.TestCase):
         self.enterContext(patch.object(file_storage, 'PROJECT_ROOT', self.root))
         self.enterContext(patch.object(local_config, 'CONFIG_PATH', self.root / 'settings.json'))
         self.client = self.enterContext(api_client(self.main.app))
-        self.enterContext(patch('socket.socket.connect', side_effect=AssertionError('测试只允许模拟传输')))
+        self.enterContext(offline_network())
 
     def learning_service(self):
         service = LearningService(self.root)

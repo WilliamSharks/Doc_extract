@@ -5,6 +5,7 @@ from backend.llm_gateway import resolve_backend_engine as _a23_resolve_backend_e
 from fastapi import UploadFile as excel_UploadFile, File as excel_File, Form as excel_Form, Depends as excel_Depends, HTTPException as excel_HTTPException, BackgroundTasks as excel_BackgroundTasks
 from backend.api_security import create_app
 from backend import file_storage as storage
+from backend.parser import DocumentReadError, TEXT_EXTENSIONS, read_text_file, require_document_text
 from backend.llm_gateway import public_task_result, redact_model_text, task_result_json
 from backend.model_endpoint import MODEL_MAX_RETRIES, model_http_client, model_request_errors, model_request_timeout, validate_base_url
 from fastapi.responses import FileResponse as excel_FileResponse, Response as excel_Response
@@ -28,13 +29,15 @@ excel_app = create_app(title='Smart Document Extraction - Template API')
 excel_logger = excel_logging.getLogger(__name__)
 
 def excel__read_file_for_langchain(file_path: str) -> str:
-    """Best-effort text extraction for fallback mode."""
-    _, ext = excel_os.path.splitext(str(file_path).lower())
-    ext = ext.lower()
+    """Read source content for model requests, including the Word adapter."""
+    ext = excel_os.path.splitext(str(file_path))[1].lower()
+    if ext in TEXT_EXTENSIONS or ext == '.py':
+        return require_document_text(read_text_file(file_path))
+    if ext == '.pdf':
+        # A Word template may select the Word adapter for a PDF source.
+        from .pdf_backend import pdf__read_file_for_langchain
+        return pdf__read_file_for_langchain(file_path)
     try:
-        if ext in {'.txt', '.md', '.json', '.csv', '.html', '.htm', '.py'}:
-            with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                return f.read()
         if ext == '.docx':
             doc = excel_docx.Document(file_path)
             parts = []
@@ -93,27 +96,31 @@ def excel__read_file_for_langchain(file_path: str) -> str:
             except Exception:
                 pass
 
-            return '\n'.join(parts)
+            return require_document_text('\n'.join(parts))
         if ext == '.xlsx':
             wb = excel_openpyxl.load_workbook(file_path, data_only=True, read_only=True)
             try:
                 chunks = []
                 for sheet_name in wb.sheetnames[:3]:
                     ws = wb[sheet_name]
-                    chunks.append(f'[Sheet] {sheet_name}')
+                    rows = []
                     for idx, row in enumerate(ws.iter_rows(values_only=True)):
                         if idx >= 80:
                             break
                         vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
                         if vals:
-                            chunks.append(' | '.join(vals))
-                return '\n'.join(chunks)
+                            rows.append(' | '.join(vals))
+                    if rows:
+                        chunks.append(f'[Sheet] {sheet_name}')
+                        chunks.extend(rows)
+                return require_document_text('\n'.join(chunks))
             finally:
                 wb.close()
+    except DocumentReadError:
+        raise
     except Exception as extract_err:
-        excel_logger.exception('LangChain fallback: file extraction failed for %s', file_path)
-        return f'[fallback-read-error] {extract_err}\n[file] {file_path}'
-    return f'[unsupported-file] {file_path}'
+        raise DocumentReadError('Could not read the Office document. Check the file and upload it again.') from extract_err
+    raise DocumentReadError('Unsupported file format.')
 
 def excel__langchain_model_kwargs(engine_name: str) -> dict:
     from backend.llm_gateway import model_kwargs_from_engine
@@ -147,6 +154,8 @@ def excel_analyze_document(file_path: str, engine: str='DeepSeek', user_requirem
         excel_logger.exception('Primary analyze_document failed, switching to LangChain fallback')
         try:
             return excel__analyze_document_with_langchain(file_path=file_path, engine_name=engine, user_requirement=user_requirement)
+        except DocumentReadError:
+            raise
         except Exception as fallback_err:
             raise RuntimeError(f'Primary parser failed: {primary_err}. LangChain fallback failed: {fallback_err}') from fallback_err
 excel_EXCEL_MAX_ROWS = int(excel_os.getenv('EXCEL_EXTRACT_MAX_ROWS', '0'))
@@ -351,11 +360,7 @@ def excel__build_docx_trace_source(file_path: str, source_filename: str) -> exce
     return {'html': ''.join(parts), 'cell_index': cell_index, 'type': 'docx'}
 
 def excel__build_text_trace_source(file_path: str, source_filename: str) -> excel_Dict[str, excel_Any]:
-    try:
-        with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-            raw_text = f.read()
-    except Exception:
-        raw_text = excel__read_file_for_langchain(file_path)
+    raw_text = excel__read_file_for_langchain(file_path)
     cell_index: excel_Dict[str, excel_Any] = {'__cells__': [], '__blocks__': []}
     parts: excel_List[str] = [f'<div class="trace-source-document trace-source-text" data-source-file="{excel__trace_escape(source_filename)}">', f'<div class="trace-source-title">{excel__trace_escape(source_filename)}</div>']
     all_lines = str(raw_text or '').splitlines()
@@ -1261,39 +1266,73 @@ async def excel_cancel_task(task_id: str, db: excel_Session=excel_Depends(excel_
         return {'message': 'Task already stopped.', 'task_id': task_id, 'status': excel_CANCELLED_STATUS}
     return {'message': 'The task has finished and cannot be stopped.', 'task_id': task_id, 'status': status}
 
-def excel_parse_llm_json(raw_text: str) -> excel_JsonType:
+def excel__model_json_text(raw_text: str) -> str:
     if raw_text is None:
         raise ValueError('The model returned no data.')
-    excel_text = str(raw_text).replace('\ufeff', '').replace('\u200b', '').strip()
-    if not excel_text:
+    text = str(raw_text).strip().strip('\ufeff\u200b').strip()
+    if not text:
         raise ValueError('The model returned an empty string.')
+    return text
 
-    def _cleanup(s: str) -> str:
-        s = s.strip()
-        s = excel_re.sub('^```json\\s*', '', s, flags=excel_re.I)
-        s = excel_re.sub('^```\\s*', '', s, flags=excel_re.I)
-        s = excel_re.sub('\\s*```$', '', s)
-        s = s.replace('：', ':').replace('，', ',')
-        s = s.replace('\ufeff', '').replace('\u200b', '')
-        s = excel_re.sub(',(\\s*[}\\]])', '\\1', s)
-        return s.strip()
-    candidates: excel_List[str] = [excel_text]
-    fenced = excel_re.search('```json\\s*(.*?)\\s*```', excel_text, flags=excel_re.S | excel_re.I)
-    if fenced:
-        candidates.append(_cleanup(fenced.group(1)))
-    obj_start = excel_text.find('{')
-    if obj_start != -1:
-        candidates.append(_cleanup(excel_text[obj_start:]))
-    arr_start = excel_text.find('[')
-    if arr_start != -1:
-        candidates.append(_cleanup(excel_text[arr_start:]))
-    for candidate in candidates:
-        try:
-            data = excel_json.loads(_cleanup(candidate))
-            if isinstance(data, (dict, list)):
-                return data
-        except Exception:
+
+def excel__repair_json_syntax(text: str) -> str:
+    """Repair model separators without changing punctuation in keys or values."""
+    out = []
+    in_string = escaped = False
+    for i, ch in enumerate(text):
+        if in_string:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == '\\':
+                escaped = True
+            elif ch == '"':
+                in_string = False
             continue
+
+        if ch == '"':
+            in_string = True
+        elif ch in '\ufeff\u200b':
+            continue
+        elif ch == '：':
+            ch = ':'
+        elif ch in ',，':
+            j = i + 1
+            while j < len(text) and (text[j].isspace() or text[j] in '\ufeff\u200b'):
+                j += 1
+            if j < len(text) and text[j] in '}]':
+                continue
+            ch = ','
+        out.append(ch)
+    return ''.join(out)
+
+
+def excel__decode_json_container(text: str) -> excel_JsonType | None:
+    try:
+        data = excel_json.loads(text)
+    except ValueError:
+        return None
+    return data if isinstance(data, (dict, list)) else None
+
+
+def excel_parse_llm_json(raw_text: str) -> excel_JsonType:
+    text = excel__model_json_text(raw_text)
+    data = excel__decode_json_container(text)
+    if data is not None:
+        return data
+
+    candidates = []
+    fenced = excel_re.search(r'```(?:json)?\s*(.*?)\s*```', text, flags=excel_re.I | excel_re.S)
+    if fenced:
+        candidates.append(fenced.group(1))
+    starts = sorted(i for i in (text.find('{'), text.find('[')) if i >= 0)
+    for start in starts:
+        candidates.append(text[start:].removesuffix('```').strip())
+
+    for candidate in candidates:
+        data = excel__decode_json_container(excel__repair_json_syntax(candidate))
+        if data is not None:
+            return data
     raise ValueError('Could not parse JSON from the model response.')
 
 def excel_build_enhanced_requirement(user_requirement: str) -> str:

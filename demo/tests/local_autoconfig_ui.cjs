@@ -245,6 +245,143 @@ test('switching languages preserves running progress, user content and extracted
   assert.deepEqual(page.calls.map(call => call.route), [sessionPath, statusPath]);
 });
 
+// Drive the page's real upload, polling and export handlers with a manual clock.
+async function extractionPage(mode = 'pro') {
+  const page = await openPage('http://localhost/');
+  const timers = new Set(), requests = [], downloads = [], rendered = [];
+  Object.assign(page.evaluate('window'), {
+    FormData, URLSearchParams,
+    setInterval(callback) { timers.add(callback); return callback; },
+    clearInterval(callback) { timers.delete(callback); },
+    apiJson(url) {
+      return new Promise((resolve, reject) => requests.push({ path: new URL(url).pathname, resolve, reject }));
+    },
+    renderResults() { rendered.push(page.evaluate('currentTaskIds.join(",")')); },
+    downloadResult(url) { downloads.push(new URL(url).pathname); }
+  });
+  if (mode === 'simple') await page.click('simpleModeBtn');
+  page.evaluate('state[currentMode()].sourceFiles = [{ name: "in.txt" }]');
+  async function reply(path, result) {
+    const request = requests.shift();
+    assert.equal(request?.path, path);
+    if (result instanceof Error) request.reject(result);
+    else request.resolve(result);
+    await tick();
+  }
+  return {
+    ...page, timers, requests, downloads, rendered, reply,
+    async start(id) {
+      await page.click('startBtn');
+      await reply('/upload', { task_id: id });
+      await reply('/llm/parse', { status: 'processing' });
+    },
+    poll() {
+      assert.equal(timers.size, 1);
+      for (const callback of timers) callback();
+    }
+  };
+}
+
+test('stopping during upload prevents parsing and duplicate starts', async () => {
+  const p = await extractionPage('simple');
+  await p.click('startBtn');
+  await p.click('startBtn');
+  assert.equal(p.requests.length, 1);
+  assert.ok(p.field('startBtn').disabled && p.field('pauseResumeBtn').disabled);
+  await p.click('simpleStopBtn');
+  await p.reply('/upload', { task_id: 'old' });
+  assert.equal(p.requests.length, 0);
+  assert.equal(p.timers.size, 0);
+  assert.equal(p.field('progressStatus').textContent, 'Stopped');
+  assert.ok(!p.field('startBtn').disabled && p.field('simpleExportBtn').disabled);
+});
+
+test('polling cannot overlap or apply stale responses after pause, stop and restart', async () => {
+  const p = await extractionPage();
+  await p.start('a');
+  p.poll();
+  p.poll();
+  assert.equal(p.requests.length, 1);
+  await p.click('pauseResumeBtn');
+  p.poll();
+  assert.equal(p.field('pauseResumeBtn').textContent, 'Resume');
+  await p.click('pauseResumeBtn');
+  await p.reply('/task/a/result', { status: 'completed' });
+  assert.equal(p.field('progressStatus').textContent, 'In progress 5%');
+  p.poll();
+  const late = p.requests.shift();
+  await p.click('stopBtn');
+  await p.start('b');
+  late.reject(new Error('late result'));
+  await tick();
+  p.poll();
+  await p.reply('/task/b/result', { status: 'processing' });
+  assert.ok(p.field('simpleExportBtn').disabled);
+  p.poll();
+  await p.reply('/task/b/result', { status: 'parsed' });
+  assert.deepEqual(p.dialogs, []);
+  assert.deepEqual(p.rendered, ['b']);
+  assert.equal(p.timers.size, 0);
+  assert.equal(p.field('progressStatus').textContent, 'Completed');
+  assert.ok(p.field('stopBtn').disabled && !p.field('startBtn').disabled);
+});
+
+test('a cancelled or failed batch cannot be exported', async () => {
+  const p = await extractionPage('simple');
+  p.select('languageSelect', 'zh');
+  p.evaluate('state.simple.sourceFiles.push({ name: "two.txt" })');
+  for (const status of ['cancelled', 'error']) {
+    await p.click('startBtn');
+    await p.reply('/llm/parse/batch', { tasks: [{ task_id: 'a' }, { task_id: 'b' }] });
+    p.poll();
+    await p.reply('/task/a/result', { status: 'parsed' });
+    await p.reply('/task/b/result', { status, details: { error: 'bad file' } });
+    assert.equal(p.timers.size, 0);
+    assert.equal(p.field('simpleProgressStatus').textContent, status === 'cancelled' ? '已终止' : '解析失败');
+    assert.ok(p.field('simpleExportBtn').disabled);
+    await p.click('simpleExportBtn');
+    assert.deepEqual(p.downloads, []);
+    assert.deepEqual(p.rendered, []);
+  }
+  assert.deepEqual(p.dialogs, ['解析失败：bad file']);
+});
+
+test('template export failure keeps completed results available for retry', async () => {
+  const p = await extractionPage('simple');
+  p.evaluate('state.simple.styleFile = { name: "out.xlsx" }');
+  await p.start('a');
+  p.poll();
+  await p.reply('/task/a/result', { status: 'parsed' });
+  assert.ok(p.field('simpleExportBtn').disabled);
+  await p.reply('/autofill', new Error('busy'));
+  assert.match(p.dialogs.pop(), /Extraction complete.*busy/);
+  assert.equal(p.field('progressStatus').textContent, 'Completed');
+  assert.ok(!p.field('simpleExportBtn').disabled);
+  await p.click('simpleExportBtn');
+  await p.click('simpleExportBtn');
+  await p.reply('/autofill', { download_url: '/download/out.xlsx' });
+  assert.deepEqual(p.downloads, ['/download/out.xlsx']);
+  assert.equal(p.requests.length, 0);
+});
+
+test('late preview from the previous extraction leaves the new editor empty', async () => {
+  const p = await extractionPage();
+  p.evaluate('state.pro.styleFile = { name: "out.xlsx" }');
+  await p.start('a');
+  p.poll();
+  await p.reply('/task/a/result', { status: 'parsed' });
+  await p.reply('/autofill', { download_url: '/download/out.xlsx' });
+  p.evaluate('currentTraceItems = [{ value: "old" }]; currentTraceSourceHtml = "old"');
+  await p.click('startBtn');
+  await p.reply('/table/edit/source', { html: '<table>stale</table>' });
+  assert.equal(p.field('docEditor').innerHTML, '');
+  assert.equal(p.evaluate('currentTraceItems.length'), 0);
+  assert.equal(p.evaluate('currentTraceSourceHtml'), '');
+  assert.equal(p.evaluate('currentDownloadUrl'), '');
+  assert.ok(p.field('docSaveServerBtn').disabled);
+  assert.deepEqual(p.dialogs, []);
+});
+
 test('local model setup can switch languages after testing without another test or changing credentials', async () => {
   const page = await openPage('http://localhost/', { config: null });
   await page.click('llmGatewayLocalBtn');

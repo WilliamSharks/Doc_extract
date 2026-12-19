@@ -1,10 +1,13 @@
 """Initialize an isolated runtime before any test imports a database-backed module."""
 import atexit
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 import importlib.util
 import os
 from pathlib import Path
 import secrets
+import socket
 import tempfile
 from unittest.mock import patch
 
@@ -34,6 +37,31 @@ for _var in tuple(os.environ):
 from backend import local_config
 local_config.CONFIG_PATH = TEST_ROOT / "models.json"
 local_config.TOKEN_PATH = TEST_ROOT / ".a23_token"
+
+
+@contextmanager
+def offline_network():
+    """Block real connections, including requests to a local model service."""
+    # Windows asyncio builds its wakeup pipe with socketpair(), implemented
+    # using connect() on loopback. Only that synchronous call may connect.
+    creating_pair = ContextVar("creating_pair", default=False)
+    original_pair = socket.socketpair
+    original_connect = socket.socket.connect
+
+    def socketpair(*args, **kwargs):
+        token = creating_pair.set(True)
+        try:
+            return original_pair(*args, **kwargs)
+        finally:
+            creating_pair.reset(token)
+
+    def connect(sock, address):
+        if os.name == "nt" and creating_pair.get():
+            return original_connect(sock, address)
+        raise AssertionError("Tests require a mock transport")
+
+    with patch.object(socket, "socketpair", socketpair), patch.object(socket.socket, "connect", connect):
+        yield
 
 
 def api_client(app, *, authenticated=True, **client_options):

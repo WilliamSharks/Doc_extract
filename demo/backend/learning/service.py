@@ -28,6 +28,8 @@ import threading
 import time
 import uuid
 
+from backend.parser import DocumentReadError, read_text_file
+
 try:
     import openpyxl
 except Exception:  # pragma: no cover
@@ -114,12 +116,10 @@ def _cell_text(v: Any) -> str:
 
 
 def _read_text_file(path: Path) -> str:
-    for enc in ("utf-8-sig", "utf-8", "gb18030"):
-        try:
-            return path.read_text(encoding=enc)
-        except Exception:
-            pass
-    return path.read_text(encoding="utf-8", errors="ignore")
+    try:
+        return read_text_file(path)
+    except DocumentReadError as exc:
+        raise LearningError(str(exc)) from exc
 
 
 def extract_source_text(path: Path) -> str:

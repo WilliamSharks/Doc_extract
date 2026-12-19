@@ -1,14 +1,17 @@
 
+import codecs
 import os
 import re
 from io import StringIO
+from pathlib import Path
 from typing import List
 
 import pandas as pd
 from docx import Document
 
 
-TEXT_ENCODINGS = ["utf-8", "utf-8-sig", "gb18030", "gbk", "big5"]
+TEXT_EXTENSIONS = frozenset({".txt", ".md", ".csv", ".json", ".html", ".htm"})
+TEXT_ENCODINGS = ("utf-8", "gb18030", "gbk", "big5")
 READ_ERROR = "[Document read error]"
 SENTENCE_SPLIT_RE = re.compile(r'(?<=[。！？!?；;])')
 PROVINCE_KEYWORDS = [
@@ -78,15 +81,42 @@ def _table_to_lines(table) -> List[str]:
     return lines
 
 
-def parse_text_file(file_path: str) -> str:
-    last_error = None
-    for enc in TEXT_ENCODINGS:
+class DocumentReadError(RuntimeError):
+    """A document cannot supply usable input to the model."""
+
+
+def read_text_file(file_path: str | Path) -> str:
+    """Decode strictly. A BOM is authoritative even if the content is damaged."""
+    try:
+        raw = Path(file_path).read_bytes()
+    except OSError as exc:
+        raise DocumentReadError("Could not read the source file. Check the file and upload it again.") from exc
+
+    encodings = TEXT_ENCODINGS
+    if raw.startswith(codecs.BOM_UTF8):
+        encodings = ("utf-8-sig",)
+    elif raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encodings = ("utf-16",)
+    for encoding in encodings:
         try:
-            with open(file_path, "r", encoding=enc) as f:
-                return f.read()
-        except Exception as e:
-            last_error = e
-    return f"{READ_ERROR} Could not read the text file: {last_error}"
+            text = raw.decode(encoding)
+        except UnicodeError:
+            continue
+        return text.replace("\r\n", "\n").replace("\r", "\n")
+    raise DocumentReadError("Could not decode the text file. Save it as UTF-8 and upload it again.")
+
+
+def require_document_text(text: str) -> str:
+    if not text.strip():
+        raise DocumentReadError("No readable text found. Upload a document with selectable text.")
+    return text
+
+
+def parse_text_file(file_path: str) -> str:
+    try:
+        return read_text_file(file_path)
+    except DocumentReadError as exc:
+        return f"{READ_ERROR} {exc}"
 
 
 def parse_docx_file(file_path: str) -> str:
@@ -137,7 +167,7 @@ def parse_docx_file(file_path: str) -> str:
 
         full_body = "\n\n".join(body_parts).strip()
         if not full_body:
-            return "[Notice] The Word document has no readable content."
+            return f"{READ_ERROR} The Word document has no readable content."
 
         return _build_country_first_view(title=title, body_text=full_body)
 
@@ -159,7 +189,7 @@ def parse_xlsx_file(file_path: str) -> str:
         parts = []
         with pd.ExcelFile(file_path) as workbook:
             if not workbook.sheet_names:
-                return "[Notice] The Excel workbook is empty."
+                return f"{READ_ERROR} The Excel workbook is empty."
             for sheet_name in workbook.sheet_names:
                 df = workbook.parse(sheet_name=sheet_name)
                 if df is None:
@@ -179,7 +209,7 @@ def parse_xlsx_file(file_path: str) -> str:
                 ]
                 parts.append("\n".join(part))
 
-        return "\n\n".join(parts) if parts else "[Notice] The Excel workbook has no readable sheets."
+        return "\n\n".join(parts) if parts else f"{READ_ERROR} The Excel workbook has no readable sheets."
 
     except Exception as e:
         return f"{READ_ERROR} Could not read the Excel workbook: {e}"
@@ -192,14 +222,14 @@ def extract_all_text(file_path: str) -> str:
     _, extension = os.path.splitext(file_path)
     extension = extension.lower()
 
-    if extension in [".txt", ".md"]:
+    if extension in TEXT_EXTENSIONS:
         return parse_text_file(file_path)
     elif extension == ".docx":
         return parse_docx_file(file_path)
     elif extension == ".xlsx":
         return parse_xlsx_file(file_path)
     else:
-        return f"[Notice] Unsupported file format: {extension}"
+        return f"{READ_ERROR} Unsupported file format: {extension}"
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ del _shared_name
 from fastapi import UploadFile as pdf_UploadFile, File as pdf_File, Form as pdf_Form, Depends as pdf_Depends, HTTPException as pdf_HTTPException, BackgroundTasks as pdf_BackgroundTasks
 from backend.api_security import create_app
 from backend import file_storage as storage
+from backend.parser import DocumentReadError, require_document_text
 from backend.llm_gateway import build_openai_client, public_task_result, redact_model_text, task_result_json
 from backend.model_endpoint import model_request_errors
 from fastapi.responses import FileResponse as pdf_FileResponse, Response as pdf_Response
@@ -55,12 +56,10 @@ def pdf_test_file_path(filename: str) -> str:
 
 def pdf__read_file_for_langchain(file_path: str) -> str:
     """Best-effort text extraction for fallback mode."""
-    _, ext = pdf_os.path.splitext(str(file_path).lower())
-    ext = ext.lower()
+    ext = pdf_os.path.splitext(str(file_path))[1].lower()
+    if ext not in {'.docx', '.pdf'}:
+        return excel__read_file_for_langchain(file_path)
     try:
-        if ext in {'.txt', '.md', '.json', '.csv', '.html', '.htm', '.py'}:
-            with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                return f.read()
         if ext == '.docx':
             doc = pdf_docx.Document(file_path)
             parts = [p.text for p in doc.paragraphs if str(p.text).strip()]
@@ -69,28 +68,13 @@ def pdf__read_file_for_langchain(file_path: str) -> str:
                     cells = [cell.text.strip() for cell in row.cells]
                     if any(cells):
                         parts.append(' | '.join(cells))
-            return '\n'.join(parts)
-        if ext == '.xlsx':
-            wb = pdf_openpyxl.load_workbook(file_path, data_only=True, read_only=True)
-            try:
-                chunks = []
-                for sheet_name in wb.sheetnames[:3]:
-                    ws = wb[sheet_name]
-                    chunks.append(f'[Sheet] {sheet_name}')
-                    for idx, row in enumerate(ws.iter_rows(values_only=True)):
-                        if idx >= 80:
-                            break
-                        vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
-                        if vals:
-                            chunks.append(' | '.join(vals))
-                return '\n'.join(chunks)
-            finally:
-                wb.close()
+            return require_document_text('\n'.join(parts))
         if ext == '.pdf':
             import pdfplumber
             MAX_PDF_CHARS = 100000
             chunks = ['【PDF解析说明】以下内容来自 pdfplumber 提取，[结构化表格]区域为精确行列数据，请以表格区域为准，忽略普通文本因排版错乱产生的重复数据。\n']
             total_chars = 0
+            has_content = False
             with pdfplumber.open(file_path) as pdf:
                 total_pages = len(pdf.pages)
                 chunks.append(f'【总页数：{total_pages}】\n')
@@ -109,6 +93,7 @@ def pdf__read_file_for_langchain(file_path: str) -> str:
                         except Exception:
                             pass
                     if text_content and text_content.strip():
+                        has_content = True
                         page_chunks.append('【文本】')
                         page_chunks.append(text_content.strip())
                     try:
@@ -122,6 +107,7 @@ def pdf__read_file_for_langchain(file_path: str) -> str:
                                     cells = [str(c).strip() if c is not None else '' for c in row]
                                     non_empty = [c for c in cells if c]
                                     if non_empty:
+                                        has_content = True
                                         page_chunks.append(' | '.join(cells))
                             page_chunks.append('---')
                     except Exception as e:
@@ -129,14 +115,13 @@ def pdf__read_file_for_langchain(file_path: str) -> str:
                     page_text = '\n'.join(page_chunks)
                     total_chars += len(page_text)
                     chunks.append(page_text)
-            result = '\n'.join(chunks)
-            if len(result) < 50:
-                result += '\n\n[提示：该 PDF 文本提取内容极少，可能为扫描件/图片型 PDF，LLM 请根据已有信息尽力提取。]'
-            return result
+            if not has_content:
+                raise DocumentReadError('No readable text or tables found in the PDF. Run OCR on scanned pages and upload it again.')
+            return '\n'.join(chunks)
+    except DocumentReadError:
+        raise
     except Exception as e:
-        pdf_logger.exception('LangChain fallback: file extraction failed for %s', file_path)
-        raise RuntimeError(f'Could not extract file contents: {e}') from e
-    return f'[unsupported-file] {file_path}'
+        raise DocumentReadError('Could not read the document. Check the file and upload it again.') from e
 
 def pdf__llm_model_kwargs(engine_name: str) -> dict:
     from backend.llm_gateway import model_kwargs_from_engine
@@ -199,6 +184,8 @@ def pdf_analyze_document(file_path: str, engine: str='DeepSeek', user_requiremen
         pdf_logger.exception('Primary analyze_document failed, switching to openai-sdk fallback')
     try:
         return pdf__analyze_document_with_openai_sdk(file_path=file_path, engine_name=engine, user_requirement=user_requirement)
+    except DocumentReadError:
+        raise
     except Exception as fallback_err:
         raise RuntimeError(f'Primary parser failed: {primary_err_msg}. OpenAI SDK fallback failed: {fallback_err}') from fallback_err
 pdf_CANCELLED_STATUS = 'cancelled'
@@ -261,40 +248,7 @@ def pdf__escape_control_chars_in_json_strings(text: str) -> str:
                 escaped = False
     return ''.join(out)
 
-def pdf__remove_trailing_commas(text: str) -> str:
-    """Remove trailing commas before object/array closers outside JSON strings."""
-    src = str(text or '')
-    out: pdf_List[str] = []
-    in_string = False
-    escaped = False
-    i = 0
-    while i < len(src):
-        ch = src[i]
-        if in_string:
-            out.append(ch)
-            if escaped:
-                escaped = False
-            elif ch == '\\':
-                escaped = True
-            elif ch == '"':
-                in_string = False
-            i += 1
-            continue
-        if ch == '"':
-            in_string = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == ',':
-            j = i + 1
-            while j < len(src) and src[j].isspace():
-                j += 1
-            if j < len(src) and src[j] in '}]':
-                i += 1
-                continue
-        out.append(ch)
-        i += 1
-    return ''.join(out)
+pdf__remove_trailing_commas = excel__repair_json_syntax
 
 def pdf__close_probably_truncated_json(text: str) -> str:
     """Best-effort close for model outputs cut off mid JSON.
@@ -393,11 +347,10 @@ def pdf_parse_llm_json(raw_text: str) -> pdf_JsonType:
     - raw newlines inside string values
     - partially truncated closing brackets/quotes
     """
-    if raw_text is None:
-        raise ValueError('The model returned no data.')
-    pdf_text = str(raw_text).replace('\ufeff', '').replace('\u200b', '').strip()
-    if not pdf_text:
-        raise ValueError('The model returned an empty string.')
+    pdf_text = excel__model_json_text(raw_text)
+    data = excel__decode_json_container(pdf_text)
+    if data is not None:
+        return data
     candidates: pdf_List[str] = []
 
     def add_candidate(value: str):
@@ -416,19 +369,17 @@ def pdf_parse_llm_json(raw_text: str) -> pdf_JsonType:
             add_candidate(pdf_text[start_idx:end_idx + 1])
         elif start_idx != -1:
             add_candidate(pdf_text[start_idx:])
-    errors: pdf_List[str] = []
     for candidate in candidates:
         base = pdf__remove_trailing_commas(pdf__escape_control_chars_in_json_strings(pdf__strip_code_fence(candidate)))
-        variants = [base, pdf__close_probably_truncated_json(base)]
-        for cleaned in variants:
-            try:
-                data = pdf__json_decode_first(cleaned)
-                return data
-            except Exception as exc:
-                errors.append(str(exc))
-                continue
-    sample = pdf_text[:500].replace('\n', '\\n')
-    raise ValueError('Could not parse JSON from the model response: ' + '; '.join(errors[:3]) + f'. Response excerpt: {sample}')
+        try:
+            return pdf__json_decode_first(base)
+        except ValueError:
+            pass
+        try:
+            return pdf__json_decode_first(pdf__close_probably_truncated_json(base))
+        except ValueError:
+            continue
+    raise ValueError('Could not parse JSON from the model response.')
 
 def pdf_build_enhanced_requirement(user_requirement: str) -> str:
     return user_requirement + '\n【重要强制要求】\n你必须优先输出结构化 JSON，不要输出解释文字、前言、备注、Markdown、代码块标记。\nJSON 必须可被 json.loads 直接解析：所有 key 和字符串值必须使用英文双引号；字符串内部不能出现未转义换行，换行必须写成 \n；不要输出多个 JSON 块；不要在 JSON 后追加任何文字。\n\n优先返回 JSON 数组，每条记录都是一条可用于填表的数据行。\n每条记录请尽量拆分为原子字段，而不是把多个维度拼成一个长字段名。\n例如优先拆成：地区、日期、指标、数值、来源、备注等独立字段。\n\n【无模板时的结构化要求】\n1. 如果原文中存在多个人名、地区、时间点、项目、机构、指标或多段并列信息，必须拆成多条记录输出，优先输出 JSON 数组。\n2. 同一批记录要尽量使用一致的字段名。\n3. 如果原文是"对象 + 多个属性"的重复结构，必须按对象逐条展开。\n4. 如果原文是"时间/地区 + 指标名 + 指标值"的重复结构，必须按每个组合逐条展开。\n5. 除非全文确实只有一个对象，否则不要只返回单个 JSON 对象。\n6. 即使无法完整识别全部字段，也要先保留最稳定的公共字段，尽量形成行结构。\n'

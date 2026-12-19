@@ -17,6 +17,7 @@ del _shared_name
 from fastapi import UploadFile as docx_UploadFile, File as docx_File, Form as docx_Form, Depends as docx_Depends, HTTPException as docx_HTTPException, BackgroundTasks as docx_BackgroundTasks
 from backend.api_security import create_app
 from backend import file_storage as storage
+from backend.parser import DocumentReadError
 from backend.llm_gateway import public_task_result, redact_model_text, task_result_json
 from backend.model_endpoint import MODEL_MAX_RETRIES, model_http_client, model_request_errors, model_request_timeout, validate_base_url
 from fastapi.responses import FileResponse as docx_FileResponse, Response as docx_Response
@@ -75,6 +76,8 @@ def docx_analyze_document(file_path: str, engine: str='DeepSeek', user_requireme
         docx_logger.exception('Primary analyze_document failed, switching to LangChain fallback')
         try:
             return docx__analyze_document_with_langchain(file_path=file_path, engine_name=engine, user_requirement=user_requirement)
+        except DocumentReadError:
+            raise
         except Exception as fallback_err:
             raise RuntimeError(f'Primary parser failed: {primary_err}. LangChain fallback failed: {fallback_err}') from fallback_err
 docx__TEMPLATE_CACHE: docx_Dict[str, docx_Dict[str, docx_Any]] = {}
@@ -298,11 +301,7 @@ def docx__build_docx_trace_source(file_path: str, source_filename: str) -> docx_
     return {'html': ''.join(parts), 'cell_index': cell_index, 'type': 'docx'}
 
 def docx__build_text_trace_source(file_path: str, source_filename: str) -> docx_Dict[str, docx_Any]:
-    try:
-        with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-            raw_text = f.read()
-    except Exception:
-        raw_text = docx__read_file_for_langchain(file_path)
+    raw_text = docx__read_file_for_langchain(file_path)
     cell_index: docx_Dict[str, docx_Any] = {'__cells__': [], '__blocks__': []}
     parts: docx_List[str] = [f'<div class="trace-source-document trace-source-text" data-source-file="{docx__trace_escape(source_filename)}">', f'<div class="trace-source-title">{docx__trace_escape(source_filename)}</div>']
     all_lines = str(raw_text or '').splitlines()
@@ -1158,40 +1157,7 @@ def docx_save_dataframe_to_excel_with_format(df: docx_pd.DataFrame, output_path:
     finally:
         wb.close()
 
-def docx_parse_llm_json(raw_text: str) -> docx_JsonType:
-    if raw_text is None:
-        raise ValueError('The model returned no data.')
-    text = str(raw_text).replace('\ufeff', '').replace('\u200b', '').strip()
-    if not text:
-        raise ValueError('The model returned an empty string.')
-
-    def _cleanup(s: str) -> str:
-        s = s.strip()
-        s = docx_re.sub('^```json\\s*', '', s, flags=docx_re.I)
-        s = docx_re.sub('^```\\s*', '', s, flags=docx_re.I)
-        s = docx_re.sub('\\s*```$', '', s)
-        s = s.replace('：', ':').replace('，', ',')
-        s = s.replace('\ufeff', '').replace('\u200b', '')
-        s = docx_re.sub(',(\\s*[}\\]])', '\\1', s)
-        return s.strip()
-    candidates: docx_List[str] = [text]
-    fenced = docx_re.search('```json\\s*(.*?)\\s*```', text, flags=docx_re.S | docx_re.I)
-    if fenced:
-        candidates.append(_cleanup(fenced.group(1)))
-    obj_start = text.find('{')
-    if obj_start != -1:
-        candidates.append(_cleanup(text[obj_start:]))
-    arr_start = text.find('[')
-    if arr_start != -1:
-        candidates.append(_cleanup(text[arr_start:]))
-    for candidate in candidates:
-        try:
-            data = docx_json.loads(_cleanup(candidate))
-            if isinstance(data, (dict, list)):
-                return data
-        except Exception:
-            continue
-    raise ValueError('Could not parse JSON from the model response.')
+docx_parse_llm_json = excel_parse_llm_json  # shared identical helper
 
 def docx_build_enhanced_requirement(user_requirement: str) -> str:
     base_requirement = str(user_requirement or '').strip() or '请智能提取文档中的核心实体要素'

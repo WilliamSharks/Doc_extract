@@ -4,13 +4,14 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app
+from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app, offline_network
 from backend import local_config
 
 
@@ -23,7 +24,13 @@ class SecurityRegressionTests(unittest.TestCase):
         self.enterContext(patch.object(local_config, "CONFIG_PATH", Path(self.temp) / "config.json"))
         self.client = self.enterContext(api_client(self.main.app))
         # A missing mock must fail the test before a network connection can be made.
-        self.enterContext(patch("socket.socket.connect", side_effect=AssertionError("模型请求必须使用模拟传输")))
+        self.enterContext(offline_network())
+
+    def test_offline_guard_allows_event_loop_but_blocks_model_connections(self):
+        with api_client(self.main.app) as client:
+            self.assertEqual(client.get("/health").status_code, 200)
+        with socket.socket() as sock, self.assertRaisesRegex(AssertionError, "mock transport"):
+            sock.connect(("127.0.0.1", 11434))
 
     def test_every_registered_api_requires_authentication_before_body_parsing(self):
         public = {"/", "/index.html", "/favicon.ico", "/health"}
@@ -241,7 +248,17 @@ class SecurityRegressionTests(unittest.TestCase):
         outside = Path(self.temp) / "outside.txt"
         outside.write_text("outside")
         base = history_dir()
-        (base / "link.txt").symlink_to(outside)
+        link = base / "link.txt"
+        try:
+            link.symlink_to(outside)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+            # Without Windows symlink privileges, simulate only the filesystem
+            # flag. Keep all download, listing, deletion and legacy path checks.
+            link.touch()
+            is_symlink = Path.is_symlink
+            self.enterContext(patch.object(Path, "is_symlink", lambda path: path == link or is_symlink(path)))
         (base / "old.txt").write_text("old")
         self.assertEqual(stored_history_path("test_files/old.txt"), base / "old.txt")
         self.assertEqual(self.client.get("/download/link.txt").status_code, 400)
