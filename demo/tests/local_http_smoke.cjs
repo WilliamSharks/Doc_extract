@@ -30,6 +30,15 @@ async function loadApi() {
       async fetch(url, options) {
         assert.equal(options.credentials, 'include');
         assert.equal(options.redirect, 'error');
+        if (new URL(url, origin).pathname === '/results/revisions') {
+          const body = JSON.parse(options.body);
+          assert.deepEqual(Object.keys(body), ['items']);
+          for (const item of body.items) {
+            assert.deepEqual(Object.keys(item).sort(),
+              ['changes', 'confirmed', 'pending', 'rules_key', 'task_id', 'version']);
+            assert.ok(item.changes.every(change => Object.keys(change).sort().join() === 'field,row,value'));
+          }
+        }
         const headers = new Headers(options.headers);
         assert.ok(!headers.has('authorization') && !headers.has('cookie'));
         headers.set('Origin', origin);
@@ -53,16 +62,24 @@ async function loadApi() {
   assert.equal(field.disabled, true);
   const rules = scripts.find(source => /\bconst\s+resultQuality\s*=/.test(source));
   assert.ok(rules, 'The served page must contain its quality checker');
-  const quality = vm.runInContext(rules + '\nresultQuality', vm.createContext({}), {filename: 'demo.html'});
+  // The data checks run in a separate context with no network, DOM or storage.
+  const {quality, business} = vm.runInContext(rules + '\n({quality: resultQuality, business: businessRules})',
+    vm.createContext({}), {filename: 'demo.html'});
   async function api(path, options, status = 200) {
     const result = await page.apiFetch(path, options);
     assert.equal(result.status, status, path + ' returned HTTP ' + result.status);
     if (status === 200 && ['/storage/preview', '/storage/vacuum'].includes(path)) {
       assert.match(result.headers.get('cache-control') || '', /\bno-store\b/i);
     }
+    if (status === 200 && path.startsWith('/export/')) {
+      assert.match(result.headers.get('content-disposition') || '', /^attachment;/);
+      const summary = JSON.parse(result.headers.get('x-a23-export-summary'));
+      assert.equal(summary.skipped, 0);
+      assert.ok(summary.exported > 0);
+    }
     return result.headers.get('content-type').startsWith('text/csv') ? result.text() : result.json();
   }
-  return {api, quality};
+  return {api, quality, business};
 }
 
 async function waitUntilSettled(api, path) {
@@ -169,7 +186,11 @@ async function checkUsageAndRetry(api, submit) {
   return [updated.tasks[0].task_id, updated.tasks[3].task_id];
 }
 
-async function checkQuality(api, quality, ids) {
+function jsonPost(payload) {
+  return {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)};
+}
+
+async function checkQuality(api, quality, business, ids) {
   const jobs = await Promise.all(ids.map(async task_id => ({
     task_id, result: await api('/task/' + task_id + '/result')
   })));
@@ -180,23 +201,66 @@ async function checkQuality(api, quality, ids) {
     [ids[1], 0, 'duplicate', ids[0], 0], [ids[1], 1, 'duplicate', ids[0], 1]
   ]);
   const path = '/task/' + ids[1] + '/result';
-  async function saveAndReview(rows) {
-    const edited = {task_id: ids[1], mode: 'rows', columns: ['city', 'amount'], rows};
-    await api('/save', {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(edited)
-    });
-    jobs[1].result = await api(path);
-    assert.equal(jobs[1].result.status, 'completed');
-    assert.deepEqual(jobs[1].result.rows, rows);
-  }
+  // Start from a legacy save, then revise just the existing cells.
+  const columns = ['city', 'amount'];
   const rows = [{city: 'East', amount: '1,2'}, {city: 'West', amount: 0}];
-  await saveAndReview(rows);
+  const legacy = jsonPost({task_id: ids[1], mode: 'rows', columns, rows});
+  await api('/save', legacy);
+  jobs[1].result = await api(path);
+  assert.equal(jobs[1].result.status, 'completed');
+  assert.deepEqual(jobs[1].result.rows, rows);
   assert.deepEqual(Array.from(quality.check(jobs), issue => [issue.taskId, issue.row, issue.column, issue.code]),
     [[ids[1], 0, 'amount', 'amount']]);
+  // Zero is a valid number, but the local business rule sets a minimum of one.
+  const rules = business.validate({version: 1, name: 'Local threshold', rules: [
+    {type: 'range', column: 'amount', min: 1, max: 100}
+  ]}).rules;
+  const rules_key = business.key(rules);
+  assert.match(rules_key, /^[A-Za-z0-9_-]+$/);
+  function businessFindings() {
+    const records = quality.records([jobs[1]]);
+    const review = business.create(records, rules);
+    return Array.from(records, (_, index) => Array.from(review.issues(index), issue => [issue.column, issue.code]));
+  }
+  assert.deepEqual(businessFindings(), [[['amount', 'business']], [['amount', 'business']]]);
+  const version = jobs[1].result.revision.version;
+  assert.equal(version, 1);
+  const edit = jsonPost({items: [{task_id: ids[1], version, rules_key, confirmed: [0], pending: [1], changes: [
+    {row: 0, field: 'amount', value: '1.20'}, {row: 1, field: 'city', value: '=West'}
+  ]}]});
+  const saved = await api('/results/revisions', edit);
+  const revision = saved.items[0].revision;
+  assert.equal(revision.version, version + 1);
+  assert.equal(revision.rules_key, rules_key);
+  assert.deepEqual(revision.confirmed, [0]);
+  assert.deepEqual(revision.pending, [1]);
+  await api('/results/revisions', edit, 409); // A stale tab cannot undo the new values.
+  await api('/save', legacy, 409);
   rows[0].amount = '1.20';
-  await saveAndReview(rows);
+  rows[1].city = '=West';
+  jobs[1].result = await api(path);
+  assert.deepEqual(jobs[1].result.rows, rows);
+  assert.deepEqual(jobs[1].result.revision, revision);
+  assert.deepEqual((await api(path + '?original=true')).rows, original[1].result.rows);
   assert.equal(quality.check(jobs).length, 0);
-  return {path, rows};
+  assert.deepEqual(businessFindings(), [[], [['amount', 'business']]]);
+  assert.deepEqual(await api('/export/json?task_id=' + ids[1]), {columns, rows});
+  const csv = await api('/export/csv?task_ids=' + ids.join(','));
+  assert.match(csv, /"North",""/);
+  assert.match(csv, /"East","1.20"/);
+  assert.match(csv, /"'=West","0"/);
+  return {path, rows, revision, task_id: ids[1], original: original[1].result.rows};
+}
+
+async function checkRestore(api, saved) {
+  const {task_id, revision: {version}, path, original} = saved;
+  const restore = await api('/results/restore', jsonPost({items: [{task_id, version}]}));
+  const revision = restore.items[0].revision;
+  assert.equal(revision.version, version + 1);
+  assert.deepEqual(revision.confirmed, []);
+  assert.deepEqual(revision.pending, []);
+  assert.deepEqual((await api(path)).rows, original);
+  assert.deepEqual(await api('/export/json?task_id=' + task_id), {columns: ['city'], rows: original});
 }
 
 async function checkCompaction(api, saved) {
@@ -221,15 +285,18 @@ async function checkCompaction(api, saved) {
 }
 
 async function run() {
-  for (const path of ['/llm/config/status', '/usage/today', '/usage/history', '/usage/export', '/tasks', '/storage/preview']) {
+  for (const path of ['/llm/config/status', '/usage/today', '/usage/history', '/usage/export', '/tasks', '/storage/preview',
+                      '/export/csv', '/export/json']) {
     const denied = await localFetch(path);
     assert.equal(denied.status, 401);
     await denied.json();
   }
-  const unauthorized = await localFetch('/storage/vacuum', {method: 'POST'});
-  assert.equal(unauthorized.status, 401);
-  await unauthorized.json();
-  const {api, quality} = await loadApi();
+  for (const path of ['/storage/vacuum', '/results/revisions', '/results/restore']) {
+    const unauthorized = await localFetch(path, {method: 'POST'});
+    assert.equal(unauthorized.status, 401);
+    await unauthorized.json();
+  }
+  const {api, quality, business} = await loadApi();
   const form = new FormData();
   form.append('file', new Blob(['document'], { type: 'text/plain' }), 'smoke.txt');
   const { task_id: id } = await api('/upload', { method: 'POST', body: form });
@@ -323,8 +390,9 @@ async function run() {
   assert.equal(skipped.error_category, 'cancelled');
   assert.ok(!Object.hasOwn(skipped, 'queue_position') && !Object.hasOwn(skipped, 'elapsed_seconds'));
   const ids = await checkUsageAndRetry(api, submit);
-  const saved = await checkQuality(api, quality, ids);
+  const saved = await checkQuality(api, quality, business, ids);
   await checkCompaction(api, saved);
+  await checkRestore(api, saved);
 }
 
 run().catch(error => { console.error(error); process.exitCode = 1; });

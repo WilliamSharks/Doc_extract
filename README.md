@@ -132,9 +132,36 @@ Recent operations include successful, blocked and failed compactions. The report
 
 1. Choose **Review extracted results** after a single extraction or batch. The page checks the available results locally, without model requests or confidence scores. Open **Only show rows needing review** to focus on flagged rows.
 2. Check the reason and select **Locate** to edit the cell. Orange outlines indicate pending review. A corrected row stays on the list until you choose **Confirm review**. Green outlines indicate confirmed rows. Turn the filter off to reopen a row or use table-wide tools.
-3. Use **Save and download** for the edited table. It includes all rows and omits review markers. Direct exports and template fills still use the results stored on the server. Review decisions are temporary and reset when you reload the page, replace the preview or start another extraction.
+3. Choose **Save revisions and reviews** to save changed values and confirmations across the current files together. Wait for the saved message before refreshing. If another editor has changed a task, the server rejects the whole save. Preserve any unsaved changes separately and reload the latest results before trying again.
+4. Choose a file to see its version and recent changes. **View original** opens a read-only copy of the extraction before its first revision. **Restore original** asks for confirmation, restores the selected file and clears its review decisions. It cannot recover intermediate versions. Previously downloaded files are unchanged.
+5. Use the **Excel**, **CSV** or **JSON** buttons in the review panel for all saved results. Normal Excel and Word template fills also read the latest saved values. The review filter never limits the export. Pending rows are included. The CSV uses UTF-8 with a BOM and protects formula-like strings with a leading apostrophe. The JSON file contains `columns` and `rows`, preserving unedited value types.
+
+Revisions address existing value cells. Edits to a cell are stored as text. To keep formatting, change the table layout or edit a filled workbook, use **Save and download**. For ordinary value edits this saves revisions first. A separate file can preserve layout changes that cannot be written back to the original fields. Review markers are excluded from downloads.
+
+The service accepts up to 10,000 changed cells per task by default. Set `A23_REVISION_MAX_CHANGES` to a whole number from 1 to 100,000 to adjust this limit. Invalid settings use the default. A single save accepts at most 100 tasks, 100,000 changes and 16 MiB of JSON.
 
 Checks flag empty detail rows, later copies of an identical row, missing core values and unrecognized amount, number or date formats. They use recognized English and Chinese headers, including names, IDs, amounts, quantities and dates, plus explicit required markers. Each file supplies its own headers. Dates should use a year-first format such as `2024-02-29`. Unusual formats and legitimate repeated rows may need manual confirmation. A clean check cannot establish that a value agrees with its source.
+
+### Business rules
+
+Open **Business rules** in the table preview. Name your set and add rules using exact column names. **Save set** keeps the definitions in this browser. **Apply and check** enables a set for the current and future results until you disable it. Using different rules reopens previous confirmations for review. Rules run locally and do not call the model.
+
+You can require fields, set inclusive numeric bounds, check sums across fields, validate subtotals and totals per file, require a calendar format or match a full value against a restricted regular expression. A custom date format such as `DD/MM/YYYY` takes precedence over the default year-first check on that column. Add a required rule for optional fields that must have values. Totals use decimal arithmetic and an absolute tolerance, default zero. Set a label column and matching marker text to identify subtotal and total rows. Detail groups restart after a subtotal. Keep all amounts in the same units.
+
+**Export JSON** and **Import JSON** transfer rule definitions. Imported rules require explicit application. Do not include sensitive data in rule definitions. A browser can keep up to 20 named sets with 32 rules each. Imports are limited to 64 KiB. This example requires an invoice number and checks its format and the total.
+
+```json
+{
+  "version": 1,
+  "name": "Invoices",
+  "rules": [
+    {"type": "required", "column": "Invoice"},
+    {"type": "regex", "column": "Invoice", "pattern": "^[A-Z]{2}[0-9]{4}$"},
+    {"type": "range", "column": "Amount", "min": 0},
+    {"type": "sum", "column": "Amount", "parts": ["Net", "Tax"], "tolerance": 0.01}
+  ]
+}
+```
 
 ### Templates and reusable rules
 
@@ -147,7 +174,7 @@ Choose an Excel or Word template before starting a single file or a batch. Revie
 
 ### Recover a batch
 
-Refreshing a tab can resume tracking once the service has assigned task IDs. After closing the browser, reopen the app, select **Batch history**, choose a batch, then select **Restore batch**. Restoration reads existing task results without starting a new extraction or download. History is shared by authenticated clients of the same service. Clearing a tab record leaves the server history intact.
+Refreshing a tab can recover a completed single-file task or resume a batch once the service has assigned task IDs. After closing the browser, reopen the app, select **Batch history**, choose a batch, then select **Restore batch**. Restoration reads saved values and review decisions without starting a new extraction or download. History is shared by authenticated clients of the same service. Clearing a tab record leaves the server history intact.
 
 On startup, a service using a local SQLite file checks queued and processing tasks left by processes that exited. It marks those tasks **Interrupted**. Older tasks without a process record have a 24-hour grace period. Automatic detection requires local file locking.
 
@@ -174,6 +201,7 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `backend/generic_regex_rule_library.py` | Local pattern matching rules |
 | `backend/learning/` | Reference examples, evidence alignment, and few-shot learning |
 | `backend/database.py`, `backend/database_maintenance.py` | SQLAlchemy data layer, SQLite health counters and guarded manual compaction |
+| `backend/result_revisions.py`, `backend/result_exports.py` | Versioned edits, original snapshots, review history and streamed CSV and JSON downloads |
 | `backend/model_endpoint.py`, `backend/model_limits.py` | Model transport, request concurrency, spacing and bounded retries |
 | `backend/model_usage.py`, `backend/usage_reports.py` | Usage counters, budgets, warnings, trends, exports and retention |
 | `backend/batch_history.py` | Ordered batch records, retention, recovery, and retry checks |

@@ -58,6 +58,17 @@ class ParseTask(Base):
     created_at = Column(DateTime, default=_naive_utc_now)
 
 
+class ResultRevision(Base):
+    """Keep a single immutable baseline separate from the current exportable result."""
+    __tablename__ = "result_revisions"
+
+    task_id = Column(String, primary_key=True)
+    version = Column(Integer, nullable=False)
+    original_json = Column(Text, nullable=False)
+    metadata_json = Column(Text, nullable=False)
+    legacy_only = Column(Integer, nullable=False, default=0)
+
+
 class ParseTaskOwner(Base):
     """Only queued and running tasks need a worker claim."""
     __tablename__ = "parse_task_owners"
@@ -394,6 +405,9 @@ def update_task(db, task_id, status, result_json=None, *, unless_cancelled=False
     def write():
         if run and run.stopped():
             return 0
+        if status == 'completed' and not run and not unless_cancelled and not only_uploaded:
+            from backend.result_revisions import protect_legacy_save
+            protect_legacy_save(db, task_id)
         changed = db.execute(stmt).rowcount
         if run and run.stopped():
             # A SQLite writer may have blocked across the deadline.

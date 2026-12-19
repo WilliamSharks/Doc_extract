@@ -1183,14 +1183,15 @@ def excel_apply_table_format_instructions_to_workbook(wb, user_requirement: str=
     return {'applied': True, 'applied_cells': applied_cells, 'auto_fit': bool(config.get('auto_fit')), 'auto_fit_result': auto_fit_result, 'rules': config.get('rules', [])}
 
 def excel_save_dataframe_to_excel_with_format(df: excel_pd.DataFrame, output_path: str, user_requirement: str='', format_config: excel_Dict[str, excel_Any]=None) -> excel_Dict[str, excel_Any]:
-    df.to_excel(output_path, index=False)
-    wb = excel_openpyxl.load_workbook(output_path)
-    try:
-        result = excel_apply_table_format_instructions_to_workbook(wb, user_requirement=user_requirement, format_config=format_config, header_row_index=1, sheet_name=wb.sheetnames[0] if wb.sheetnames else '')
-        wb.save(output_path)
-        return result
-    finally:
-        wb.close()
+    with excel_pd.ExcelWriter(output_path, engine='openpyxl') as writer:
+        df.to_excel(writer, index=False)
+        wb = writer.book
+        # Result exports contain data only. A leading "=" in a corrected
+        # value or header must remain text even when the writer inferred a formula.
+        for cell in wb.active._cells.values():
+            if cell.data_type in ('f', 'e'):
+                cell.data_type = 's'
+        return excel_apply_table_format_instructions_to_workbook(wb, user_requirement=user_requirement, format_config=format_config, header_row_index=1, sheet_name=wb.sheetnames[0] if wb.sheetnames else '')
 excel_JsonType = excel_Union[dict, list]
 excel_CANCELLED_STATUS = 'cancelled'
 
@@ -2288,7 +2289,7 @@ def _template_rows(item):
                 excel_get_full_rows_or_error(item)
             raise excel_HTTPException(404, 'No data available for export.')
         return rows
-    fields = item.get('flat_data', item.get('fields'))
+    fields = item.get('fields', item.get('flat_data'))
     if not isinstance(fields, dict):
         raise excel_HTTPException(409, 'The saved result is missing or damaged. Retry extraction for this file.')
     return [fields]
@@ -2712,8 +2713,9 @@ async def excel_parse_document(background_tasks: excel_BackgroundTasks, task_id:
     return {'message': 'Task queued for processing.', 'task_id': task_id, 'status': 'queued'}
 
 @excel_app.get('/task/{task_id}/result')
-async def excel_get_task_result(task_id: str, db: excel_Session=excel_Depends(excel_get_db)):
-    task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
+async def excel_get_task_result(task_id: str, db: excel_Session=excel_Depends(excel_get_db), *, original: bool=False):
+    from backend import result_revisions
+    task = result_revisions.load_result(db, task_id, original=original)
     if not task:
         raise excel_HTTPException(status_code=404, detail='Task not found.')
     if task.status == 'queued':
@@ -2747,6 +2749,7 @@ async def excel_get_task_result(task_id: str, db: excel_Session=excel_Depends(ex
             return {'status': 'error', 'message': message, 'details': excel_json.dumps({'error': message})}
         excel_cleanup_uploaded_files_by_task_id(task_id, db=db)
         result_data['status'] = task.status
+        result_revisions.attach(result_data, task)
         return result_data
 
 @excel_app.post('/save')
@@ -2789,10 +2792,18 @@ async def excel_export_excel(task_id: str, db: excel_Session=excel_Depends(excel
         raise excel_HTTPException(status_code=404, detail='Task not found or no data available for export.')
     saved_data = excel_json.loads(task.result_json)
     if saved_data.get('mode') == 'rows':
-        df = excel_pd.DataFrame(excel_get_full_rows_or_error(saved_data))
+        rows = detail_rows(excel_get_full_rows_or_error(saved_data))
+        if rows is None:
+            raise excel_HTTPException(409, 'The saved result is missing or damaged. Retry extraction for this file.')
+        for row in rows:
+            if isinstance(row, dict):
+                for name, value in row.items():
+                    if isinstance(value, dict) and 'value' in value:
+                        row[name] = value['value']
+        df = excel_pd.DataFrame(rows)
     else:
         fields = saved_data.get('fields', {})
-        flat_data = {key: info.get('value', '') for key, info in fields.items() if isinstance(info, dict)}
+        flat_data = {key: info.get('value', '') if isinstance(info, dict) else info for key, info in fields.items()}
         df = excel_pd.DataFrame([flat_data])
     output_path = str(storage.history_path(f'Smart_Extraction_Results_{task_id}.xlsx'))
     excel_save_dataframe_to_excel_with_format(df, output_path, user_requirement=str(saved_data.get('user_requirement', '') or ''), format_config=saved_data.get('format_instructions'))

@@ -2630,6 +2630,275 @@ test('flat trace pages preserve zero and false, reset the page for replacement r
   assert.equal(p.evaluate('getTraceTableView().pageByItem.has(50)'), false);
 });
 
+const businessStorage = 'a23.business.rules.v1';
+const orderRules = {version:1,name:'Order <A>',rules:[
+  {type:'required',column:'Client'},
+  {type:'range',column:'Units',min:0,max:10},
+  {type:'sum',column:'Paid',parts:['Base','Tax'],tolerance:0.01},
+  {type:'date',column:'When',format:'YYYY-MM-DD'},
+  {type:'regex',column:'Reference',pattern:'^[A-Z]{2}\\d{4}$'}
+]};
+
+test('business rules check exact fields and decimal sums, preserving source values and document boundaries', async () => {
+  const p = await openPage('http://localhost/');
+  const business = p.evaluate('businessRules');
+  const good = {Client:false,Units:0,Base:'¥1,200.10',Tax:0.2,Paid:'1200.30',When:'2024-02-29',Reference:'AB0007'};
+  const rows = [
+    {taskId:'one',data:good},
+    {taskId:'one',data:{...good,Client:' ',Units:11,Paid:'1200.32',When:'2023-02-29',Reference:'AB0007!'}},
+    {taskId:'two',data:{Units:10}}, {taskId:'two',data:{Units:'9x'}}
+  ];
+  const snapshot = structuredClone(rows);
+  const index = business.create(rows,orderRules.rules);
+  assert.equal(index.issues(0).length,0);
+  assert.deepEqual(Array.from(index.issues(1), i => i.column),['Client','Units','Paid','When','Reference']);
+  assert.ok(index.issues(1).every(i => i.code === 'business' && i.zh && i.en));
+  assert.match(index.issues(2)[0].en,/missing from this document/);
+  assert.deepEqual(Array.from(index.issues(3), i => i.column),['Units']);
+  assert.deepEqual(rows,snapshot);
+  assert.equal(index.update(1,{taskId:'one',data:{...good,Paid:'1200.31'}}).size,1);
+  assert.equal(index.issues(1).length,0);
+  assert.deepEqual(rows,snapshot);
+  const money = business.create([{taskId:'t',data:{x:'9007199254740993.01',y:'0.02',z:'9007199254740993.04'}}],
+    [{type:'sum',column:'z',parts:['x','y']}]);
+  assert.equal(money.issues(0).length,1);
+  for (const [format,value] of [['YYYY/MM/DD','2024/02/29'],['YYYY年MM月DD日','2024年02月29日'],
+    ['DD/MM/YYYY','29/02/2024'],['MM/DD/YYYY','02/29/2024'],['YYYYMMDD','20240229'],['YYYY.MM.DD','2024.02.29']]) {
+    const check = business.create([{taskId:'x',data:{x:value}},{taskId:'x',data:{x:'2024-02-29'}}],
+      [{type:'date',column:'x',format}]);
+    assert.equal(check.issues(0).length,0);
+    assert.equal(check.issues(1).length,1);
+  }
+});
+
+test('vertical business sums track dependent cells only and flag missing fields once per document', async () => {
+  const p = await openPage('http://localhost/');
+  const rows = p.evaluate('resultQuality.records')([
+    {task_id:'t',result:{fields:{Client:'Acme',Base:0.1,Tax:0.2,Paid:0.3}}},
+    {task_id:'u',result:{fields:{Base:7,Tax:2,Paid:11}}}
+  ]);
+  const index = p.evaluate('businessRules.create')(rows,orderRules.rules);
+  const issues = () => Array.from(rows,(_,i) => index.issues(i).length);
+  assert.deepEqual(issues(),[0,0,0,0,1,0,1]);
+  const changed = index.update(2,{...rows[2],data:{Tax:0.5}});
+  assert.deepEqual(Array.from(changed),[2,3]);
+  assert.deepEqual(issues(),[0,0,0,1,1,0,1]);
+  index.update(3,{...rows[3],data:{Paid:0.6}});
+  assert.deepEqual(issues(),[0,0,0,0,1,0,1]);
+});
+
+test('subtotal edits touch only dependent summaries and rebuild boundaries when a marker changes', async () => {
+  const p = await openPage('http://localhost/');
+  const make = (taskId,Item,Price) => ({taskId,data:{Item,Price}});
+  const rows = [make('a','first',0.1), make('a','second',0.2), make('a','Sub',0.3),
+    make('a','more',3), make('a','Sub',3), make('a','All',3.3),
+    make('b','other',5), make('b','All',6)];
+  const rule = {type:'subtotal',column:'Price',label:'Item',subtotal:'Sub',total:'All'};
+  const create = p.evaluate('businessRules.create');
+  const index = create(rows,[rule]);
+  const flags = object => rows.flatMap((_,i) => object.issues(i).length ? [i] : []);
+  assert.deepEqual(flags(index),[7]);
+  function replace(i,row) {
+    const affected = [...index.update(i,row)].sort((a,b) => a-b);
+    rows[i] = row;
+    assert.deepEqual(flags(index),flags(create(rows,[rule])));
+    return affected;
+  }
+  assert.deepEqual(replace(1,make('a','second',0.4)),[1,2,5]);
+  assert.deepEqual(flags(index),[2,5,7]);
+  assert.deepEqual(replace(2,make('a','Sub',0.5)),[2]);
+  assert.deepEqual(flags(index),[5,7]);
+  replace(5,make('a','All',3.5));
+  assert.deepEqual(flags(index),[7]);
+  replace(3,make('a','more','bad'));
+  assert.match(index.issues(4)[0].en,/Cannot verify/);
+  assert.match(index.issues(5)[0].zh,/无法核对/);
+  assert.deepEqual(replace(2,make('a','detail',0.4)),[2,4,5]);
+  replace(3,make('a','more','2.1'));
+  assert.deepEqual(flags(index),[5,7]);
+  assert.deepEqual(replace(6,make('b','other',6)),[6,7]);
+  assert.deepEqual(flags(index),[5]);
+});
+
+test('business pattern matcher handles bounded classes and hostile repetition without accepting unsafe syntax', async () => {
+  const p = await openPage('http://localhost/');
+  const engine = p.evaluate('businessRules');
+  const pattern = value => ({type:'regex',column:'Code',pattern:value});
+  function matches(regex,code) {
+    return !engine.create([{taskId:'t',data:{Code:code}}],[pattern(regex)]).issues(0).length;
+  }
+  assert.ok(matches('^[A-Z]{1,3}-?\\d+$','ABC-012'));
+  assert.ok(matches('^[\\u4e00-\\u9fff]+\\s\\w+$','业务 A_9'));
+  assert.ok(matches('a*a?ab','aaab'));
+  assert.ok(matches('[^0-9]+\\.txt','a.txt'));
+  assert.ok(!matches('[^0-9]+\\.txt','a0.txt'));
+  assert.ok(!matches('a+', 'a'.repeat(1025)));
+  assert.ok(!matches('a*'.repeat(50) + 'b','a'.repeat(1024)));
+  for (const expr of ['(a+)+$', '(?=x)', '(a|aa)+', 'x|y', '\\1', '[z-a]', '[', '\\', 'a{3,2}',
+    'a{9999}', 'x++', '^$', '\\p{Any}', 'x'.repeat(129)]) {
+    assert.throws(() => engine.validateRule(pattern(expr)),/Unsupported pattern/);
+  }
+  for (const rule of [{type:'range',column:'x',max:Infinity},{type:'range',column:'x',min:5,max:0},
+    {type:'range',column:'x',min:''},{type:'sum',column:'x',parts:['x']},{type:'sum',column:'x',parts:['y'],tolerance:-1},
+    {type:'subtotal',column:'x',label:'z',subtotal:'a',total:'a'}, {type:'date',column:'x',format:'YY'},
+    {type:'required',column:'__proto__'}, {type:'required',column:'x',code:'alert(1)'}, {type:'constructor',column:'x'}]) {
+    assert.throws(() => engine.validateRule(rule));
+  }
+  assert.throws(() => engine.validate({...orderRules,rules:Array(33).fill(orderRules.rules[0])}),/32/);
+  assert.throws(() => engine.validate({...orderRules,rules:Array(2).fill(orderRules.rules[0])}),/duplicate/);
+});
+
+async function importBusiness(page, value) {
+  const input = page.field('businessImportFile');
+  input.files = [new Blob([typeof value === 'string' ? value : JSON.stringify(value)])];
+  input.dispatchEvent(new Event('change'));
+  await tick();
+}
+function editBusinessList(page, data) {
+  const list = page.field('businessList');
+  list.dataset = data;
+  list.dispatchEvent(new Event('click'));
+}
+
+test('named business rules save independently, activate on demand, persist across reload and disable explicitly', async () => {
+  const p = await reviewEditor([{task_id:'t',result:{mode:'rows',rows:[{Client:'',Units:12}]}}]);
+  p.type('businessName','Sales <A>');
+  p.type('businessColumn','Client');
+  await p.click('businessAdd');
+  p.select('businessType','range');
+  p.type('businessColumn','Units');
+  p.type('businessMin','0');
+  p.type('businessMax','10');
+  await p.click('businessAdd');
+  await p.click('businessSave');
+  assert.match(p.field('businessSets').innerHTML,/Sales &lt;A&gt;/);
+  assert.equal(p.evaluate('activeBusinessRules().length'),0);
+  assert.equal(JSON.parse(p.local.getItem(businessStorage)).sets.length,1);
+  await p.click('businessApply');
+  assert.equal(p.evaluate('activeBusinessRules().length'),2);
+  assert.match(p.list(),/Client.*required.*Units.*in range/);
+  p.select('languageSelect','zh');
+  assert.match(p.list(),/Client.*必填.*Units.*范围/);
+  assert.match(p.field('businessActive').textContent,/已启用 Sales <A>/);
+  editBusinessList(p,{edit:'1'});
+  assert.equal(p.field('businessMax').value,'10');
+  p.type('businessMax','15');
+  await p.click('businessAdd');
+  assert.equal(p.evaluate('activeBusinessRules()[1].max'),10);
+  await p.click('businessSave');
+  assert.match(p.dialogs.pop(),/覆盖/);
+  assert.equal(JSON.parse(p.local.getItem(businessStorage)).sets[0].rules[1].max,10);
+  const restored = await openPage('http://localhost/',{savedStorage:p.local});
+  assert.equal(restored.evaluate('activeBusinessRules()[1].max'),10);
+  await restored.click('businessDisable');
+  assert.equal(restored.evaluate('activeBusinessRules().length'),0);
+  assert.equal(JSON.parse(p.local.getItem(businessStorage)).active,null);
+  restored.evaluate('window').confirm = () => true;
+  await restored.click('businessDelete');
+  assert.equal(restored.local.getItem(businessStorage),null);
+});
+
+test('row and column sums work together and changing the expected amount reopens a confirmed total', async () => {
+  const p = await reviewEditor([{task_id:'t',result:{mode:'rows',rows:[
+    {Item:'p1',Base:'1.10',Duty:'0.01',Paid:'1.11'},
+    {Item:'Sub',Paid:'1.11'}, {Item:'All',Paid:'1.12'}
+  ]}}]);
+  await importBusiness(p,{name:'Invoice',version:1,rules:[
+    {type:'sum',column:'Paid',parts:['Base','Duty']},
+    {type:'subtotal',column:'Paid',label:'Item',subtotal:'Sub',total:'All'}
+  ]});
+  await p.click('businessApply');
+  assert.match(p.list(),/All differs from the detail sum of 1\.11/);
+  assert.doesNotMatch(p.list(),/component/);
+  p.confirmRow(2);
+  assert.equal(p.rows[2].cells[3].dataset.qmark,'reviewed');
+  p.edit(0,3,'1.15');
+  assert.match(p.list(),/Expected Base \+ Duty = 1\.11/);
+  assert.match(p.list(),/Sub differs from the detail sum of 1\.15/);
+  assert.match(p.list(),/All differs from the detail sum of 1\.15/);
+  assert.equal(p.rows[2].cells[3].dataset.qmark,'pending');
+  p.edit(1,3,'1.15');
+  assert.doesNotMatch(p.list(),/Sub differs|Check the total and each component/);
+  assert.doesNotMatch(p.local.getItem(businessStorage),/1\.15|1\.11|p1/);
+});
+
+test('business form builds every format and total rule, loads named sets and rejects unsafe local input', async () => {
+  const p = await openPage('http://localhost/');
+  p.type('businessName','First');
+  p.select('businessType','date');
+  p.type('businessColumn','Due');
+  p.select('businessFormat','YYYY/MM/DD');
+  await p.click('businessAdd');
+  p.select('businessType','regex');
+  p.type('businessColumn','Reference');
+  p.type('businessPattern','(a+)+$');
+  await p.click('businessAdd');
+  assert.match(p.field('businessStatus').textContent,/Unsupported pattern/);
+  p.type('businessPattern','^A\\d{3}$');
+  await p.click('businessAdd');
+  p.select('businessType','sum');
+  p.type('businessColumn','Paid');
+  p.type('businessParts','Base，Duty');
+  p.type('businessTolerance','0.01');
+  await p.click('businessAdd');
+  p.select('businessType','subtotal');
+  p.type('businessColumn','Paid');
+  p.type('businessLabel','Item');
+  p.type('businessTotal','All');
+  p.type('businessSubtotal','Part');
+  await p.click('businessAdd');
+  await p.click('businessSave');
+  const saved = JSON.parse(p.local.getItem(businessStorage)).sets[0];
+  assert.deepEqual(saved.rules,[
+    {type:'date',column:'Due',format:'YYYY/MM/DD'},
+    {type:'regex',column:'Reference',pattern:'^A\\d{3}$'},
+    {type:'sum',column:'Paid',parts:['Base','Duty'],tolerance:0.01},
+    {type:'subtotal',column:'Paid',label:'Item',subtotal:'Part',total:'All',tolerance:0}
+  ]);
+  editBusinessList(p,{remove:'2'});
+  p.type('businessName','Second');
+  await p.click('businessSave');
+  p.select('businessSets','0');
+  await p.click('businessLoad');
+  assert.equal(p.field('businessName').value,'First');
+  assert.match(p.field('businessList').innerHTML,/Base \+ Duty/);
+  assert.equal(p.evaluate('activeBusinessRules().length'),0);
+});
+
+test('business JSON import requires review, rejects malformed files, exports definitions only, handles unavailable storage', async () => {
+  const p = await openPage('http://localhost/');
+  await importBusiness(p,orderRules);
+  assert.equal(p.evaluate('activeBusinessRules().length'),0);
+  assert.equal(p.local.getItem(businessStorage),null);
+  assert.equal(p.field('businessName').value,orderRules.name);
+  const scope = p.evaluate('window');
+  let exported;
+  scope.URL = class extends URL {
+    static createObjectURL(blob) { exported = blob; return 'blob:local'; }
+    static revokeObjectURL() {}
+  };
+  scope.setTimeout = callback => callback();
+  p.document.createElement = () => ({click() {},remove() {}});
+  await p.click('businessExport');
+  assert.deepEqual(JSON.parse(await exported.text()),orderRules);
+  await p.click('businessSave');
+  const before = p.local.getItem(businessStorage);
+  for (const input of ['bad json', ' '.repeat(65537),{...orderRules,version:2},{...orderRules,api_key:p.modelKey},
+    {...orderRules,rules:[{type:'regex',pattern:'(a+)+$',column:'Client'}]}]) {
+    await importBusiness(p,input);
+    assert.ok(p.field('businessStatus').classes.has('failed'));
+    assert.equal(p.local.getItem(businessStorage),before);
+    assert.equal(p.field('businessName').value,orderRules.name);
+  }
+  p.select('languageSelect','zh');
+  assert.match(p.field('businessStatus').textContent,/正则格式/);
+  scope.localStorage = {setItem(){throw new Error('unavailable');}};
+  await p.click('businessApply');
+  assert.equal(p.evaluate('activeBusinessRules().length'),orderRules.rules.length);
+  assert.match(p.field('businessStatus').textContent,/仅本页有效/);
+  assert.equal(p.local.getItem(businessStorage),before);
+});
+
 test('quality checks explain missing fields, malformed values, empty and repeated records without scoring or rewriting them', async () => {
   const p = await openPage('http://localhost/');
   const good = { 'Name *': 'Alice', '金额（元）': '(￥1,200.10)', 'Invoice_Date': '2024-02-29', 'Qty': 0 };
@@ -2674,8 +2943,8 @@ test('single file field checks preserve zero and false, calendar boundaries, val
 
 // Supply table DOM nodes to the shipped preview handlers. Clone serialization includes
 // all data attributes so the test catches leaking review marks and hidden rows.
-async function reviewEditor(items) {
-  const p = await openPage('http://localhost/');
+async function reviewEditor(items, options = {}) {
+  const p = await openPage('http://localhost/', options);
   const editor = p.field('docEditor');
   const rows = [], headers = [], selected = [];
   const cell = value => Object.assign(new Control(), {textContent: String(value ?? '')});
@@ -2716,7 +2985,11 @@ async function reviewEditor(items) {
   }
   return {...p, rows, headers, selected,
     only(value) { p.field('qualityOnly').checked = value; p.select('qualityOnly', ''); },
-    edit(row, col, value) { rows[row].cells[col].textContent = value; editor.dispatchEvent(new Event('input')); },
+    edit(row, col, value) {
+      rows[row].cells[col].textContent = value;
+      p.evaluate('window').getSelection = () => ({anchorNode:{closest: () => rows[row]}});
+      editor.dispatchEvent(new Event('input'));
+    },
     confirmRow(index) { action({qconfirm:String(index)}); },
     locate(index) { action({qfocus:String(index)}); },
     list: () => p.field('qualityIssues').innerHTML
@@ -2834,6 +3107,223 @@ test('large result review defers the editor, pages issues and confines confirmat
   assert.match(p.field('qualitySummary').textContent, /219 rows to review/);
   p.evaluate('renderResults()');
   assert.match(p.field('qualitySummary').textContent, /219 rows to review · 0 confirmed/);
+});
+
+function revisionPage(p, api) {
+  Object.assign(p.evaluate('window'), {apiJson:api, confirm:()=>true});
+  p.evaluate('currentTaskIds = currentResults.map(i => i.task_id); runState="done"; activeRun={jobs:currentResults.map(item=>({...item}))};');
+}
+
+function savedRevision(item) {
+  const {task_id, version, confirmed = [], pending = [], rules_key = '', changes = []} = item;
+  return {task_id, revision:{version:version + 1, confirmed, pending, rules_key, has_original:true,
+    history:[{at:'2026-01-02T10:30:00Z',action:'save',changed:changes.length,confirmed:confirmed.length,
+      samples:changes.map(({row,field})=>({row,field}))}]}};
+}
+
+test('a completed single file restores saved revisions after refresh using only session metadata', async () => {
+  const p = await extractionPage();
+  await p.start('single');
+  p.poll();
+  const result = {status:'completed',mode:'rows',rows:[{Name:'private name',Amount:'8'}],
+    revision:{version:3,confirmed:[0],pending:[],has_original:true}};
+  await p.reply('/task/single/result',result);
+  const record = JSON.parse(p.session.getItem(resumeKey));
+  assert.equal(record.single,true);
+  assert.doesNotMatch(JSON.stringify(record), /private name|Amount|revision|confirmed|rows|prompt/);
+  const restored = await reloadBatch(p.session, () => result);
+  assert.deepEqual(restored.rendered,['single']);
+  assert.equal(restored.evaluate('currentResults[0].result.revision.version'),3);
+  assert.equal(restored.evaluate('currentResults[0].result.rows[0].Amount'),'8');
+  assert.deepEqual(restored.downloads,[]);
+  assert.ok(restored.calls.every(call => call.method === 'GET'));
+});
+
+test('saved cross-file corrections use task-local coordinates and reappear with review state on reload', async () => {
+  const docs = [
+    {task_id:'first',result:{mode:'rows',rows:[{Name:'A',Amount:0},{Name:'B',Amount:1}]}},
+    {task_id:'second',result:{mode:'rows',rows:[{Name:'C',Amount:'error'}]}}
+  ];
+  const p = await reviewEditor(docs);
+  const calls = [], downloads = [];
+  revisionPage(p, async (url, options) => {
+    const {items} = JSON.parse(options.body);
+    calls.push({path:new URL(url).pathname, items});
+    return {items:items.map(savedRevision)};
+  });
+  p.evaluate('window').downloadResult = url => downloads.push(new URL(url));
+  p.only(true);
+  p.edit(2,1,'8.50');
+  p.confirmRow(2);
+  await p.click('revisionSave');
+  assert.equal(calls[0].path,'/results/revisions');
+  assert.deepEqual(calls[0].items.map(item=>item.changes),[[],[{row:0,field:'Amount',value:'8.50'}]]);
+  assert.deepEqual(calls[0].items[1].confirmed,[0]);
+  assert.deepEqual(calls[0].items[1].pending,[]);
+  assert.equal(docs[1].result.rows[0].Amount,'8.50');
+  assert.equal(docs[0].result.rows[0].Amount,0);
+  assert.match(p.field('revisionStatus').textContent,/saved/);
+  p.select('revisionFile','1');
+  assert.match(p.field('revisionHistory').textContent,/Version 1.*\n.*#1 Amount/);
+  for (const suffix of ['Excel','Csv','Json']) await p.click('revision' + suffix);
+  assert.deepEqual(downloads.map(url=>url.pathname),['/export/excel/batch','/export/csv','/export/json']);
+  assert.ok(downloads.every(url=>url.searchParams.get('task_ids') === 'first,second'));
+  const again = await reviewEditor(structuredClone(docs));
+  assert.match(again.list(),/Confirmed/);
+  again.only(true);
+  assert.ok(again.rows.every(row=>row.dataset.qhide));
+  again.only(false);
+  again.edit(2,1,'11');
+  assert.match(again.list(),/Needs review/);
+  assert.ok(!again.field('revisionHint').classes.has('hidden'));
+  p.checkStorage();
+});
+
+test('field revisions preserve evidence, original viewer escapes values and restore clears confirmations', async () => {
+  const docs = [{task_id:'one',result:{fields:{Name:'A',Amount:{value:'x',quote:'original quote'}}}}];
+  const p = await reviewEditor(docs);
+  const original = structuredClone(docs[0].result);
+  original.fields.Name = '<b>alert</b>';
+  const calls = [];
+  revisionPage(p, async (url, options) => {
+    calls.push(new URL(url).pathname+new URL(url).search);
+    if (!options) return original;
+    const item = JSON.parse(options.body).items[0];
+    if (url.endsWith('/restore')) assert.deepEqual(item,{task_id:'one',version:1});
+    else {
+      assert.deepEqual(item.changes,[{row:1,field:'Amount',value:'0'}]);
+      assert.deepEqual(item.confirmed,[1]);
+    }
+    return {items:[savedRevision(item)]};
+  });
+  p.edit(1,1,'0');
+  p.confirmRow(1);
+  await p.click('revisionSave');
+  assert.deepEqual(docs[0].result.fields.Amount, {value:'0',quote:'original quote'});
+  await p.click('revisionView');
+  assert.match(p.field('revisionOriginalTable').innerHTML,/&lt;b&gt;alert/);
+  assert.equal(p.rows[1].cells[1].textContent,'0');
+  p.select('languageSelect','zh');
+  assert.match(p.field('revisionPage').textContent,/只读原始结果/);
+  await p.click('revisionRestore');
+  assert.deepEqual(calls,['/results/revisions','/task/one/result?original=true','/task/one/result?original=true','/results/restore']);
+  assert.equal(p.rows[1].cells[1].textContent,'x');
+  assert.match(p.list(),/待复核/);
+  assert.equal(docs[0].result.revision.version,2);
+  assert.match(p.field('revisionStatus').textContent,/已还原/);
+});
+
+test('a stale revision blocks export and keeps drafts, edits made while saving remain dirty', async () => {
+  const p = await reviewEditor([{task_id:'single',result:{mode:'rows',rows:[{Name:'N',Amount:4}]}}]);
+  let complete;
+  const calls = [], downloads = [];
+  revisionPage(p, (url, options) => {
+    const item = JSON.parse(options.body).items[0];
+    calls.push(item);
+    return new Promise(resolve=>{ complete = () => resolve({items:[savedRevision(item)]}); });
+  });
+  p.edit(0,1,'5');
+  await p.click('revisionSave');
+  await p.click('revisionSave');
+  assert.equal(calls.length,1);
+  p.edit(0,1,'6');
+  complete();
+  await tick();
+  assert.match(p.field('revisionStatus').textContent,/Save again/);
+  Object.assign(p.evaluate('window'), {downloadResult:url=>downloads.push(url), apiJson: async (url, options)=>{
+    calls.push(JSON.parse(options.body).items[0]);
+    throw Object.assign(new Error('This result has changed. Reload it before saving.'),{status:409});
+  }});
+  await p.click('revisionCsv');
+  assert.equal(calls[1].version,1);
+  assert.deepEqual(calls[1].changes,[{row:0,field:'Amount',value:'6'}]);
+  assert.deepEqual(downloads,[]);
+  assert.match(p.field('revisionStatus').textContent,/Reload/);
+  p.select('languageSelect','zh');
+  assert.match(p.field('revisionStatus').textContent,/新版本/);
+  assert.equal(p.rows[0].cells[1].textContent,'6');
+});
+
+test('large-table cell input and confirmation avoid other DOM rows and update dependent duplicates', async () => {
+  const rows = Array.from({length:1000}, (_, i) => ({Name:'N'+i,Amount:i}));
+  rows[999] = {...rows[0]};
+  const p = await reviewEditor([{task_id:'big',result:{mode:'rows',rows}}]);
+  await p.click('qualityOpen');
+  const distant = p.rows[500], cells = distant.cells;
+  let reads = 0;
+  Object.defineProperty(distant,'cells',{get(){ reads++; return cells; }});
+  const editor = p.field('docEditor');
+  const query = editor.querySelector.bind(editor);
+  let tableReads = 0;
+  editor.querySelector = selector => { if (selector === 'table') tableReads++; return query(selector); };
+  assert.match(p.list(),/Identical/);
+  p.edit(0,1,'44');
+  assert.doesNotMatch(p.list(),/Identical/);
+  assert.equal(p.rows[999].cells[1].dataset.qmark,'pending');
+  p.confirmRow(999);
+  p.edit(0,1,'0');
+  assert.match(p.list(),/Identical/);
+  assert.equal(p.rows[999].cells[1].dataset.qmark,'pending');
+  assert.equal(reads,0);
+  assert.equal(tableReads,0);
+});
+
+test('review decisions reopen under a different business rule set and structural changes cannot overwrite a task', async () => {
+  const p = await reviewEditor([{task_id:'task',result:{mode:'rows',rows:[{Name:'A',Amount:12}],
+    revision:{version:2,confirmed:[0],pending:[],rules_key:'other_rules'}}}]);
+  assert.match(p.list(), /Needs review/);
+  let submitted = false;
+  revisionPage(p, async () => {submitted=true;});
+  p.headers[0].textContent = 'renamed';
+  await p.click('qualityRecheck');
+  await p.click('revisionSave');
+  assert.equal(submitted,false);
+  assert.match(p.field('revisionStatus').textContent,/Only original value cells/);
+  p.select('languageSelect','zh');
+  assert.match(p.field('revisionStatus').textContent,/仅可回写/);
+});
+
+test('configured day-first dates override the year-first check, with rules bound to the saved decision', async () => {
+  const set = {version:1,name:'Dates',rules:[{type:'date',column:'Date',format:'DD/MM/YYYY'}]};
+  const local = storage([[businessStorage, JSON.stringify({sets:[set],active:set})]]);
+  const docs = [{task_id:'day',result:{mode:'rows',rows:[{Name:'One', Date:'29/02/2024'},{Name:'Two', Date:'29/02/2025'}]}}];
+  const p = await reviewEditor(docs, {savedStorage:local});
+  assert.match(p.field('qualitySummary').textContent,/1 row to review/);
+  assert.match(p.list(),/valid date in DD\/MM\/YYYY/);
+  assert.doesNotMatch(p.list(),/unrecognized date/);
+  const requests = [];
+  revisionPage(p, async (url, options) => {
+    const item = JSON.parse(options.body).items[0];
+    requests.push(item);
+    return {items:[savedRevision(item)]};
+  });
+  p.confirmRow(1);
+  await p.click('revisionSave');
+  assert.deepEqual(requests[0].confirmed,[1]);
+  assert.deepEqual(requests[0].changes,[]);
+  assert.equal(requests[0].rules_key,p.evaluate('businessRules.key(activeBusinessRules())'));
+  assert.doesNotMatch(JSON.stringify(requests),/DD\/MM|Dates|One|Two/);
+  const restored = await reviewEditor(structuredClone(docs),{savedStorage:local});
+  assert.match(restored.list(),/Confirmed/);
+  await restored.click('businessDisable');
+  assert.match(restored.field('qualitySummary').textContent,/2 rows to review/);
+});
+
+test('Save and download persists value edits first and leaves toolbar formatting in a separate document', async () => {
+  const p = await reviewEditor([{task_id:'r',result:{mode:'rows',rows:[{Name:'A',Amount:'1'}]}}]);
+  const calls = [];
+  revisionPage(p,async (url,options)=>{
+    const body = JSON.parse(options.body);
+    calls.push({path:new URL(url).pathname,body});
+    return body.items ? {items:body.items.map(savedRevision)} : {filename:'saved.xlsx'};
+  });
+  p.edit(0,1,'2.00');
+  await p.click('docSaveServerBtn');
+  assert.deepEqual(calls.map(item=>item.path),['/results/revisions','/table/edit/save']);
+  assert.deepEqual(calls[0].body.items[0].changes,[{row:0,field:'Amount',value:'2.00'}]);
+  assert.doesNotMatch(calls[1].body.html,/qorigin|qmark|qhide/);
+  assert.match(calls[1].body.html,/2\.00/);
+  assert.ok(p.field('revisionHint').classes.has('hidden'));
 });
 
 test('server messages and location labels switch between English and Chinese', async () => {

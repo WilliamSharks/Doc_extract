@@ -603,9 +603,28 @@
     .quality-line > span:first-child { flex: 1 1 200px; }
     .quality-line .btn { font-size: 13px; padding: 6px 10px; }
     .quality-box p { margin: 6px 0 0; color: var(--sub); font-size: 13px; }
+    #businessPanel summary { cursor: pointer; font-weight: 650; }
+    #businessPanel .quality-line { margin-top: 10px; }
+    #businessPanel input, #businessPanel select {
+      max-width: 100%; min-width: 0; padding: 7px 9px; font: inherit; color: inherit;
+      border: 1px solid var(--line); background: white; border-radius: 7px;
+    }
+    #businessEditor { margin: 12px 0; padding: 10px; border-radius: 10px; background: #f6f8fa; }
+    #businessEditor label { display: grid; flex: 1 1 155px; min-width: 0; gap: 5px; font-size: 13px; }
+    #businessList { max-height: 210px; overflow: auto; }
+    #businessList .quality-line { border-bottom: 1px solid var(--line); padding-bottom: 6px; }
+    #businessStatus { margin-top: 8px; color: var(--sub); }
+    #businessStatus.failed { color: #963b13; }
     #qualityNotice.pending { background: #fff8e8; border-color: #f3ce82; color: #844304; }
     #qualityIssues > div { padding: 6px 0; border-bottom: 1px solid var(--line); }
     #qualityIssues { max-height: 220px; overflow: auto; }
+    #revisionPanel { border-left: 3px solid var(--accent); }
+    #revisionPanel .quality-line + .quality-line { margin-top: 9px; }
+    #revisionPanel select { max-width: 100%; padding: 6px; border: 1px solid var(--line); border-radius: 6px; }
+    #revisionHistory, #revisionOriginalTable { max-height: 240px; overflow: auto; margin-top: 6px; }
+    #revisionHistory { font-size: 13px; white-space: pre-line; color: var(--sub); }
+    #revisionOriginalTable td, #revisionOriginalTable th { padding: 6px 10px; text-align: left; white-space: pre-wrap; min-width: 110px; }
+    #revisionStatus.dirty { color: #894300; font-weight: 600; }
     .trace-quality { display: block; font-size: 11px; line-height: 1.4; color: #884509; background: #fff1d3; border-radius: 6px; }
     #docEditor [data-qhide] { display: none !important; }
     #docEditor [data-qmark="pending"] { box-shadow: inset 0 0 0 2px #d67d0b; background-color: #fff2d3; }
@@ -2788,6 +2807,7 @@
         <div id="exportNotice" role="alert" class="hidden"></div>
         <div class="quality-box quality-line hidden" id="qualityNotice">
           <span id="qualitySummary" role="status"></span>
+          <span id="revisionHint" class="hidden" data-zh="修订未保存">Unsaved revisions</span>
           <button class="btn" id="qualityOpen" type="button" data-zh="复核提取结果">Review extracted results</button>
         </div>
         <section id="mappingPanel" class="hidden" aria-labelledby="mappingTitle">
@@ -3160,6 +3180,74 @@
               </div>
             </div>
 
+            <details id="businessPanel" class="quality-box">
+              <summary><span data-zh="业务规则集">Business rules</span> · <span id="businessActive"></span></summary>
+              <p data-zh="按字段名精确匹配。保存和导入不会自动启用。启用后会检查当前和后续提取结果，直到停用。仅在本浏览器保存规则定义，请勿填写敏感数据。">Match exact field names. Saving or importing does not activate a set. Once applied, it checks current and future results until disabled. Definitions stay in this browser. Keep sensitive data out of rules.</p>
+              <div class="quality-line">
+                <label for="businessSets" data-zh="已保存">Saved sets</label>
+                <select id="businessSets"></select>
+                <button type="button" class="btn" id="businessLoad" data-zh="载入">Load</button>
+                <button type="button" class="btn danger" id="businessDelete" data-zh="删除">Delete</button>
+                <button type="button" class="btn" id="businessNew" data-zh="新建">New set</button>
+                <button type="button" class="btn" id="businessImport" data-zh="导入 JSON">Import JSON</button>
+                <input type="file" id="businessImportFile" accept=".json,application/json" hidden aria-label="Import a rule set" data-zh-aria-label="导入规则集">
+              </div>
+              <div class="quality-line">
+                <label for="businessName" data-zh="规则集名称">Set name</label>
+                <input id="businessName" maxlength="64">
+              </div>
+              <div id="businessList"></div>
+              <div id="businessEditor">
+                <datalist id="businessColumns"></datalist>
+                <div class="quality-line">
+                  <label><span data-zh="检查方式">Check</span>
+                    <select id="businessType">
+                      <option value="required" data-zh="必填">Required</option>
+                      <option value="range" data-zh="数值范围">Numeric range</option>
+                      <option value="sum" data-zh="同行字段求和">Sum of fields</option>
+                      <option value="subtotal" data-zh="明细小计与合计">Subtotals and totals</option>
+                      <option value="date" data-zh="日期格式">Date format</option>
+                      <option value="regex" data-zh="正则格式">Pattern</option>
+                    </select>
+                  </label>
+                  <label><span id="businessTarget"></span><input id="businessColumn" list="businessColumns" maxlength="128"></label>
+                </div>
+                <div class="quality-line hidden" id="businessRangeFields">
+                  <label><span data-zh="下限（含）">Minimum (inclusive)</span><input id="businessMin" inputmode="decimal"></label>
+                  <label><span data-zh="上限（含）">Maximum (inclusive)</span><input id="businessMax" inputmode="decimal"></label>
+                </div>
+                <div class="quality-line hidden" id="businessSumFields">
+                  <label><span data-zh="相加字段，用逗号分隔">Fields to add, separated by commas</span><input id="businessParts" placeholder="Price, Tax" data-zh-placeholder="货款, 税额"></label>
+                </div>
+                <div class="quality-line hidden" id="businessSubtotalFields">
+                  <label><span data-zh="标签列">Label column</span><input id="businessLabel" list="businessColumns" maxlength="128"></label>
+                  <label><span data-zh="小计标记">Subtotal label</span><input id="businessSubtotal" maxlength="128" placeholder="Subtotal" data-zh-placeholder="小计"></label>
+                  <label><span data-zh="合计标记">Total label</span><input id="businessTotal" maxlength="128" placeholder="Total" data-zh-placeholder="合计"></label>
+                </div>
+                <div class="quality-line hidden" id="businessToleranceFields">
+                  <label><span data-zh="允许的绝对误差，默认为 0">Absolute tolerance, default 0</span><input id="businessTolerance" inputmode="decimal"></label>
+                </div>
+                <div class="quality-line hidden" id="businessDateFields">
+                  <label><span data-zh="日期格式">Date format</span><select id="businessFormat"></select></label>
+                </div>
+                <div class="quality-line hidden" id="businessRegexFields">
+                  <label><span data-zh="完整匹配的正则表达式">Full-match pattern</span><input id="businessPattern" maxlength="128" placeholder="^[A-Z]{2}\d{4}$" data-zh-placeholder="^[A-Z]{2}\d{4}$"></label>
+                </div>
+                <p id="businessHint"></p>
+                <div class="quality-line">
+                  <button type="button" class="btn" id="businessAdd" data-zh="添加规则">Add rule</button>
+                  <button type="button" class="btn hidden" id="businessCancel" data-zh="取消修改">Cancel edit</button>
+                </div>
+              </div>
+              <div class="quality-line">
+                <button type="button" class="btn" id="businessSave" data-zh="保存规则集">Save set</button>
+                <button type="button" class="btn primary" id="businessApply" data-zh="启用并检查">Apply and check</button>
+                <button type="button" class="btn" id="businessDisable" data-zh="停用业务规则">Disable business rules</button>
+                <button type="button" class="btn" id="businessExport" data-zh="导出 JSON">Export JSON</button>
+              </div>
+              <div id="businessStatus" role="status"></div>
+            </details>
+
             <section id="qualityPanel" class="quality-box hidden" aria-label="Result checks" data-zh-aria-label="结果校验">
               <div class="quality-line">
                 <span><strong data-zh="规则检查">Rule checks</strong> · <span id="qualityCounts"></span></span>
@@ -3172,7 +3260,37 @@
                 <button type="button" class="btn" id="qualityPrevious" data-zh="上一页">Previous</button>
                 <button type="button" class="btn" id="qualityNext" data-zh="下一页">Next</button>
               </div>
-              <p data-zh="橙框表示待复核，绿框表示已确认。确认仅在当前页面有效。修改后请用“保存并下载”保留全部行。直接导出与模板填充仍使用服务端原结果。">Orange outlines need review. Green outlines are confirmed for this page only. Use Save and download to keep edits and all rows. Direct exports and template fills still use the original server results.</p>
+              <p data-zh="橙框表示待复核，绿框表示已确认。修改提取值或确认后，请保存修订。筛选不会删除其他行。">Orange outlines need review. Green outlines are confirmed. Save revisions after editing values or confirming rows. Filters keep all other rows intact.</p>
+            </section>
+
+            <section id="revisionPanel" class="quality-box hidden" aria-label="Saved revisions" data-zh-aria-label="已保存的修订">
+              <div class="quality-line">
+                <span id="revisionStatus" role="status"></span>
+                <button type="button" class="btn primary" id="revisionSave" data-zh="保存修订与复核状态">Save revisions and reviews</button>
+              </div>
+              <div class="quality-line">
+                <label for="revisionFile" data-zh="原始结果与修改记录">Original results and history</label>
+                <select id="revisionFile"></select>
+                <button type="button" class="btn" id="revisionView" data-zh="查看原始结果">View original</button>
+                <button type="button" class="btn danger" id="revisionRestore" data-zh="还原原始结果">Restore original</button>
+              </div>
+              <div id="revisionHistory"></div>
+              <div id="revisionOriginal" class="hidden">
+                <div id="revisionOriginalTable"></div>
+                <div class="quality-line">
+                  <span id="revisionPage"></span>
+                  <button class="btn" type="button" id="revisionPrev" data-zh="上一页">Previous</button>
+                  <button class="btn" type="button" id="revisionNext" data-zh="下一页">Next</button>
+                  <button class="btn" type="button" id="revisionClose" data-zh="关闭原始结果">Close original</button>
+                </div>
+              </div>
+              <div class="quality-line">
+                <span data-zh="直接导出全部已保存的结果">Export all saved results</span>
+                <button class="btn" type="button" id="revisionExcel" data-zh="Excel 表格">Excel</button>
+                <button class="btn" type="button" id="revisionCsv" data-zh="CSV 数据">CSV</button>
+                <button class="btn" type="button" id="revisionJson" data-zh="JSON 数据">JSON</button>
+              </div>
+              <p data-zh="保存修订会更新当前所有文件的提取值和复核状态，导出与模板填充使用最新保存值。行列结构和样式调整仅通过下方“保存并下载”另存。">Saving revisions updates values and review decisions across the current files. Exports and templates use the latest saved values. For layout and style changes, use Save and download below to create a separate file.</p>
             </section>
 
             <div class="doc-editor-shell merged-table-editor">
@@ -3372,6 +3490,419 @@
 
   
   <script id="result-quality">
+    // Only declarative rules. No document values, storage or DOM dependencies.
+    const businessRules = (() => {
+      const formats = ["YYYY-MM-DD", "YYYY/MM/DD", "YYYY.MM.DD", "YYYYMMDD", "YYYY年MM月DD日", "DD/MM/YYYY", "MM/DD/YYYY"];
+      function reject(zh, en) {
+        throw Object.assign(new Error(en), { uiMessage: { zh, en } });
+      }
+      const text = value => String(value ?? "").trim();
+
+      // A small full-string matcher. Each token consumes a single character. The sliding
+      // window of reachable offsets handles repetition in O(tokens * characters), with
+      // no backtracking, native user-supplied regex, lookarounds or backreferences.
+      function compilePattern(pattern) {
+        const fail = () => reject("正则格式不受支持，请检查字符类和重复次数。不可使用分组、分支或反向引用。",
+          "Unsupported pattern. Check classes and repetition counts. Groups, alternatives and backreferences are not supported.");
+        if (typeof pattern !== "string" || !pattern.length || pattern.length > 128 || /[\x00-\x1f]/.test(pattern)) fail();
+        const chars = [...pattern];
+        let i = chars[0] === "^" ? 1 : 0;
+        const classes = { d: /\d/, D: /\D/, s: /\s/, S: /\S/, w: /\w/, W: /\W/ };
+        function atom() {
+          const token = chars[i++];
+          if (token !== "\\") return token;
+          const escaped = chars[i++];
+          if (Object.hasOwn(classes, escaped)) return classes[escaped];
+          if (escaped === "u") {
+            const hex = chars.slice(i, i + 4).join("");
+            if (!/^[0-9a-f]{4}$/i.test(hex)) fail();
+            i += 4;
+            return String.fromCharCode(parseInt(hex, 16));
+          }
+          if (!escaped || !"^$.*+?{}()[]|\\/-".includes(escaped)) fail();
+          return escaped;
+        }
+        const accepts = part => typeof part === "string" ? c => c === part : c => part.test(c);
+        function characterClass() {
+          i++;
+          const inverted = chars[i] === "^";
+          if (inverted) i++;
+          const tests = [];
+          while (i < chars.length && chars[i] !== "]") {
+            if (chars[i] === "[") fail();
+            const a = atom();
+            if (chars[i] === "-" && chars[i + 1] !== "]") {
+              i++;
+              const b = atom();
+              if (typeof a !== "string" || typeof b !== "string" || a > b) fail();
+              tests.push(c => c >= a && c <= b);
+            } else tests.push(accepts(a));
+          }
+          if (!tests.length || chars[i++] !== "]") fail();
+          return c => tests.some(test => test(c)) !== inverted;
+        }
+        const tokens = [];
+        let minimum = 0, maximum = 0;
+        while (i < chars.length) {
+          const next = chars[i];
+          if (next === "$" && i === chars.length - 1) break;
+          if ("^$*+?{}()]|".includes(next)) fail();
+          let test;
+          if (next === "[") test = characterClass();
+          else if (next === ".") { i++; test = c => !/[\n\r\u2028\u2029]/.test(c); }
+          else test = accepts(atom());
+          let min = 1, max = 1;
+          if (["*", "+", "?"].includes(chars[i])) {
+            min = chars[i] === "+" ? 1 : 0;
+            max = chars[i++] === "?" ? 1 : 1024;
+          } else if (chars[i] === "{") {
+            const match = chars.slice(i).join("").match(/^\{(\d{1,4})(?:,(\d{1,4}))?\}/);
+            if (!match) fail();
+            min = Number(match[1]);
+            max = Number(match[2] ?? match[1]);
+            if (max < min || max > 1024 || !max) fail();
+            i += match[0].length;
+          }
+          minimum += min;
+          maximum += max;
+          tokens.push({test, min, max});
+        }
+        if (!tokens.length || minimum > 1024) fail();
+        return value => {
+          if (value.length > 2048) return false;
+          const input = [...value], n = input.length;
+          if (n < minimum || n > maximum || n > 1024) return false;
+          if (minimum === maximum) {
+            let pos = 0;
+            for (const {test, min} of tokens) for (let k = 0; k < min; k++) if (!test(input[pos++])) return false;
+            return true;
+          }
+          let previous = new Uint8Array(n + 1), current = new Uint8Array(n + 1);
+          previous[0] = 1;
+          for (const {test, min, max} of tokens) {
+            let start = 0, reachable = 0;
+            for (let end = 0; end <= n; end++) {
+              if (end && !test(input[end - 1])) { start = end; reachable = 0; }
+              if (end - min >= start) reachable += previous[end - min];
+              if (end - max - 1 >= start) reachable -= previous[end - max - 1];
+              current[end] = reachable > 0;
+            }
+            [previous, current] = [current, previous];
+          }
+          return Boolean(previous[n]);
+        };
+      }
+
+      function keys(obj, allowed) {
+        if (!obj || typeof obj !== "object" || Array.isArray(obj) || Object.keys(obj).some(key => !allowed.includes(key))) {
+          reject("请检查 JSON 结构，移除未定义的属性。", "Check the JSON structure and remove unexpected properties.");
+        }
+      }
+      function name(value, limit = 128) {
+        if (typeof value !== "string" || !value.trim() || value.length > limit || /[\x00-\x1f\x7f]/.test(value) ||
+            ["__proto__", "constructor", "prototype"].includes(value.trim())) {
+          reject("请填写有效的名称或字段，最多 " + limit + " 个字符。", "Enter a valid name or field of up to " + limit + " characters.");
+        }
+        return value.trim();
+      }
+      function validateRule(input) {
+        const type = input?.type;
+        const extra = {required: [], range: ["min","max"], date: ["format"], regex: ["pattern"],
+          sum: ["parts","tolerance"], subtotal: ["label","subtotal","total","tolerance"]};
+        if (typeof type !== "string" || !Object.hasOwn(extra, type)) reject("不支持此规则类型。", "Unsupported rule type.");
+        keys(input, ["type","column",...extra[type]]);
+        const rule = {type, column: name(input.column)};
+        if (type === "range") {
+          for (const key of ["min","max"]) if (Object.hasOwn(input, key)) {
+            if (!Number.isFinite(input[key])) reject("范围上下限必须是有限数值。", "Range limits must be finite numbers.");
+            rule[key] = input[key];
+          }
+          if ((rule.min === undefined && rule.max === undefined) || rule.min > rule.max) {
+            reject("请至少填写一个边界，并确保下限不大于上限。", "Set at least one limit. The minimum cannot exceed the maximum.");
+          }
+        }
+        if (type === "date") {
+          if (!formats.includes(input.format)) reject("请选择有效日期格式。", "Choose a supported date format.");
+          rule.format = input.format;
+        }
+        if (type === "regex") {
+          compilePattern(input.pattern);
+          rule.pattern = input.pattern;
+        }
+        if (type === "sum" || type === "subtotal") {
+          rule.tolerance = Object.hasOwn(input, "tolerance") ? input.tolerance : 0;
+          if (!Number.isFinite(rule.tolerance) || rule.tolerance < 0) {
+            reject("允许误差须为非负数。", "Tolerance must be a finite, nonnegative number.");
+          }
+        }
+        if (type === "sum") {
+          if (!Array.isArray(input.parts) || !input.parts.length || input.parts.length > 16) {
+            reject("请指定 1 至 16 个相加字段。", "Choose 1 to 16 fields to add.");
+          }
+          rule.parts = input.parts.map(part => name(part));
+          if (new Set([rule.column,...rule.parts]).size !== rule.parts.length + 1) {
+            reject("合计字段与相加字段不能重复。", "The total and its component fields must all be different.");
+          }
+        }
+        if (type === "subtotal") {
+          rule.label = name(input.label);
+          if (Object.hasOwn(input, "subtotal")) rule.subtotal = name(input.subtotal);
+          if (Object.hasOwn(input, "total")) rule.total = name(input.total);
+          if (rule.label === rule.column || rule.total === rule.subtotal) {
+            reject("标签列与数值列必须不同。请填写小计或合计标记，两个标记不能相同。",
+              "Use a separate label column and enter at least one distinct subtotal or total label.");
+          }
+        }
+        return rule;
+      }
+      function validate(set) {
+        keys(set, ["version","name","rules"]);
+        if (set.version !== 1 || !Array.isArray(set.rules) || !set.rules.length || set.rules.length > 32) {
+          reject("请使用版本 1 的规则集，包含 1 至 32 条规则。", "Use a version 1 set containing 1 to 32 rules.");
+        }
+        const rules = set.rules.map(validateRule);
+        if (new Set(rules.map(rule => JSON.stringify(rule))).size !== rules.length) {
+          reject("规则重复，请删除其中一条。", "Remove duplicate rules.");
+        }
+        return {version: 1, name: name(set.name, 64), rules};
+      }
+      function validDate(value, format) {
+        if (value.length !== format.length) return false;
+        const part = key => value.slice(format.indexOf(key), format.indexOf(key) + key.length);
+        const y = part("YYYY"), m = part("MM"), d = part("DD");
+        if (!/^\d{8}$/.test(y + m + d) || format.replace("YYYY", y).replace("MM", m).replace("DD", d) !== value) return false;
+        const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+        return +y > 0 && +d > 0 && +d <= [0,31,leap ? 29 : 28,31,30,31,30,31,31,30,31,30,31][+m];
+      }
+
+      // Decimal integer coefficients keep cents exact across addition and incremental edits.
+      const zero = {n: 0n, scale: 0};
+      function decimal(value) {
+        let raw = text(value);
+        if (!raw || raw.length > 128) return null;
+        raw = raw.normalize("NFKC").replace(/−/g, "-");
+        const negative = raw.startsWith("(") && raw.endsWith(")");
+        if (negative) raw = raw.slice(1, -1).trim();
+        raw = raw.replace(/^([+-]?)\s*(?:[¥$€£]|CNY|RMB|USD|EUR|人民币)\s*/i, "$1").replace(/\s*元$/, "");
+        if (negative && /^[+-]/.test(raw)) return null;
+        const number = raw.match(/^([+-]?)(\d{1,3}(?:,\d{3})+|\d+|)(?:\.(\d+))?(?:[eE]([+-]?\d{1,3}))?$/);
+        if (!number || (!number[2] && !number[3]) || Math.abs(Number(number[4] || 0)) > 324) return null;
+        const fraction = number[3] || "";
+        const digits = BigInt(number[2].replace(/,/g, "") + fraction);
+        return {n: negative || number[1] === "-" ? -digits : digits, scale: fraction.length - Number(number[4] || 0)};
+      }
+      function add(a, b, sign = 1n) {
+        const scale = Math.max(a.scale, b.scale);
+        const align = x => x.n * (x.scale === scale ? 1n : 10n ** BigInt(scale - x.scale));
+        return {n: align(a) + sign * align(b), scale};
+      }
+      function exceedsTolerance(value, sum, tolerance) {
+        const delta = add(value, sum, -1n);
+        if (delta.n < 0n) delta.n = -delta.n;
+        return add(delta, tolerance, -1n).n > 0n;
+      }
+      function showAmount({n, scale}) {
+        if (!n) return "0";
+        const sign = n < 0n ? "-" : "";
+        const digits = String(n < 0n ? -n : n);
+        if (scale <= 0) return sign + digits + "0".repeat(-scale);
+        const padded = digits.padStart(scale + 1, "0");
+        const fraction = padded.slice(-scale).replace(/0+$/, "");
+        return sign + padded.slice(0, -scale) + (fraction ? "." + fraction : "");
+      }
+
+      const cell = (row, name) => Object.hasOwn(row.data, name) ? text(row.data[name]) : "";
+      const kind = (row, rule) => {
+        const label = cell(row, rule.label);
+        return label === rule.total ? "total" : label === rule.subtotal ? "subtotal" : "";
+      };
+      function accumulate(bucket, raw, sign) {
+        const amount = decimal(raw);
+        if (amount) {
+          bucket.sum = add(bucket.sum, amount, BigInt(sign));
+          bucket.count += sign;
+        } else if (raw) bucket.invalid += sign;
+      }
+
+      // Scan backwards once so every detail knows the next subtotal and total
+      // that consume it. Summary rows are never counted as detail rows.
+      function buildTotals(rows, ids, rule) {
+        const buckets = new Map(), links = new Map();
+        let total = null, subtotal = null;
+        for (let j = ids.length - 1; j >= 0; j--) {
+          const i = ids[j], row = rows[i], marker = kind(row, rule);
+          if (marker) {
+            const bucket = {index:i, marker, count:0, invalid:0, sum:zero};
+            buckets.set(i, bucket);
+            if (marker === "total") { total = bucket; subtotal = null; }
+            else subtotal = bucket;
+          } else if (subtotal || total) {
+            const targets = [subtotal, total].filter(Boolean);
+            links.set(i, targets);
+            for (const bucket of targets) accumulate(bucket, cell(row, rule.column), 1);
+          }
+        }
+        return {buckets, links};
+      }
+
+      function create(records, input) {
+        if (!input.length) return {issues: () => [], update: i => [i]};
+        const rules = validate({version:1, name:"_", rules:input}).rules;
+        for (const rule of rules) {
+          if (rule.type === "regex") rule.matches = compilePattern(rule.pattern);
+          if (rule.type === "range") {
+            rule.minimum = decimal(rule.min);
+            rule.maximum = decimal(rule.max);
+          }
+          if (rule.tolerance !== undefined) rule.allowed = decimal(rule.tolerance);
+        }
+        const rows = records.slice(), groups = new Map();
+        const summaries = rules.filter(rule => rule.type === "subtotal");
+        rows.forEach((row, i) => {
+          if (!groups.has(row.taskId)) groups.set(row.taskId, {ids:[], totals:new Map()});
+          groups.get(row.taskId).ids.push(i);
+        });
+        function prepare(group) {
+          group.names = new Set();
+          group.fields = new Map();
+          const schemas = new Set();
+          for (const i of group.ids) {
+            const row = rows[i];
+            if (row.schema && !schemas.has(row.schema)) {
+              schemas.add(row.schema);
+              for (const {name} of row.schema) group.names.add(name);
+            }
+            for (const name of Object.keys(row.data)) {
+              group.names.add(name);
+              if (row.vertical) group.fields.set(name, i);
+            }
+          }
+          if (!rows[group.ids[0]].vertical) {
+            for (const rule of summaries) group.totals.set(rule, buildTotals(rows, group.ids, rule));
+          }
+        }
+        for (const group of groups.values()) prepare(group);
+
+        function issues(i) {
+          const row = rows[i], group = groups.get(row.taskId), found = [];
+          const first = i === group.ids[0];
+          const read = name => {
+            const source = row.vertical ? rows[group.fields.get(name)] : row;
+            return source ? cell(source, name) : "";
+          };
+          for (const rule of rules) {
+            const {column, type} = rule;
+            const warn = (zh, en) => found.push({column, code:"business", zh, en});
+            if (type === "subtotal") {
+              if (row.vertical) continue;
+              const bucket = group.totals.get(rule).buckets.get(i);
+              if (!bucket) continue;
+              const name = rule[bucket.marker];
+              const actual = decimal(read(column));
+              if (bucket.invalid || !bucket.count || !actual) {
+                warn(name + "无法核对，请检查汇总数值与明细。", "Cannot verify " + name + ". Check the summary and detail values.");
+              } else if (exceedsTolerance(actual, bucket.sum, rule.allowed)) {
+                const expected = showAmount(bucket.sum);
+                warn(name + "与明细之和 " + expected + " 不符，允许误差 " + rule.tolerance,
+                  name + " differs from the detail sum of " + expected + ". Tolerance " + rule.tolerance);
+              }
+              continue;
+            }
+            if (!group.names.has(column)) {
+              if (first && type === "required") warn("文档缺少此必填字段。", "Required field is missing from this document.");
+              continue;
+            }
+            if (row.vertical && !Object.hasOwn(row.data, column)) continue;
+            const value = read(column);
+            if (type === "sum") {
+              const parts = rule.parts.map(read);
+              // A summary with no component cells is checked by its own subtotal rule.
+              if (!parts.some(Boolean) && (!value || summaries.some(item =>
+                item.column === column && group.totals.get(item)?.buckets.has(i)))) continue;
+              const amounts = parts.map(decimal), actual = decimal(value);
+              const formula = rule.parts.join(" + ");
+              if (!actual || amounts.some(amount => !amount)) {
+                warn("请检查合计及各项数值（" + formula + "）。", "Check the total and each component (" + formula + ").");
+              } else {
+                const expected = amounts.reduce((a, b) => add(a, b), zero);
+                if (exceedsTolerance(actual, expected, rule.allowed)) {
+                  const expression = formula + " = " + showAmount(expected);
+                  warn("应等于 " + expression + "，允许误差 " + rule.tolerance, "Expected " + expression + ". Tolerance " + rule.tolerance);
+                }
+              }
+            } else if (!value) {
+              if (type === "required") warn("此字段必填。", "A value is required.");
+            } else if (type === "range") {
+              const amount = decimal(value);
+              if (!amount || (rule.minimum && add(amount, rule.minimum, -1n).n < 0n) ||
+                  (rule.maximum && add(amount, rule.maximum, -1n).n > 0n)) {
+                const bounds = (rule.min ?? "−∞") + " … " + (rule.max ?? "+∞");
+                warn("请输入范围内的数值（" + bounds + "）。", "Enter a number in range (" + bounds + ").");
+              }
+            } else if (type === "date" && !validDate(value, rule.format)) {
+              warn("请使用有效日期格式 " + rule.format, "Use a valid date in " + rule.format + " format.");
+            } else if (type === "regex" && !rule.matches(value)) {
+              warn("格式须匹配 " + rule.pattern, "Expected format " + rule.pattern);
+            }
+          }
+          return found;
+        }
+
+        function update(i, next) {
+          const old = rows[i], group = groups.get(old.taskId);
+          rows[i] = next;
+          const affected = new Set([i]);
+          if (old.vertical) {
+            const oldName = Object.keys(old.data)[0], nextName = Object.keys(next.data)[0];
+            if (oldName !== nextName) {
+              prepare(group);
+              return group.ids;
+            }
+            for (const rule of rules) if (rule.parts?.includes(nextName) && group.fields.has(rule.column)) {
+              affected.add(group.fields.get(rule.column));
+            }
+          } else {
+            // A field from another document can become applicable after a structural edit.
+            if (rules.some(({column}) => (!group.names.has(column) && Object.hasOwn(next.data, column)) ||
+                (Object.hasOwn(old.data, column) && !Object.hasOwn(next.data, column) &&
+                  !next.schema?.some(field => field.name === column)))) {
+              prepare(group);
+              return group.ids;
+            }
+            for (const rule of summaries) {
+              const {buckets, links} = group.totals.get(rule);
+              if (kind(old, rule) !== kind(next, rule)) {
+                const rebuilt = buildTotals(rows, group.ids, rule);
+                for (const index of buckets.keys()) affected.add(index);
+                for (const index of rebuilt.buckets.keys()) affected.add(index);
+                group.totals.set(rule, rebuilt);
+              } else if (cell(old, rule.column) !== cell(next, rule.column)) {
+                for (const bucket of links.get(i) || []) {
+                  accumulate(bucket, cell(old, rule.column), -1);
+                  accumulate(bucket, cell(next, rule.column), 1);
+                  affected.add(bucket.index);
+                }
+              }
+            }
+          }
+          return affected;
+        }
+        return {issues, update};
+      }
+      // An identifier for the local rule definitions. No rule or source text is sent.
+      function rulesKey(rules) {
+        if (!rules.length) return "";
+        const text = JSON.stringify(rules);
+        let a = 2166136261, b = 5381;
+        for (let i = 0; i < text.length; i++) {
+          a = Math.imul(a ^ text.charCodeAt(i), 16777619);
+          b = Math.imul(b, 33) ^ text.charCodeAt(i);
+        }
+        return "v1_" + (a >>> 0).toString(36) + "_" + (b >>> 0).toString(36);
+      }
+      return {create, validate, validateRule, formats, key:rulesKey};
+    })();
+
     // A local, deterministic check. No calls to a model, no writes to source values.
     const resultQuality = (() => {
       const text = value => String(value ?? "").normalize("NFKC").trim();
@@ -3428,7 +3959,15 @@
             const names = new Set(columns(result).filter(Boolean));
             for (const data of source) Object.keys(data || {}).forEach(name => names.add(name));
             const schema = Array.from(names, rule);
-            source.forEach((data, row) => rows.push({ taskId, row, data: data || {}, schema }));
+            source.forEach((data, row) => {
+              let values = data || {};
+              for (const [name, cell] of Object.entries(values)) {
+                if (!cell || typeof cell !== "object" || !Object.hasOwn(cell, "value")) continue;
+                if (values === data) values = {...data};
+                values[name] = cell.value ?? "";
+              }
+              rows.push({taskId, row, data:values, schema});
+            });
           } else {
             const fields = Object.entries(result.fields || {}).map(([key, info]) =>
               [key, info && typeof info === "object" ? info.value ?? "" : info ?? ""]);
@@ -3442,11 +3981,13 @@
         return rows;
       }
 
-      function scan(rows) {
-        const issues = [];
-        const seen = new Map();
-        rows.forEach(({taskId, row, schema, data, vertical}, index) => {
+      function create(rows) {
+        // Keep whole-row signatures and the first live occurrence of each.
+        // A cell edit touches other rows only when their duplicate reference changes.
+        const groups = new Map(), signatures = [], findings = [], references = [];
+        function inspect({taskId, row, schema, data, vertical}, index, affected) {
           const base = {taskId, row, index, column: ""};
+          references[index] = base;
           const cells = [];
           const marks = [];
           let hasValue = false, comparable = true;
@@ -3463,22 +4004,54 @@
               marks.push({...base, column: name, code: kind});
             }
           }
-          if (!hasValue && !vertical) {
-            issues.push({...base, code: "empty"});
-            return;
+          findings[index] = !hasValue && !vertical ? [{...base, code: "empty"}] : marks;
+          const key = hasValue && !vertical && comparable ?
+            JSON.stringify(cells.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : null;
+          const previous = signatures[index];
+          if (previous === key) return;
+          signatures[index] = key;
+          if (previous) {
+            const group = groups.get(previous);
+            group.rows.delete(index);
+            if (!group.rows.size) groups.delete(previous);
+            else if (group.first === index) {
+              group.first = Infinity;
+              for (const i of group.rows) {
+                group.first = Math.min(group.first, i);
+                affected.add(i);
+              }
+            }
           }
-          for (const mark of marks) issues.push(mark);
-          // Compare whole detail rows across files. Repeated scalar values alone are ordinary.
-          if (vertical || !comparable) return;
-          const signature = JSON.stringify(cells.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
-          const first = seen.get(signature);
-          if (first) issues.push({...base, code: "duplicate", matchTaskId: first.taskId, matchRow: first.row});
-          else seen.set(signature, base);
-        });
-        return issues;
+          if (key) {
+            if (!groups.has(key)) groups.set(key, {first:index, rows:new Set()});
+            const group = groups.get(key);
+            if (index < group.first) {
+              group.first = index;
+              for (const i of group.rows) affected.add(i);
+            }
+            group.rows.add(index);
+          }
+        }
+        rows.forEach((row, i) => inspect(row, i));
+        function issues(i) {
+          const first = groups.get(signatures[i])?.first;
+          if (first == null || first === i) return findings[i];
+          return findings[i].concat({...references[i], code:"duplicate",
+            matchTaskId:references[first].taskId, matchRow:references[first].row});
+        }
+        function update(i, record) {
+          const affected = new Set([i]);
+          inspect(record, i, affected);
+          return affected;
+        }
+        return { issues, update };
       }
 
-      return { records, scan, rule, columns, check: items => scan(records(items)) };
+      function scan(rows) {
+        const index = create(rows);
+        return rows.flatMap((_, i) => index.issues(i));
+      }
+      return { records, scan, rule, columns, create, check: items => scan(records(items)) };
     })();
   </script>
 
@@ -3492,6 +4065,15 @@
 
       const translations = {
         "文档智能提取": "Smart Document Extraction",
+        "请仅提供单个任务编号或一组任务编号。": "Provide either task_id or task_ids.",
+        "修订请求格式有误。": "Invalid result revision request.",
+        "请选择提取结果中已有的单元格或行。": "Select existing result cells or rows.",
+        "请使用不超过 32,767 个字符的普通单元格值。": "Use plain cell values of at most 32,767 characters.",
+        "本次修改过多，请减少修改量后保存。": "Too many result changes. Save a smaller selection.",
+        "此结果已有新版本，请刷新后再保存。": "This result has changed. Reload it before saving.",
+        "只能修订提取完成且数据完整的结果。": "Only complete extraction results can be revised.",
+        "没有可还原的原始提取结果。": "No original result is available to restore.",
+        "无法保存结果修改，请稍后重试。": "Could not save result changes. Try again later.",
         "输入服务访问令牌": "Enter the service access token",
         "已建立本机会话": "Local session established",
         "服务地址与当前页面不符": "The service address does not match this page.",
@@ -4914,10 +5496,18 @@
       updateDocUndoButton();
     }
 
-    function pushDocUndoState(reason = "编辑") {
+    function pushDocUndoState(reason = "编辑", cell = null) {
       if (!docEditor || !currentDocumentEdit.loaded || docEditor.contentEditable !== "true") {
         updateDocUndoButton();
         return false;
+      }
+      // Typing in one value cell must not serialize the entire table.
+      const tr = cell?.parentElement;
+      if (tr?.dataset.qorigin !== undefined && cell.cellIndex >= 0 && tr.rowIndex >= 0) {
+        docUndoStack.push({row:tr.rowIndex, col:cell.cellIndex, content:cell.innerHTML, reason});
+        if (docUndoStack.length > DOC_UNDO_LIMIT) docUndoStack.shift();
+        updateDocUndoButton();
+        return true;
       }
       const htmlSnapshot = String(docEditor.innerHTML || "");
       if (!htmlSnapshot) {
@@ -4959,10 +5549,18 @@
         updateDocUndoButton();
         return;
       }
-      docEditor.innerHTML = snapshot.html || "";
-      ui.updateHeadings(docEditor);
-      setAllDocTableCellsEditable(true);
-      qualityReview.recheck();
+      if (snapshot.row !== undefined) {
+        const cell = docEditor.querySelector("table")?.rows[snapshot.row]?.cells[snapshot.col];
+        if (!cell) return;
+        cell.innerHTML = snapshot.content;
+        qualityReview.onEdit({target:cell});
+      } else {
+        docEditor.innerHTML = snapshot.html || "";
+        ui.updateHeadings(docEditor);
+        setAllDocTableCellsEditable(true);
+        qualityReview.recheck();
+        resultRevisions.changed();
+      }
       docUndoInputSessionActive = false;
       clearTableCellSelection();
       lastSelectedTableRow = null;
@@ -5829,7 +6427,7 @@
           if (sheetName) query.set("sheet_name", sheetName);
           const data = await apiJson(`${API_BASE}${sourceApi}?${query}`);
           if (run !== activeRun || sourceUrl !== currentDownloadUrl) return;
-          if (silent && docUndoStack.length) {
+          if (silent && (docUndoStack.length || resultRevisions.dirty())) {
             const message = ui.msg("已保留手动编辑。可从文档定位页导出原提取结果。", "Your edits were kept. Export the original results from Source lookup.");
             setDocStatus(message);
             setDocFlowStatus(message);
@@ -6212,6 +6810,7 @@
         }
         setAllDocTableCellsEditable(true);
         qualityReview.recheck();
+        resultRevisions.changed();
         applyTitleStyleFromBackend(data.title_style || {});
         applyTitleStyleFromCommand(command);
         applyAiTableStyleUpdates(data.style_updates || []);
@@ -6254,6 +6853,7 @@
           const colPreviewText = currentDocumentEdit.totalCols ? `${currentDocumentEdit.previewCols || "部分"}/${currentDocumentEdit.totalCols} 列` : "部分列";
           throw ui.error(`当前编辑区只载入了 ${rowPreviewText}、${colPreviewText} 的预览。请使用主流程“导出/下载”按钮下载完整结果；如确需编辑后保存，请先在后端设置 EXCEL_SOURCE_PREVIEW_ROWS=0、EXCEL_SOURCE_PREVIEW_COLS=0 并重新载入完整表格。`, "Only a partial preview is loaded. Use Export or Download for the full results. To edit and save the complete table, set EXCEL_SOURCE_PREVIEW_ROWS=0 and EXCEL_SOURCE_PREVIEW_COLS=0 on the server and reload.");
         }
+        if (currentDocumentEdit.fromExtraction && (!await resultRevisions.beforeEditedDownload() || run !== activeRun)) return;
         clearTableCellSelection();
         const selectedFormat = normalizeOutputFormat(outputFormatSelect ? outputFormatSelect.value : currentOutputFormat);
         const expectedKind = ["xlsx", "docx"].includes(selectedFormat)
@@ -6312,7 +6912,9 @@
           (record.serverBatchId !== undefined && !validId(record.serverBatchId)) ||
           (record.templateName !== "" && !(validName(record.templateName) && /\.(xlsx|docx|pdf)$/i.test(record.templateName))) ||
           (record.sheetName !== undefined && (typeof record.sheetName !== "string" || !/\.xlsx$/i.test(record.templateName))) ||
-          !Array.isArray(record.jobs) || record.jobs.length < 2 ||
+          !Array.isArray(record.jobs) || (record.single === true
+            ? record.jobs.length !== 1 || record.serverBatchId !== undefined || record.batchId || record.approved
+            : record.jobs.length < 2) ||
           !record.jobs.every(job => validId(job?.task_id) && validName(job.name))) return false;
       const ids = new Set(record.jobs.map(job => job.task_id));
       return ids.size === record.jobs.length && (!record.approved || (
@@ -6732,7 +7334,8 @@
         return;
       }
       const previous = activeRun;
-      if ((docUndoStack.length || mappingReview?.overrides.size) && !confirm(ui.choose(
+      if (resultRevisions.busy()) return;
+      if ((resultRevisions.dirty() || docUndoStack.length || mappingReview?.overrides.size) && !confirm(ui.choose(
         "恢复批次会清除当前编辑和手动映射。继续吗？", "Restoring the batch clears current edits and manual mappings. Continue?"))) return;
       const id = selectedBatch();
       const selected = taskCenter.tasks.filter(task => taskCenter.selected.has(task.task_id));
@@ -6820,7 +7423,8 @@
             "Wait for this batch to finish or stop tracking it before restoring another."));
           return;
         }
-        if ((docUndoStack.length || mappingReview?.overrides.size) && !confirm(ui.choose(
+        if (resultRevisions.busy()) return;
+        if ((resultRevisions.dirty() || docUndoStack.length || mappingReview?.overrides.size) && !confirm(ui.choose(
           "恢复其他批次会清除当前编辑和手动映射。继续吗？", "Restoring a batch clears current edits and manual mappings. Continue?"))) return;
       }
       batchList.busy = true;
@@ -6921,7 +7525,8 @@
 
     function updateBatchRecord() {
       const run = activeRun;
-      const ready = runState !== "idle" && run?.mode && run.jobs.length > 1 && run.jobs.every(job => job.task_id);
+      const single = run?.jobs.length === 1 && (runState === "done" || run.restored);
+      const ready = runState !== "idle" && run?.mode && (single || run.jobs.length > 1) && run.jobs.every(job => job.task_id);
       batchResumePanel.classList.toggle("hidden", !ready);
       if (!ready) return;
       if (!run.skipResume) {
@@ -6933,6 +7538,7 @@
           jobs: run.jobs.map(job => ({ task_id: job.task_id, name: jobFilename(job) })),
           approved: run.approved || null
         };
+        if (single) record.single = true;
         if (run.serverBatchId) record.serverBatchId = run.serverBatchId;
         if (run.sheetName) record.sheetName = run.sheetName;
         const encoded = JSON.stringify(record);
@@ -6949,7 +7555,8 @@
       }
       const messages = [];
       if (run.restored) {
-        messages.push(ui.msg("已在本标签页恢复批次。", "Batch restored in this tab."));
+        messages.push(single ? ui.msg("已在本标签页恢复单文件任务。", "Single-file task restored in this tab.") :
+          ui.msg("已在本标签页恢复批次。", "Batch restored in this tab."));
         if (run.retrySelection) {
           const count = run.retrySelection.size;
           messages.push(ui.msg("已预选任务中心的 " + count + " 个文件。核对下方明细后点击“仅重试筛选项”。",
@@ -6973,7 +7580,8 @@
       } else if (run.skipResume) {
         messages.push(ui.msg("无法访问本标签页的恢复记录。", "Recovery storage is unavailable in this tab."));
       } else if (!run.restored) {
-        messages.push(ui.msg("刷新本标签页后可恢复批次。仅记录任务编号、文件名和进度等信息。", "You can refresh this tab to recover the batch. Only task IDs, file names and progress details are saved."));
+        messages.push(single ? ui.msg("刷新可恢复当前任务及已保存的修订。", "Refresh this tab to recover the task and saved revisions.") :
+          ui.msg("刷新本标签页后可恢复批次。仅记录任务编号、文件名和进度等信息。", "You can refresh this tab to recover the batch. Only task IDs, file names and progress details are saved."));
       }
       const needsTemplate = needsOutputTemplate(run) || (run.guideOnly && !run.guideFile && run.serverBatchId &&
         run.jobs.some(job => taskFailed(job) && !job.unavailable && !job.result.readError));
@@ -9169,6 +9777,10 @@
     }
 
     function updateTraceItemValue(traceIndex, newValue) {
+      if (resultRevisions.busy() || qualityReview.showingTemplate()) {
+        ui.set(traceStatus, ui.msg("请等待修订保存完成并返回提取结果后再编辑。", "Wait for saving to finish and return to extracted results before editing."));
+        return false;
+      }
       const index = Number(traceIndex);
       const item = currentTraceItems[index];
       if (!item) return false;
@@ -9184,7 +9796,7 @@
 
       syncTraceEditToPreviewTable(item, newValue);
       syncTraceEditToCurrentResults(item, newValue);
-      qualityReview.traceChanged();
+      qualityReview.traceChanged(item, newValue);
       if (traceStatus) {
         const fieldText = item.field || item.label || "提取值";
         ui.set(traceStatus, ui.msg(`已修改：${fieldText} → ${newValue || "空值"}。单击该单元格仍可按原始来源定位。`, `Edited ${item.field || item.label || "Extracted value"} → ${newValue || "empty"}. Click the cell to locate its original source.`));
@@ -10758,12 +11370,16 @@
       }
     }
 
-    // Review state belongs to this preview. It never enters a result, mapping or saved file.
+    // Review annotations stay outside the table. Only task-local cell changes
+    // and review decisions are submitted, never HTML or display row numbers.
     const qualityReview = (() => {
       const el = suffix => document.getElementById("quality" + suffix);
       const pageSize = 5;
-      let source = [], files = new Map(), bodyRows = [], entries = [], page = 0;
-      let history = new WeakMap(), mounted = false, template = false, timer = null;
+      let source = [], rows = [], baseline = [], files = new Map(), bodyRows = [], page = 0;
+      let mounted = false, template = false, timer = null, general, business, names, schema, rulesKey, dateOverrides;
+      let rowNumbers = new WeakMap(), byName = new Map(), known = new Map(), allColumns = [], sourceNames;
+      const entries = new Map(), pending = new Set(), edits = new Set(), taskData = new Map();
+      const initial = new Map(), traceRows = new Map();
       const pendingOrigins = new Set();
       const fieldKey = (id, name) => JSON.stringify([id, name]);
 
@@ -10775,6 +11391,7 @@
       function reason(issue) {
         const field = issue.column ? issue.column + " · " : "";
         switch (issue.code) {
+          case "business": return field + ui.choose(issue.zh, issue.en);
           case "missing": return field + ui.choose("核心或必填字段为空", "Core or required field is blank");
           case "empty": return ui.choose("整行无有效内容", "Empty record");
           case "amount": return field + ui.choose("金额格式异常，请核对小数点和千位分隔符", "Check the amount and its decimal and thousands separators");
@@ -10794,18 +11411,11 @@
       }
 
       function render() {
-        const pending = entries.filter(entry => !entry.confirmed);
-        pendingOrigins.clear();
-        for (const {index} of pending) {
-          const origin = mounted ? Number(bodyRows[index]?.dataset.qorigin) : index;
-          const record = source[origin];
-          if (record) pendingOrigins.add(record.vertical ? fieldKey(record.taskId, record.schema[0].name) : origin);
-        }
-        const confirmed = entries.length - pending.length;
-        const counts = ui.choose("待复核 " + pending.length + " 行，已确认 " + confirmed + " 行",
-          ui.count(pending.length, "row") + " to review · " + confirmed + " confirmed");
+        const confirmed = entries.size - pending.size;
+        const counts = ui.choose("待复核 " + pending.size + " 行，已确认 " + confirmed + " 行",
+          ui.count(pending.size, "row") + " to review · " + confirmed + " confirmed");
         el("Notice").classList.toggle("hidden", !source.length);
-        el("Notice").classList.toggle("pending", !!pending.length);
+        el("Notice").classList.toggle("pending", !!pending.size);
         el("Summary").textContent = ui.choose("提取结果检查 · ", "Extraction checks · ") + counts;
         el("Counts").textContent = counts;
         el("Panel").classList.toggle("hidden", !mounted);
@@ -10815,13 +11425,20 @@
         }
         const only = el("Only").checked;
         const visible = only ? pending : entries;
-        const pages = Math.max(1, Math.ceil(visible.length / pageSize));
+        const pages = Math.max(1, Math.ceil(visible.size / pageSize));
         page = Math.max(0, Math.min(pages - 1, page));
         el("Pager").classList.toggle("hidden", pages === 1);
         el("Page").textContent = (page + 1) + " / " + pages;
         el("Previous").disabled = !page;
         el("Next").disabled = page + 1 >= pages;
-        el("Issues").innerHTML = visible.slice(page * pageSize, (page + 1) * pageSize).map(entry => {
+        const shown = [];
+        let start = page * pageSize;
+        for (const index of visible.keys()) {
+          if (start-- > 0) continue;
+          shown.push(entries.get(index));
+          if (shown.length === pageSize) break;
+        }
+        el("Issues").innerHTML = shown.map(entry => {
           const { index, taskId, row, reasons, confirmed } = entry;
           const message = reasons.length ? reasons.map(reason).join(" · ") :
             ui.choose("修改后已无规则提示", "No rule violations after editing");
@@ -10833,73 +11450,113 @@
         }).join("") || ui.choose("当前没有待复核项。", "No rows need review.");
       }
 
-      function paint() {
-        const pending = new Set();
-        for (const cell of docEditor.querySelectorAll("[data-qmark]")) delete cell.dataset.qmark;
-        for (const entry of entries) {
-          if (!entry.confirmed) pending.add(entry.index);
-          const tr = bodyRows[entry.index];
-          if (!tr) continue;
-          for (const i of entry.columns) {
-            if (tr.cells[i]) tr.cells[i].dataset.qmark = entry.confirmed ? "reviewed" : "pending";
-          }
+      function paintRow(index) {
+        const tr = bodyRows[index], entry = entries.get(index);
+        if (!tr) return;
+        for (const cell of tr.cells) {
+          if (cell.dataset.qmark) delete cell.dataset.qmark;
         }
-        const only = el("Only").checked;
-        bodyRows.forEach((tr, index) => {
-          if (only && !pending.has(index)) tr.dataset.qhide = "1";
-          else if (tr.dataset.qhide) delete tr.dataset.qhide;
-        });
+        for (const i of entry?.columns || []) {
+          if (tr.cells[i]) tr.cells[i].dataset.qmark = entry.confirmed ? "reviewed" : "pending";
+        }
+        if (el("Only").checked && !pending.has(index)) tr.dataset.qhide = "1";
+        else if (tr.dataset.qhide) delete tr.dataset.qhide;
+      }
+
+      function paint() {
+        bodyRows.forEach((_, index) => paintRow(index));
         render();
       }
 
-      function collect(records, names) {
-        const groups = new Map();
-        const allColumns = names.map((_, i) => i);
-        const byName = new Map(names.map((name, i) => [name, i]));
-        for (const issue of resultQuality.scan(records)) {
-          if (!groups.has(issue.index)) groups.set(issue.index, []);
-          groups.get(issue.index).push(issue);
-        }
-        entries = [];
-        records.forEach((record, index) => {
-          const {taskId, row, data, vertical} = record;
-          const tr = bodyRows[index];
-          const old = history.get(tr || record);
-          const reasons = groups.get(index) || [];
-          if (!reasons.length && !old) return;
-          // Keep a corrected row in the queue until a person acknowledges it.
-          const signature = tr ? JSON.stringify([data, reasons]) : "";
-          const columns = !reasons.length ? old.columns : vertical ? [1] :
-            reasons.some(issue => !issue.column) ? allColumns :
-              reasons.map(issue => byName.get(issue.column));
-          const entry = { taskId, row, index, reasons, signature, columns,
-            confirmed: !!old?.confirmed && old.signature === signature };
-          entries.push(entry);
-          history.set(tr || record, entry);
-        });
-        if (mounted) paint();
-        else render();
+      function updateEntry(index, prior, edited = false) {
+        const {taskId, row, data, vertical, schema} = rows[index];
+        // A configured date syntax (for example DD/MM/YYYY) takes precedence
+        // over the built-in year-first format without suppressing missing values.
+        const reasons = general.issues(index).filter(issue => issue.code !== "date" || !dateOverrides.has(issue.column))
+          .concat(business.issues(index));
+        const manual = edited || !!prior?.manual;
+        const old = prior || (manual ? {} : null);
+        if (!reasons.length && !old) return;
+        const signature = JSON.stringify([schema.map(({name}) => [name, String(data[name] ?? "")]), reasons]);
+        const fields = reasons.length ? reasons.map(issue => issue.column) : old.fields || [];
+        const columns = vertical ? [1] : !fields.length || fields.some(field => !byName.has(field)) ?
+          allColumns : fields.map(field => byName.get(field));
+        const confirmed = !!old?.confirmed && (!old.signature || old.signature === signature);
+        const key = vertical ? fieldKey(taskId, schema[0].name) : Number(bodyRows[index]?.dataset.qorigin ?? index);
+        entries.set(index, {taskId, row, index, reasons, signature, fields, columns, confirmed, key, manual});
+        if (confirmed) { pending.delete(index); pendingOrigins.delete(key); }
+        else { pending.add(index); pendingOrigins.add(key); }
+      }
+
+      function activeRules() {
+        return typeof activeBusinessRules === "function" ? activeBusinessRules() : [];
+      }
+
+      function indexRows(records, headers, previous) {
+        names = headers;
+        schema = names.map(resultQuality.rule);
+        allColumns = names.map((_, i) => i);
+        byName = new Map(names.map((name, i) => [name, i]));
+        rows = records;
+        general = resultQuality.create(records);
+        const rules = activeRules();
+        dateOverrides = new Set(rules.filter(rule => rule.type === "date").map(rule => rule.column));
+        business = businessRules.create(records, rules);
+        pending.clear();
+        entries.clear();
+        pendingOrigins.clear();
+        records.forEach((_, index) => updateEntry(index, previous.get(index)));
+        paint();
+      }
+
+      function stopTimer() {
+        if (timer != null) clearTimeout(timer);
+        timer = null;
       }
 
       function clear() {
-        if (timer !== null) clearTimeout(timer);
-        timer = null;
-        source = bodyRows = entries = [];
-        files.clear();
-        history = new WeakMap();
+        stopTimer();
+        source = rows = baseline = bodyRows = [];
+        general = business = null;
+        for (const map of [entries, pending, pendingOrigins, files, known, initial, taskData, traceRows, edits]) map.clear();
         mounted = template = el("Only").checked = false;
         page = 0;
+        resultRevisions.clear();
         render();
+      }
+
+      // A field-only document occupies one combined row in a mixed batch, but
+      // the server always addresses its individual fields in their original order.
+      function localRows(record) {
+        if (record.vertical || taskData.get(record.taskId).mode === "rows") return [record.row];
+        return record.schema.map((_, i) => i);
       }
 
       function begin(showingTemplate = false) {
         clear();
         template = showingTemplate;
         source = resultQuality.records(currentResults);
+        sourceNames = new Set(currentRowColumns);
+        baseline = source.map(record => ({...record.data}));
+        rulesKey = resultRevisions.rulesKey(activeRules());
         for (const {task_id, result} of currentResults) {
           files.set(task_id, result?.source_file || result?.source_document?.file_name || task_id);
+          const revision = result.revision;
+          taskData.set(task_id, {mode:result.mode, version:revision?.version || 0,
+            confirmed:new Set(revision?.confirmed || []), pending:new Set(revision?.pending || []),
+            sameRules:(revision?.rules_key || "") === rulesKey});
         }
-        collect(source, currentRowColumns);
+        source.forEach((record, i) => {
+          if (!known.has(record.schema)) known.set(record.schema, new Set(record.schema.map(field => field.name)));
+          if (record.vertical) traceRows.set(fieldKey(record.taskId, record.schema[0].name), i);
+          const task = taskData.get(record.taskId), ids = localRows(record);
+          if (ids.some(id => task.pending.has(id) || task.confirmed.has(id))) {
+            initial.set(i, {manual:true, confirmed:task.sameRules && ids.every(id => task.confirmed.has(id))});
+          }
+        });
+        indexRows(source.map((record, i) => ({...record, data:baseline[i]})),
+          currentResultMode === "fields" ? ["field","value","source","location"] : currentRowColumns, initial);
+        resultRevisions.begin(source.length > 0 && !template);
         return source;
       }
 
@@ -10908,65 +11565,109 @@
         if (!table || !source.length || template) return;
         mounted = true;
         bodyRows = Array.from(table.querySelectorAll("tbody tr"));
-        bodyRows.forEach((tr, index) => { tr.dataset.qorigin = String(index); });
-        for (const entry of entries) {
-          const tr = bodyRows[entry.index];
-          if (tr) history.set(tr, entry);
-        }
+        bodyRows.forEach((tr, index) => {
+          tr.dataset.qorigin = String(index);
+          rowNumbers.set(tr, index);
+        });
         paint();
       }
 
-      function recheck() {
-        if (!mounted) return;
-        if (timer !== null) clearTimeout(timer);
-        timer = null;
-        const table = docEditor.querySelector("table");
-        const names = table ? Array.from(table.querySelectorAll("thead th"), cell => cell.textContent) : [];
-        bodyRows = table ? Array.from(table.querySelectorAll("tbody tr")) : [];
-        const schema = names.map(resultQuality.rule);
-        const originals = new Map(), sourceColumns = new Set(currentRowColumns);
-        const rows = bodyRows.map((tr, index) => {
-          const original = source[Number(tr.dataset.qorigin)];
-          const taskId = original?.taskId, row = original?.row ?? index;
-          if (currentResultMode === "fields") {
-            const name = tr.cells[0]?.textContent ?? "";
-            return { taskId, row, vertical: true, data: {[name]: tr.cells[1]?.textContent ?? ""}, schema: [resultQuality.rule(name)] };
-          }
-          if (original && !originals.has(original.schema)) {
-            originals.set(original.schema, new Set(original.schema.map(field => field.name)));
-          }
-          const known = originals.get(original?.schema);
-          const data = Object.create(null);
-          // A blank column originating only in another file is not a missing value here.
-          const applicable = schema.filter(({name}, i) => {
-            const value = tr.cells[i]?.textContent ?? "";
-            if (known && !known.has(name) && sourceColumns.has(name) && !value.trim()) return false;
-            data[name] = value;
-            return true;
-          });
-          return { taskId, row, data, schema: applicable };
+      function readRow(tr, index, columns = schema) {
+        const original = source[Number(tr.dataset.qorigin)];
+        const taskId = original?.taskId, row = original?.row ?? index;
+        if (currentResultMode === "fields") {
+          const name = tr.cells[0]?.textContent ?? "";
+          return { taskId, row, vertical:true, data:{[name]:tr.cells[1]?.textContent ?? ""}, schema:[resultQuality.rule(name)] };
+        }
+        const fields = known.get(original?.schema);
+        const data = Object.create(null);
+        const applicable = columns.filter(({name}, i) => {
+          const value = tr.cells[i]?.textContent ?? "";
+          if (fields && !fields.has(name) && sourceNames.has(name) && !value.trim()) return false;
+          data[name] = value;
+          return true;
         });
-        collect(rows, names);
+        return {taskId, row, data, schema:applicable};
       }
 
-      function onEdit() {
+      function recheck() {
+        stopTimer();
+        const changed = new Set(edits);
+        edits.clear();
         if (!mounted) return;
-        if (typeof setTimeout !== "function") return recheck();
-        if (timer !== null) clearTimeout(timer);
-        timer = setTimeout(recheck, 250);
+        const table = docEditor.querySelector("table");
+        const headers = table ? Array.from(table.querySelectorAll("thead th"), cell => cell.textContent) : [];
+        const columns = headers.map(resultQuality.rule);
+        const oldRows = rowNumbers, previous = new Map();
+        bodyRows = table ? Array.from(table.querySelectorAll("tbody tr")) : [];
+        rowNumbers = new WeakMap();
+        const records = bodyRows.map((tr, index) => {
+          const oldIndex = oldRows.get(tr);
+          const entry = entries.get(oldIndex);
+          if (entry) previous.set(index, entry);
+          rowNumbers.set(tr, index);
+          const record = readRow(tr, index, columns);
+          const original = baseline[Number(tr.dataset.qorigin)];
+          if (changed.has(oldIndex) || (original && record.schema.some(({name}) =>
+              String(original[name] ?? "") !== record.data[name]))) {
+            previous.set(index, {...entry, manual:true});
+          }
+          return record;
+        });
+        indexRows(records, headers, previous);
+      }
+
+      function changeRow(i, record) {
+        const affected = general.update(i, record);
+        for (const peer of business.update(i, record)) affected.add(peer);
+        rows[i] = record;
+        for (const index of affected) {
+          updateEntry(index, entries.get(index), index === i);
+          paintRow(index);
+        }
+      }
+
+      function flush() {
+        stopTimer();
+        if (!edits.size) return;
+        for (const index of edits) changeRow(index, readRow(bodyRows[index], index));
+        edits.clear();
+        render();
+      }
+
+      function onEdit(event) {
+        if (!mounted) return;
+        resultRevisions.changed();
+        const node = event?.target === docEditor ? window.getSelection?.()?.anchorNode : event?.target;
+        const tr = (node?.closest ? node : node?.parentElement)?.closest?.("tr");
+        const i = rowNumbers.get(tr);
+        // Header/structure changes can affect every schema. Ordinary input reads
+        // just the edited row, plus affected duplicate and total references.
+        if (i === undefined || tr.cells.length !== names.length) {
+          recheck();
+          return;
+        }
+        edits.add(i);
+        stopTimer();
+        if (typeof setTimeout !== "function") return flush();
+        timer = setTimeout(flush, 150);
       }
 
       function act({qconfirm, qfocus}) {
         const index = Number(qconfirm ?? qfocus);
-        if (!Number.isInteger(index)) return;
-        if (timer !== null || (qconfirm !== undefined && !entries.find(row => row.index === index)?.signature)) recheck();
-        const entry = entries.find(row => row.index === index);
-        const tr = bodyRows[index];
+        if (!Number.isInteger(index) || resultRevisions.busy()) return;
+        flush();
+        const entry = entries.get(index), tr = bodyRows[index];
         if (!entry || !tr) return;
         if (qconfirm !== undefined) {
           entry.confirmed = !entry.confirmed;
+          entry.manual = true;
+          if (entry.confirmed) { pending.delete(index); pendingOrigins.delete(entry.key); }
+          else { pending.add(index); pendingOrigins.add(entry.key); }
           clearTableCellSelection();
-          paint();
+          resultRevisions.changed();
+          paintRow(index);
+          render();
         } else {
           const cell = tr.cells[entry.columns[0]] || tr.cells[0];
           cell?.scrollIntoView?.({ block: "center", inline: "nearest" });
@@ -10996,7 +11697,8 @@
       el("Only").addEventListener("change", () => {
         clearTableCellSelection();
         page = 0;
-        recheck();
+        flush();
+        paint();
       });
       el("Recheck").addEventListener("click", recheck);
       el("Previous").addEventListener("click", () => { page--; render(); });
@@ -11004,18 +11706,623 @@
       for (const id of ["languageSelect", "llmGatewayLanguageSelect"]) {
         document.getElementById(id).addEventListener("change", render);
       }
-      function traceChanged() {
-        if (mounted) return recheck();
-        if (!source.length) return;
-        // Source lookup can edit a field before the deferred editor is opened.
-        // Preserve any outstanding review even when the correction clears the rule.
-        const updated = resultQuality.records(currentResults);
-        source.forEach((record, i) => { record.data = updated[i].data; });
-        collect(source, currentRowColumns);
+      function traceChanged(item, value) {
+        if (!source.length || template) return;
+        flush();
+        const field = item.field || item.label;
+        const origin = currentResultMode === "fields" ? traceRows.get(fieldKey(item.task_id, field)) : Number(item.row_index);
+        if (!source[origin]) return;
+        const i = mounted && Number(bodyRows[origin]?.dataset.qorigin) !== origin ?
+          bodyRows.findIndex(tr => Number(tr.dataset.qorigin) === origin) : origin;
+        if (!rows[i]) return;
+        const next = mounted ? readRow(bodyRows[i], i) : {...rows[i], data:{...rows[i].data, [field]:value}};
+        changeRow(i, next);
+        resultRevisions.changed();
+        render();
       }
 
-      return { begin, clear, attach, recheck, onEdit, allowBulkEdit, badge, traceChanged,
+      function rulesChanged() {
+        if (!source.length) return;
+        flush();
+        const key = resultRevisions.rulesKey(activeRules());
+        if (key === rulesKey) return;
+        rulesKey = key;
+        const prior = new Map();
+        for (const [i, entry] of entries) {
+          if (entry.manual) prior.set(i, {...entry, confirmed:false});
+        }
+        indexRows(rows, names, prior);
+        if (!template) resultRevisions.changed();
+      }
+
+      function payload() {
+        flush();
+        const items = new Map();
+        const invalid = () => {
+          throw ui.error("仅可回写原结果中的提取值。请撤销行列、字段名或来源信息的修改，或用“保存并下载”另存表格。",
+            "Only original value cells can be revised. Undo row, column, field name or source changes, or use Save and download for a separate file.");
+        };
+        if (template || rows.length !== source.length) invalid();
+        if (mounted && currentResultMode === "rows" && (names.length !== currentRowColumns.length ||
+            names.some((name, i) => name !== currentRowColumns[i]))) invalid();
+        const fields = mounted && currentResultMode === "fields" ?
+          currentResults.flatMap(({task_id, result}) => normalizeTaskResult(task_id, result)) : null;
+        source.forEach((record, i) => {
+          const task_id = record.taskId, task = taskData.get(task_id);
+          if (!items.has(task_id)) items.set(task_id, {task_id, version:task.version, changes:[], confirmed:[], pending:[], rules_key:rulesKey});
+          const out = items.get(task_id), next = rows[i], tr = bodyRows[i], entry = entries.get(i);
+          if (mounted && (tr?.dataset.qorigin !== String(i) || tr.cells.length !== (fields ? 4 : names.length))) invalid();
+          if (fields && (fields[i].field !== tr.cells[0].textContent ||
+              String(fields[i].source || "") !== tr.cells[2].textContent ||
+              String(fields[i].location || "") !== tr.cells[3].textContent)) invalid();
+          if (next.schema.some(({name}) => !known.get(record.schema).has(name))) invalid();
+          const ids = localRows(record);
+          for (const id of ids) {
+            if (entry) out[entry.confirmed ? "confirmed" : "pending"].push(id);
+          }
+          record.schema.forEach(({name}, fieldIndex) => {
+            const value = next.data[name] ?? "";
+            if (String(value) === String(baseline[i][name] ?? "")) return;
+            const row = task.mode === "rows" || record.vertical ? record.row : fieldIndex;
+            out.changes.push({row, field:name, value:String(value)});
+          });
+        });
+        return Array.from(items.values());
+      }
+
+      function saved(items, snapshot) {
+        for (const {task_id, revision} of items) taskData.get(task_id).version = revision.version;
+        baseline = snapshot;
+      }
+
+      return { begin, clear, attach, recheck, onEdit, allowBulkEdit, badge, traceChanged, rulesChanged, payload, saved,
+        snapshot: () => rows.map(row => row.data),
         showingTemplate: () => template };
+    })();
+
+    const resultRevisions = (() => {
+      const el = suffix => document.getElementById("revision" + suffix);
+      let enabled = false, dirty = false, operation = null, original = null, page = 0, editNumber = 0;
+      const pageSize = 20;
+      const selected = () => currentResults[Number(el("File").value) || 0];
+      const filename = item => currentTaskFilenames()[currentResults.indexOf(item)] || item.result.source_file || item.task_id;
+
+      const rulesKey = businessRules.key;
+
+      function controls() {
+        el("Panel").classList.toggle("hidden", !enabled);
+        el("Hint").classList.toggle("hidden", !dirty);
+        el("Status").classList.toggle("dirty", dirty);
+        for (const name of ["Save","File","View","Restore","Excel","Csv","Json"]) {
+          el(name).disabled = !enabled || !!operation || (name === "Restore" && !selected()?.result.revision?.has_original);
+        }
+      }
+
+      function history() {
+        const rev = selected()?.result.revision;
+        const lines = (rev?.history || []).map(item => {
+          const samples = (item.samples || []).map(cell => "#" + (cell.row + 1) + " " + cell.field).join(", ");
+          const action = item.action === "restore" ? ui.choose("还原原始结果", "Restored original") :
+            ui.choose("修改 " + item.changed + " 格，已确认 " + item.confirmed + " 行",
+              ui.count(item.changed, "cell") + " changed · " + item.confirmed + " confirmed");
+          return [new Date(item.at).toLocaleString(ui.choose("zh-CN","en-US")), action, samples].filter(Boolean).join(" · ");
+        });
+        el("History").textContent = lines.length ? ui.choose("版本 ", "Version ") + rev.version + "\n" + lines.join("\n") :
+          ui.choose("暂无修改记录。", "No revisions yet.");
+        controls();
+      }
+
+      function clear() {
+        operation = original = null;
+        dirty = enabled = false;
+        editNumber = 0;
+        el("Original").classList.add("hidden");
+        el("OriginalTable").innerHTML = "";
+        el("History").textContent = "";
+        el("File").innerHTML = "";
+        controls();
+      }
+
+      function begin(active) {
+        enabled = active;
+        if (!active) return;
+        el("File").innerHTML = currentResults.map((item, i) =>
+          '<option value="' + i + '">' + escapeHtml(filename(item)) + '</option>').join("");
+        el("File").value = "0";
+        history();
+        ui.set(el("Status"), ui.msg("已载入服务端结果。", "Server results loaded."));
+      }
+
+      function changed() {
+        if (!enabled) return;
+        editNumber++;
+        if (dirty) return;
+        dirty = true;
+        controls();
+        ui.set(el("Status"), ui.msg("有未保存的修订，请在刷新前保存。", "Unsaved revisions. Save before refreshing."));
+      }
+
+      function drawOriginal() {
+        if (!original) return;
+        const result = original.result;
+        const values = original.records;
+        const vertical = result.mode !== "rows";
+        const columns = vertical ? [ui.choose("字段","Field"), ui.choose("提取值","Extracted value")] : values[0]?.schema.map(f => f.name) || [];
+        const pages = Math.max(1, Math.ceil(values.length / pageSize));
+        page = Math.min(pages - 1, Math.max(0, page));
+        const html = values.slice(page * pageSize, (page + 1) * pageSize).map(record => {
+          const cells = vertical ? Object.entries(record.data)[0] : columns.map(name => record.data[name]);
+          return "<tr>" + cells.map(value => "<td>" + escapeHtml(value ?? "") + "</td>").join("") + "</tr>";
+        }).join("");
+        el("OriginalTable").innerHTML = "<table><thead><tr>" + columns.map(col => "<th>" + escapeHtml(col) +
+          "</th>").join("") + "</tr></thead><tbody>" + html + "</tbody></table>";
+        el("Page").textContent = ui.choose("只读原始结果 · ", "Read-only original · ") + (page + 1) + " / " + pages;
+        el("Prev").disabled = !page;
+        el("Next").disabled = page === pages - 1;
+        el("Original").classList.remove("hidden");
+      }
+
+      function syncSaved(item, draft, revision) {
+        const result = item.result, fields = result.mode !== "rows";
+        const byRow = new Map();
+        for (const {row, field, value} of draft.changes) {
+          const dest = fields ? result.fields : (result.rows[row] ??= {});
+          if (Object.hasOwn(dest, field) && dest[field] && typeof dest[field] === "object") dest[field].value = value;
+          else Object.defineProperty(dest, field, {value, enumerable:true, writable:true, configurable:true});
+          byRow.set(fieldKey(fields ? null : row, field), value);
+        }
+        for (const trace of result.trace_items || []) {
+          const key = fieldKey(fields ? null : trace.row_index, trace.field);
+          if (byRow.has(key)) trace.value = trace.display_value = byRow.get(key);
+        }
+        result.revision = revision;
+        result.status = "completed";
+      }
+
+      const fieldKey = (row, field) => JSON.stringify([row,field]);
+      function invalidateOutput() {
+        currentDownloadUrl = "";
+        if (mappingReview) mappingReview.filledUrl = "";
+        showExportNotice(null);
+        updateOutputPanelState();
+      }
+
+      async function submit(action, items) {
+        const response = await apiJson(API_BASE + "/results/" + action, {
+          method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({items})
+        });
+        if (response?.items?.length !== items.length || !items.every(({task_id, version}, i) =>
+            response.items[i]?.task_id === task_id && response.items[i]?.revision?.version === version + 1)) {
+          throw ui.error("无法核对保存版本，请刷新查看服务端结果。", "Could not verify the saved version. Refresh to check server results.");
+        }
+        return response.items;
+      }
+
+      async function save() {
+        if (operation || !enabled || activeRun?.exporting) return false;
+        const token = operation = {}, generation = editNumber;
+        controls();
+        try {
+          const drafts = qualityReview.payload();
+          const snapshot = qualityReview.snapshot();
+          ui.set(el("Status"), ui.msg("正在保存修订…", "Saving revisions…"));
+          const response = await submit("revisions", drafts);
+          if (operation !== token) return false;
+          const tasks = new Map(currentResults.map(item => [item.task_id, item]));
+          response.forEach(({task_id, revision}, i) => syncSaved(tasks.get(task_id), drafts[i], revision));
+          qualityReview.saved(response, snapshot);
+          dirty = generation !== editNumber;
+          if (!dirty && docUndoStack.every(step => step.row !== undefined)) clearDocUndoStack();
+          invalidateOutput();
+          if (drafts.some(item => item.changes.length)) {
+            const fallback = currentResultMode === "fields" ?
+              currentResults.flatMap(item => normalizeTaskResult(item.task_id, item.result)) : [];
+            renderTraceLocator(fallback);
+          }
+          history();
+          ui.set(el("Status"), dirty ? ui.msg("上一版已保存。仍有新修改，请再次保存。",
+            "Previous version saved. Save again to include new edits.") :
+            ui.msg("修订与复核状态已保存。", "Revisions and reviews saved."));
+          return !dirty;
+        } catch (error) {
+          if (operation === token) ui.set(el("Status"), ui.failure("保存修订失败", "Could not save revisions", error));
+          return false;
+        } finally {
+          if (operation === token) { operation = null; controls(); }
+        }
+      }
+
+      async function view(restore) {
+        const item = selected();
+        if (!item || operation || activeRun?.exporting) return;
+        const task_id = item.task_id, version = item.result.revision?.version || 0;
+        if (restore && dirty && currentResults.length > 1) {
+          ui.set(el("Status"), ui.msg("请先保存本批次尚未提交的修改，再还原选中的文件。",
+            "Save this batch’s unsaved revisions before restoring one file."));
+          return;
+        }
+        if (restore && !confirm(ui.choose("还原“" + filename(item) + "”的原始提取值并清除复核状态？当前表格将重新载入。",
+            "Restore the original values and clear reviews for “" + filename(item) + "”? This reloads the current table."))) return;
+        const token = operation = {}, generation = editNumber;
+        controls();
+        try {
+          const result = await apiJson(API_BASE + "/task/" + encodeURIComponent(task_id) + "/result?original=true");
+          if (operation !== token) return;
+          if (!restore) {
+            original = {task_id, result, records:resultQuality.records([{task_id,result}])};
+            page = 0;
+            drawOriginal();
+            return;
+          }
+          if (generation !== editNumber) return;
+          const [response] = await submit("restore", [{task_id,version}]);
+          if (operation !== token) return;
+          if (generation !== editNumber) {
+            ui.set(el("Status"), ui.msg("服务端已还原，页面有较新的编辑。请另存后刷新。",
+              "Restored on the server. Save the newer page edits separately and refresh."));
+            return;
+          }
+          item.result = {...result, status:"completed", revision:response.revision};
+          const job = activeRun?.jobs?.find(job => job.task_id === task_id);
+          if (job) job.result = item.result;
+          invalidateOutput();
+          resetDocEditorForNewResult();
+          renderResults();
+          el("File").value = String(currentResults.indexOf(item));
+          history();
+          ui.set(el("Status"), ui.msg("已还原原始提取结果，复核状态已清除。", "Original values restored and reviews cleared."));
+        } catch (error) {
+          if (operation === token) ui.set(el("Status"), ui.failure("无法读取或还原原始结果", "Could not read or restore original results", error));
+        } finally {
+          if (operation === token) { operation = null; controls(); }
+        }
+      }
+
+      async function beforeEditedDownload() {
+        if (operation) return false;
+        if (!dirty) return true;
+        try {
+          qualityReview.payload();
+        } catch (error) {
+          // A local layout edit cannot be safely expressed in source coordinates.
+          return confirm(ui.text(ui.reason(error)) + "\n" + ui.choose("仅另存文件，不回写提取结果？",
+            "Save a separate file without changing the extracted results?"));
+        }
+        if (await save()) return true;
+        el("Panel").scrollIntoView?.({block:"nearest"});
+        return false;
+      }
+
+      async function beforeExport() {
+        if (operation) return false;
+        if (!dirty) return true;
+        if (!confirm(ui.choose("有未保存的修改。先保存修订再继续导出或模板填充？",
+          "Save outstanding revisions before exporting or filling the template?"))) return false;
+        const run = activeRun;
+        if (await save()) return true;
+        if (run === activeRun && enabled) {
+          if (currentMode() !== "pro") setMode("pro");
+          if (!previewPanel.classList.contains("show")) showPanel("previewPanel");
+          el("Panel").scrollIntoView?.({block:"nearest"});
+        }
+        return false;
+      }
+
+      async function download(format) {
+        const run = activeRun;
+        if (!hasExportableResults() || !run || run.exporting || !(await beforeExport()) || run !== activeRun || run.exporting) return;
+        run.exporting = true;
+        updateOutputPanelState();
+        try {
+          await downloadResult(buildDirectExportUrl(format), run);
+        } catch (error) {
+          if (run === activeRun) ui.set(el("Status"), ui.failure("导出失败","Export failed",error));
+        } finally {
+          run.exporting = false;
+          if (run === activeRun) updateOutputPanelState();
+        }
+      }
+
+      function closeOriginal() {
+        original = null;
+        el("Original").classList.add("hidden");
+        el("OriginalTable").innerHTML = "";
+      }
+      el("File").addEventListener("change", () => { closeOriginal(); history(); });
+      el("Save").addEventListener("click", save);
+      el("View").addEventListener("click", () => view(false));
+      el("Restore").addEventListener("click", () => view(true));
+      el("Close").addEventListener("click", closeOriginal);
+      el("Prev").addEventListener("click", () => { page--; drawOriginal(); });
+      el("Next").addEventListener("click", () => { page++; drawOriginal(); });
+      for (const [id, format] of [["Excel","xlsx"],["Csv","csv"],["Json","json"]]) {
+        el(id).addEventListener("click", () => download(format));
+      }
+      for (const id of ["languageSelect","llmGatewayLanguageSelect"]) {
+        document.getElementById(id).addEventListener("change", () => {
+          if (enabled) { history(); drawOriginal(); }
+        });
+      }
+      window.addEventListener?.("beforeunload", event => {
+        if (dirty || operation) { event.preventDefault(); event.returnValue = ""; }
+      });
+      function mayLeave() {
+        return !operation && (!dirty || confirm(ui.choose("当前有未保存的修订，确定放弃并切换任务？",
+          "Discard unsaved revisions and switch tasks?")));
+      }
+      return {begin, clear, changed, rulesKey, beforeExport, beforeEditedDownload, mayLeave, busy:() => !!operation, dirty:() => dirty};
+    })();
+
+    let enabledBusinessSet = null;
+    function activeBusinessRules() {
+      return enabledBusinessSet?.rules || [];
+    }
+
+    (function manageBusinessRules() {
+      const storageKey = "a23.business.rules.v1";
+      const el = key => document.getElementById("business" + key);
+      const labels = {
+        required: ui.msg("必填", "Required"), range: ui.msg("数值范围", "Range"),
+        sum: ui.msg("同行字段求和", "Sum of fields"), subtotal: ui.msg("明细小计与合计", "Subtotals and totals"),
+        date: ui.msg("日期格式", "Date format"), regex: ui.msg("正则格式", "Pattern")
+      };
+      const hints = {
+        required: ui.msg("整份文档缺少该字段时，在首行提示一次。", "A missing field is flagged once on the first row of the document."),
+        range: ui.msg("至少填写一个边界。空值请另加必填规则。", "Set at least one limit. Add a required rule to flag blanks."),
+        sum: ui.msg("核对同一行或同一份字段结果中最多 16 个字段的和。", "Check up to 16 fields in the same row or the same document’s field list."),
+        subtotal: ui.msg("每份文件独立核对。小计汇总上一个小计以来的明细，合计汇总上一个合计以来的明细。标签按原文匹配，至少填写一个。",
+          "Checks run per file. Subtotals cover details since the previous subtotal. Totals include all details since the previous total. Enter at least one exact label."),
+        date: ui.msg("检查日历日期及补零格式。空值请另加必填规则。", "Checks calendar dates and leading zeros. Add a required rule to flag blanks."),
+        regex: ui.msg("支持字符类、范围、.、\\d、\\w、\\s、?、*、+、{n}、{m,n}。不支持分组或分支。表达式最多 128 字符，检查值最多 1024 字符。",
+          "Supports classes, ranges, . \\d \\w \\s ? * + {n} and {m,n}. No groups or alternatives. Up to 128 pattern characters and 1024 input characters.")
+      };
+      let sets = [], draft = [], editing = -1, dirty = false, version = 0;
+      function status(message, failed = false) {
+        el("Status").classList.toggle("failed", failed);
+        ui.set(el("Status"), message);
+      }
+      function persist(message) {
+        try {
+          if (!sets.length && !enabledBusinessSet) localStorage.removeItem(storageKey);
+          else localStorage.setItem(storageKey, JSON.stringify({sets, active:enabledBusinessSet}));
+          status(message);
+        } catch (_) {
+          status(ui.msg("仅本页有效，浏览器无法保存更改。请导出 JSON 备份。",
+            "Changes apply to this page only. Browser storage failed. Export JSON for a backup."), true);
+        }
+      }
+      function ruleDescription(rule) {
+        let detail = "";
+        if (rule.type === "range") detail = (rule.min ?? "−∞") + " … " + (rule.max ?? "+∞");
+        if (rule.type === "sum") detail = rule.parts.join(" + ");
+        if (rule.type === "subtotal") detail = [
+          rule.label, rule.subtotal && ui.choose("小计 ", "Subtotal ") + rule.subtotal,
+          rule.total && ui.choose("合计 ", "Total ") + rule.total
+        ].filter(Boolean).join(" · ");
+        if (rule.tolerance !== undefined) detail += " ± " + rule.tolerance;
+        return [rule.column, ui.text(labels[rule.type]), detail || rule.format || rule.pattern].filter(Boolean).join(" · ");
+      }
+      function updateInputs() {
+        const type = el("Type").value;
+        for (const key of ["Range","Sum","Subtotal","Date","Regex"]) {
+          el(key + "Fields").classList.toggle("hidden", key.toLowerCase() !== type);
+        }
+        el("ToleranceFields").classList.toggle("hidden", !["sum","subtotal"].includes(type));
+        ui.set(el("Target"), type === "sum" ? ui.msg("合计字段", "Total field")
+          : type === "subtotal" ? ui.msg("数值列", "Numeric column") : ui.msg("字段名", "Field name"));
+        ui.set(el("Hint"), hints[type]);
+        el("Cancel").classList.toggle("hidden", editing < 0);
+        ui.set(el("Add"), editing < 0 ? ui.msg("添加规则", "Add rule") : ui.msg("更新规则", "Update rule"));
+      }
+      function draw() {
+        const active = enabledBusinessSet;
+        ui.set(el("Active"), active
+          ? ui.msg("已启用 " + active.name + "（" + active.rules.length + " 条）", "Active · " + active.name + " (" + active.rules.length + ")")
+          : ui.msg("未启用", "Inactive"));
+        el("Disable").disabled = !active;
+        el("List").innerHTML = draft.map((rule, i) =>
+          '<div class="quality-line"><span>' + (i + 1) + '. ' + escapeHtml(ruleDescription(rule)) +
+          '</span><button type="button" class="btn" data-edit="' + i + '">' + ui.choose("编辑", "Edit") +
+          '</button><button type="button" class="btn danger" data-remove="' + i + '">' + ui.choose("移除", "Remove") +
+          '</button></div>').join("") || ui.choose("尚无规则。请添加或导入规则。", "Add a rule or import a set to get started.");
+        const selected = el("Sets").value;
+        el("Sets").innerHTML = sets.map((set, i) => '<option value="' + i + '">' + escapeHtml(set.name) + '</option>').join("") ||
+          '<option value="">' + ui.choose("暂无已保存的规则集", "No saved sets") + '</option>';
+        el("Sets").value = sets.length ? String(Math.min(Number(selected) || 0, sets.length - 1)) : "";
+        el("Delete").disabled = el("Load").disabled = !sets.length;
+        updateInputs();
+      }
+      function edit(index = -1) {
+        editing = index;
+        const rule = draft[index] || {};
+        for (const key of ["Column","Min","Max","Label","Subtotal","Total","Tolerance","Pattern"]) {
+          el(key).value = String(rule[key.toLowerCase()] ?? "");
+        }
+        el("Parts").value = rule.parts?.some(part => /[,，]/.test(part) || part.startsWith("["))
+          ? JSON.stringify(rule.parts) : rule.parts?.join(", ") || "";
+        el("Format").value = rule.format || businessRules.formats[0];
+        el("Type").value = rule.type || "required";
+        updateInputs();
+      }
+      function load(set) {
+        el("Name").value = set?.name || "";
+        draft = set ? set.rules.slice() : [];
+        dirty = false;
+        version++;
+        edit();
+        draw();
+      }
+      const canReplace = () => !(dirty || editing >= 0 || el("Column").value.trim()) ||
+        confirm(ui.choose("放弃当前未保存的规则修改？", "Discard unsaved rule changes?"));
+      function validated() {
+        if (editing >= 0 || el("Column").value.trim()) {
+          throw ui.error("请先添加或更新当前规则。", "Add or update the current rule first.");
+        }
+        const set = businessRules.validate({version:1, name:el("Name").value, rules:draft});
+        if (new Blob([JSON.stringify(set)]).size > 65536) throw ui.error("规则集不能超过 64 KB。", "Rule sets cannot exceed 64 KB.");
+        return set;
+      }
+      function fromForm() {
+        const type = el("Type").value;
+        const rule = {type, column:el("Column").value};
+        function number(key) {
+          const raw = el(key).value.trim();
+          if (!raw) return;
+          if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw)) {
+            throw ui.error("请输入十进制数值。", "Enter a decimal number.");
+          }
+          rule[key.toLowerCase()] = Number(raw);
+        }
+        if (type === "range") { number("Min"); number("Max"); }
+        if (type === "date") rule.format = el("Format").value;
+        if (type === "regex") rule.pattern = el("Pattern").value;
+        if (type === "sum") {
+          const parts = el("Parts").value.trim();
+          if (parts.startsWith("[")) {
+            try { rule.parts = JSON.parse(parts); }
+            catch (_) { throw ui.error("请检查相加字段的 JSON 数组。", "Check the JSON array of component fields."); }
+          } else rule.parts = parts.split(/[,，]/);
+        }
+        if (type === "subtotal") {
+          rule.label = el("Label").value;
+          if (el("Subtotal").value.trim()) rule.subtotal = el("Subtotal").value;
+          if (el("Total").value.trim()) rule.total = el("Total").value;
+        }
+        if (type === "sum" || type === "subtotal") number("Tolerance");
+        return businessRules.validateRule(rule);
+      }
+      function action(id, callback) {
+        el(id).addEventListener("click", () => {
+          try { callback(); } catch (error) { status(ui.reason(error), true); }
+        });
+      }
+      el("Format").innerHTML = businessRules.formats.map(format => '<option>' + format + '</option>').join("");
+      el("Panel").addEventListener("toggle", () => {
+        const fields = new Set(currentRowColumns);
+        for (const item of currentResults) for (const name of Object.keys(item.result?.fields || {})) fields.add(name);
+        el("Columns").innerHTML = [...fields].map(name => '<option value="' + escapeHtml(name) + '"></option>').join("");
+      });
+      el("Name").addEventListener("input", () => { dirty = true; version++; });
+      el("Type").addEventListener("change", updateInputs);
+      el("List").addEventListener("click", event => {
+        const {edit:change, remove} = event.target.dataset;
+        const index = Number(change ?? remove);
+        if (!draft[index]) return;
+        if (remove !== undefined) {
+          draft.splice(index, 1);
+          dirty = true;
+          version++;
+          edit();
+          draw();
+        } else {
+          edit(index);
+          el("Column").focus();
+        }
+      });
+      action("Cancel", () => edit());
+      action("Add", () => {
+        const next = draft.slice();
+        next[editing < 0 ? next.length : editing] = fromForm();
+        draft = businessRules.validate({version:1,name:"_",rules:next}).rules;
+        dirty = true;
+        version++;
+        edit();
+        draw();
+        status(ui.msg("草稿已更新。点击“启用并检查”后生效。", "Draft updated. Apply it to run the checks."));
+      });
+      action("Load", () => {
+        const set = sets[Number(el("Sets").value)];
+        if (!set || !canReplace()) return;
+        load(set);
+        status(ui.msg("已载入草稿，当前启用的规则保持不变。", "Draft loaded. Active checks are unchanged."));
+      });
+      action("New", () => { if (canReplace()) { load(null); status(""); } });
+      action("Save", () => {
+        const set = validated();
+        let index = sets.findIndex(old => old.name === set.name);
+        if (index >= 0 && !confirm(ui.choose("覆盖已保存的规则集“" + set.name + "”？", "Overwrite the saved set “" + set.name + "”?"))) return;
+        if (index < 0) index = sets.length;
+        if (index >= 20) throw ui.error("最多保存 20 套规则，请先删除旧规则集。", "Delete an old set before saving more than 20.");
+        sets[index] = set;
+        load(set);
+        el("Sets").value = String(index);
+        persist(ui.msg("已保存，当前启用的规则保持不变。", "Saved. Active checks are unchanged."));
+      });
+      action("Apply", () => {
+        enabledBusinessSet = validated();
+        qualityReview.rulesChanged();
+        draw();
+        persist(ui.msg("已启用该规则集。", "Rule set applied."));
+      });
+      action("Disable", () => {
+        if (!enabledBusinessSet) return;
+        enabledBusinessSet = null;
+        qualityReview.rulesChanged();
+        draw();
+        persist(ui.msg("业务规则已停用，通用检查仍生效。", "Business rules disabled. General checks remain active."));
+      });
+      action("Delete", () => {
+        const index = Number(el("Sets").value), set = sets[index];
+        if (!set) return;
+        const active = set.name === enabledBusinessSet?.name;
+        if (!confirm(ui.choose((active ? "停用并删除" : "删除") + "已保存的规则集“" + set.name + "”？",
+          (active ? "Disable and delete" : "Delete") + " saved set “" + set.name + "”?"))) return;
+        if (active) { enabledBusinessSet = null; qualityReview.rulesChanged(); }
+        sets.splice(index, 1);
+        draw();
+        persist(ui.msg("已删除保存的规则集，保留当前草稿。", "Saved set deleted. The draft is still available."));
+      });
+      action("Export", () => {
+        const set = validated();
+        const link = document.createElement("a");
+        link.download = "rules-" + set.name.replace(/[\\/:*?"<>|]/g, "_") + ".json";
+        link.href = URL.createObjectURL(new Blob([JSON.stringify(set)], {type:"application/json"}));
+        document.body.appendChild(link);
+        try { link.click(); } finally { link.remove(); setTimeout(() => URL.revokeObjectURL(link.href), 1000); }
+        status(ui.msg("规则集已导出。", "Rule set exported."));
+      });
+      action("Import", () => el("ImportFile").click());
+      el("ImportFile").addEventListener("change", async () => {
+        const file = el("ImportFile").files?.[0];
+        el("ImportFile").value = "";
+        if (!file) return;
+        const request = ++version;
+        try {
+          if (!file.size || file.size > 65536) throw ui.error("请选择不超过 64 KB 的非空 JSON 文件。", "Choose a nonempty JSON file up to 64 KB.");
+          const raw = await file.text();
+          if (version !== request) return;
+          let data;
+          try { data = JSON.parse(raw); }
+          catch (_) { throw ui.error("无法解析规则 JSON，请检查文件内容。", "Invalid rule JSON. Check the file contents."); }
+          const set = businessRules.validate(data);
+          if (!canReplace()) return;
+          load(set);
+          dirty = true;
+          status(ui.msg("已导入草稿。请核对后保存或启用。", "Draft imported. Review it before saving or applying."));
+        } catch (error) {
+          if (version === request) status(ui.reason(error), true);
+        }
+      });
+      for (const id of ["languageSelect","llmGatewayLanguageSelect"]) {
+        document.getElementById(id).addEventListener("change", draw);
+      }
+      try {
+        const raw = localStorage.getItem(storageKey);
+        if (raw) {
+          if (raw.length > 1400000) throw new Error();
+          const data = JSON.parse(raw);
+          if (!Array.isArray(data.sets) || data.sets.length > 20) throw new Error();
+          const stored = data.sets.map(businessRules.validate);
+          if (new Set(stored.map(item => item.name)).size !== stored.length) throw new Error();
+          enabledBusinessSet = data.active == null ? null : businessRules.validate(data.active);
+          sets = stored;
+        }
+      } catch (_) {
+        status(ui.msg("无法读取本地规则。请新建或导入规则集。", "Cannot read local rules. Create or import a set."), true);
+      }
+      load(enabledBusinessSet || sets[0]);
+      const current = sets.findIndex(set => set.name === enabledBusinessSet?.name);
+      if (current >= 0) el("Sets").value = String(current);
     })();
 
     function renderResultPreview(rowCount, columnCount, render) {
@@ -11532,6 +12839,10 @@
         return `${API_BASE}/export/${endpoint}?task_id=${encodeURIComponent(currentTaskIds[0])}`;
       }
       const params = new URLSearchParams();
+      if (resolved === "csv" || resolved === "json") {
+        params.set("task_ids", currentTaskIds.join(","));
+        return API_BASE + "/export/" + endpoint + "?" + params;
+      }
       if (currentBatchId) params.set("batch_id", currentBatchId);
       params.set("task_ids", currentTaskIds.join(","));
       return `${API_BASE}/export/${endpoint}/batch?${params.toString()}`;
@@ -11599,6 +12910,8 @@
     async function handleOutputDownload(format = currentOutputFormat, previewOnly = false) {
       const run = activeRun;
       if (!hasExportableResults() || !run || run.exporting) return;
+      if (resultRevisions.busy()) return;
+      if (resultRevisions.dirty() && (!await resultRevisions.beforeExport() || run !== activeRun || run.exporting)) return;
       if (needsOutputTemplate(run)) {
         alert(ui.choose(`请先重新选择原模板“${run.templateName}”。`, `Reselect the original template “${run.templateName}” first.`));
         resumeTemplateBtn.scrollIntoView?.({ block: "nearest" });
@@ -12246,6 +13559,7 @@
       btn.addEventListener("click", () => {
         runTableAction(btn.dataset.docTableAction);
         qualityReview.recheck();
+        if (!["undo", "selectAllRows", "clearSelection"].includes(btn.dataset.docTableAction)) resultRevisions.changed();
       });
     });
 
@@ -12305,7 +13619,7 @@
         const cell = event.target === docEditor ? getActiveTableCell() : event.target?.closest?.("td,th");
         if (!cell || !docEditor.contains(cell)) return;
         if (!docUndoInputSessionActive) {
-          pushDocUndoState("手动编辑");
+          pushDocUndoState("手动编辑", cell);
           docUndoInputSessionActive = true;
         }
         delete cell.dataset.uiHeading;
@@ -12370,6 +13684,7 @@
         return;
       }
 
+      if (!resultRevisions.mayLeave()) return;
       const run = { pauseVersion: 0, mode, jobs: files.map(file => ({ file, task_id: "", result: null })) };
       invalidateTaskCenter();
       forgetBatchRecord();

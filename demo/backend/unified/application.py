@@ -95,7 +95,7 @@ def __dir__():
 # ==================== UNIFIED PUBLIC ROUTER ====================
 from fastapi import UploadFile, File, Form, Depends, BackgroundTasks, HTTPException, Body, Request, Response, Query
 import anyio
-from backend import batch_history, model_usage, storage_cleanup, usage_reports
+from backend import batch_history, model_usage, result_exports, storage_cleanup, usage_reports
 from backend.api_security import EXPORT_SUMMARY_HEADER, LOCAL_SESSION_COOKIE, LOCAL_SESSION_PATH, create_app
 from backend.database import BatchResult
 from backend.file_storage import (
@@ -1145,8 +1145,9 @@ def _a23_trace_confidence_metadata_prior(result_data: dict) -> dict:
 
 
 @app.get("/task/{task_id}/result")
-async def get_task_result(task_id: str, db: Session = Depends(main_excel.get_db)):
-    result = await main_excel.get_task_result(task_id=task_id, db=db)
+async def get_task_result(task_id: str, response: Response, original: bool = False, db: Session = Depends(main_excel.get_db)):
+    response.headers["Cache-Control"] = "private, no-store"
+    result = await main_excel.get_task_result(task_id=task_id, db=db, original=original)
     if not isinstance(result, dict):
         return result
     batch_history.add_task_observations(db, task_id, result)
@@ -1161,6 +1162,20 @@ async def cancel_task(task_id: str, db: Session = Depends(main_excel.get_db), qu
 @app.post("/save")
 async def save_result(data: dict, db: Session = Depends(main_excel.get_db)):
     return await main_excel.save_result(data=data, db=db)
+
+
+@app.post("/results/revisions")
+async def revise_results(request: Request, db: Session = Depends(main_excel.get_db)):
+    from backend import result_revisions
+    payload = await result_revisions.read_request(request)
+    return await run_in_threadpool(result_revisions.apply, db, payload)
+
+
+@app.post("/results/restore")
+async def restore_results(request: Request, db: Session = Depends(main_excel.get_db)):
+    from backend import result_revisions
+    payload = await result_revisions.read_request(request)
+    return await run_in_threadpool(result_revisions.apply, db, payload, restore=True)
 
 
 @app.post("/save/batch")
@@ -1211,7 +1226,8 @@ def _add_result_table_to_docx(document, saved_data: dict, title: str = "") -> No
         for row in rows:
             cells = table.add_row().cells
             for idx, col in enumerate(columns):
-                cells[idx].text = _docx_safe_text(row.get(col, "") if isinstance(row, dict) else "")
+                value = row.get(col, "") if isinstance(row, dict) else ""
+                cells[idx].text = _docx_safe_text(value.get("value", "") if isinstance(value, dict) else value)
         return
 
     fields = saved_data.get("fields", {}) if isinstance(saved_data, dict) else {}
@@ -1257,7 +1273,7 @@ async def export_docx(task_id: str, db: Session = Depends(main_excel.get_db)):
     )
 
 
-# Both export formats use XML. Only inspect text that will be written, not the
+# Office formats use XML. Only inspect text that will be written, not the
 # (potentially large) source document and trace metadata in the same record.
 _INVALID_OFFICE_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 
@@ -1303,8 +1319,16 @@ def _export_task_data(task) -> tuple[dict | None, str]:
         selected = set(columns)
         if all(selected.isdisjoint(row) for row in rows):
             return None, "invalid_result"
-        if any(_invalid_office_text(value) for row in rows for key, value in row.items() if key in selected):
-            return None, "invalid_result"
+        for row in rows:
+            for key, value in row.items():
+                if key not in selected:
+                    continue
+                # Some saved rows use the same evidence wrapper as fields.
+                # Unpack only the local JSON copy before validation and export.
+                if isinstance(value, dict) and "value" in value:
+                    row[key] = value = value["value"]
+                if _invalid_office_text(value) or result_exports.invalid_value(value):
+                    return None, "invalid_result"
     else:
         fields = data.get("fields")
         if not isinstance(fields, dict):
@@ -1316,7 +1340,8 @@ def _export_task_data(task) -> tuple[dict | None, str]:
                 values = (info.get("value"), info.get("source_file"), info.get("quote"))
             else:
                 values = (info,)
-            if _invalid_office_text(name) or any(map(_invalid_office_text, values)):
+            if (_invalid_office_text(name) or any(map(_invalid_office_text, values))
+                    or result_exports.invalid_value(values[0])):
                 return None, "invalid_result"
     # Drop preview copies, source HTML and trace metadata before reading the next task.
     keys = ('mode', 'rows', 'columns', 'template_headers', 'fields', 'user_requirement', 'template_skipped_rows')
@@ -1396,10 +1421,32 @@ def _task_result_to_rows(saved_data: dict) -> tuple[list[str], list[dict]]:
     return [], []
 
 
-def _export_task_ids_to_excel_response(task_ids: str, db: Session):
+def _export_tables(task_ids: str, db: Session):
     results, summary = _batch_export_data(task_ids, db)
     tables = [_task_result_to_rows(data) for _, _, data in results]
     columns = list(dict.fromkeys(col for labels, _ in tables for col in labels))
+    return columns, tables, _export_headers(summary)
+
+
+def _download_results(output: str, task_id: str, task_ids: str, db: Session):
+    if task_id.strip() and (task_ids.strip() or "," in task_id):
+        raise HTTPException(400, "Provide either task_id or task_ids.")
+    columns, tables, headers = _export_tables(task_id.strip() or task_ids, db)
+    return result_exports.download(output, columns, tables, headers)
+
+
+@app.get("/export/csv")
+def export_csv(task_id: str = "", task_ids: str = "", db: Session = Depends(main_excel.get_db, scope="function")):
+    return _download_results("csv", task_id, task_ids, db)
+
+
+@app.get("/export/json")
+def export_json(task_id: str = "", task_ids: str = "", db: Session = Depends(main_excel.get_db, scope="function")):
+    return _download_results("json", task_id, task_ids, db)
+
+
+def _export_task_ids_to_excel_response(task_ids: str, db: Session):
+    columns, tables, headers = _export_tables(task_ids, db)
     if len(columns) > 16384:
         raise HTTPException(400, 'The Excel export exceeds the 16,384-column limit. Select fewer fields.')
     if sum(len(rows) for _, rows in tables) >= MAX_ROW:
@@ -1443,7 +1490,7 @@ def _export_task_ids_to_excel_response(task_ids: str, db: Session):
     return FileResponse(
         str(output_path),
         filename=output_name,
-        headers=_export_headers(summary),
+        headers=headers,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 
@@ -1462,24 +1509,39 @@ async def export_excel_batch(
     db: Session = Depends(main_excel.get_db),
 ):
     """Compatibility layer: support both new batch_id and legacy task_ids query params."""
+    from backend.database import ParseBatch
+    from backend.result_revisions import has_revisions
+
     resolved_batch_id = str(batch_id or "").strip()
+    ids = _normalize_task_ids_value(task_ids)
     if not resolved_batch_id and task_ids:
         resolved_batch_id = _find_batch_id_by_task_ids(db, task_ids)
-    elif resolved_batch_id and task_ids:
+    elif resolved_batch_id:
+        if not task_ids:
+            # The current batch can include new task IDs after a retry, or may
+            # have been reviewed without saving any legacy aggregate at all.
+            batch = db.query(ParseBatch.batch_id, ParseBatch.jobs_json, ParseBatch.mode).filter(
+                ParseBatch.batch_id == resolved_batch_id).first()
+            current = [job['task_id'] for job in batch_history._jobs(batch)] if batch else []
+            if current and has_revisions(db, current):
+                return _export_task_ids_to_excel_response(task_ids=','.join(current), db=db)
         # An explicitly requested task set can contain replacements after a
         # retry. Never serve an older aggregate for a different set of tasks.
-        saved = db.get(BatchResult, resolved_batch_id)
-        if saved is None:
+        raw = db.query(BatchResult.task_ids_json).filter(BatchResult.batch_id == resolved_batch_id).scalar()
+        try:
+            saved_ids = _normalize_task_ids_value(json.loads(raw or '[]'))
+        except (ValueError, TypeError, RecursionError):
+            saved_ids = []
+        if not task_ids:
+            ids = saved_ids
+        elif not raw or saved_ids != ids:
             resolved_batch_id = ""
-        else:
-            try:
-                saved_ids = _normalize_task_ids_value(json.loads(saved.task_ids_json))
-            except (TypeError, ValueError, RecursionError):
-                saved_ids = []
-            if saved_ids != _normalize_task_ids_value(task_ids):
-                resolved_batch_id = ""
 
     if resolved_batch_id:
+        # A saved aggregate may predate the reviewed task values. Preserve it
+        # for legacy exports but never let it shadow an edit or a restoration.
+        if ids and has_revisions(db, ids):
+            return _export_task_ids_to_excel_response(task_ids=','.join(ids), db=db)
         return await main_excel.batch_export_excel(batch_id=resolved_batch_id, db=db)
 
     if task_ids:
