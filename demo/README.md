@@ -133,14 +133,26 @@ Recent operations include successful, blocked and failed compactions. The report
 1. Choose **Review extracted results** after a single extraction or batch. The page checks the available results locally, without model requests or confidence scores. Open **Only show rows needing review** to focus on flagged rows.
 2. Check the reason and select **Locate** to edit the cell. Orange outlines indicate pending review. A corrected row stays on the list until you choose **Confirm review**. Green outlines indicate confirmed rows. Turn the filter off to reopen a row or use table-wide tools.
 3. Choose **Save revisions and reviews** to save changed values and confirmations across the current files together. Wait for the saved message before refreshing. If another editor has changed a task, the server rejects the whole save. Preserve any unsaved changes separately and reload the latest results before trying again.
-4. Choose a file to see its version and recent changes. **View original** opens a read-only copy of the extraction before its first revision. **Restore original** asks for confirmation, restores the selected file and clears its review decisions. It cannot recover intermediate versions. Previously downloaded files are unchanged.
+4. Choose a file to see its version and recent changes. **View original** opens a read-only copy of the extraction before its first revision. **Restore original** asks for confirmation, restores the selected file and clears its review decisions. Previously downloaded files are unchanged.
 5. Use the **Excel**, **CSV** or **JSON** buttons in the review panel for all saved results. Normal Excel and Word template fills also read the latest saved values. The review filter never limits the export. Pending rows are included. The CSV uses UTF-8 with a BOM and protects formula-like strings with a leading apostrophe. The JSON file contains `columns` and `rows`, preserving unedited value types.
 
 Revisions address existing value cells. Edits to a cell are stored as text. To keep formatting, change the table layout or edit a filled workbook, use **Save and download**. For ordinary value edits this saves revisions first. A separate file can preserve layout changes that cannot be written back to the original fields. Review markers are excluded from downloads.
 
+Large results open in pages of up to 150 rows. Edit values on any page, jump to a row from the review list or undo a value edit across pages. Saves include edited cells and review decisions across all pages, including hidden rows. The browser skips unchanged files. Changing the review rules can require a fresh list of review decisions. Choose **Expand full table** before using formatting, structural tools or AI adjustments. Expansion uses more memory.
+
 The service accepts up to 10,000 changed cells per task by default. Set `A23_REVISION_MAX_CHANGES` to a whole number from 1 to 100,000 to adjust this limit. Invalid settings use the default. A single save accepts at most 100 tasks, 100,000 changes and 16 MiB of JSON.
 
 Checks flag empty detail rows, later copies of an identical row, missing core values and unrecognized amount, number or date formats. They use recognized English and Chinese headers, including names, IDs, amounts, quantities and dates, plus explicit required markers. Each file supplies its own headers. Dates should use a year-first format such as `2024-02-29`. Unusual formats and legitimate repeated rows may need manual confirmation. A clean check cannot establish that a value agrees with its source.
+
+### Compare, download and recover saved changes
+
+1. Save outstanding edits, select a file and open **Compare and roll back**. Compare the original with the latest saved result or choose two consecutive retained versions. Clear **Changes only** to include unchanged cells. A review decision alone can create a version with no cell differences.
+2. Choose **File CSV** or **File JSON** for the selected pair. **Batch CSV** and **Batch JSON** compare each listed file’s original with its latest saved values in one download, for up to 100 files. Missing or unreadable results stop the download. An empty comparison displays a message.
+3. To recover values and reviews, select a retained version and confirm **Roll back to selected version**. This creates a new version of that file. If someone else has saved since you loaded the results, reload before retrying. Review decisions can reopen if the active business rules differ.
+
+Difference downloads contain only changed cells. The five fields are `task` (file order starting at 1), `row` (starting at 0), `field`, `before` and `after`. For a field list the row is the field position. JSON puts these records in `changes`. CSV protects spreadsheet formulas. Source metadata, paths and credentials are excluded from the export schema. Recognizable paths and key patterns in business text are masked. Review business data for sensitive information before sharing.
+
+The service keeps the original and current versions plus up to 10 intermediate versions per task. Set `A23_REVISION_HISTORY_LIMIT` to an integer from 1 to 50. An empty or invalid value uses 10. A lower limit restricts the list immediately after restart and removes excess history on the next write to that task. Older activity summaries without saved values cannot be recovered.
 
 ### Business rules
 
@@ -202,6 +214,7 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `backend/learning/` | Reference examples, evidence alignment, and few-shot learning |
 | `backend/database.py`, `backend/database_maintenance.py` | SQLAlchemy data layer, SQLite health counters and guarded manual compaction |
 | `backend/result_revisions.py`, `backend/result_exports.py` | Versioned edits, original snapshots, review history and streamed CSV and JSON downloads |
+| `backend/revision_history.py`, `backend/revision_diffs.py` | Retained versions, rollback, cell comparisons and change downloads |
 | `backend/model_endpoint.py`, `backend/model_limits.py` | Model transport, request concurrency, spacing and bounded retries |
 | `backend/model_usage.py`, `backend/usage_reports.py` | Usage counters, budgets, warnings, trends, exports and retention |
 | `backend/batch_history.py` | Ordered batch records, retention, recovery, and retry checks |

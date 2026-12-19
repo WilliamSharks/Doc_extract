@@ -34,6 +34,11 @@ async function loadApi() {
           const body = JSON.parse(options.body);
           assert.deepEqual(Object.keys(body), ['items']);
           for (const item of body.items) {
+            if (item.review_delta) {
+              assert.deepEqual(Object.keys(item).sort(), ['review_delta', 'task_id', 'version']);
+              assert.deepEqual(item.review_delta, {confirmed: [1]});
+              continue;
+            }
             assert.deepEqual(Object.keys(item).sort(),
               ['changes', 'confirmed', 'pending', 'rules_key', 'task_id', 'version']);
             assert.ok(item.changes.every(change => Object.keys(change).sort().join() === 'field,row,value'));
@@ -68,7 +73,8 @@ async function loadApi() {
   async function api(path, options, status = 200) {
     const result = await page.apiFetch(path, options);
     assert.equal(result.status, status, path + ' returned HTTP ' + result.status);
-    if (status === 200 && ['/storage/preview', '/storage/vacuum'].includes(path)) {
+    if (status === 200 && (['/storage/preview', '/storage/vacuum'].includes(path) ||
+        /\/(versions|diff)(\/export)?(\?|$)/.test(path))) {
       assert.match(result.headers.get('cache-control') || '', /\bno-store\b/i);
     }
     if (status === 200 && path.startsWith('/export/')) {
@@ -261,6 +267,47 @@ async function checkRestore(api, saved) {
   assert.deepEqual(revision.pending, []);
   assert.deepEqual((await api(path)).rows, original);
   assert.deepEqual(await api('/export/json?task_id=' + task_id), {columns: ['city'], rows: original});
+  await api('/results/diff/export?task_ids=' + task_id, undefined, 404);
+}
+
+async function checkHistory(api, saved) {
+  const {task_id, path, rows} = saved;
+  const task = '/task/' + task_id;
+  const history = await api(task + '/versions');
+  assert.deepEqual(history.versions.map(v => v.version), [2, 1, 0]);
+  const compare = task + '/diff?from_version=1&to_version=2';
+  const page = await api(compare + '&changed_only=true&limit=1&offset=1');
+  assert.deepEqual(page, {from_version: 1, to_version: 2, total: 2, changed: 2,
+    cells: [{row: 1, field: 'city', before: 'West', after: '=West', changed: true}]});
+  const complete = await api(compare + '&changed_only=false');
+  assert.equal(complete.total, 4);
+  assert.ok(complete.cells.some(cell => !cell.changed && cell.before === 0 && cell.after === 0));
+  const download = '/results/diff/export?task_ids=' + task_id + '&from_version=1&to_version=2&format=';
+  assert.deepEqual(await api(download + 'json'), {changes: [
+    {task: 1, row: 0, field: 'amount', before: '1,2', after: '1.20'},
+    {task: 1, row: 1, field: 'city', before: 'West', after: '=West'}
+  ]});
+  const csv = await api(download + 'csv');
+  assert.match(csv, /"West","'=West"/);
+  assert.ok(!csv.includes(task_id));
+
+  const delta = await api('/results/revisions', jsonPost({items: [
+    {task_id, version: 2, review_delta: {confirmed: [1]}}
+  ]}));
+  assert.deepEqual(delta.items[0].revision.confirmed, [0, 1]);
+  assert.deepEqual(delta.items[0].revision.pending, []);
+  assert.equal((await api(task + '/diff?from_version=2')).changed, 0);
+  const rollback = (version, target_version, status) => api('/results/rollback',
+    jsonPost({items: [{task_id, version, target_version}]}), status);
+  await rollback(3, 1);
+  assert.equal((await api(path)).rows[0].amount, '1,2');
+  await rollback(3, 2, 409);
+  const result = await rollback(4, 2);
+  saved.revision = result.items[0].revision;
+  assert.equal(saved.revision.version, 5);
+  assert.deepEqual(saved.revision.confirmed, [0]);
+  assert.deepEqual(saved.revision.pending, [1]);
+  assert.deepEqual((await api(path)).rows, rows);
 }
 
 async function checkCompaction(api, saved) {
@@ -286,12 +333,12 @@ async function checkCompaction(api, saved) {
 
 async function run() {
   for (const path of ['/llm/config/status', '/usage/today', '/usage/history', '/usage/export', '/tasks', '/storage/preview',
-                      '/export/csv', '/export/json']) {
+                      '/export/csv', '/export/json', '/task/missing/versions', '/task/missing/diff', '/results/diff/export']) {
     const denied = await localFetch(path);
     assert.equal(denied.status, 401);
     await denied.json();
   }
-  for (const path of ['/storage/vacuum', '/results/revisions', '/results/restore']) {
+  for (const path of ['/storage/vacuum', '/results/revisions', '/results/restore', '/results/rollback']) {
     const unauthorized = await localFetch(path, {method: 'POST'});
     assert.equal(unauthorized.status, 401);
     await unauthorized.json();
@@ -391,6 +438,7 @@ async function run() {
   assert.ok(!Object.hasOwn(skipped, 'queue_position') && !Object.hasOwn(skipped, 'elapsed_seconds'));
   const ids = await checkUsageAndRetry(api, submit);
   const saved = await checkQuality(api, quality, business, ids);
+  await checkHistory(api, saved);
   await checkCompaction(api, saved);
   await checkRestore(api, saved);
 }

@@ -1178,6 +1178,20 @@ async def restore_results(request: Request, db: Session = Depends(main_excel.get
     return await run_in_threadpool(result_revisions.apply, db, payload, restore=True)
 
 
+@app.get("/task/{task_id}/versions")
+def list_result_versions(task_id: str, response: Response, db: Session = Depends(main_excel.get_db)):
+    from backend import revision_history
+    response.headers["Cache-Control"] = "private, no-store"
+    return revision_history.versions(db, task_id)
+
+
+@app.post("/results/rollback")
+async def rollback_results(request: Request, db: Session = Depends(main_excel.get_db)):
+    from backend import result_revisions
+    payload = await result_revisions.read_request(request)
+    return await run_in_threadpool(result_revisions.apply, db, payload, rollback=True)
+
+
 @app.post("/save/batch")
 @app.post("/batch/save")
 async def save_batch_result(data: dict, db: Session = Depends(main_excel.get_db)):
@@ -1443,6 +1457,27 @@ def export_csv(task_id: str = "", task_ids: str = "", db: Session = Depends(main
 @app.get("/export/json")
 def export_json(task_id: str = "", task_ids: str = "", db: Session = Depends(main_excel.get_db, scope="function")):
     return _download_results("json", task_id, task_ids, db)
+
+
+@app.get("/task/{task_id}/diff")
+def compare_versions(task_id: str, response: Response,
+                     from_version: int = Query(0, ge=0, lt=2**63),
+                     to_version: int | None = Query(None, ge=0, lt=2**63),
+                     changed_only: bool = True, offset: int = Query(0, ge=0),
+                     limit: int = Query(50, ge=1, le=200),
+                     db: Session = Depends(main_excel.get_db, scope="function")):
+    from backend import revision_diffs
+    response.headers["Cache-Control"] = "private, no-store"
+    return revision_diffs.compare(db, task_id, from_version, to_version, changed_only, offset, limit)
+
+
+@app.get("/results/diff/export")
+def export_changes(task_ids: str = "", output: str = Query("csv", alias="format"),
+                   from_version: int | None = Query(None, ge=0, lt=2**63),
+                   to_version: int | None = Query(None, ge=0, lt=2**63),
+                   db: Session = Depends(main_excel.get_db, scope="function")):
+    from backend import revision_diffs
+    return revision_diffs.export(db, task_ids, output, from_version, to_version)
 
 
 def _export_task_ids_to_excel_response(task_ids: str, db: Session):

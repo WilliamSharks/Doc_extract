@@ -20,6 +20,7 @@ _CONFLICT = 'This result has changed. Reload it before saving.'
 _INCOMPLETE = 'Only complete extraction results can be revised.'
 _MISSING = 'No original result is available to restore.'
 _FAILED = 'Could not save result changes. Try again later.'
+_RULES = 'The review rules have changed. Save the full review state.'
 _ID = re.compile(r'[A-Za-z0-9_-]{1,64}')
 _UNSAFE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]')
 _MAX_BYTES = 16 * 1024 * 1024
@@ -46,7 +47,7 @@ async def read_request(request):
         raise HTTPException(400, _INVALID) from None
 
 
-def _validate(payload, restore):
+def _validate(payload, restore, rollback=False):
     if not isinstance(payload, dict) or set(payload) != {'items'}:
         raise HTTPException(400, _INVALID)
     items = payload['items']
@@ -55,7 +56,9 @@ def _validate(payload, restore):
     if len(items) > 100:
         raise HTTPException(413, _LARGE)
     keys = {'task_id', 'version'}
-    allowed = keys if restore else keys | {'changes', 'confirmed', 'pending', 'rules_key'}
+    if rollback:
+        keys.add('target_version')
+    allowed = keys if restore or rollback else keys | {'changes', 'confirmed', 'pending', 'rules_key', 'review_delta'}
     known, total, limit = set(), 0, max_changes()
     for item in items:
         if not isinstance(item, dict) or not keys <= item.keys() <= allowed:
@@ -65,13 +68,23 @@ def _validate(payload, restore):
                 or type(version) is not int or not 0 <= version < 2**63 - 1):
             raise HTTPException(400, _INVALID)
         known.add(task_id)
+        if rollback:
+            target = item['target_version']
+            if type(target) is not int or not 0 <= target < version:
+                raise HTTPException(400, _INVALID)
+            continue
         if restore:
             continue
         rules_key = item.get('rules_key', '')
         if not isinstance(rules_key, str) or (rules_key and not _ID.fullmatch(rules_key)):
             raise HTTPException(400, _INVALID)
         changes = item.get('changes', [])
-        if not isinstance(changes, list) or not (changes or 'confirmed' in item or 'pending' in item):
+        if 'review_delta' in item:
+            delta = item['review_delta']
+            if (not isinstance(delta, dict) or not delta.keys() <= {'confirmed', 'pending', 'cleared'}
+                    or 'confirmed' in item or 'pending' in item):
+                raise HTTPException(400, _INVALID)
+        if not isinstance(changes, list) or not (changes or item.get('review_delta') or 'confirmed' in item or 'pending' in item):
             raise HTTPException(400, _INVALID)
         total += len(changes)
         if len(changes) > limit or total > 100000:
@@ -132,20 +145,36 @@ def _layout(data):
     raise HTTPException(409, _INCOMPLETE)
 
 
-def _change(data, item, state):
-    rows, names, fields = _layout(data)
-    count = len(rows) if rows is not None else len(names)
-    rules_key = item.get('rules_key', '')
+def _review(item, state, count):
+    delta = item.get('review_delta')
+    rules_key = item.get('rules_key', state['rules_key'] if delta is not None else '')
     reset = rules_key != state.get('rules_key', '')
+    if delta is not None and reset and (state['rules_key'] or state['confirmed'] or state['pending']):
+        raise HTTPException(409, _RULES)
     confirmed = _indices(item.get('confirmed', [] if reset else state.get('confirmed', [])), count)
     pending = _indices(item.get('pending', [] if reset else state.get('pending', [])), count)
+    if delta is not None:
+        approve, reopen, clear = (_indices(delta.get(key, []), count) for key in ('confirmed', 'pending', 'cleared'))
+        if approve & reopen or approve & clear or reopen & clear:
+            raise HTTPException(400, _COORDINATE)
+        confirmed.difference_update(reopen, clear)
+        pending.difference_update(approve, clear)
+        confirmed.update(approve)
+        pending.update(reopen)
+        return rules_key, confirmed, pending, approve | clear
     if 'confirmed' in item and 'pending' in item and confirmed & pending:
         raise HTTPException(400, _COORDINATE)
     if 'confirmed' in item:
         pending -= confirmed
     if 'pending' in item:
         confirmed -= pending
+    return rules_key, confirmed, pending, confirmed.copy() if 'confirmed' in item else set()
 
+
+def _change(data, item, state):
+    rows, names, fields = _layout(data)
+    count = len(rows) if rows is not None else len(names)
+    rules_key, confirmed, pending, explicit = _review(item, state, count)
     changed = {}
     for change in item.get('changes', []):
         index, name, value = change['row'], change['field'], change['value']
@@ -171,7 +200,7 @@ def _change(data, item, state):
             continue
         target[key] = value
         changed[(index if rows is not None else None, name)] = value
-        if 'confirmed' not in item or index not in confirmed:
+        if index not in explicit:
             confirmed.discard(index)
             pending.add(index)
 
@@ -218,25 +247,29 @@ def _begin(db):
         connection.exec_driver_sql('BEGIN IMMEDIATE')
 
 
-def _load(db, task_id, *, restore=False):
+def _load(db, task_id):
     task = db.execute(select(ParseTask.status, ParseTask.result_json).where(
         ParseTask.task_id == task_id).with_for_update()).first()
     if not task:
         raise HTTPException(404, 'Task not found.')
-    stmt = select(ResultRevision.version, ResultRevision.metadata_json, ResultRevision.legacy_only)
-    if restore:
-        stmt = stmt.add_columns(ResultRevision.original_json)
+    stmt = select(ResultRevision.version, ResultRevision.metadata_json, ResultRevision.legacy_only,
+                  ResultRevision.original_json)
     revision = db.execute(stmt.where(ResultRevision.task_id == task_id)).first()
     return task, revision
 
 
-def _store(db, task_id, task, revision, state, *, changed=0, samples=(), restore=False, legacy=False):
-    entry = dict(at=datetime.now(timezone.utc).isoformat(), action='restore' if restore else 'save',
+def _store(db, task_id, task, revision, state, *, changed=0, samples=(), restore=False, legacy=False, target=None):
+    from backend import revision_history
+    action = 'rollback' if target is not None else 'restore' if restore else 'save'
+    entry = dict(at=datetime.now(timezone.utc).isoformat(), action=action,
                  changed=changed, confirmed=len(state['confirmed']), samples=list(samples))
+    if target is not None:
+        entry['target_version'] = target
     state['history'] = [entry, *state['history'][:_HISTORY - 1]]
     version = revision.version + 1 if revision else 1
     values = dict(version=version, metadata_json=json.dumps(state, ensure_ascii=False), legacy_only=int(legacy))
     if revision:
+        revision_history.archive(db, task_id, task.result_json, revision)
         stmt = update(ResultRevision).where(ResultRevision.task_id == task_id,
                                             ResultRevision.version == revision.version).values(**values)
         if db.execute(stmt).rowcount != 1:
@@ -257,8 +290,9 @@ def protect_legacy_save(db, task_id):
         _store(db, task_id, task, revision, state, legacy=True)
 
 
-def apply(db, payload, *, restore=False):
-    items = _validate(payload, restore)
+def apply(db, payload, *, restore=False, rollback=False):
+    from backend import revision_history
+    items = _validate(payload, restore, rollback)
 
     def write():
         _begin(db)
@@ -267,13 +301,19 @@ def apply(db, payload, *, restore=False):
         # at a time. A later conflict rolls back the entire selection.
         for item in sorted(items, key=lambda entry: entry['task_id']):
             key = item['task_id']
-            task, revision = _load(db, key, restore=restore)
+            task, revision = _load(db, key)
             if task.status not in ('parsed', 'completed'):
                 raise HTTPException(409, _INCOMPLETE)
             if item['version'] != (revision.version if revision else 0):
                 raise HTTPException(409, _CONFLICT)
             state = _metadata(revision.metadata_json if revision else None)
-            if restore:
+            target = item.get('target_version')
+            if rollback and target != 0:
+                data, review = revision_history.archived(db, key, target, revision.original_json)
+                raw = json.dumps(data, ensure_ascii=False, allow_nan=False)
+                state.update(review)
+                changed, samples = 0, []
+            elif restore or rollback:
                 if not revision:
                     raise HTTPException(409, _MISSING)
                 raw = revision.original_json
@@ -284,8 +324,9 @@ def apply(db, payload, *, restore=False):
                 data = _decode(task.result_json)
                 changed, samples = _change(data, item, state)
                 raw = json.dumps(data, ensure_ascii=False, allow_nan=False) if changed else task.result_json
-            saved[key] = _store(db, key, task, revision, state, changed=changed, samples=samples, restore=restore)
-            if restore or changed:
+            saved[key] = _store(db, key, task, revision, state, changed=changed, samples=samples, restore=restore,
+                                target=target)
+            if restore or rollback or changed:
                 db.execute(update(ParseTask).where(ParseTask.task_id == key).values(status='completed', result_json=raw))
             elif task.status != 'completed':
                 # Confirming rows alone must not rewrite a large result document.

@@ -2951,6 +2951,16 @@ async function reviewEditor(items, options = {}) {
   function fill(columns, values) {
     headers.splice(0, headers.length, ...columns.map(cell));
     rows.splice(0, rows.length, ...values.map(values => Object.assign(new Control(), {cells: values.map(cell)})));
+    rows.forEach((tr, i) => {
+      tr.rowIndex = i + 1;
+      tr.cells.forEach((c, j) => {
+        c.parentElement = tr;
+        c.cellIndex = j;
+        Object.defineProperty(c, 'innerHTML', {
+          get() { return this.textContent; }, set(value) { this.textContent = value; }
+        });
+      });
+    });
   }
   const table = {
     querySelectorAll(selector) { return selector === 'tbody tr' ? rows : selector === 'thead th' ? headers : []; },
@@ -3157,9 +3167,10 @@ test('saved cross-file corrections use task-local coordinates and reappear with 
   p.confirmRow(2);
   await p.click('revisionSave');
   assert.equal(calls[0].path,'/results/revisions');
-  assert.deepEqual(calls[0].items.map(item=>item.changes),[[],[{row:0,field:'Amount',value:'8.50'}]]);
-  assert.deepEqual(calls[0].items[1].confirmed,[0]);
-  assert.deepEqual(calls[0].items[1].pending,[]);
+  assert.deepEqual(calls[0].items.map(item=>item.task_id),['second']);
+  assert.deepEqual(calls[0].items[0].changes,[{row:0,field:'Amount',value:'8.50'}]);
+  assert.deepEqual(calls[0].items[0].confirmed,[0]);
+  assert.deepEqual(calls[0].items[0].pending,[]);
   assert.equal(docs[1].result.rows[0].Amount,'8.50');
   assert.equal(docs[0].result.rows[0].Amount,0);
   assert.match(p.field('revisionStatus').textContent,/saved/);
@@ -3249,7 +3260,8 @@ test('large-table cell input and confirmation avoid other DOM rows and update de
   rows[999] = {...rows[0]};
   const p = await reviewEditor([{task_id:'big',result:{mode:'rows',rows}}]);
   await p.click('qualityOpen');
-  const distant = p.rows[500], cells = distant.cells;
+  assert.equal(p.rows.length,150);
+  const distant = p.rows[90], cells = distant.cells;
   let reads = 0;
   Object.defineProperty(distant,'cells',{get(){ reads++; return cells; }});
   const editor = p.field('docEditor');
@@ -3259,13 +3271,18 @@ test('large-table cell input and confirmation avoid other DOM rows and update de
   assert.match(p.list(),/Identical/);
   p.edit(0,1,'44');
   assert.doesNotMatch(p.list(),/Identical/);
-  assert.equal(p.rows[999].cells[1].dataset.qmark,'pending');
+  assert.match(p.evaluate('qualityReview.badge(999)'),/Review/);
   p.confirmRow(999);
+  assert.equal(p.evaluate('qualityReview.badge(999)'),'');
   p.edit(0,1,'0');
   assert.match(p.list(),/Identical/);
-  assert.equal(p.rows[999].cells[1].dataset.qmark,'pending');
+  assert.match(p.evaluate('qualityReview.badge(999)'),/Review/);
   assert.equal(reads,0);
   assert.equal(tableReads,0);
+  p.locate(999);
+  assert.equal(p.rows.at(-1).dataset.qorigin,'999');
+  assert.equal(p.rows.at(-1).cells[1].dataset.qmark,'pending');
+  assert.ok(p.rows.at(-1).cells.includes(p.selected[0]));
 });
 
 test('review decisions reopen under a different business rule set and structural changes cannot overwrite a task', async () => {
@@ -3324,6 +3341,153 @@ test('Save and download persists value edits first and leaves toolbar formatting
   assert.doesNotMatch(calls[1].body.html,/qorigin|qmark|qhide/);
   assert.match(calls[1].body.html,/2\.00/);
   assert.ok(p.field('revisionHint').classes.has('hidden'));
+});
+
+test('paged review keeps global coordinates while filtering, navigating and undoing across pages', async () => {
+  const rows = Array.from({length:451}, (_, i) => ({Name:'N'+i,Amount:i}));
+  rows[382].Amount = 'bad';
+  const p = await reviewEditor([{task_id:'a',result:{mode:'rows',rows}}]);
+  await p.click('qualityOpen');
+  assert.match(p.field('qualityTableRange').textContent,/1–150 \/ 451.*4 pages/);
+  p.select('languageSelect','zh');
+  assert.match(p.field('qualityTableRange').textContent,/共 4 页/);
+  p.select('languageSelect','en');
+  p.field('qualityTablePage').value = '3';
+  await p.click('qualityTableGo');
+  assert.equal(p.rows[82].dataset.qorigin,'382');
+  p.confirmRow(382);
+  p.evaluate('window').targetCell = p.rows[82].cells[1];
+  assert.equal(p.evaluate('pushDocUndoState("test", targetCell)'),true);
+  p.edit(82,1,'45.00');
+  assert.match(p.list(),/Needs review/);
+  await p.click('qualityTableNext');
+  assert.equal(p.rows.length,1);
+  p.edit(0,1,'999');
+  p.only(true);
+  assert.deepEqual(p.rows.map(row=>row.dataset.qorigin),['382','450']);
+  p.confirmRow(382);
+  assert.deepEqual(p.rows.map(row=>row.dataset.qorigin),['450']);
+  p.evaluate('restoreDocUndoState()');
+  assert.equal(p.field('qualityOnly').checked,false);
+  assert.equal(p.field('qualityTablePage').value,'3');
+  assert.equal(p.rows[82].cells[1].textContent,'bad');
+  assert.equal(p.rows[82].cells[1].dataset.qmark,'reviewed');
+  p.only(true);
+  assert.deepEqual(p.rows.map(row=>row.dataset.qorigin),['450']);
+  assert.equal(p.rows[0].cells[1].textContent,'999');
+  assert.equal(p.evaluate('qualityReview.allowBulkEdit()'),false);
+  await p.click('qualityRecheck');
+  p.only(false);
+  await p.click('qualityTableExpand');
+  assert.equal(p.evaluate('qualityReview.allowBulkEdit()'),true);
+  assert.equal(p.rows.length,451);
+  assert.equal(p.rows[450].cells[1].textContent,'999');
+  assert.deepEqual(JSON.parse(p.evaluate('JSON.stringify(qualityReview.payload()[0].changes)')),
+    [{row:450,field:'Amount',value:'999'}]);
+});
+
+test('a one-cell save with hundreds of prior confirmations sends only changes since the last save', async () => {
+  const rows = Array.from({length:650}, (_, i) => ({Name:'N'+i,Amount:i}));
+  const confirmed = rows.map((_,i)=>i);
+  const docs = [{task_id:'reviewed',result:{mode:'rows',rows,revision:{version:7,confirmed,pending:[],rules_key:''}}}];
+  const p = await reviewEditor(docs);
+  const calls = [], downloads = [];
+  revisionPage(p,async (url,options)=>{
+    const [item] = JSON.parse(options.body).items;
+    calls.push(item);
+    const pending = item.review_delta.pending;
+    return {items:[savedRevision({...item,confirmed:confirmed.filter(i=>!pending.includes(i)),pending})]};
+  });
+  p.evaluate('window').downloadResult = url => downloads.push(new URL(url));
+  await p.click('qualityOpen');
+  p.edit(0,1,'1.00');
+  p.edit(0,1,'2.34');
+  await p.click('qualityTableNext');
+  p.edit(8,1,'60');
+  p.confirmRow(158);
+  await p.click('revisionSave');
+  assert.deepEqual(calls[0].changes,[{row:0,field:'Amount',value:'2.34'},{row:158,field:'Amount',value:'60'}]);
+  assert.deepEqual(calls[0].review_delta,{confirmed:[158],pending:[0],cleared:[]});
+  assert.equal(calls[0].confirmed,undefined);
+  assert.ok(JSON.stringify(calls[0]).length < 300);
+  assert.equal(rows[0].Amount,'2.34');
+  assert.equal(rows[158].Amount,'60');
+  assert.equal(p.evaluate('traceNeedsRefresh'),true);
+  p.evaluate('showPanel("tracePanel")');
+  assert.equal(p.evaluate('traceNeedsRefresh'),false);
+  assert.equal(p.evaluate('currentTraceItems.find(t=>t.row_index===158 && t.field==="Amount").value'),'60');
+  p.evaluate('showPanel("previewPanel")');
+  p.confirmRow(0);
+  await p.click('revisionSave');
+  assert.equal(calls[1].version,8);
+  assert.deepEqual(calls[1].changes,[]);
+  assert.deepEqual(calls[1].review_delta,{confirmed:[0],pending:[],cleared:[]});
+  p.confirmRow(0);
+  p.confirmRow(0);
+  await p.click('revisionSave');
+  assert.equal(calls.length,2);
+  assert.match(p.field('revisionStatus').textContent,/No changes/);
+  await p.click('qualityTableNext');
+  p.edit(3,1,'new');
+  await p.click('docSaveServerBtn');
+  assert.equal(calls.length,3);
+  assert.equal(calls[2].version,9);
+  assert.deepEqual(calls[2].changes,[{row:303,field:'Amount',value:'new'}]);
+  assert.equal(downloads[0].pathname,'/export/excel');
+  assert.equal(downloads[0].searchParams.get('task_id'),'reviewed');
+});
+
+test('review filtering can find reopened offscreen duplicates and paged mixed schemas protect unrelated columns', async () => {
+  const rows = Array.from({length:415},(_,i)=>({Name:'N'+i,Amount:i}));
+  rows[0].Amount = 'bad';
+  rows[413] = {...rows[0]};
+  const p = await reviewEditor([{task_id:'first',result:{mode:'rows',rows}},
+    {task_id:'other',result:{mode:'fields',fields:{Total:'55.00'}}}]);
+  await p.click('qualityOpen');
+  assert.equal(p.evaluate('docEditor.querySelector("table").contentEditable'),'false');
+  p.evaluate('window').firstCells = p.rows[0].cells;
+  assert.deepEqual(Array.from(p.evaluate('firstCells.map(qualityReview.lockedCell)')),[false,false,true]);
+  p.confirmRow(413);
+  p.only(true);
+  assert.deepEqual(p.rows.map(row=>row.dataset.qorigin),['0']);
+  p.edit(0,1,'7');
+  assert.match(p.list(),/data-qfocus="413"/);
+  p.locate(413);
+  assert.deepEqual(p.rows.map(row=>row.dataset.qorigin),['0','413']);
+  assert.equal(p.selected[0],p.rows[1].cells[1]);
+  p.confirmRow(413);
+  p.confirmRow(0);
+  assert.equal(p.rows.length,0);
+  p.only(false);
+  p.field('qualityTablePage').value = '999';
+  await p.click('qualityTableGo');
+  p.evaluate('window').lastCells = p.rows.at(-1).cells;
+  assert.deepEqual(Array.from(p.evaluate('lastCells.map(qualityReview.lockedCell)')),[true,true,false]);
+  assert.equal(p.rows.at(-1).dataset.qorigin,'415');
+  p.edit(p.rows.length-1,2,'60');
+  const drafts = JSON.parse(p.evaluate('JSON.stringify(qualityReview.payload())'));
+  assert.deepEqual(drafts.map(d=>[d.task_id,d.changes]),[
+    ['first',[{row:0,field:'Amount',value:'7'}]],['other',[{row:0,field:'Total',value:'60'}]]]);
+});
+
+test('paged vertical fields preserve evidence, offscreen trace edits and unfiltered output', async () => {
+  const fields = Object.fromEntries(Array.from({length:321}, (_,i)=>['F'+i,{value:i,quote:'excerpt '+i}]));
+  const p = await reviewEditor([{task_id:'task',result:{mode:'fields',fields}}]);
+  await p.click('qualityOpen');
+  p.evaluate('window').cells = p.rows[0].cells;
+  assert.deepEqual(Array.from(p.evaluate('cells.map(qualityReview.lockedCell)')),[true,false,true,true]);
+  p.edit(10,1,'first');
+  p.evaluate('qualityReview.traceChanged({task_id:"task",field:"F320"},"<last>")');
+  p.only(true);
+  assert.deepEqual(p.rows.map(row=>row.dataset.qorigin),['10','320']);
+  assert.equal(p.rows[1].cells[1].textContent,'<last>');
+  assert.equal(p.rows[1].cells[3].textContent,'excerpt 320');
+  const html = p.evaluate('editorHtmlForSubmission()');
+  assert.match(html,/first.*excerpt 250.*&lt;last&gt;/);
+  assert.doesNotMatch(html,/qorigin|qmark|qhide/);
+  const draft = JSON.parse(p.evaluate('JSON.stringify(qualityReview.payload()[0])'));
+  assert.deepEqual(draft.changes,[{row:10,field:'F10',value:'first'},{row:320,field:'F320',value:'<last>'}]);
+  assert.doesNotMatch(JSON.stringify(draft),/excerpt/);
 });
 
 test('server messages and location labels switch between English and Chinese', async () => {
@@ -3544,4 +3708,289 @@ test('only generated workbook notices translate, leaving document and cell conte
   page.select('languageSelect', 'en');
   assert.equal(note.textContent, original);
   assert.equal(page.evaluate('buildCurrentResultEditorHtml()'), contents);
+});
+
+function comparisonDocument(task_id, version = 3) {
+  const result = {mode:'rows', status:'completed', source_file:task_id+'.xlsx', rows:[{Name:task_id, Amount:String(version)}]};
+  if (version) result.revision = {version, confirmed:[], pending:[], has_original:true};
+  return {task_id, result};
+}
+
+function availableVersions(...numbers) {
+  return {version:numbers[0], limit:10, versions:numbers.map(version => ({
+    version, at:'2026-01-02T10:30:00Z', changed:version ? 1 : 0, confirmed:0,
+    action:version ? 'save' : 'original'
+  }))};
+}
+
+function comparisonPage(url, value = 'new') {
+  const {from_version, to_version, offset, changed_only} = Object.fromEntries(url.searchParams);
+  const total = changed_only === 'true' ? 1 : 51;
+  const cells = Array.from({length:Math.min(total - Number(offset),50)}, (_, i) => {
+    const row = Number(offset) + i;
+    return row === 0 ? {row, field:'<Amount>', before:'<script>x</script>', after:value, changed:true} :
+      {row, field:'Amount', before:row === 1 ? '[Redacted]' : null, after:row === 1 ? '[Redacted]' : null, changed:false};
+  });
+  return {from_version:Number(from_version), to_version:Number(to_version), changed:1, total, cells};
+}
+
+test('version comparison loads on demand, escapes cells, pages all values and exports the selected pair or all files', async () => {
+  const p = await reviewEditor([comparisonDocument('one'),comparisonDocument('two')]);
+  const requests = [], downloads = [];
+  revisionPage(p, async url => {
+    const request = new URL(url);
+    requests.push(request);
+    if (request.pathname.endsWith('/versions')) return availableVersions(3,2,1,0);
+    return comparisonPage(request,0);
+  });
+  p.evaluate('window').downloadResult = url => downloads.push(new URL(url));
+  p.select('revisionFile','1');
+  assert.equal(requests.length,0);
+  await p.click('revisionDiffToggle');
+  assert.deepEqual(requests.map(r=>r.pathname),['/task/two/versions','/task/two/diff']);
+  assert.deepEqual(Object.fromEntries(requests[1].searchParams),{
+    from_version:'0', to_version:'3', changed_only:'true', offset:'0', limit:'50'
+  });
+  const grid = p.field('revisionDiffGrid');
+  assert.match(grid.innerHTML,/&lt;Amount&gt;.*\n.*&lt;script&gt;x&lt;\/script&gt;.*>0</);
+  assert.doesNotMatch(grid.innerHTML,/<script>/);
+  p.select('revisionDiffPair','1:2');
+  await tick();
+  assert.match(grid.innerHTML,/Before · v1.*After · v2/);
+  p.field('revisionDiffOnly').checked = false;
+  p.select('revisionDiffOnly','');
+  await tick();
+  assert.equal(requests.at(-1).searchParams.get('changed_only'),'false');
+  assert.match(p.field('revisionDiffSummary').textContent,/1 cell changed.*51 cells.*1 \/ 2/);
+  assert.equal(p.field('revisionDiffNext').disabled,false);
+  assert.match(grid.innerHTML,/\[Redacted\]/);
+  await p.click('revisionDiffNext');
+  assert.equal(requests.at(-1).searchParams.get('offset'),'50');
+  assert.equal(p.field('revisionDiffNext').disabled,true);
+  assert.match(grid.innerHTML,/#51 · Amount.*No value/);
+  p.select('revisionDiffTarget','1');
+  p.select('languageSelect','zh');
+  assert.equal(requests.length,5);
+  assert.equal(p.field('revisionDiffTarget').value,'1');
+  assert.equal(p.field('revisionDiffPair').value,'1:2');
+  assert.match(grid.innerHTML,/之前.*之后.*#51.*无值/);
+  assert.match(p.field('revisionDiffScope').textContent,/全部 2 个文件.*原始.*最新/);
+  await p.click('revisionDiffPrev');
+  assert.match(grid.innerHTML,/\[已脱敏\]/);
+  assert.equal(requests.at(-1).searchParams.get('offset'),'0');
+  for (const kind of ['SingleCsv','SingleJson','BatchCsv','BatchJson']) await p.click('revisionDiff' + kind);
+  assert.ok(downloads.every(r => r.pathname === '/results/diff/export'));
+  assert.deepEqual(downloads.map(r => Object.fromEntries(r.searchParams)),[
+    {task_ids:'two',format:'csv',from_version:'1',to_version:'2'},
+    {task_ids:'two',format:'json',from_version:'1',to_version:'2'},
+    {task_ids:'one,two',format:'csv'},
+    {task_ids:'one,two',format:'json'}
+  ]);
+  p.checkStorage();
+});
+
+test('switching files, changing version pair, saving, and closing discard delayed comparison responses', async () => {
+  const p = await reviewEditor([comparisonDocument('one'),comparisonDocument('two')]);
+  const delayed = [];
+  revisionPage(p, (url, options) => {
+    if (url.endsWith('/results/revisions')) return {items:JSON.parse(options.body).items.map(savedRevision)};
+    return new Promise(resolve => delayed.push({url:new URL(url),resolve}));
+  });
+  const grid = p.field('revisionDiffGrid');
+  await p.click('revisionDiffToggle');
+  p.select('revisionFile','1');
+  assert.ok(p.field('revisionDiffPanel').classes.has('hidden'));
+  await p.click('revisionDiffToggle');
+  delayed[1].resolve(availableVersions(3,2,0));
+  delayed[0].resolve(availableVersions(9,8,0));
+  await tick();
+  assert.equal(delayed.length,3);
+  assert.equal(delayed[2].url.pathname,'/task/two/diff');
+  assert.doesNotMatch(p.field('revisionDiffPair').innerHTML,/0:2|1:2|8:9/);
+  p.select('revisionDiffPair','2:3');
+  delayed[3].resolve(comparisonPage(delayed[3].url,'chosen value'));
+  delayed[2].resolve(comparisonPage(delayed[2].url,'stale value'));
+  await tick();
+  assert.match(grid.innerHTML,/chosen value/);
+  assert.doesNotMatch(grid.innerHTML,/stale value/);
+  p.select('revisionDiffPair','0:3');
+  p.edit(1,1,'6');
+  await p.click('revisionSave');
+  assert.match(p.field('revisionStatus').textContent,/saved/);
+  delayed[4].resolve(comparisonPage(delayed[4].url,'obsolete'));
+  await tick();
+  assert.ok(p.field('revisionDiffPanel').classes.has('hidden'));
+  assert.equal(grid.innerHTML,'');
+  await p.click('revisionDiffToggle');
+  await p.click('revisionDiffClose');
+  delayed[5].resolve(availableVersions(4,3,2,0));
+  await tick();
+  assert.equal(delayed.length,6);
+  assert.equal(grid.innerHTML,'');
+});
+
+test('comparison handles original-only results, stale versions, empty changes, and retryable read failures', async () => {
+  const p = await reviewEditor([comparisonDocument('sample',0)]);
+  let versions = availableVersions(0), fail = false;
+  const requests = [];
+  revisionPage(p, async url => {
+    requests.push(new URL(url).pathname);
+    if (fail) throw new Error('This result version is unavailable. Refresh the version list.');
+    if (url.endsWith('/versions')) return versions;
+    return {from_version:0,to_version:2,changed:0,total:0,cells:[]};
+  });
+  await p.click('revisionDiffToggle');
+  assert.deepEqual(requests,['/task/sample/versions']);
+  assert.match(p.field('revisionDiffStatus').textContent,/only the original/);
+  assert.ok(p.field('revisionDiffBatch').classes.has('hidden'));
+  fail = true;
+  await p.click('revisionDiffRefresh');
+  assert.match(p.field('revisionDiffStatus').textContent,/Could not load versions/);
+  p.select('languageSelect','zh');
+  assert.match(p.field('revisionDiffStatus').textContent,/版本已不可用/);
+  fail = false;
+  versions = availableVersions(2,0);
+  await p.click('revisionDiffRefresh');
+  assert.match(p.field('revisionDiffWarning').textContent,/服务端版本不同/);
+  assert.match(p.field('revisionDiffSummary').textContent,/变更 0 格/);
+  assert.ok(p.field('revisionDiffRollback').disabled);
+  assert.ok(p.field('revisionDiffSingleCsv').disabled);
+  await p.click('revisionDiffRollback');
+  assert.equal(requests.length,4);
+});
+
+test('rolling back a selected retained version requires confirmation and reloads only the affected file', async () => {
+  const docs = [comparisonDocument('first'),comparisonDocument('second')];
+  const first = structuredClone(docs[0]);
+  const p = await reviewEditor(docs);
+  const requests = [], prompts = [];
+  let commit;
+  const restored = comparisonDocument('second',4).result;
+  restored.rows[0].Amount = 'server value';
+  restored.revision.history = [{at:'2026-01-02T10:30:00Z',action:'rollback',target_version:1}];
+  revisionPage(p, async (url, options) => {
+    const request = new URL(url);
+    if (url.endsWith('/versions')) return availableVersions(3,2,1,0);
+    if (request.pathname.endsWith('/diff')) return comparisonPage(request);
+    requests.push({path:request.pathname,body:options?.body && JSON.parse(options.body)});
+    if (url.endsWith('/rollback')) return new Promise(resolve => {
+      commit = () => resolve({items:[{task_id:'second',revision:restored.revision}]});
+    });
+    return restored;
+  });
+  p.evaluate('window').confirm = text => { prompts.push(text); return prompts.length > 1; };
+  p.select('revisionFile','1');
+  await p.click('revisionDiffToggle');
+  p.select('revisionDiffTarget','1');
+  await p.click('revisionDiffRollback');
+  assert.match(prompts[0],/second.xlsx.*version 3.*version 1/);
+  assert.deepEqual(requests,[]);
+  await p.click('revisionDiffRollback');
+  await p.click('revisionDiffRollback');
+  assert.equal(prompts.length,2);
+  assert.equal(p.field('revisionDiffRollback').disabled,true);
+  assert.deepEqual(requests,[{path:'/results/rollback',body:{items:[{task_id:'second',version:3,target_version:1}]}}]);
+  commit();
+  await tick();
+  assert.equal(requests[1].path,'/task/second/result');
+  assert.deepEqual(docs[0],first);
+  assert.equal(p.rows[1].cells[1].textContent,'server value');
+  assert.equal(p.field('revisionFile').value,'1');
+  assert.equal(p.evaluate('activeRun.jobs[1].result.revision.version'),4);
+  assert.match(p.field('revisionHistory').textContent,/Version 4\n.*Rolled back to version 1/);
+  assert.ok(p.field('revisionDiffPanel').classes.has('hidden'));
+  p.select('languageSelect','zh');
+  assert.match(p.field('revisionHistory').textContent,/版本 4\n.*回滚到版本 1/);
+});
+
+test('rollback to the original protects unsaved edits and distinguishes conflicts from a committed rollback with failed reload', async () => {
+  for (const mode of ['dirty','conflict','reload']) {
+    const p = await reviewEditor([comparisonDocument('one')]);
+    const requests = [];
+    revisionPage(p, async (url,options) => {
+      if (url.endsWith('/versions')) return availableVersions(3,2,0);
+      if (new URL(url).pathname.endsWith('/diff')) return comparisonPage(new URL(url));
+      requests.push(new URL(url).pathname);
+      if (url.endsWith('/rollback')) {
+        assert.equal(JSON.parse(options.body).items[0].target_version,0);
+        if (mode === 'conflict') throw Object.assign(new Error('This result has changed. Reload it before saving.'),{status:409});
+        return {items:[{task_id:'one',revision:{version:4}}]};
+      }
+      throw new Error('Failed to fetch');
+    });
+    await p.click('revisionDiffToggle');
+    p.select('revisionDiffTarget','0');
+    if (mode === 'dirty') p.edit(0,1,'unsaved');
+    await p.click('revisionDiffRollback');
+    const status = p.field('revisionStatus').textContent;
+    if (mode === 'dirty') {
+      assert.deepEqual(requests,[]);
+      assert.match(status,/Save your revisions first/);
+      assert.equal(p.rows[0].cells[1].textContent,'unsaved');
+    } else if (mode === 'conflict') {
+      assert.deepEqual(requests,['/results/rollback']);
+      assert.match(status,/Rollback failed.*changed/);
+    } else {
+      assert.deepEqual(requests,['/results/rollback','/task/one/result']);
+      assert.match(status,/Roll back completed.*Refresh/);
+    }
+    assert.equal(p.evaluate('resultRevisions.busy()'),false);
+    assert.equal(p.evaluate('currentResults[0].result.revision.version'),3);
+  }
+});
+
+test('comparison uses authenticated requests and switching files discards a late download body', async () => {
+  const p = await reviewEditor([comparisonDocument('one'),comparisonDocument('two')]);
+  const win = p.evaluate('window');
+  revisionPage(p,win.apiJson);
+  const calls = [], downloads = [];
+  let finish, unauthorized = false;
+  p.document.createElement = () => ({click() { downloads.push(this.download); }, remove() {}});
+  win.fetch = async (url,options) => {
+    const request = new URL(url);
+    calls.push({request,options});
+    if (unauthorized) return {status:401,ok:false};
+    if (request.pathname === '/results/diff/export') {
+      return {status:200,ok:true,headers:new Headers({'Content-Disposition':'attachment; filename="Result_Changes.csv"'}),
+        blob:() => new Promise(resolve => { finish = () => resolve(new Blob(['file'])); })};
+    }
+    const data = request.pathname.endsWith('/versions') ? availableVersions(3,2,0) : comparisonPage(request);
+    return {status:200,ok:true,json:async()=>data};
+  };
+  await p.click('revisionDiffToggle');
+  await p.click('revisionDiffSingleCsv');
+  await p.click('revisionDiffSingleCsv');
+  assert.deepEqual(calls.map(c=>c.request.pathname),['/task/one/versions','/task/one/diff','/results/diff/export']);
+  assert.ok(calls.every(({request,options}) => request.origin === 'http://localhost' &&
+    options.credentials === 'include' && options.redirect === 'error' && !request.href.includes(p.manualToken)));
+  p.select('revisionFile','1');
+  finish();
+  await tick();
+  assert.deepEqual(downloads,[]);
+  assert.equal(p.evaluate('activeRun.exporting'),false);
+  await p.click('revisionDiffToggle');
+  await p.click('revisionDiffSingleCsv');
+  finish();
+  await tick();
+  assert.deepEqual(downloads,['Result_Changes.csv']);
+  unauthorized = true;
+  await p.click('revisionDiffBatchCsv');
+  assert.match(p.field('revisionDiffStatus').textContent,/Could not download changes/);
+  assert.ok(p.inGateway());
+  assert.equal(p.evaluate('activeRun.exporting'),false);
+  p.checkStorage();
+});
+
+test('oversized batch comparison keeps individual downloads available without silently truncating the batch', async () => {
+  const p = await reviewEditor(Array.from({length:101},(_,i)=>comparisonDocument('task'+i)));
+  const downloads = [];
+  revisionPage(p, async url => url.endsWith('/versions') ? availableVersions(3,2,0) : comparisonPage(new URL(url)));
+  p.evaluate('window').downloadResult = url => downloads.push(new URL(url));
+  await p.click('revisionDiffToggle');
+  assert.match(p.field('revisionDiffScope').textContent,/up to 100 files/);
+  assert.ok(p.field('revisionDiffBatchJson').disabled);
+  await p.click('revisionDiffBatchJson');
+  await p.click('revisionDiffSingleJson');
+  assert.equal(downloads.length,1);
+  assert.equal(downloads[0].searchParams.get('task_ids'),'task0');
 });

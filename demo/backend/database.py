@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 
-from sqlalchemy import (BigInteger, Column, DateTime, Index, Integer, String, Text, create_engine, delete,
+from sqlalchemy import (BigInteger, Column, DateTime, Index, Integer, LargeBinary, String, Text, create_engine, delete,
                         event, func, insert, inspect, select, update)
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import make_url
@@ -67,6 +67,16 @@ class ResultRevision(Base):
     original_json = Column(Text, nullable=False)
     metadata_json = Column(Text, nullable=False)
     legacy_only = Column(Integer, nullable=False, default=0)
+
+
+class ResultRevisionHistory(Base):
+    """A recoverable intermediate version, independent of every other intermediate version."""
+    __tablename__ = "result_revision_history"
+
+    task_id = Column(String, primary_key=True)
+    version = Column(Integer, primary_key=True)
+    summary_json = Column(Text, nullable=False)
+    snapshot = Column(LargeBinary, nullable=False)
 
 
 class ParseTaskOwner(Base):

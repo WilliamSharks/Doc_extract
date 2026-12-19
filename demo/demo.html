@@ -618,6 +618,9 @@
     #qualityNotice.pending { background: #fff8e8; border-color: #f3ce82; color: #844304; }
     #qualityIssues > div { padding: 6px 0; border-bottom: 1px solid var(--line); }
     #qualityIssues { max-height: 220px; overflow: auto; }
+    #qualityTablePager { margin: 8px 0; padding: 10px 12px; background: #f3f7fa; border-radius: 10px; font-size: 13px; }
+    #qualityTablePager input { width: 70px; padding: 6px; border: 1px solid var(--line); border-radius: 6px; }
+    #qualityTablePager p { flex-basis: 100%; margin: 0; color: var(--sub); }
     #revisionPanel { border-left: 3px solid var(--accent); }
     #revisionPanel .quality-line + .quality-line { margin-top: 9px; }
     #revisionPanel select { max-width: 100%; padding: 6px; border: 1px solid var(--line); border-radius: 6px; }
@@ -625,6 +628,16 @@
     #revisionHistory { font-size: 13px; white-space: pre-line; color: var(--sub); }
     #revisionOriginalTable td, #revisionOriginalTable th { padding: 6px 10px; text-align: left; white-space: pre-wrap; min-width: 110px; }
     #revisionStatus.dirty { color: #894300; font-weight: 600; }
+    #revisionDiffPanel { margin: 10px 0; padding: 12px; border-radius: 8px; background: #f5f8fc; }
+    #revisionDiffPanel .quality-line { margin-top: 8px; }
+    #revisionDiffStatus, #revisionDiffWarning { margin: 6px 0; color: #894300; }
+    #revisionDiffGrid { max-height: 360px; overflow: auto; font-size: 13px; }
+    #revisionDiffGrid [role="row"] { display: grid; grid-template-columns: 1fr 1.5fr 1.5fr; min-width: 410px; }
+    #revisionDiffGrid [role="row"] > div { padding: 7px 10px; border-bottom: 1px solid var(--line); white-space: pre-wrap; background: white; }
+    #revisionDiffGrid .diff-head { position: sticky; top: 0; font-weight: 600; color: var(--sub); }
+    #revisionDiffGrid .diff-change > div:nth-child(2) { background: #fff2e5; }
+    #revisionDiffGrid .diff-change > div:last-child { background: #e4f6ee; }
+    #revisionDiffGrid em { color: var(--sub); font-size: 12px; }
     .trace-quality { display: block; font-size: 11px; line-height: 1.4; color: #884509; background: #fff1d3; border-radius: 6px; }
     #docEditor [data-qhide] { display: none !important; }
     #docEditor [data-qmark="pending"] { box-shadow: inset 0 0 0 2px #d67d0b; background-color: #fff2d3; }
@@ -3272,9 +3285,49 @@
                 <label for="revisionFile" data-zh="原始结果与修改记录">Original results and history</label>
                 <select id="revisionFile"></select>
                 <button type="button" class="btn" id="revisionView" data-zh="查看原始结果">View original</button>
+                <button type="button" class="btn" id="revisionDiffToggle" aria-expanded="false" aria-controls="revisionDiffPanel" data-zh="版本对比与回滚">Compare and roll back</button>
                 <button type="button" class="btn danger" id="revisionRestore" data-zh="还原原始结果">Restore original</button>
               </div>
               <div id="revisionHistory"></div>
+              <div id="revisionDiffPanel" class="hidden">
+                <div class="quality-line">
+                  <span data-zh="仅对比已保存的版本，未保存的编辑不计入差异。">Compares saved versions only. Unsaved edits are excluded.</span>
+                  <button type="button" class="btn" id="revisionDiffRefresh" data-zh="刷新版本">Refresh versions</button>
+                  <button type="button" class="btn" id="revisionDiffClose" data-zh="关闭对比">Close comparison</button>
+                </div>
+                <div id="revisionDiffWarning" role="status"></div>
+                <div id="revisionDiffStatus" role="status"></div>
+                <div id="revisionDiffVersions" class="hidden">
+                  <div class="quality-line">
+                    <label for="revisionDiffPair" data-zh="对比版本">Compare versions</label>
+                    <select id="revisionDiffPair"></select>
+                    <input type="checkbox" id="revisionDiffOnly" checked>
+                    <label for="revisionDiffOnly" data-zh="仅看变更">Changes only</label>
+                  </div>
+                  <div class="quality-line">
+                    <span id="revisionDiffSummary" role="status"></span>
+                    <button type="button" class="btn" id="revisionDiffPrev" data-zh="上一页">Previous</button>
+                    <button type="button" class="btn" id="revisionDiffNext" data-zh="下一页">Next</button>
+                  </div>
+                  <div id="revisionDiffGrid" role="table" aria-label="Compared cells" data-zh-aria-label="单元格对比"></div>
+                  <div class="quality-line">
+                    <span data-zh="下载当前文件所选版本之间的变更">Download changes between the selected versions of this file</span>
+                    <button type="button" class="btn" id="revisionDiffSingleCsv" data-zh="单文件 CSV">File CSV</button>
+                    <button type="button" class="btn" id="revisionDiffSingleJson" data-zh="单文件 JSON">File JSON</button>
+                  </div>
+                  <div class="quality-line">
+                    <label for="revisionDiffTarget" data-zh="将当前文件回滚到">Roll this file back to</label>
+                    <select id="revisionDiffTarget"></select>
+                    <button type="button" class="btn danger" id="revisionDiffRollback" data-zh="回滚到所选版本">Roll back to selected version</button>
+                  </div>
+                </div>
+                <div id="revisionDiffBatch" class="quality-line hidden">
+                  <span id="revisionDiffScope"></span>
+                  <button type="button" class="btn" id="revisionDiffBatchCsv" data-zh="批量 CSV">Batch CSV</button>
+                  <button type="button" class="btn" id="revisionDiffBatchJson" data-zh="批量 JSON">Batch JSON</button>
+                </div>
+                <p data-zh="差异文件仅含变更的单元格。导出的 row 从 0 开始，对应页面第 1 行。批量下载的 task 按上方文件列表顺序从 1 开始。">Downloads include changed cells only. Row 0 in the export is row 1 here. Batch task numbers start at 1 in the order of the file list above.</p>
+              </div>
               <div id="revisionOriginal" class="hidden">
                 <div id="revisionOriginalTable"></div>
                 <div class="quality-line">
@@ -3293,6 +3346,15 @@
               <p data-zh="保存修订会更新当前所有文件的提取值和复核状态，导出与模板填充使用最新保存值。行列结构和样式调整仅通过下方“保存并下载”另存。">Saving revisions updates values and review decisions across the current files. Exports and templates use the latest saved values. For layout and style changes, use Save and download below to create a separate file.</p>
             </section>
 
+            <div class="quality-line hidden" id="qualityTablePager">
+              <span id="qualityTableRange" role="status"></span>
+              <button type="button" class="btn" id="qualityTablePrev" data-zh="上一段">Previous rows</button>
+              <label><span data-zh="表格页码">Table page</span> <input type="number" min="1" step="1" id="qualityTablePage"></label>
+              <button type="button" class="btn" id="qualityTableGo" data-zh="跳转">Go</button>
+              <button type="button" class="btn" id="qualityTableNext" data-zh="下一段">Next rows</button>
+              <button type="button" class="btn" id="qualityTableExpand" data-zh="展开完整表格">Expand full table</button>
+              <p data-zh="分页模式可编辑提取值。保存和导出覆盖所有页。排版、增删行列和 AI 调整需展开完整表格，可能占用较多内存。">Edit values across pages. Saving and exporting include all pages. To format, change rows or columns, or apply AI edits, expand the full table. This can use more memory.</p>
+            </div>
             <div class="doc-editor-shell merged-table-editor">
               <div class="doc-ai-command-bar" aria-label="Edit the table with AI" data-zh-aria-label="AI 表格自然语言调整">
                 <input
@@ -4067,6 +4129,15 @@
         "文档智能提取": "Smart Document Extraction",
         "请仅提供单个任务编号或一组任务编号。": "Provide either task_id or task_ids.",
         "修订请求格式有误。": "Invalid result revision request.",
+        "该版本已不可用，请刷新版本列表。": "This result version is unavailable. Refresh the version list.",
+        "保存的历史版本已损坏，无法使用。": "The saved version is damaged and cannot be used.",
+        "复核规则已变化，请保存完整复核状态。": "The review rules have changed. Save the full review state.",
+        "结果对比参数有误。": "Invalid result comparison request.",
+        "差异导出请选择 CSV 或 JSON。": "Choose CSV or JSON for the comparison export.",
+        "比较指定版本时请只选择一个任务。": "Choose one task to compare specific versions.",
+        "没有可导出的单元格变更。": "No changed cells to export.",
+        "两个版本的结果结构不支持对比。": "These result layouts cannot be compared.",
+        "无法比较结果版本，请稍后重试。": "Could not compare result versions. Try again later.",
         "请选择提取结果中已有的单元格或行。": "Select existing result cells or rows.",
         "请使用不超过 32,767 个字符的普通单元格值。": "Use plain cell values of at most 32,767 characters.",
         "本次修改过多，请减少修改量后保存。": "Too many result changes. Save a smaller selection.",
@@ -4756,9 +4827,10 @@
       if (message) notice.scrollIntoView?.({ block: "nearest" });
     }
 
-    async function downloadResult(url, run = null) {
+    async function downloadResult(url, run = null, stillCurrent = null) {
+      const stale = () => (run && run !== activeRun) || (stillCurrent && !stillCurrent());
       const response = await apiFetch(url);
-      if (run && run !== activeRun) return;
+      if (stale()) return;
       const header = response.headers.get("X-A23-Export-Summary");
       let warning = null;
       if (header) {
@@ -4770,7 +4842,7 @@
       }
       if (!response.ok) {
         const detail = (await response.json().catch(() => null))?.detail;
-        if (run && run !== activeRun) return;
+        if (stale()) return;
         if (warning) {
           showExportNotice(warning);
           throw ui.error(warning.zh, warning.en);
@@ -4785,7 +4857,7 @@
       const anchor = document.createElement("a");
       anchor.download = encoded ? decodeURIComponent(encoded[1]) : plain ? plain[1] : "Extraction_Results";
       const blob = await response.blob();
-      if (run && run !== activeRun) return;
+      if (stale()) return;
       if (header || (run && !url.includes("/download/"))) showExportNotice(warning);
       anchor.href = URL.createObjectURL(blob);
       document.body.appendChild(anchor);
@@ -4893,6 +4965,7 @@
     let currentSourceColumns = [];
     let currentSourceHeaderMap = {};
     let currentTraceItems = [];
+    let traceNeedsRefresh = false;
     let traceConfidenceAssessmentVersion = 0;
     let currentTraceSourceHtml = "";
     let currentTraceSourceName = "";
@@ -4922,7 +4995,7 @@
 
     const DOC_UNDO_LIMIT = 50;
     let docUndoStack = [];
-    let docUndoInputSessionActive = false;
+    let docUndoInputCell = null;
 
     const state = {
       simple: { sourceFiles: [], styleFile: null, worksheet: null },
@@ -5453,7 +5526,9 @@
       }
 
       if (panelId === "tracePanel") {
-        if (currentTraceItems && currentTraceItems.length && traceDataList) {
+        if (traceNeedsRefresh) {
+          refreshSavedTrace();
+        } else if (currentTraceItems && currentTraceItems.length && traceDataList) {
           renderTraceDataTable({ preserveSearch: true, syncSourcePage: false });
         }
       }
@@ -5492,7 +5567,7 @@
 
     function clearDocUndoStack() {
       docUndoStack = [];
-      docUndoInputSessionActive = false;
+      docUndoInputCell = null;
       updateDocUndoButton();
     }
 
@@ -5504,7 +5579,9 @@
       // Typing in one value cell must not serialize the entire table.
       const tr = cell?.parentElement;
       if (tr?.dataset.qorigin !== undefined && cell.cellIndex >= 0 && tr.rowIndex >= 0) {
-        docUndoStack.push({row:tr.rowIndex, col:cell.cellIndex, content:cell.innerHTML, reason});
+        const index = Number(tr.dataset.qorigin);
+        docUndoStack.push({row:tr.rowIndex, col:cell.cellIndex, content:cell.innerHTML, reason,
+          origin:index, review:qualityReview.undoReview(index)});
         if (docUndoStack.length > DOC_UNDO_LIMIT) docUndoStack.shift();
         updateDocUndoButton();
         return true;
@@ -5533,7 +5610,7 @@
 
     function pushDocUndoBeforeMutation(reason = "编辑") {
       const pushed = pushDocUndoState(reason);
-      if (pushed) docUndoInputSessionActive = false;
+      if (pushed) docUndoInputCell = null;
       return pushed;
     }
 
@@ -5549,26 +5626,27 @@
         updateDocUndoButton();
         return;
       }
-      if (snapshot.row !== undefined) {
+      const restoredCell = snapshot.origin !== undefined && qualityReview.undoCell(snapshot);
+      if (!restoredCell && snapshot.row !== undefined) {
         const cell = docEditor.querySelector("table")?.rows[snapshot.row]?.cells[snapshot.col];
         if (!cell) return;
         cell.innerHTML = snapshot.content;
         qualityReview.onEdit({target:cell});
-      } else {
+      } else if (snapshot.html !== undefined) {
         docEditor.innerHTML = snapshot.html || "";
         ui.updateHeadings(docEditor);
         setAllDocTableCellsEditable(true);
         qualityReview.recheck();
         resultRevisions.changed();
       }
-      docUndoInputSessionActive = false;
+      docUndoInputCell = null;
       clearTableCellSelection();
       lastSelectedTableRow = null;
       lastSelectedTableColumnIndex = null;
       lastSelectedTableColumnTable = null;
       lastSelectedTableCell = null;
       updateDocUndoButton();
-      const firstCell = docEditor.querySelector("td,th");
+      const firstCell = restoredCell || docEditor.querySelector("td,th");
       if (firstCell) firstCell.focus();
       const reason = snapshot.reason || "上一步操作";
       setDocStatus(ui.msg(`已撤销：${ui.chinese(reason)}。`, `Undone: ${ui.english(reason)}.`));
@@ -5598,6 +5676,7 @@
     }
 
     function editorHtmlForSubmission() {
+      if (qualityReview.paged()) return qualityReview.allRowsHtml();
       const reviewAttrs = "[data-qorigin], [data-qmark], [data-qhide]";
       if (!docEditor.querySelector("[data-ui-heading]") && !docEditor.querySelector(reviewAttrs)) return docEditor.innerHTML;
       const copy = docEditor.cloneNode(true);
@@ -5663,6 +5742,12 @@
       };
       setDocEditorEnabled(true);
       setDocStatus(message);
+      if (qualityReview.paged()) {
+        setDocFlowStatus(ui.msg("双击提取值进行编辑，Ctrl/⌘+Z 可跨页撤销。表头和来源信息只读。",
+          "Double-click an extracted value to edit. Ctrl/⌘+Z works across pages. Headers and source details are read-only."));
+        refreshDocumentEditState();
+        return;
+      }
       setDocFlowStatus("表格预览与表格编辑已合并：当前区域既是预览结果，也是二次编辑区。Excel 式选择：单击选择单元格，双击任意格子（包括表头和首列）进入编辑；Ctrl/⌘ 点击另一个单元格追加矩形区域，Ctrl/⌘ 点击表头/行头追加整列/整行。");
       refreshDocumentEditState();
     }
@@ -5671,8 +5756,11 @@
     function setAllDocTableCellsEditable(enabled) {
       if (!docEditor) return;
       docEditor.querySelectorAll("td,th").forEach(cell => {
-        if (enabled) {
-          cell.setAttribute("contenteditable", "true");
+        if (enabled && qualityReview.lockedCell(cell)) {
+          cell.setAttribute("contenteditable", "false");
+          cell.removeAttribute("tabindex");
+        } else if (enabled) {
+          cell.setAttribute("contenteditable", qualityReview.paged() ? "plaintext-only" : "true");
           cell.setAttribute("tabindex", "0");
         } else {
           cell.removeAttribute("contenteditable");
@@ -5693,10 +5781,11 @@
     }
 
     function startCellDirectEdit(cell) {
+      if (qualityReview.lockedCell(cell)) return false;
       if (!cell || !docEditor || !currentDocumentEdit.loaded || docEditor.contentEditable !== "true") return false;
       if (!docEditor.contains(cell)) return false;
       clearTableCellSelection();
-      cell.setAttribute("contenteditable", "true");
+      cell.setAttribute("contenteditable", qualityReview.paged() ? "plaintext-only" : "true");
       cell.setAttribute("tabindex", "0");
       cell.focus({ preventScroll: true });
       placeCaretAtEnd(cell);
@@ -6445,12 +6534,17 @@
             totalCols: Number(data.total_cols || 0)
           };
         } else {
+          if (qualityReview.paged() || pendingResultPreview) return;
           editableHtml = buildCurrentResultEditorHtml();
         }
 
         docEditor.innerHTML = editableHtml || "";
         qualityReview.begin(Boolean(filename));
-        if (!filename) qualityReview.attach();
+        if (!filename) {
+          if (currentResultMode === "fields") qualityReview.mountPages(
+            currentResults.flatMap(item => normalizeTaskResult(item.task_id, item.result)));
+          if (!qualityReview.paged()) qualityReview.attach();
+        }
         bindWorkbookNotice(docEditor, filename, sourceMeta);
         clearTableCellSelection();
         clearDocUndoStack();
@@ -6856,6 +6950,12 @@
         if (currentDocumentEdit.fromExtraction && (!await resultRevisions.beforeEditedDownload() || run !== activeRun)) return;
         clearTableCellSelection();
         const selectedFormat = normalizeOutputFormat(outputFormatSelect ? outputFormatSelect.value : currentOutputFormat);
+        if (qualityReview.paged()) {
+          // The server already has the updated values from all pages. Sending
+          // editor HTML here would upload a partial table or repeat all rows.
+          await resultRevisions.download(selectedFormat);
+          return;
+        }
         const expectedKind = ["xlsx", "docx"].includes(selectedFormat)
           ? selectedFormat
           : (activeOutputTemplateKind || getOutputTemplateKind(activeOutputTemplateFile));
@@ -8927,6 +9027,7 @@
     }
 
     function getTracePreviewTableDescriptors() {
+      if (qualityReview.paged()) return [];
       if (!docEditor || !currentDocumentEdit || !currentDocumentEdit.loaded) return [];
       const tables = Array.from(docEditor.querySelectorAll("table"));
       return tables.map((table, index) => {
@@ -9922,7 +10023,14 @@
       return applyTraceDocxTablePage(index, { noScroll: true });
     }
 
+    function refreshSavedTrace() {
+      const fallback = currentResultMode === "fields" ?
+        currentResults.flatMap(item => normalizeTaskResult(item.task_id, item.result)) : [];
+      renderTraceLocator(fallback);
+    }
+
     function renderTraceLocator(fallbackRows = []) {
+      traceNeedsRefresh = false;
       traceTableView = null;
       const bundle = collectTraceBundleFromCurrentResults();
       currentTraceItems = bundle.items.length ? bundle.items : buildFallbackTraceItemsFromRows(fallbackRows);
@@ -11380,6 +11488,9 @@
       let rowNumbers = new WeakMap(), byName = new Map(), known = new Map(), allColumns = [], sourceNames;
       const entries = new Map(), pending = new Set(), edits = new Set(), taskData = new Map();
       const initial = new Map(), traceRows = new Map();
+      const touched = new Map();
+      let fieldRows = null, segmentSize = 0, segment = 0, visible = [], filtered = null;
+      let editSequence = 0, layoutChanged = false;
       const pendingOrigins = new Set();
       const fieldKey = (id, name) => JSON.stringify([id, name]);
 
@@ -11418,6 +11529,7 @@
         el("Notice").classList.toggle("pending", !!pending.size);
         el("Summary").textContent = ui.choose("提取结果检查 · ", "Extraction checks · ") + counts;
         el("Counts").textContent = counts;
+        if (segmentSize) tableRange();
         el("Panel").classList.toggle("hidden", !mounted);
         if (!mounted) {
           el("Issues").innerHTML = "";
@@ -11464,7 +11576,8 @@
       }
 
       function paint() {
-        bodyRows.forEach((_, index) => paintRow(index));
+        if (segmentSize) visible.forEach(paintRow);
+        else bodyRows.forEach((_, index) => paintRow(index));
         render();
       }
 
@@ -11516,6 +11629,13 @@
 
       function clear() {
         stopTimer();
+        segmentSize = segment = editSequence = 0;
+        visible = [];
+        fieldRows = filtered = null;
+        rowNumbers = new WeakMap();
+        layoutChanged = false;
+        touched.clear();
+        el("TablePager").classList.add("hidden");
         source = rows = baseline = bodyRows = [];
         general = business = null;
         for (const map of [entries, pending, pendingOrigins, files, known, initial, taskData, traceRows, edits]) map.clear();
@@ -11544,6 +11664,7 @@
           const revision = result.revision;
           taskData.set(task_id, {mode:result.mode, version:revision?.version || 0,
             confirmed:new Set(revision?.confirmed || []), pending:new Set(revision?.pending || []),
+            rulesKey:revision?.rules_key || "",
             sameRules:(revision?.rules_key || "") === rulesKey});
         }
         source.forEach((record, i) => {
@@ -11563,6 +11684,7 @@
       function attach() {
         const table = docEditor.querySelector("table");
         if (!table || !source.length || template) return;
+        table.contentEditable = "inherit";
         mounted = true;
         bodyRows = Array.from(table.querySelectorAll("tbody tr"));
         bodyRows.forEach((tr, index) => {
@@ -11570,6 +11692,148 @@
           rowNumbers.set(tr, index);
         });
         paint();
+      }
+
+      function tableRange() {
+        const count = filtered ? filtered.length : rows.length;
+        const pages = Math.max(1, Math.ceil(count / segmentSize));
+        segment = Math.min(Math.max(segment, 0), pages - 1);
+        const start = segment * segmentSize, end = Math.min(start + segmentSize, count);
+        const span = (count ? start + 1 : 0) + "–" + end + " / " + count;
+        el("TableRange").textContent = ui.choose("第 " + span + " 行 · 共 " + pages + " 页",
+          "Rows " + span + " · " + ui.count(pages, "page"));
+        el("TablePrev").disabled = !segment;
+        el("TableNext").disabled = segment + 1 >= pages;
+        el("TablePage").max = String(pages);
+        el("TablePage").value = String(segment + 1);
+        return {start, end};
+      }
+
+      function fieldDisplay(i) {
+        const item = fieldRows[i];
+        return {...item, value:rows[i].data[item.field] ?? ""};
+      }
+
+      function drawPage(requested, rebuild = false) {
+        clearTableCellSelection();
+        docUndoInputCell = null;
+        if (rebuild) filtered = el("Only").checked ? Array.from(pending).sort((a,b) => a - b) : null;
+        segment = requested;
+        const {start, end} = tableRange();
+        visible = filtered ? filtered.slice(start, end) : Array.from({length:end-start}, (_, i) => i + start);
+        if (fieldRows) renderFieldsTable(visible.map(fieldDisplay));
+        else renderRowsTable(names, visible.map(i => rows[i].data));
+        const table = docEditor.querySelector("table");
+        // Separate editing hosts prevent a paste or deletion crossing cells.
+        table.contentEditable = "false";
+        bodyRows = [];
+        rowNumbers = new WeakMap();
+        Array.from(table.querySelectorAll("tbody tr")).forEach((tr, offset) => {
+          const i = visible[offset];
+          tr.dataset.qorigin = String(i);
+          rowNumbers.set(tr, i);
+          bodyRows[i] = tr;
+        });
+        setAllDocTableCellsEditable(true);
+        paint();
+      }
+
+      function mountPages(fields = null) {
+        fieldRows = fields;
+        if (!rows.length || (rows.length <= 300 && rows.length * names.length <= 6000)) return false;
+        segmentSize = Math.max(1, Math.min(150, Math.floor(4500 / Math.max(names.length, 1))));
+        mounted = true;
+        el("TablePager").classList.remove("hidden");
+        drawPage(0, true);
+        return true;
+      }
+
+      function lockedCell(cell) {
+        if (!segmentSize) return false;
+        const i = rowNumbers.get(cell?.parentElement);
+        if (i === undefined) return true;
+        const col = cell.cellIndex;
+        return fieldRows ? col !== 1 : !known.get(source[i].schema).has(names[col]);
+      }
+
+      function allRowsHtml() {
+        flush();
+        const head = fieldRows ? fieldHeadings() : names.map(name => "<th>" + escapeHtml(name) + "</th>").join("");
+        const body = rows.map(({data}, i) => {
+          const item = fieldRows && fieldDisplay(i);
+          const cells = item ? [item.field, item.value, item.source, item.location] : names.map(name => data[name]);
+          return "<tr>" + cells.map(value => "<td>" + escapeHtml(value ?? "") + "</td>").join("") + "</tr>";
+        }).join("");
+        return "<table><thead><tr>" + head + "</tr></thead><tbody>" + body + "</tbody></table>";
+      }
+
+      function goTo(n) {
+        if (!segmentSize || !Number.isSafeInteger(n)) return;
+        flush();
+        drawPage(n);
+      }
+      el("TableGo").addEventListener("click", () => goTo(Number(el("TablePage").value) - 1));
+      el("TablePage").addEventListener("keydown", e => {
+        if (e.key === "Enter") { e.preventDefault(); goTo(Number(el("TablePage").value) - 1); }
+      });
+      el("TablePrev").addEventListener("click", () => goTo(segment - 1));
+      el("TableNext").addEventListener("click", () => goTo(segment + 1));
+      el("TableExpand").addEventListener("click", () => {
+        if (!segmentSize) return;
+        flush();
+        clearTableCellSelection();
+        segmentSize = segment = 0;
+        filtered = null;
+        visible = [];
+        el("TablePager").classList.add("hidden");
+        if (fieldRows) renderFieldsTable(rows.map((_, i) => fieldDisplay(i)));
+        else renderRowsTable(names, rows.map(record => record.data));
+        attach();
+        setAllDocTableCellsEditable(true);
+        setDocFlowStatus(ui.msg("已展开完整表格。排版或调整行列后可另存文件。",
+          "Full table expanded. Save a separate file after changing formatting or layout."));
+      });
+
+      function reveal(index) {
+        if (el("Only").checked && !pending.has(index)) {
+          el("Only").checked = false;
+          if (segmentSize) drawPage(Math.floor(index / segmentSize), true);
+          else paint();
+        } else if (segmentSize && !bodyRows[index]) {
+          const position = filtered ? filtered.indexOf(index) : index;
+          drawPage(Math.floor(position / segmentSize));
+        }
+        return bodyRows[index];
+      }
+
+      function undoReview(index) {
+        flush();
+        const entry = entries.get(index);
+        return entry && {...entry};
+      }
+
+      function undoCell(step) {
+        flush();
+        const i = step.origin;
+        const tr = reveal(i);
+        const cell = tr?.cells[step.col];
+        if (!cell || tr.dataset.qorigin !== String(i)) return false;
+        cell.innerHTML = step.content;
+        const previous = entries.get(i);
+        if (previous) {
+          entries.delete(i);
+          pending.delete(i);
+          pendingOrigins.delete(previous.key);
+        }
+        if (step.review) entries.set(i, step.review);
+        changeRow(i, readRow(tr, i), false);
+        resultRevisions.changed();
+        if (filtered) {
+          if (!pending.has(i)) reveal(i);
+          else drawPage(segment, true);
+        }
+        render();
+        return bodyRows[i]?.cells[step.col] || cell;
       }
 
       function readRow(tr, index, columns = schema) {
@@ -11591,6 +11855,12 @@
       }
 
       function recheck() {
+        if (segmentSize) {
+          flush();
+          indexRows(rows, names, new Map(entries));
+          drawPage(segment, true);
+          return;
+        }
         stopTimer();
         const changed = new Set(edits);
         edits.clear();
@@ -11601,7 +11871,9 @@
         const oldRows = rowNumbers, previous = new Map();
         bodyRows = table ? Array.from(table.querySelectorAll("tbody tr")) : [];
         rowNumbers = new WeakMap();
+        layoutChanged = bodyRows.length !== source.length;
         const records = bodyRows.map((tr, index) => {
+          if (tr.dataset.qorigin !== String(index) || tr.cells.length !== (fieldRows ? 4 : headers.length)) layoutChanged = true;
           const oldIndex = oldRows.get(tr);
           const entry = entries.get(oldIndex);
           if (entry) previous.set(index, entry);
@@ -11612,17 +11884,26 @@
               String(original[name] ?? "") !== record.data[name]))) {
             previous.set(index, {...entry, manual:true});
           }
+          touch(index);
           return record;
         });
         indexRows(records, headers, previous);
       }
 
-      function changeRow(i, record) {
+      function touch(i) { touched.set(i, ++editSequence); }
+
+      function changeRow(i, record, edited = true) {
         const affected = general.update(i, record);
         for (const peer of business.update(i, record)) affected.add(peer);
         rows[i] = record;
         for (const index of affected) {
-          updateEntry(index, entries.get(index), index === i);
+          const old = entries.get(index);
+          const wasPending = pending.has(index);
+          updateEntry(index, old, edited && index === i);
+          // Keep the active editing host in place. Reopened dependencies are
+          // reachable immediately, without rebuilding the entire filter.
+          if (filtered && edited && !wasPending && pending.has(index)) filtered.push(index);
+          if (index === i || old?.confirmed !== entries.get(index)?.confirmed) touch(index);
           paintRow(index);
         }
       }
@@ -11658,24 +11939,32 @@
         if (!Number.isInteger(index) || resultRevisions.busy()) return;
         flush();
         const entry = entries.get(index), tr = bodyRows[index];
-        if (!entry || !tr) return;
+        if (!entry || (!tr && !segmentSize)) return;
         if (qconfirm !== undefined) {
+          touch(index);
           entry.confirmed = !entry.confirmed;
           entry.manual = true;
           if (entry.confirmed) { pending.delete(index); pendingOrigins.delete(entry.key); }
           else { pending.add(index); pendingOrigins.add(entry.key); }
           clearTableCellSelection();
           resultRevisions.changed();
+          if (filtered) return drawPage(segment, true);
           paintRow(index);
           render();
         } else {
-          const cell = tr.cells[entry.columns[0]] || tr.cells[0];
+          const target = reveal(index);
+          const cell = target.cells[entry.columns[0]] || target.cells[0];
           cell?.scrollIntoView?.({ block: "center", inline: "nearest" });
           if (cell) startCellDirectEdit(cell);
         }
       }
 
       function allowBulkEdit() {
+        if (segmentSize) {
+          setDocStatus(ui.msg("请先展开完整表格，再执行排版、行列或选区操作。",
+            "Expand the full table before formatting or changing rows, columns or selections."));
+          return false;
+        }
         if (!mounted || !el("Only").checked) return true;
         setDocStatus(ui.msg("请先关闭“仅看待复核项”，再对全表或选区执行操作。",
           "Turn off the review filter before applying a table or selection action."));
@@ -11698,6 +11987,7 @@
         clearTableCellSelection();
         page = 0;
         flush();
+        if (segmentSize) return drawPage(0, true);
         paint();
       });
       el("Recheck").addEventListener("click", recheck);
@@ -11712,12 +12002,13 @@
         const field = item.field || item.label;
         const origin = currentResultMode === "fields" ? traceRows.get(fieldKey(item.task_id, field)) : Number(item.row_index);
         if (!source[origin]) return;
-        const i = mounted && Number(bodyRows[origin]?.dataset.qorigin) !== origin ?
+        const i = mounted && !segmentSize && Number(bodyRows[origin]?.dataset.qorigin) !== origin ?
           bodyRows.findIndex(tr => Number(tr.dataset.qorigin) === origin) : origin;
         if (!rows[i]) return;
-        const next = mounted ? readRow(bodyRows[i], i) : {...rows[i], data:{...rows[i].data, [field]:value}};
+        const next = mounted && bodyRows[i] ? readRow(bodyRows[i], i) : {...rows[i], data:{...rows[i].data, [field]:value}};
         changeRow(i, next);
         resultRevisions.changed();
+        if (filtered) return drawPage(segment, true);
         render();
       }
 
@@ -11729,9 +12020,13 @@
         rulesKey = key;
         const prior = new Map();
         for (const [i, entry] of entries) {
-          if (entry.manual) prior.set(i, {...entry, confirmed:false});
+          if (entry.manual) {
+            prior.set(i, {...entry, confirmed:false});
+            touch(i);
+          }
         }
         indexRows(rows, names, prior);
+        if (segmentSize) drawPage(0, true);
         if (!template) resultRevisions.changed();
       }
 
@@ -11742,44 +12037,87 @@
           throw ui.error("仅可回写原结果中的提取值。请撤销行列、字段名或来源信息的修改，或用“保存并下载”另存表格。",
             "Only original value cells can be revised. Undo row, column, field name or source changes, or use Save and download for a separate file.");
         };
-        if (template || rows.length !== source.length) invalid();
+        if (template || layoutChanged || rows.length !== source.length) invalid();
         if (mounted && currentResultMode === "rows" && (names.length !== currentRowColumns.length ||
             names.some((name, i) => name !== currentRowColumns[i]))) invalid();
-        const fields = mounted && currentResultMode === "fields" ?
-          currentResults.flatMap(({task_id, result}) => normalizeTaskResult(task_id, result)) : null;
-        source.forEach((record, i) => {
-          const task_id = record.taskId, task = taskData.get(task_id);
-          if (!items.has(task_id)) items.set(task_id, {task_id, version:task.version, changes:[], confirmed:[], pending:[], rules_key:rulesKey});
-          const out = items.get(task_id), next = rows[i], tr = bodyRows[i], entry = entries.get(i);
-          if (mounted && (tr?.dataset.qorigin !== String(i) || tr.cells.length !== (fields ? 4 : names.length))) invalid();
-          if (fields && (fields[i].field !== tr.cells[0].textContent ||
-              String(fields[i].source || "") !== tr.cells[2].textContent ||
-              String(fields[i].location || "") !== tr.cells[3].textContent)) invalid();
-          if (next.schema.some(({name}) => !known.get(record.schema).has(name))) invalid();
-          const ids = localRows(record);
-          for (const id of ids) {
-            if (entry) out[entry.confirmed ? "confirmed" : "pending"].push(id);
+
+        function draft(task_id) {
+          if (!items.has(task_id)) {
+            const task = taskData.get(task_id);
+            const state = task.version && task.rulesKey === rulesKey ?
+              {review_delta:{confirmed:[],pending:[],cleared:[]}} : {confirmed:[],pending:[]};
+            items.set(task_id, {task_id, version:task.version, changes:[], rules_key:rulesKey, ...state});
           }
+          return items.get(task_id);
+        }
+        // Changing the rules invalidates previous decisions. Only this case
+        // requires complete review lists. Ordinary saves visit dirty rows only.
+        const reset = new Set();
+        for (const i of touched.keys()) {
+          const id = source[i].taskId, task = taskData.get(id);
+          if (task.version && task.rulesKey !== rulesKey) {
+            reset.add(id);
+            draft(id);
+          }
+        }
+        if (reset.size) {
+          for (const [i, entry] of entries) {
+            if (reset.has(entry.taskId)) {
+              draft(entry.taskId)[entry.confirmed ? "confirmed" : "pending"].push(...localRows(source[i]));
+            }
+          }
+        }
+        for (const i of touched.keys()) {
+          const record = source[i], next = rows[i], tr = bodyRows[i], entry = entries.get(i);
+          if (!record || !next || (mounted && !segmentSize && !tr)) invalid();
+          const id = record.taskId, task = taskData.get(id);
+          if (tr && (tr.dataset.qorigin !== String(i) || tr.cells.length !== (fieldRows ? 4 : names.length))) invalid();
+          if (fieldRows && tr && (fieldRows[i].field !== tr.cells[0].textContent ||
+              String(fieldRows[i].source || "") !== tr.cells[2].textContent ||
+              String(fieldRows[i].location || "") !== tr.cells[3].textContent)) invalid();
+          if (next.schema.some(({name}) => !known.get(record.schema).has(name))) invalid();
+          const changed = new Set();
           record.schema.forEach(({name}, fieldIndex) => {
             const value = next.data[name] ?? "";
             if (String(value) === String(baseline[i][name] ?? "")) return;
             const row = task.mode === "rows" || record.vertical ? record.row : fieldIndex;
-            out.changes.push({row, field:name, value:String(value)});
+            draft(id).changes.push({row, field:name, value:String(value)});
+            changed.add(row);
           });
-        });
+          if (reset.has(id)) continue;
+          for (const row of localRows(record)) {
+            const was = task.confirmed.has(row) ? "confirmed" : task.pending.has(row) ? "pending" : "cleared";
+            // Unchanged automatic findings are recomputed on load. They do
+            // not need a stored review when another row is saved.
+            if (!changed.has(row) && was === "cleared" && !entry?.manual) continue;
+            const state = entry ? (entry.confirmed ? "confirmed" : "pending") : "cleared";
+            if (was === state && !changed.has(row)) continue;
+            const out = draft(id);
+            if (out.review_delta) out.review_delta[state].push(row);
+            else if (state !== "cleared") out[state].push(row);
+          }
+        }
         return Array.from(items.values());
       }
 
       function saved(items, snapshot) {
-        for (const {task_id, revision} of items) taskData.get(task_id).version = revision.version;
-        baseline = snapshot;
+        for (const {task_id, revision} of items) {
+          Object.assign(taskData.get(task_id), {version:revision.version, rulesKey:revision.rules_key || "",
+            confirmed:new Set(revision.confirmed), pending:new Set(revision.pending)});
+        }
+        for (const [i, {stamp, data}] of snapshot) {
+          baseline[i] = data;
+          if (touched.get(i) === stamp) touched.delete(i);
+        }
       }
 
       return { begin, clear, attach, recheck, onEdit, allowBulkEdit, badge, traceChanged, rulesChanged, payload, saved,
-        snapshot: () => rows.map(row => row.data),
+        mountPages, paged:() => !!segmentSize, lockedCell, allRowsHtml, undoReview, undoCell,
+        snapshot: () => new Map(Array.from(touched, ([i, stamp]) => [i, {stamp, data:rows[i].data}])),
         showingTemplate: () => template };
     })();
 
+    let resetRevisionComparison = () => {};
     const resultRevisions = (() => {
       const el = suffix => document.getElementById("revision" + suffix);
       let enabled = false, dirty = false, operation = null, original = null, page = 0, editNumber = 0;
@@ -11793,7 +12131,7 @@
         el("Panel").classList.toggle("hidden", !enabled);
         el("Hint").classList.toggle("hidden", !dirty);
         el("Status").classList.toggle("dirty", dirty);
-        for (const name of ["Save","File","View","Restore","Excel","Csv","Json"]) {
+        for (const name of ["Save","File","View","Restore","DiffToggle","Excel","Csv","Json"]) {
           el(name).disabled = !enabled || !!operation || (name === "Restore" && !selected()?.result.revision?.has_original);
         }
       }
@@ -11803,6 +12141,7 @@
         const lines = (rev?.history || []).map(item => {
           const samples = (item.samples || []).map(cell => "#" + (cell.row + 1) + " " + cell.field).join(", ");
           const action = item.action === "restore" ? ui.choose("还原原始结果", "Restored original") :
+            item.action === "rollback" ? ui.choose("回滚到版本 ", "Rolled back to version ") + item.target_version :
             ui.choose("修改 " + item.changed + " 格，已确认 " + item.confirmed + " 行",
               ui.count(item.changed, "cell") + " changed · " + item.confirmed + " confirmed");
           return [new Date(item.at).toLocaleString(ui.choose("zh-CN","en-US")), action, samples].filter(Boolean).join(" · ");
@@ -11810,6 +12149,7 @@
         el("History").textContent = lines.length ? ui.choose("版本 ", "Version ") + rev.version + "\n" + lines.join("\n") :
           ui.choose("暂无修改记录。", "No revisions yet.");
         controls();
+        resetRevisionComparison();
       }
 
       function clear() {
@@ -11821,6 +12161,7 @@
         el("History").textContent = "";
         el("File").innerHTML = "";
         controls();
+        resetRevisionComparison(true);
       }
 
       function begin(active) {
@@ -11871,7 +12212,7 @@
           else Object.defineProperty(dest, field, {value, enumerable:true, writable:true, configurable:true});
           byRow.set(fieldKey(fields ? null : row, field), value);
         }
-        for (const trace of result.trace_items || []) {
+        if (byRow.size) for (const trace of result.trace_items || []) {
           const key = fieldKey(fields ? null : trace.row_index, trace.field);
           if (byRow.has(key)) trace.value = trace.display_value = byRow.get(key);
         }
@@ -11905,6 +12246,13 @@
         try {
           const drafts = qualityReview.payload();
           const snapshot = qualityReview.snapshot();
+          if (!drafts.length) {
+            qualityReview.saved([], snapshot);
+            dirty = false;
+            if (docUndoStack.every(step => step.row !== undefined)) clearDocUndoStack();
+            ui.set(el("Status"), ui.msg("没有需要保存的变更。", "No changes to save."));
+            return true;
+          }
           ui.set(el("Status"), ui.msg("正在保存修订…", "Saving revisions…"));
           const response = await submit("revisions", drafts);
           if (operation !== token) return false;
@@ -11915,9 +12263,10 @@
           if (!dirty && docUndoStack.every(step => step.row !== undefined)) clearDocUndoStack();
           invalidateOutput();
           if (drafts.some(item => item.changes.length)) {
-            const fallback = currentResultMode === "fields" ?
-              currentResults.flatMap(item => normalizeTaskResult(item.task_id, item.result)) : [];
-            renderTraceLocator(fallback);
+            // Rebuilding source HTML and the search index on every small save
+            // would make paginated editing scale with the size of the document.
+            if (qualityReview.paged() && !tracePanel.classList.contains("show")) traceNeedsRefresh = true;
+            else refreshSavedTrace();
           }
           history();
           ui.set(el("Status"), dirty ? ui.msg("上一版已保存。仍有新修改，请再次保存。",
@@ -11962,17 +12311,66 @@
               "Restored on the server. Save the newer page edits separately and refresh."));
             return;
           }
-          item.result = {...result, status:"completed", revision:response.revision};
-          const job = activeRun?.jobs?.find(job => job.task_id === task_id);
-          if (job) job.result = item.result;
-          invalidateOutput();
-          resetDocEditorForNewResult();
-          renderResults();
-          el("File").value = String(currentResults.indexOf(item));
-          history();
+          installResult(item, {...result, status:"completed", revision:response.revision});
           ui.set(el("Status"), ui.msg("已还原原始提取结果，复核状态已清除。", "Original values restored and reviews cleared."));
         } catch (error) {
           if (operation === token) ui.set(el("Status"), ui.failure("无法读取或还原原始结果", "Could not read or restore original results", error));
+        } finally {
+          if (operation === token) { operation = null; controls(); }
+        }
+      }
+
+      function installResult(item, result) {
+        item.result = result;
+        const job = activeRun?.jobs?.find(job => job.task_id === item.task_id);
+        if (job) job.result = result;
+        invalidateOutput();
+        resetDocEditorForNewResult();
+        renderResults();
+        el("File").value = String(currentResults.indexOf(item));
+        history();
+      }
+
+      async function rollback(targetVersion) {
+        const item = selected(), version = item?.result.revision?.version;
+        if (!enabled || !item || operation || activeRun?.exporting || !Number.isInteger(targetVersion) ||
+            targetVersion < 0 || !(targetVersion < version)) return false;
+        if (dirty || docUndoStack.length) {
+          ui.set(el("Status"), ui.msg("请先保存当前修订。若还有表格排版修改，请另存文件并刷新后再回滚。",
+            "Save your revisions first. For layout edits, save a separate copy and refresh before rolling back."));
+          return false;
+        }
+        const task_id = item.task_id;
+        const label = filename(item);
+        if (!confirm(ui.choose("将“" + label + "”从版本 " + version + " 回滚到版本 " + targetVersion +
+            " 的提取值和复核状态？本次回滚会生成新版本，其他文件不变。",
+          "Roll back values and reviews for “" + label + "” from version " + version + " to version " + targetVersion +
+            "? This creates a new version and leaves other files unchanged."))) return false;
+        const token = operation = {}, generation = editNumber;
+        let committed = false;
+        controls();
+        ui.set(el("Status"), ui.msg("正在回滚并读取新版本…","Rolling back and loading the new version…"));
+        try {
+          const [response] = await submit("rollback", [{task_id, version, target_version:targetVersion}]);
+          if (operation !== token) return false;
+          committed = true;
+          invalidateOutput();
+          const result = await apiJson(API_BASE + "/task/" + encodeURIComponent(task_id) + "/result");
+          if (operation !== token) return false;
+          if (editNumber !== generation || result?.revision?.version !== response.revision.version || !taskSucceeded({result})) {
+            ui.set(el("Status"), ui.msg("服务端已回滚，但页面或版本已变化。请保留新编辑并刷新。",
+              "The server rolled back the task, but the page or version changed. Keep any newer edits and refresh."));
+            return false;
+          }
+          installResult(item, result);
+          ui.set(el("Status"), ui.msg("已回滚到版本 " + targetVersion + "，当前为版本 " + result.revision.version + "。",
+            "Rolled back to version " + targetVersion + ". Current version " + result.revision.version + "."));
+          return true;
+        } catch (error) {
+          if (operation === token) ui.set(el("Status"), committed ?
+            ui.failure("回滚已完成，读取新结果失败，请刷新", "Roll back completed. Refresh to load the result", error) :
+            ui.failure("回滚失败","Rollback failed",error));
+          return false;
         } finally {
           if (operation === token) { operation = null; controls(); }
         }
@@ -12050,8 +12448,235 @@
         return !operation && (!dirty || confirm(ui.choose("当前有未保存的修订，确定放弃并切换任务？",
           "Discard unsaved revisions and switch tasks?")));
       }
-      return {begin, clear, changed, rulesKey, beforeExport, beforeEditedDownload, mayLeave, busy:() => !!operation, dirty:() => dirty};
+      return {begin, clear, changed, rollback, rulesKey, beforeExport, beforeEditedDownload, download, mayLeave, busy:() => !!operation, dirty:() => dirty};
     })();
+
+    const revisionCompare = (() => {
+      const el = suffix => document.getElementById("revisionDiff" + suffix);
+      const selected = () => currentResults[Number(document.getElementById("revisionFile").value) || 0];
+      const savedVersion = item => item.result.revision?.version || 0;
+      const pageSize = 50, batchLimit = 100;
+      let view = null;
+
+      // Use both object identity and the saved version. A save mutates the same result in place.
+      const current = v => v && v === view && v.item === selected() && v.local === savedVersion(v.item) && v.run === activeRun;
+      const taskUrl = v => API_BASE + "/task/" + encodeURIComponent(v.item.task_id);
+      const option = (id, label) => '<option value="' + id + '">' + escapeHtml(label) + '</option>';
+      function versionLabel(entry) {
+        if (!entry.version) return ui.choose("原始结果", "Original") + " (v0)";
+        const action = entry.action === "rollback" ? ui.choose("回滚到 ", "Rolled back to ") + "v" + entry.target_version :
+          entry.action === "restore" ? ui.choose("还原原始结果", "Restored original") : ui.choose("已保存", "Saved");
+        const time = entry.at ? new Date(entry.at).toLocaleString(ui.choose("zh-CN","en-US")) : "";
+        return ["v" + entry.version, action, time].filter(Boolean).join(" · ");
+      }
+
+      function drawVersions(v) {
+        const size = currentResults.length;
+        el("Batch").classList.toggle("hidden", size < 2);
+        el("Scope").textContent = size > batchLimit ?
+          ui.choose("批量对比下载最多支持 " + batchLimit + " 个文件。请在上方选择文件逐个下载。",
+            "Batch comparisons support up to " + batchLimit + " files. Select individual files above to download changes.") :
+          ui.choose("下载当前结果中全部 " + size + " 个文件从原始到最新保存版本的变更",
+            "Download changes for all " + size + " files in these results, original to latest saved version");
+        el("Versions").classList.toggle("hidden", !v.latest);
+        el("Warning").textContent = v.latest != null && v.latest !== v.local ?
+          ui.choose("页面与服务端版本不同。仅可查看已保存的差异，请保留本地修改并刷新结果后再回滚。",
+            "The server version differs from this page. Save a copy of your edits and reload the results before rolling back.") : "";
+        if (!v.latest) return;
+        el("Pair").innerHTML = v.pairs.map(([from, to], i) => option(from + ":" + to, i === 0 ?
+          ui.choose("原始 → 最新", "Original → latest") + " (v0 → v" + to + ")" : "v" + from + " → " + versionLabel(v.versions.get(to)))).join("");
+        el("Pair").value = v.from + ":" + v.to;
+        el("Only").checked = v.only;
+        el("Target").innerHTML = [...v.versions.values()].filter(entry => entry.version < v.latest)
+          .map(entry => option(entry.version, versionLabel(entry))).join("");
+        el("Target").value = String(v.target);
+      }
+
+      function controls(v) {
+        const disabled = v.loading || v.busy;
+        for (const key of ["Refresh","Pair","Only"]) el(key).disabled = disabled;
+        el("BatchCsv").disabled = el("BatchJson").disabled = disabled || currentResults.length > batchLimit;
+        el("Target").disabled = el("Rollback").disabled = disabled || v.latest !== v.local;
+        el("SingleCsv").disabled = el("SingleJson").disabled = disabled || !v.page?.changed;
+        el("Prev").disabled = disabled || !v.page || !v.offset;
+        el("Next").disabled = disabled || !v.page || v.offset + pageSize >= v.page.total;
+      }
+
+      function displayText(value) {
+        return value === "[Redacted]" ? ui.choose("[已脱敏]", "[Redacted]") : escapeHtml(value);
+      }
+
+      function valueHtml(value) {
+        if (value == null) return "<em>" + ui.choose("无值", "No value") + "</em>";
+        if (value === "") return "<em>" + ui.choose("空字符串", "Empty string") + "</em>";
+        if (typeof value === "number") return value + "<em> · " + ui.choose("数值", "Number") + "</em>";
+        if (typeof value === "boolean") return value + "<em> · " + ui.choose("布尔值", "Boolean") + "</em>";
+        return displayText(value);
+      }
+
+      function drawPage(v) {
+        controls(v);
+        el("Summary").textContent = el("Grid").innerHTML = "";
+        if (!v.page) return;
+        const {total, changed, cells} = v.page;
+        const pages = Math.ceil(total / pageSize);
+        const page = pages ? " · " + (v.offset / pageSize + 1) + " / " + pages : "";
+        el("Summary").textContent = ui.choose("变更 " + changed + " 格 · 筛选结果 " + total + " 格",
+          ui.count(changed, "cell") + " changed · " + ui.count(total, "cell") + " in view") + page;
+        if (!cells.length) return;
+        const headers = [ui.choose("行与字段", "Row and field"), ui.choose("之前", "Before") + " · v" + v.from,
+          ui.choose("之后", "After") + " · v" + v.to];
+        el("Grid").innerHTML = '<div role="row" class="diff-head">' + headers.map(label =>
+          '<div role="columnheader">' + label + '</div>').join("") + '</div>' + cells.map(cell =>
+          '<div role="row"' + (cell.changed ? ' class="diff-change"' : '') + '><div role="rowheader">#' + (cell.row + 1) +
+          ' · ' + displayText(cell.field) + (cell.changed ? '\n<em>' + ui.choose("已变更", "Changed") + '</em>' : '') +
+          '</div><div role="cell">' + valueHtml(cell.before) + '</div><div role="cell">' + valueHtml(cell.after) + '</div></div>').join("");
+        el("Grid").scrollTop = 0;
+      }
+
+      function reset(force = false) {
+        if (!force && current(view)) {
+          drawVersions(view);
+          drawPage(view);
+          return;
+        }
+        view = null;
+        el("Toggle").setAttribute("aria-expanded", "false");
+        el("Panel").classList.add("hidden");
+        for (const key of ["Grid","Pair","Target","Warning","Summary"]) el(key).innerHTML = "";
+        ui.set(el("Status"), "");
+      }
+
+      async function loadPage(v, offset = 0) {
+        if (!current(v) || !v.latest || v.busy) return;
+        const request = v.request = {};
+        v.offset = offset;
+        v.page = null;
+        drawPage(v);
+        ui.set(el("Status"), ui.msg("正在对比版本…", "Comparing versions…"));
+        const params = new URLSearchParams({from_version:v.from, to_version:v.to, changed_only:v.only, offset, limit:pageSize});
+        try {
+          const page = await apiJson(taskUrl(v) + "/diff?" + params, {cache:"no-store"});
+          if (!current(v) || request !== v.request) return;
+          if (page?.from_version !== v.from || page.to_version !== v.to || !Array.isArray(page.cells) ||
+              page.cells.length > pageSize || page.cells.some(cell => !Number.isSafeInteger(cell?.row) || cell.row < 0) ||
+              !Number.isSafeInteger(page.changed) || !Number.isSafeInteger(page.total) || page.changed < 0 || page.total < page.changed) {
+            throw ui.error("差异数据无效，请刷新版本。", "Invalid comparison data. Refresh versions.");
+          }
+          v.page = page;
+          drawPage(v);
+          ui.set(el("Status"), "");
+        } catch (error) {
+          if (current(v) && request === v.request) ui.set(el("Status"), ui.failure("版本对比失败", "Could not compare versions", error));
+        }
+      }
+
+      async function open() {
+        const item = selected();
+        if (!item || resultRevisions.busy() || view?.busy || view?.loading) return;
+        const v = view = {item, local:savedVersion(item), run:activeRun, only:true, loading:true};
+        el("Panel").classList.remove("hidden");
+        el("Toggle").setAttribute("aria-expanded", "true");
+        drawVersions(v);
+        drawPage(v);
+        ui.set(el("Status"), ui.msg("正在读取可用版本…", "Loading available versions…"));
+        try {
+          const data = await apiJson(taskUrl(v) + "/versions", {cache:"no-store"});
+          if (!current(v)) return;
+          const versions = new Map((data?.versions || []).map(entry => [entry.version, entry]));
+          if (!versions.has(0) || !versions.has(data.version) ||
+              [...versions.keys()].some(n => !Number.isSafeInteger(n) || n < 0 || n > data.version)) {
+            throw ui.error("版本列表无效，请重试。", "Invalid version list. Try again.");
+          }
+          v.versions = versions;
+          v.latest = data.version;
+          v.loading = false;
+          if (v.latest) {
+            v.from = 0;
+            v.to = v.latest;
+            v.pairs = [[0, v.latest]];
+            // Older summaries may survive after their snapshots expire.
+            for (const n of versions.keys()) {
+              if (n > 0 && n < v.latest && versions.has(n + 1)) v.pairs.push([n, n + 1]);
+            }
+            if (v.latest > 1 && versions.has(1)) v.pairs.push([0, 1]);
+            v.target = Math.max(...[...versions.keys()].filter(n => n < v.latest));
+          }
+          drawVersions(v);
+          controls(v);
+          if (v.latest) await loadPage(v);
+          else ui.set(el("Status"), ui.msg("此文件仅有原始版本，暂无可对比的修订。", "This file has only the original version. No revisions to compare."));
+        } catch (error) {
+          if (!current(v)) return;
+          v.loading = false;
+          controls(v);
+          ui.set(el("Status"), ui.failure("读取版本失败", "Could not load versions", error));
+        }
+      }
+
+      async function rollback() {
+        const v = view;
+        if (!current(v) || v.busy || v.latest !== v.local || !v.versions?.has(v.target) || v.target >= v.local) return;
+        v.busy = true;
+        controls(v);
+        try {
+          if (await resultRevisions.rollback(v.target) && current(v)) reset(true);
+        } finally {
+          if (current(v)) { v.busy = false; controls(v); }
+        }
+      }
+
+      async function download(batch, format) {
+        const v = view;
+        if (!current(v) || v.loading || v.busy || !hasExportableResults() || v.run?.exporting || resultRevisions.busy() ||
+            (batch ? currentResults.length < 2 || currentResults.length > batchLimit : !v.page?.changed)) return;
+        const ids = (batch ? currentResults : [v.item]).map(item => item.task_id);
+        const params = new URLSearchParams({task_ids:ids.join(","), format});
+        if (!batch) {
+          params.set("from_version", v.from);
+          params.set("to_version", v.to);
+        }
+        v.busy = true;
+        controls(v);
+        if (v.run) { v.run.exporting = true; updateOutputPanelState(); }
+        ui.set(el("Status"), ui.msg("正在下载变更…", "Downloading changes…"));
+        try {
+          await downloadResult(API_BASE + "/results/diff/export?" + params, v.run, () => current(v));
+          if (current(v)) ui.set(el("Status"), ui.msg("已开始下载变更。", "Change download started."));
+        } catch (error) {
+          if (current(v)) ui.set(el("Status"), ui.failure("下载变更失败", "Could not download changes", error));
+        } finally {
+          if (v.run) { v.run.exporting = false; if (v.run === activeRun) updateOutputPanelState(); }
+          if (current(v)) { v.busy = false; controls(v); }
+        }
+      }
+
+      el("Toggle").addEventListener("click", () => view ? reset(true) : open());
+      el("Close").addEventListener("click", () => reset(true));
+      el("Refresh").addEventListener("click", open);
+      el("Pair").addEventListener("change", () => {
+        const pair = view?.pairs?.find(pair => pair.join(":") === el("Pair").value);
+        if (!pair || view.busy) return;
+        [view.from, view.to] = pair;
+        loadPage(view);
+      });
+      el("Only").addEventListener("change", () => {
+        if (!view || view.busy) return;
+        view.only = el("Only").checked;
+        loadPage(view);
+      });
+      el("Target").addEventListener("change", () => { if (view && !view.busy) view.target = Number(el("Target").value); });
+      el("Rollback").addEventListener("click", rollback);
+      el("Prev").addEventListener("click", () => { if (view && !el("Prev").disabled) loadPage(view, view.offset - pageSize); });
+      el("Next").addEventListener("click", () => { if (view && !el("Next").disabled) loadPage(view, view.offset + pageSize); });
+      for (const scope of ["Single","Batch"]) {
+        for (const format of ["Csv","Json"]) {
+          el(scope + format).addEventListener("click", () => download(scope === "Batch", format.toLowerCase()));
+        }
+      }
+      return {reset};
+    })();
+    resetRevisionComparison = revisionCompare.reset;
 
     let enabledBusinessSet = null;
     function activeBusinessRules() {
@@ -12326,8 +12951,8 @@
     })();
 
     function renderResultPreview(rowCount, columnCount, render) {
-      // Save and edit always use the full table. Delay its DOM allocation while
-      // users are browsing source pages or exporting in simple mode.
+      // Defer the editor, including its first page, while users browse sources
+      // or export in simple mode.
       if (!previewPanel.classList.contains("show") && !currentDocumentEdit.loaded &&
           (rowCount > 200 || rowCount * columnCount > 4000)) {
         pendingResultPreview = render;
@@ -12360,8 +12985,10 @@
         currentSourceHeaderMap = rowModeItems[0].result.source_header_map || {};
 
         renderResultPreview(currentRowData.length, currentRowColumns.length, () => {
-          renderRowsTable(currentRowColumns, currentRowData);
-          qualityReview.attach();
+          if (!qualityReview.mountPages()) {
+            renderRowsTable(currentRowColumns, currentRowData);
+            qualityReview.attach();
+          }
           activatePreviewEditTable(ui.msg(`已生成 ${currentRowData.length} 行、${currentRowColumns.length} 列结果，可直接预览和编辑。`, `${ui.count(currentRowData.length, "row")} and ${ui.count(currentRowColumns.length, "column")} ready to preview and edit.`));
         });
 
@@ -12387,8 +13014,11 @@
       renderTraceLocator(rows);
 
       renderResultPreview(rows.length, 4, () => {
-        renderFieldsTable(pendingResultPreview ? fieldRows() : rows);
-        qualityReview.attach();
+        const fields = pendingResultPreview ? fieldRows() : rows;
+        if (!qualityReview.mountPages(fields)) {
+          renderFieldsTable(fields);
+          qualityReview.attach();
+        }
         activatePreviewEditTable(ui.msg(`已生成 ${rows.length} 条字段结果，可直接预览和编辑。`, `${ui.count(rows.length, "field")} ready to preview and edit.`));
       });
     }
@@ -13558,6 +14188,7 @@
     document.querySelectorAll("[data-doc-table-action]").forEach(btn => {
       btn.addEventListener("click", () => {
         runTableAction(btn.dataset.docTableAction);
+        if (qualityReview.paged() || btn.dataset.docTableAction === "undo") return;
         qualityReview.recheck();
         if (!["undo", "selectAllRows", "clearSelection"].includes(btn.dataset.docTableAction)) resultRevisions.changed();
       });
@@ -13617,17 +14248,18 @@
         if (!currentDocumentEdit.loaded || docEditor.contentEditable !== "true") return;
         // Nested editable cells can dispatch beforeinput on the outer editing host.
         const cell = event.target === docEditor ? getActiveTableCell() : event.target?.closest?.("td,th");
+        if (qualityReview.lockedCell(cell)) { event.preventDefault(); return; }
         if (!cell || !docEditor.contains(cell)) return;
-        if (!docUndoInputSessionActive) {
+        if (docUndoInputCell !== cell) {
           pushDocUndoState("手动编辑", cell);
-          docUndoInputSessionActive = true;
+          docUndoInputCell = cell;
         }
         delete cell.dataset.uiHeading;
       });
 
       docEditor.addEventListener("input", qualityReview.onEdit);
       docEditor.addEventListener("focusout", () => {
-        docUndoInputSessionActive = false;
+        docUndoInputCell = null;
       });
 
       docEditor.addEventListener("keydown", event => {
