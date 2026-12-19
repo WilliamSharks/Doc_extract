@@ -338,6 +338,292 @@ const archivedBatch = {
           {task_id:'b', filename:'second.txt', status:'error', retryable:true}]
 };
 
+const modelUsage = {requests:3, retries:1, total_tokens:212, input_tokens:110, output_tokens:102,
+  reported_requests:2, unreported_requests:1};
+const dailyUsage = {...modelUsage, date:'2026-12-21', request_limit:3, token_limit:0, blocked:true, blocked_by:'requests'};
+const budgetTask = {...archivedBatch.tasks[1], error_category:'budget_exceeded', usage:modelUsage};
+const otherFailure = {task_id:'c',filename:'third.txt',status:'timed_out',error_category:'timeout',retryable:true};
+
+function taskPage(tasks, total = tasks.length) {
+  return {total, tasks:tasks.map(task => ({batch_id:'archived',created_at:archivedBatch.created_at,...task})),
+    daily_usage:dailyUsage};
+}
+
+function checkCenterRow(p, index, checked = true) {
+  const list = p.field('taskCenterList');
+  list.dataset.index = String(index);
+  list.checked = checked;
+  list.dispatchEvent(new Event('change'));
+}
+
+test('task center is on demand in both modes and refreshes pagination, filters and daily budgets', async () => {
+  for (const mode of ['simple','pro']) {
+    const p = await extractionPage(mode);
+    assert.equal(p.requests.length, 0);
+    await p.click('taskCenterToggle');
+    assert.deepEqual(Object.fromEntries(p.requests[0].searchParams), {limit:'20',offset:'0'});
+    const partial = {...modelUsage, total_tokens:null, input_tokens:37, output_tokens:null,
+      reported_requests:0, unreported_requests:3};
+    await p.reply('/tasks', taskPage([
+      {...budgetTask, elapsed_seconds:1.2, batch_usage:{...modelUsage,requests:7,total_tokens:800}},
+      {task_id:'q',filename:'<&>.txt',batch_id:null,status:'queued',queue_scope:'process',queue_position:2,usage:partial},
+      {...otherFailure,retryable:false},
+      {...otherFailure,task_id:'old',filename:'old.txt',batch_id:null,retryable:false}], 21));
+    const daily = p.field('taskCenterDaily');
+    const rows = p.field('taskCenterList');
+    assert.match(daily.textContent, /Server day 2026-12-21.*Requests 3 \/ 3.*Retries 1.*Tokens 212 \/ unlimited/);
+    assert.match(daily.textContent, /2\/3 totals reported, 1 not reported.*Only known totals.*request budget reached/);
+    assert.ok(daily.classes.has('blocked'));
+    assert.match(rows.innerHTML, /Processing time 1\.2 s.*Daily budget.*Task usage.*Tokens 212.*Batch total.*Tokens 800/);
+    assert.match(rows.innerHTML, /&lt;&amp;&gt;\.txt.*Queue position 2.*Individual task.*Tokens —.*Reported input 37.*0\/3.*3 not reported/);
+    assert.match(rows.innerHTML, /third\.txt.*Usage not reported or unavailable/);
+    assert.doesNotMatch(rows.innerHTML, /<&>|data-index="2"/);
+    assert.match(rows.innerHTML, /Retry unavailable here/);
+    assert.match(rows.innerHTML, /old\.txt.*No current batch \(read-only\).*newer retry result/);
+    assert.doesNotMatch(rows.innerHTML, /data-index="3"/);
+    p.select('languageSelect','zh');
+    assert.match(daily.textContent, /请求 3 \/ 3.*已报输入 110.*已报输出 102.*1 次未上报总量.*预算仅统计已知总量.*请求次数已达预算/);
+    assert.match(rows.innerHTML, /检查每日预算配置.*队列第 2 位/);
+    assert.match(rows.innerHTML, /old\.txt.*只读.*核对是否已有重试结果/);
+    assert.equal(p.requests.length, 0);
+    await p.click('taskCenterSelect');
+    assert.equal(p.field('taskCenterReview').disabled, false);
+    await p.click('taskCenterNext');
+    assert.ok(p.field('taskCenterReview').disabled);
+    assert.equal(p.requests[0].searchParams.get('offset'), '20');
+    await p.reply('/tasks', {...taskPage([otherFailure],21),
+      daily_usage:{...dailyUsage,token_limit:200,request_limit:null,blocked_by:'tokens'}});
+    assert.equal(p.field('taskCenterPage').textContent, '21–21 / 21');
+    assert.ok(p.field('taskCenterNext').disabled);
+    assert.match(daily.textContent, /请求 3 \/ 不限.*Token 用量已达预算/);
+    p.select('taskCenterState','failed');
+    assert.deepEqual(Object.fromEntries(p.requests[0].searchParams), {limit:'20',offset:'0',status:'failed'});
+    await p.reply('/tasks', taskPage([budgetTask,otherFailure]));
+    p.select('taskCenterCategory','budget_exceeded');
+    assert.deepEqual(Object.fromEntries(p.requests[0].searchParams), {
+      limit:'20',offset:'0',status:'failed',error_category:'budget_exceeded'});
+    await p.reply('/tasks', {...taskPage([budgetTask]),daily_usage:{...dailyUsage,blocked_by:'configuration'}});
+    assert.match(daily.textContent, /预算配置无效/);
+    p.select('languageSelect','en');
+    assert.equal(p.field('taskCenterCategory').value, 'budget_exceeded');
+    assert.match(daily.textContent, /Invalid daily model budget configuration/);
+    await p.click('taskCenterRefresh');
+    await p.click('taskCenterRefresh');
+    assert.equal(p.requests.length, 1);
+    await p.reply('/tasks', {...taskPage([]),daily_usage:{...dailyUsage,blocked:false,blocked_by:null,
+      request_limit:100,requests:0,retries:0,total_tokens:null,reported_requests:0,unreported_requests:0}});
+    assert.match(p.field('taskCenterStatus').textContent, /No matching tasks/);
+    assert.match(daily.textContent, /Requests 0 \/ 100.*Tokens —.*requests are allowed/);
+    assert.ok(!daily.classes.has('blocked'));
+    assert.equal(rows.innerHTML, '');
+    p.checkStorage();
+  }
+});
+
+test('task center verifies a single batch and the original sheet before submitting only confirmed task IDs', async () => {
+  const p = await extractionPage();
+  const batch = {...archivedBatch, template_name:'original.xlsx', sheet_name:'Rows',
+    tasks:[archivedBatch.tasks[0],budgetTask,otherFailure]};
+  await p.click('taskCenterToggle');
+  await p.reply('/tasks', taskPage([{...budgetTask,template_name:'original.xlsx',sheet_name:'Rows'},otherFailure,
+    {...otherFailure,batch_id:'other',task_id:'d'}]));
+  assert.ok(p.field('taskCenterSelect').disabled);
+  checkCenterRow(p,0);
+  checkCenterRow(p,2);
+  assert.match(p.field('taskCenterReview').textContent, /\(1\)/);
+  await p.click('taskCenterSelect');
+  assert.match(p.field('taskCenterReview').textContent, /\(2\)/);
+  checkCenterRow(p,1,false);
+  await p.click('taskCenterReview');
+  await p.click('taskCenterReview');
+  assert.deepEqual(p.requests.map(r => r.path), ['/batches/archived']);
+  await p.reply('/batches/archived', batch);
+  assert.ok(p.field('taskCenterPanel').classes.has('hidden'));
+  assert.equal(p.field('taskCenterList').innerHTML, '');
+  assert.equal(p.field('batchStatusFilter').value, 'selected');
+  assert.ok(p.requests.every(r => r.method === 'GET'));
+  await p.reply('/task/a/result', {status:'parsed'});
+  await p.reply('/task/b/result', {...budgetTask,message:'Daily model request budget reached.'});
+  await p.reply('/task/c/result', otherFailure);
+  assert.equal(p.requests.length, 0);
+  assert.match(p.field('batchFailures').textContent, /second\.txt.*Tokens 212.*Daily model request budget/);
+  assert.doesNotMatch(p.field('batchFailures').textContent, /first|third/);
+  assert.ok(p.field('retryFilteredBtn').disabled && p.field('retryFailedBtn').disabled);
+  assert.match(p.field('batchResumeStatus').textContent, /selected in the task center.*Rows.*original\.xlsx/);
+  await chooseFile(p, 'resumeTemplateInput', 'original.xlsx');
+  await p.reply('/autofill/sheets', {sheets:['Rows']});
+  assert.match(p.field('retryFilteredBtn').textContent, /Retry matches only \(1\)/);
+  assert.match(p.field('retryFailedBtn').textContent, /Retry all available \(2\)/);
+  await p.click('retryFilteredBtn');
+  const prompt = p.dialogs.pop();
+  assert.match(prompt, /archived.*original\.xlsx.*Rows\nsecond\.txt \(b\)/);
+  assert.doesNotMatch(prompt, /third|first/);
+  assert.equal(p.requests.length, 0);
+  p.evaluate('window').confirm = () => true;
+  await p.click('retryFilteredBtn');
+  await p.click('retryFilteredBtn');
+  await p.click('retryFailedBtn');
+  assert.equal(p.requests.length, 1);
+  assert.equal(p.requests[0].body.get('task_ids'), 'b');
+  assert.equal(p.requests[0].body.get('sheet_name'), 'Rows');
+  assert.equal(p.requests[0].body.get('template_file').name, 'original.xlsx');
+  assert.equal(p.field('batchStatusFilter').value, 'all');
+  assert.doesNotMatch(p.field('batchFailures').textContent, /Tokens 212|Daily budget/);
+  assert.doesNotMatch(p.session.getItem(resumeKey), /usage|retrySelection|budget_exceeded|total_tokens/);
+  await p.reply('/batches/archived/retry', {...batch,tasks:[batch.tasks[0],
+    {task_id:'b2',filename:'second.txt',status:'queued'},otherFailure]});
+  assert.deepEqual(p.requests.map(r => r.path), ['/task/b2/result']);
+  await p.reply('/task/b2/result', {status:'parsed'});
+  assert.match(p.field('batchSummary').textContent, /2 succeeded.*1 timed out/);
+  assert.equal(p.downloads.length, 0);
+});
+
+test('task center multiselect retries in original file order without submitting excluded failures', async () => {
+  const p = await extractionPage('simple');
+  const finalFailure = {...budgetTask,task_id:'d',filename:'fourth.txt'};
+  const batch = {...archivedBatch,tasks:[archivedBatch.tasks[0],budgetTask,otherFailure,finalFailure]};
+  await p.click('taskCenterToggle');
+  await p.reply('/tasks', taskPage([finalFailure,budgetTask]));
+  p.select('taskCenterCategory','budget_exceeded');
+  await p.reply('/tasks', taskPage([finalFailure,budgetTask]));
+  await p.click('taskCenterSelect');
+  await p.click('taskCenterReview');
+  await p.reply('/batches/archived', batch);
+  for (const task of batch.tasks) await p.reply('/task/' + task.task_id + '/result', task);
+  p.select('languageSelect','zh');
+  assert.match(p.field('retryFilteredBtn').textContent, /仅重试筛选项（2）/);
+  assert.match(p.field('retryFailedBtn').textContent, /重试全部可重试项（3）/);
+  await p.click('retryFailedBtn');
+  assert.match(p.dialogs.pop(), /重试全部[\s\S]*third\.txt/);
+  assert.equal(p.requests.length, 0);
+  p.evaluate('window').confirm = () => true;
+  await p.click('retryFilteredBtn');
+  assert.equal(p.requests[0].body.get('task_ids'), 'b,d');
+  await p.reply('/batches/archived/retry', {...batch,tasks:batch.tasks.map(task =>
+    ['b','d'].includes(task.task_id) ? {task_id:task.task_id + '2', filename:task.filename,status:'queued'} : task)});
+  assert.deepEqual(p.requests.map(r => r.path), ['/task/b2/result','/task/d2/result']);
+  await p.reply('/task/b2/result', {status:'parsed'});
+  await p.reply('/task/d2/result', {status:'parsed'});
+  assert.equal(p.requests.length, 0);
+  assert.match(p.field('batchSummary').textContent, /成功 3 个.*超时 1 个/);
+});
+
+test('current results limit retries to the displayed status, category and search, restoring a rejected scope', async () => {
+  const p = await extractionPage();
+  const similar = {...budgetTask,task_id:'d',filename:'fourth.txt'};
+  const batch = {...archivedBatch,usage:{...modelUsage,total_tokens:837},
+    tasks:[archivedBatch.tasks[0],budgetTask,otherFailure,similar]};
+  await openArchivedBatch(p,batch);
+  assert.match(p.field('batchHistoryStatus').textContent, /Batch total including previous attempts.*Tokens 837/);
+  for (const task of batch.tasks) await p.reply('/task/' + task.task_id + '/result', task);
+  assert.ok(!p.field('retryFilteredBtn').classes.has('hidden') && p.field('retryFilteredBtn').disabled);
+  p.select('batchStatusFilter','error');
+  assert.doesNotMatch(p.field('batchFailures').textContent, /third\.txt/);
+  p.select('batchStatusFilter','category:budget_exceeded');
+  assert.match(p.field('retryFilteredBtn').textContent, /\(2\)/);
+  p.type('batchFileSearch','fourth');
+  assert.match(p.field('retryFilteredBtn').textContent, /\(1\)/);
+  p.evaluate('window').confirm = () => true;
+  await p.click('retryFilteredBtn');
+  assert.equal(p.requests[0].body.get('task_ids'),'d');
+  await p.reply('/batches/archived/retry', new Error('offline'));
+  assert.equal(p.field('batchStatusFilter').value,'category:budget_exceeded');
+  assert.equal(p.field('batchFileSearch').value,'fourth');
+  assert.match(p.field('batchFailures').textContent, /fourth\.txt.*Tokens 212/);
+  p.type('batchFileSearch','');
+  p.select('batchStatusFilter','timed_out');
+  await p.click('retryFilteredBtn');
+  assert.equal(p.requests[0].body.get('task_ids'),'c');
+  await p.reply('/batches/archived/retry', {...batch,tasks:[batch.tasks[0],budgetTask,
+    {task_id:'c2',filename:'third.txt',status:'queued'},similar]});
+  await p.reply('/task/c2/result', {status:'completed'});
+  assert.ok(p.field('retryFilteredBtn').disabled);
+  await p.click('retryFailedBtn');
+  assert.equal(p.requests[0].body.get('task_ids'),'b,d');
+});
+
+test('task center rejects changed tasks and cannot replace an active run or revive a closed request', async () => {
+  const p = await extractionPage();
+  await p.click('taskCenterToggle');
+  await p.click('taskCenterToggle');
+  await p.click('taskCenterToggle');
+  await p.reply('/tasks', taskPage([otherFailure]));
+  assert.equal(p.field('taskCenterList').innerHTML, '');
+  await p.reply('/tasks', taskPage([budgetTask]));
+  await p.click('taskCenterSelect');
+  await p.click('taskCenterReview');
+  await p.reply('/batches/archived', {...archivedBatch,tasks:[archivedBatch.tasks[0],{...budgetTask,task_id:'new'}]});
+  assert.match(p.field('taskCenterStatus').textContent, /changed.*Refresh/);
+  assert.equal(p.evaluate('activeRun'), null);
+  assert.equal(p.requests.length, 0);
+  await p.start('active');
+  assert.equal(p.field('taskCenterList').innerHTML, '');
+  await p.click('taskCenterRefresh');
+  await p.reply('/tasks', taskPage([budgetTask]));
+  await p.click('taskCenterSelect');
+  await p.click('pauseResumeBtn');
+  await p.click('taskCenterReview');
+  assert.match(p.field('taskCenterStatus').textContent, /stop tracking first/);
+  assert.equal(p.evaluate('activeRun.jobs[0].task_id'), 'active');
+  assert.equal(p.requests.length, 0);
+});
+
+test('a task center restore already in flight cannot replace a new extraction', async () => {
+  const p = await extractionPage();
+  await p.click('taskCenterToggle');
+  await p.reply('/tasks', taskPage([budgetTask]));
+  await p.click('taskCenterSelect');
+  await p.click('taskCenterReview');
+  await p.click('startBtn');
+  await p.reply('/batches/archived', {...archivedBatch,tasks:[archivedBatch.tasks[0],budgetTask]});
+  assert.deepEqual(p.requests.map(r => r.path), ['/upload']);
+  await p.reply('/upload',{task_id:'live'});
+  await p.reply('/llm/parse',{status:'queued'});
+  assert.equal(p.evaluate('activeRun.jobs[0].task_id'), 'live');
+  assert.ok(p.field('taskCenterReview').disabled);
+  assert.equal(p.field('taskCenterList').innerHTML,'');
+});
+
+test('live task usage is displayed in both modes, cleared when absent and excluded from document data', async () => {
+  for (const mode of ['simple','pro']) {
+    const p = await extractionPage(mode);
+    const label = p.field(mode === 'simple' ? 'simpleProgressUsage' : 'progressUsage');
+    await p.start('live');
+    p.poll();
+    await p.reply('/task/live/result', {status:'processing',usage:modelUsage});
+    assert.match(label.textContent, /Requests 3.*Retries 1.*Tokens 212/);
+    p.poll();
+    await p.reply('/task/live/result', {status:'processing'});
+    assert.equal(label.textContent,'');
+    const payload = {status:'parsed',fields:{usage:'as written',daily_usage:'source label'},
+      rows:[{batch_usage:'retain'}]};
+    p.poll();
+    await p.reply('/task/live/result', {...payload,usage:modelUsage,batch_usage:modelUsage,daily_usage:dailyUsage});
+    assert.deepEqual(JSON.parse(p.evaluate('JSON.stringify(currentResults[0].result)')),payload);
+    p.select('languageSelect','zh');
+    assert.match(label.textContent,/请求 3.*已报输入 110/);
+    assert.match(p.field('traceElapsed').textContent,/Tokens 212/);
+    await p.start('new');
+    assert.equal(label.textContent,'');
+    p.poll();
+    await p.reply('/task/new/result',{status:'error',error_category:'budget_exceeded',
+      details:{error:'Daily model token budget reached.'}});
+    assert.match(p.dialogs.pop(),/每日预算限制.*Token 用量已达预算上限.*检查每日预算配置/);
+  }
+});
+
+test('connection test reports budget configuration errors in both languages', async () => {
+  const p = await openPage('http://localhost/', {config:null});
+  p.evaluate('window').apiFetch = async () => ({ok:true,json:async () => ({
+    ok:false,error:'Invalid daily model budget configuration.',error_category:'budget_exceeded'
+  })});
+  await p.click('llmGatewayLocalBtn');
+  await p.click('llmGatewayTestBtn');
+  assert.match(p.field('llmGatewayStatus').textContent,/Invalid daily model budget configuration/);
+  p.select('llmGatewayLanguageSelect','zh');
+  assert.match(p.field('llmGatewayStatus').textContent,/每日模型预算配置无效/);
+});
+
 async function openArchivedBatch(page, batch = archivedBatch) {
   assert.equal(page.session.getItem(resumeKey), null);
   await page.click('batchHistoryToggle');

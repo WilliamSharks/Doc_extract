@@ -76,6 +76,31 @@ class ParseTaskMetrics(Base):
     error_category = Column(String(24), nullable=True)
 
 
+class _ModelCounters:
+    """Keep reported zeros distinct from missing usage. Never store request bodies."""
+    requests = Column(BigInteger, nullable=False, default=0)
+    retries = Column(BigInteger, nullable=False, default=0)
+    reported_requests = Column(BigInteger, nullable=False, default=0)
+    total_tokens = Column(BigInteger, nullable=False, default=0)
+    input_tokens = Column(BigInteger)
+    output_tokens = Column(BigInteger)
+
+
+class TaskModelUsage(_ModelCounters, Base):
+    __tablename__ = "task_model_usage"
+
+    task_id = Column(String, primary_key=True)
+    # Retry replaces the ID in the recovery index. Keep every attempt attached
+    # to the original batch so its aggregate cannot shrink on a manual retry.
+    batch_id = Column(String(64), index=True)
+
+
+class DailyModelUsage(_ModelCounters, Base):
+    __tablename__ = "daily_model_usage"
+
+    day = Column(String(10), primary_key=True)
+
+
 class ParseBatch(Base):
     """The current ordered task IDs are independent of any user-edited export."""
     __tablename__ = "parse_batches"
@@ -240,11 +265,14 @@ def write_with_retry(db, write):
             time.sleep(0.05 * (2 ** attempt))
 
 
-def insert_parse_tasks(db, sources, status, result_json=None, *, batch_positions=None):
+def insert_parse_tasks(db, sources, status, result_json=None, *, batch_positions=None, batch_id=None):
     """Insert within the caller's transaction so a batch and its jobs commit together."""
     rows = [dict(task_id=task_id, file_name=name, file_path=path, status=status, result_json=result_json)
             for task_id, name, path in sources]
     db.execute(insert(ParseTask), rows)
+    db.execute(insert(TaskModelUsage), [
+        dict(task_id=row['task_id'], batch_id=batch_id) for row in rows
+    ])
     if status in ('queued', 'processing'):
         started = _naive_utc_now() if status == 'processing' else None
         if batch_positions is None:
@@ -281,6 +309,9 @@ def _record_transition(db, task_id, status, result_json=None):
                       finished_at=None, error_category=None)
         if not db.execute(stmt.values(**values)).rowcount:
             db.execute(insert(ParseTaskMetrics).values(task_id=task_id, **values))
+            # A pre-upgrade standalone upload can be submitted after an upgrade.
+            if db.get(TaskModelUsage, task_id) is None:
+                db.execute(insert(TaskModelUsage).values(task_id=task_id))
         return
     if status in ('parsed', 'completed', 'error', 'cancelled', 'timed_out'):
         category = classify_error(result_json, status) if status not in ('parsed', 'completed') else None

@@ -107,6 +107,10 @@ def model_request_errors():
         category = 'rate_limit' if exc.status_code == 429 else 'model'
         raise ModelRequestError(f'Model service request failed (HTTP {exc.status_code}).', category) from None
     except (APIConnectionError, httpx.TransportError) as exc:
+        # OpenAI wraps exceptions raised by the custom HTTP client. Preserve
+        # local budget denials so they never become network retries or fallbacks.
+        if isinstance(exc.__cause__, ModelRequestError):
+            raise exc.__cause__ from None
         # The SDK wraps a local deadline raised during admission in APIConnectionError.
         if isinstance(exc.__cause__, TimeoutError):
             raise TimeoutError('The model service request timed out.') from None

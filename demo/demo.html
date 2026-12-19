@@ -540,10 +540,26 @@
     #batchHistory { margin: 10px auto 16px; width: 100%; text-align: left; }
     #batchHistory .history-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     #batchHistory .btn { font-size: 13px; padding: 8px 12px; }
-    #batchHistoryDetails { padding: 12px; margin-top: 8px; border-radius: 12px; border: 1px solid var(--line); }
+    #batchHistoryDetails, #taskCenterPanel { padding: 12px; margin-top: 8px; border-radius: 12px; border: 1px solid var(--line); }
     #batchHistoryDetails label, #batchHistoryStatus { color: var(--sub); }
     #batchHistorySelect { flex: 1 1 280px; }
     #batchHistoryStatus { margin: 8px 0 0; overflow-wrap: anywhere; white-space: pre-wrap; max-height: 12rem; overflow-y: auto; }
+    #taskCenterPanel .batch-filters { margin: 12px 0; }
+    #taskCenterPanel select { max-width: 100%; }
+    #taskCenterList { max-height: 24rem; overflow: auto; margin: 10px 0; }
+    .task-center-row { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr); gap: 6px 12px; align-items: start;
+      padding: 12px 4px; overflow-wrap: anywhere; border-top: 1px solid var(--line); line-height: 1.55; }
+    .task-center-row small, .usage-line { display: block; color: var(--sub); line-height: 1.5; font-size: 13px; }
+    .task-center-row input { margin-top: 4px; }
+    .usage-line:empty { display: none; }
+    .usage-line:not(:empty) { margin: 6px 0; }
+    #taskCenterDaily { padding: 10px; background: #eff5fa; border-radius: 8px; line-height: 1.6; overflow-wrap: anywhere; }
+    #taskCenterDaily.blocked { background: #fff1e8; color: #923d10; }
+    #taskCenterStatus { overflow-wrap: anywhere; }
+    @media (max-width: 680px) {
+      .task-center-row { grid-template-columns: auto minmax(0, 1fr); }
+      .task-center-row > span:last-child { grid-column: 2; }
+    }
 
     .bar {
       width: 100%;
@@ -2795,7 +2811,41 @@
         </section>
 
         <section id="batchHistory">
+          <button class="btn primary" type="button" id="taskCenterToggle" aria-expanded="false" aria-controls="taskCenterPanel" data-zh="任务中心与用量">Task center &amp; usage</button>
           <button class="btn" type="button" id="batchHistoryToggle" aria-expanded="false" aria-controls="batchHistoryDetails" data-zh="历史批次">Batch history</button>
+          <div id="taskCenterPanel" class="hidden">
+            <div class="panel-title" data-zh="任务中心">Task center</div>
+            <div id="taskCenterDaily" role="status" class="hidden"></div>
+            <div class="batch-filters">
+              <label for="taskCenterState" data-zh="状态">Status</label>
+              <select id="taskCenterState">
+                <option value="all" data-zh="全部状态">All statuses</option>
+                <option value="failed" data-zh="全部未成功项">All unsuccessful</option>
+                <option value="error" data-zh="解析失败">Failed</option>
+                <option value="cancelled" data-zh="已取消">Cancelled</option>
+                <option value="timed_out" data-zh="已超时">Timed out</option>
+                <option value="interrupted" data-zh="已中断">Interrupted</option>
+                <option value="queued" data-zh="排队中">Queued</option>
+                <option value="processing" data-zh="处理中">Processing</option>
+                <option value="parsed" data-zh="已解析">Parsed</option>
+                <option value="completed" data-zh="已保存">Saved</option>
+              </select>
+              <label for="taskCenterCategory" data-zh="失败类别">Failure category</label>
+              <select id="taskCenterCategory"></select>
+              <button class="btn" type="button" id="taskCenterRefresh" data-zh="刷新任务与用量">Refresh tasks and usage</button>
+            </div>
+            <div class="usage-line" data-zh="请求数包含重试，批次合计包含之前的尝试。每次可选本页同一批次的失败项，恢复批次并核对原模板后再确认重试。">Request counts include retries. Batch totals include previous attempts. Choose failed files from one batch on this page, restore the batch and check its template before confirming a retry.</div>
+            <div id="taskCenterList"></div>
+            <div class="history-actions">
+              <button class="btn" type="button" id="taskCenterPrev" data-zh="上一页">Previous</button>
+              <span id="taskCenterPage"></span>
+              <button class="btn" type="button" id="taskCenterNext" data-zh="下一页">Next</button>
+              <button class="btn" type="button" id="taskCenterSelect" data-zh="选中本页同批可重试项">Select this batch on this page</button>
+              <button class="btn" type="button" id="taskCenterClear" data-zh="清空选择">Clear selection</button>
+              <button class="btn primary" type="button" id="taskCenterReview" disabled data-zh="恢复并核对所选任务">Restore and review</button>
+            </div>
+            <div id="taskCenterStatus" role="status" class="usage-line"></div>
+          </div>
           <div id="batchHistoryDetails" class="hidden">
             <div class="history-actions">
               <label for="batchHistorySelect" data-zh="本机服务保留的批次">Batches on this server</label>
@@ -2876,6 +2926,7 @@
             <div data-zh="当前任务进度">Task progress</div>
             <div class="progress-status" id="simpleProgressStatus">0%</div>
           </div>
+          <div id="simpleProgressUsage" class="usage-line"></div>
           <div class="bar">
             <div class="bar-inner" id="simpleProgressBar"></div>
           </div>
@@ -2949,6 +3000,7 @@
               <div data-zh="当前任务状态">Task status</div>
               <div class="progress-status" id="progressStatus" data-zh="未开始">Not started</div>
             </div>
+            <div id="progressUsage" class="usage-line"></div>
 
             <div class="bar">
               <div class="bar-inner" id="progressBar"></div>
@@ -3184,7 +3236,9 @@
           <div class="batch-filters">
             <select id="batchStatusFilter" aria-label="Filter files by status" data-zh-aria-label="按文件状态筛选">
               <option value="all" data-zh="全部文件">All files</option>
+              <option id="batchChosenOption" value="selected" hidden data-zh="任务中心所选文件">Selected in task center</option>
               <option value="failed" data-zh="全部未成功项">All unsuccessful</option>
+              <option value="error" data-zh="仅解析失败">Parsing failures only</option>
               <option value="interrupted" data-zh="仅中断">Interrupted only</option>
               <option value="timed_out" data-zh="仅超时">Timed out only</option>
               <option value="cancelled" data-zh="仅取消">Cancelled only</option>
@@ -3201,6 +3255,7 @@
           </div>
           <div id="batchFailures"></div>
           <div class="control-row hidden" id="batchActions">
+            <button class="btn primary hidden" type="button" id="retryFilteredBtn" disabled>Retry matches only</button>
             <button class="btn primary" type="button" id="retryFailedBtn" data-zh="仅重试失败文件">Retry failed files only</button>
             <button class="btn" type="button" id="exportSuccessfulBtn" data-zh="仅导出成功文件">Export successful files only</button>
           </div>
@@ -3297,6 +3352,11 @@
         "任务不存在或已丢失": "Task not found.",
         "任务已取消。": "Task cancelled.",
         "任务超时，请手动重试提取。": "Task timed out. Retry extraction.",
+        "今日模型请求次数已达预算上限。": "Daily model request budget reached.",
+        "今日模型 Token 用量已达预算上限。": "Daily model token budget reached.",
+        "每日模型预算配置无效。": "Invalid daily model budget configuration.",
+        "无法检查模型用量，请检查数据库。": "Could not check model usage. Check the database.",
+        "无法记录模型用量，请检查数据库。": "Could not record model usage. Check the database.",
         "正在处理的任务过多，请稍后重试。": "Too many active parsing tasks. Retry later.",
         "解析器意外停止，请重试提取。": "The parser stopped unexpectedly. Retry extraction.",
         "无法启动解析器，请稍后重试。": "Could not start the parser. Retry later.",
@@ -3902,6 +3962,7 @@
     const batchFailures = document.getElementById("batchFailures");
     const batchActions = document.getElementById("batchActions");
     const retryFailedBtn = document.getElementById("retryFailedBtn");
+    const retryFilteredBtn = document.getElementById("retryFilteredBtn");
     const exportSuccessfulBtn = document.getElementById("exportSuccessfulBtn");
 
     const progressBar = document.getElementById("progressBar");
@@ -5935,6 +5996,248 @@
     const historyControl = id => document.getElementById("batchHistory" + id);
     const batchList = { limit: 20, offset: 0, total: 0, batches: [], selected: 0, busy: false, open: false };
 
+    const usageCount = value => Number.isSafeInteger(value) && value >= 0;
+
+    function usageSummary(usage, daily = false) {
+      if (!usageCount(usage?.requests)) return null;
+      const requests = usage.requests;
+      const tokens = usageCount(usage.total_tokens) ? usage.total_tokens : "—";
+      const retries = usageCount(usage.retries) ? usage.retries : "—";
+      function limit(value, zh) {
+        if (!daily) return "";
+        if (usageCount(value) && value > 0) return " / " + value;
+        if (usage.blocked_by === "configuration") return " / —";
+        return zh ? " / 不限" : " / unlimited";
+      }
+      function describe(zh) {
+        const parts = [(zh ? "请求 " : "Requests ") + requests + limit(usage.request_limit, zh),
+          (zh ? "重试 " : "Retries ") + retries, "Tokens " + tokens + limit(usage.token_limit, zh)];
+        if (usageCount(usage.input_tokens)) parts.push((zh ? "已报输入 " : "Reported input ") + usage.input_tokens);
+        if (usageCount(usage.output_tokens)) parts.push((zh ? "已报输出 " : "Reported output ") + usage.output_tokens);
+        if (requests && (usage.unreported_requests > 0 || tokens === "—")) {
+          const reported = usageCount(usage.reported_requests) ? usage.reported_requests : "—";
+          const missing = usageCount(usage.unreported_requests) ? usage.unreported_requests : requests;
+          parts.push(zh ? reported + "/" + requests + " 次请求上报总量，" + missing + " 次未上报总量，预算仅统计已知总量" :
+            reported + "/" + requests + " totals reported, " + missing + " not reported. Only known totals count toward the token budget.");
+        }
+        return parts.join(" · ");
+      }
+      return ui.msg(describe(true), describe(false));
+    }
+
+    function dailyUsageText(daily) {
+      const usage = usageSummary(daily, true);
+      if (!usage) return ui.choose("当日用量暂不可用。", "Today's usage is unavailable.");
+      const reason = daily.blocked_by === "configuration" ? "Invalid daily model budget configuration."
+        : daily.blocked_by === "requests" ? "Daily model request budget reached."
+        : daily.blocked_by === "tokens" ? "Daily model token budget reached." : "";
+      let status = daily.blocked
+        ? ui.choose("新模型请求已暂停。", "New model requests are blocked. ") + ui.text(reason)
+        : ui.choose("可继续请求模型。", "Model requests are allowed.");
+      if (daily.blocked_by === "configuration") status += ui.choose("请检查每日请求次数和 Token 预算配置。",
+        " Check the daily request and token limits.");
+      return [ui.choose("服务端当日 ", "Server day ") + daily.date, ui.text(usage), status].join(" · ");
+    }
+
+    const centerControl = id => document.getElementById("taskCenter" + id);
+    const taskCenter = { open: false, version: 0, busy: false, limit: 20, offset: 0, total: 0,
+      tasks: [], daily: null, selected: new Set(), notice: null };
+
+    function invalidateTaskCenter() {
+      taskCenter.version++;
+      Object.assign(taskCenter, { busy: false, tasks: [], daily: null, total: 0, offset: 0,
+        notice: ui.msg("请刷新任务与用量。", "Refresh to see current tasks and usage.") });
+      taskCenter.selected.clear();
+      renderTaskCenter();
+    }
+
+    function canSelectTask(task) {
+      return task?.retryable === true && Boolean(task.batch_id) && isFailedStatus(task.status);
+    }
+
+    function selectedBatch() {
+      const eligible = taskCenter.tasks.filter(canSelectTask);
+      const selected = eligible.find(task => taskCenter.selected.has(task.task_id));
+      if (selected) return selected.batch_id;
+      const batches = new Set(eligible.map(task => task.batch_id));
+      return batches.size === 1 ? eligible[0].batch_id : "";
+    }
+
+    function updateTaskSelection() {
+      const { tasks, selected, busy } = taskCenter;
+      const batch = selectedBatch();
+      for (const box of centerControl("List").querySelectorAll("input[data-index]")) {
+        const task = tasks[box.dataset.index];
+        box.checked = selected.has(task.task_id);
+        box.disabled = busy || (batch && task.batch_id !== batch);
+      }
+      centerControl("Select").disabled = busy || !batch;
+      centerControl("Clear").disabled = busy || !selected.size;
+      centerControl("Review").disabled = busy || !selected.size;
+      ui.set(centerControl("Review"), ui.msg("恢复并核对所选 " + selected.size + " 项", "Restore and review (" + selected.size + ")"));
+      let notice = taskCenter.notice;
+      if (!notice && selected.size) notice = ui.msg("已选择批次 " + batch + "。确认重试前不会提交文件。",
+        "Selected batch " + batch + ". No files will be submitted until you confirm the retry.");
+      if (!notice && !batch && tasks.some(canSelectTask)) notice = ui.msg("请先勾选一个文件以确定批次。", "Choose one file to select its batch.");
+      ui.set(centerControl("Status"), notice || "");
+    }
+
+    function taskCenterRow(task, index) {
+      const status = task.status === "parsed" ? ui.choose("已解析", "Parsed")
+        : task.status === "completed" ? ui.choose("已保存", "Saved") : taskStatusLabel(task.status);
+      const category = failureGuidance[failureCategory(task)];
+      const state = [status, ui.text(taskMetric(task)), category && ui.text(category.label)].filter(Boolean).join(" · ");
+      const time = task.created_at && new Date(task.created_at);
+      const when = time && Number.isFinite(time.getTime()) ? time.toLocaleString(ui.choose("zh-CN", "en-US")) : "—";
+      const detached = !task.batch_id && isFailedStatus(task.status);
+      const batch = task.batch_id ? ui.choose("批次 ", "Batch ") + task.batch_id
+        : detached ? ui.choose("无关联的当前批次（只读）", "No current batch (read-only)") : ui.choose("单独任务", "Individual task");
+      const meta = [batch, task.template_name, task.sheet_name].filter(Boolean).join(" · ");
+      const usage = ui.text(usageSummary(task.usage)) || ui.choose("用量未上报或无记录", "Usage not reported or unavailable");
+      const total = ui.text(usageSummary(task.batch_usage));
+      const select = canSelectTask(task) ? '<input type="checkbox" data-index="' + index + '" aria-label="' +
+        escapeHtml(ui.choose("选择 ", "Select ") + task.filename) + '">' : "<span></span>";
+      const unavailable = detached
+        ? ui.choose("请先核对是否已有重试结果。若仍需提取，请重新选择原文件。",
+            "Check for a newer retry result before uploading the source file again.")
+        : isFailedStatus(task.status) && !canSelectTask(task)
+        ? ui.choose("无法从此处重试，请重新选择原文件。", "Retry unavailable here. Select the source file again.") : "";
+      return '<div class="task-center-row">' + select + '<span><strong>' + escapeHtml(task.filename) + '</strong>' +
+        '<small>' + escapeHtml(when + " · " + task.task_id) + '</small>' + escapeHtml(state) +
+        '<small>' + escapeHtml(meta) + '</small><small>' + escapeHtml(unavailable) + '</small></span>' +
+        '<span>' + escapeHtml(ui.choose("任务用量 · ", "Task usage · ") + usage) +
+        (total ? '<small>' + escapeHtml(ui.choose("批次合计 · ", "Batch total · ") + total) + '</small>' : "") +
+        (category ? '<small>' + escapeHtml(ui.text(category.action)) + '</small>' : "") + '</span></div>';
+    }
+
+    function renderTaskCenter() {
+      const { tasks, total, offset, limit, busy, daily } = taskCenter;
+      const category = centerControl("Category");
+      const selected = category.value || "all";
+      category.innerHTML = '<option value="all">' + ui.choose("全部类别", "All categories") + '</option>' +
+        Object.entries(failureGuidance).map(([key, item]) =>
+          '<option value="' + key + '">' + escapeHtml(ui.text(item.label)) + '</option>').join("");
+      category.value = selected;
+      const usage = centerControl("Daily");
+      usage.classList.toggle("hidden", !daily && !tasks.length && !total);
+      usage.classList.toggle("blocked", Boolean(daily?.blocked));
+      usage.textContent = dailyUsageText(daily);
+      centerControl("List").innerHTML = tasks.map(taskCenterRow).join("");
+      centerControl("Page").textContent = tasks.length ? (offset + 1) + "–" + (offset + tasks.length) + " / " + total : "";
+      centerControl("Prev").disabled = busy || !offset;
+      centerControl("Next").disabled = busy || offset + limit >= total;
+      centerControl("Refresh").disabled = category.disabled = centerControl("State").disabled = busy;
+      updateTaskSelection();
+    }
+
+    async function loadTaskCenter(offset = 0) {
+      if (!taskCenter.open || taskCenter.busy) return;
+      const query = new URLSearchParams({ limit: taskCenter.limit, offset });
+      const status = centerControl("State").value;
+      const category = centerControl("Category").value;
+      if (status && status !== "all") query.set("status", status);
+      if (category && category !== "all") query.set("error_category", category);
+      const version = ++taskCenter.version;
+      taskCenter.selected.clear();
+      Object.assign(taskCenter, { busy: true, daily: null, tasks: [], total: 0, offset,
+        notice: ui.msg("正在读取任务与用量…", "Loading tasks and usage…") });
+      renderTaskCenter();
+      try {
+        const data = await apiJson(API_BASE + "/tasks?" + query);
+        if (version !== taskCenter.version) return;
+        if (!Array.isArray(data.tasks) || !usageCount(data.total) ||
+            data.tasks.some(task => !task?.task_id || !task.filename || !task.status)) {
+          throw ui.error("任务列表无效，请刷新。", "Invalid task list. Refresh and try again.");
+        }
+        Object.assign(taskCenter, { tasks: data.tasks, total: data.total, daily: data.daily_usage,
+          notice: data.tasks.length ? null : ui.msg("没有符合条件的任务。", "No matching tasks.") });
+      } catch (error) {
+        if (version !== taskCenter.version) return;
+        taskCenter.notice = ui.failure("任务读取失败", "Could not load tasks", error);
+      }
+      taskCenter.busy = false;
+      renderTaskCenter();
+    }
+
+    function toggleTaskCenter(open) {
+      taskCenter.open = open;
+      centerControl("Panel").classList.toggle("hidden", !open);
+      centerControl("Toggle").setAttribute("aria-expanded", String(open));
+      if (open) return loadTaskCenter();
+      invalidateTaskCenter();
+    }
+
+    centerControl("Toggle").addEventListener("click", () => toggleTaskCenter(!taskCenter.open));
+    centerControl("Refresh").addEventListener("click", () => loadTaskCenter(taskCenter.offset));
+    centerControl("Prev").addEventListener("click", () => loadTaskCenter(Math.max(0, taskCenter.offset - taskCenter.limit)));
+    centerControl("Next").addEventListener("click", () => loadTaskCenter(taskCenter.offset + taskCenter.limit));
+    for (const id of ["State", "Category"]) centerControl(id).addEventListener("change", () => loadTaskCenter());
+    centerControl("List").addEventListener("change", event => {
+      const task = taskCenter.tasks[event.target.dataset.index];
+      if (taskCenter.busy || !canSelectTask(task) || (taskCenter.selected.size && task.batch_id !== selectedBatch())) return;
+      if (event.target.checked) taskCenter.selected.add(task.task_id);
+      else taskCenter.selected.delete(task.task_id);
+      taskCenter.notice = null;
+      updateTaskSelection();
+    });
+    centerControl("Select").addEventListener("click", () => {
+      if (centerControl("Select").disabled) return;
+      const batch = selectedBatch();
+      for (const task of taskCenter.tasks) if (task.batch_id === batch && canSelectTask(task)) taskCenter.selected.add(task.task_id);
+      taskCenter.notice = null;
+      updateTaskSelection();
+    });
+    centerControl("Clear").addEventListener("click", () => {
+      if (taskCenter.busy) return;
+      taskCenter.selected.clear();
+      taskCenter.notice = null;
+      updateTaskSelection();
+    });
+
+    function trackingActive() {
+      return ["running", "paused"].includes(runState) || activeRun?.exporting;
+    }
+
+    centerControl("Review").addEventListener("click", async () => {
+      if (!taskCenter.open || taskCenter.busy || !taskCenter.selected.size) return;
+      if (trackingActive()) {
+        taskCenter.notice = ui.msg("请先等待当前任务完成或停止跟踪。", "Wait for current tasks to finish or stop tracking first.");
+        updateTaskSelection();
+        return;
+      }
+      const previous = activeRun;
+      if ((docUndoStack.length || mappingReview?.overrides.size) && !confirm(ui.choose(
+        "恢复批次会清除当前编辑和手动映射。继续吗？", "Restoring the batch clears current edits and manual mappings. Continue?"))) return;
+      const id = selectedBatch();
+      const selected = taskCenter.tasks.filter(task => taskCenter.selected.has(task.task_id));
+      const version = ++taskCenter.version;
+      taskCenter.busy = true;
+      taskCenter.notice = ui.msg("正在核对所选任务…", "Checking selected tasks…");
+      renderTaskCenter();
+      try {
+        const batch = await apiJson(API_BASE + "/batches/" + encodeURIComponent(id));
+        if (version !== taskCenter.version) return;
+        const record = batchRecordFromServer(batch);
+        const byId = new Map(batch.tasks.map(task => [task.task_id, task]));
+        if (previous !== activeRun || trackingActive() || record.serverBatchId !== id ||
+            selected.some(task => {
+              const fresh = byId.get(task.task_id);
+              return !fresh?.retryable || fresh.status !== task.status || fresh.filename !== task.filename ||
+                fresh.error_category !== task.error_category;
+            })) {
+          throw ui.error("任务或批次已变化，请刷新任务中心。", "Tasks or batch changed. Refresh the task center.");
+        }
+        const selection = new Set(taskCenter.selected);
+        restoreBatchRecord(record, selection);
+        toggleTaskCenter(false);
+      } catch (error) {
+        if (version !== taskCenter.version) return;
+        taskCenter.notice = ui.failure("无法恢复所选任务", "Could not restore selected tasks", error);
+        taskCenter.busy = false;
+        renderTaskCenter();
+      }
+    });
+
     function renderBatchHistory() {
       const { limit, offset, total, batches, selected, busy } = batchList;
       const selector = historyControl("Select");
@@ -5965,10 +6268,12 @@
       } else if (batch) {
         const files = batch.tasks.map(task => {
           const category = failureCategory(task);
-          return [task.filename, taskStatusLabel(task.status), ui.text(taskMetric(task)),
+          return [task.filename, taskStatusLabel(task.status), ui.text(taskMetric(task)), ui.text(usageSummary(task.usage)),
             category && ui.text(failureGuidance[category].label)].filter(Boolean).join(" · ");
         });
+        const usage = ui.text(usageSummary(batch.usage));
         const label = batch.batch_id + (batch.sheet_name ? " · " + batch.sheet_name : "") +
+          (usage ? ui.choose(" · 批次合计（含历史尝试） · ", " · Batch total including previous attempts · ") + usage : "") +
           ui.choose("（上次查询）", " (last checked)") + "\n" + files.join("\n");
         ui.set(historyControl("Status"), !batch.recoverable
           ? ui.msg("旧批次仅支持查看和导出。" + label, "Older batch. View and export only. " + label)
@@ -5982,10 +6287,9 @@
       if (batchList.busy) return;
       const status = historyControl("Status");
       const previous = activeRun;
-      const busyRun = () => ["running", "paused"].includes(runState) || activeRun?.exporting;
       if (restore) {
         if (!batchList.batches.length) return;
-        if (busyRun()) {
+        if (trackingActive()) {
           ui.set(status, ui.msg("请先等待当前批次完成或停止跟踪，再恢复其他批次。",
             "Wait for this batch to finish or stop tracking it before restoring another."));
           return;
@@ -6000,7 +6304,7 @@
         if (restore) {
           const id = batchList.batches[batchList.selected].batch_id;
           const batch = await apiJson(API_BASE + "/batches/" + encodeURIComponent(id));
-          if (previous !== activeRun || busyRun() || !batchList.open) return;
+          if (previous !== activeRun || trackingActive() || !batchList.open) return;
           if (batch.batch_id !== id) throw ui.error("批次信息不一致，请刷新列表。", "Batch changed. Refresh the list.");
           restoreBatchRecord(batchRecordFromServer(batch));
           toggleBatchHistory(false);
@@ -6063,6 +6367,7 @@
     for (const id of ["languageSelect", "llmGatewayLanguageSelect"]) {
       document.getElementById(id).addEventListener("change", () => {
         if (batchList.open) renderBatchHistory();
+        if (taskCenter.open) renderTaskCenter();
         if (activeRun) updateBatchRecord();
       });
     }
@@ -6118,6 +6423,11 @@
       const messages = [];
       if (run.restored) {
         messages.push(ui.msg("已在本标签页恢复批次。", "Batch restored in this tab."));
+        if (run.retrySelection) {
+          const count = run.retrySelection.size;
+          messages.push(ui.msg("已预选任务中心的 " + count + " 个文件。核对下方明细后点击“仅重试筛选项”。",
+            ui.count(count, "file") + " selected in the task center. Review the list below and choose “Retry matches only”."));
+        }
         if (run.sheetName) messages.push(ui.msg("原工作表为“" + run.sheetName + "”。", "Original worksheet: " + run.sheetName + "."));
         const failed = run.jobs.filter(job => taskFailed(job) && !job.result.readError);
         const missing = failed.filter(job => !run.serverBatchId || job.unavailable);
@@ -6221,9 +6531,9 @@
       restoreBatchRecord(record);
     }
 
-    function restoreBatchRecord(record) {
+    function restoreBatchRecord(record, retrySelection = null) {
       const run = {
-        mode: record.mode, restored: true, pauseVersion: 0,
+        mode: record.mode, restored: true, pauseVersion: 0, retrySelection,
         jobs: record.jobs.map(({ task_id, name, unavailable, phase, metric }) =>
           ({ task_id, name, unavailable, phase: pendingPhase(phase), metric: !record.paused && record.serverBatchId ? metric : null,
             file: null, result: null })),
@@ -6245,6 +6555,10 @@
       updateExportButtonByTemplate(null, activeOutputTemplateKind);
       setOutputFormat("auto");
       setMode(run.mode);
+      if (retrySelection) {
+        document.getElementById("batchChosenOption").hidden = false;
+        batchStatusFilter.value = "selected";
+      }
       pollTasks(run.mode, run);
     }
 
@@ -6299,7 +6613,12 @@
         ? ui.msg(ui.chinese(label) + " · " + metric.zh, ui.english(label) + " · " + metric.en)
         : label;
       ui.set(progressStatus, withMetric(statusText));
-      ui.set(document.getElementById("traceElapsed"), runState === "done" && metric ? metric : "");
+      const usage = jobs.length === 1 ? jobs[0].usage : null;
+      ui.set(document.getElementById("simpleProgressUsage"), usage || "");
+      ui.set(document.getElementById("progressUsage"), usage || "");
+      const summary = [metric, usage].filter(Boolean);
+      ui.set(document.getElementById("traceElapsed"), runState === "done"
+        ? ui.msg(summary.map(x => x.zh).join(" · "), summary.map(x => x.en).join(" · ")) : "");
       const stages = [10, 35, 70, 100];
       const currentStep = stages.findIndex(limit => progress < limit);
       const stepStatus = waiting ? statusText : runState === "running" ? "处理中" :
@@ -10553,6 +10872,7 @@
     function resetTaskState(job, task) {
       job.phase = pendingPhase(task?.status);
       job.metric = taskMetric(task);
+      job.usage = usageSummary(task?.usage);
       job.result = null;
     }
 
@@ -10602,6 +10922,10 @@
     }
 
     const failureGuidance = {
+      budget_exceeded: {
+        label: ui.msg("每日预算限制", "Daily budget"),
+        action: ui.msg("检查每日预算配置，或等次日额度重置后重试。", "Check the daily budget settings or retry after the next daily reset.")
+      },
       rate_limit: {
         label: ui.msg("请求限流", "Rate limit"),
         action: ui.msg("检查剩余额度并降低请求频率，稍后重试。", "Check the remaining quota and reduce the request rate. Retry later.")
@@ -10684,22 +11008,32 @@
       const selected = batchStatusFilter.value || "all";
       const query = batchFileSearch.value.trim().toLowerCase();
       const lines = [];
+      const matches = [];
       for (const job of jobs) {
         const status = taskFailed(job) ? "failed" : taskSucceeded(job) ? "succeeded" : "pending";
         const outcome = job.result?.status || job.phase;
         if (selected !== "all" && selected !== status && selected !== outcome &&
+            !(selected === "selected" && activeRun.retrySelection?.has(job.task_id)) &&
             selected !== "category:" + failureCategory(job.result)) continue;
         const name = jobFilename(job);
         const reason = status === "failed" ? taskFailureReason(job.result) : "";
         if (query && !(name + " " + reason).toLowerCase().includes(query)) continue;
         const label = job.task_id ? taskStatusLabel(outcome) : ui.choose("等待提交", "Awaiting submission");
-        lines.push(name + " — " + [label, ui.text(job.metric), reason].filter(Boolean).join(" · "));
+        lines.push(name + " — " + [label, ui.text(job.metric), ui.text(job.usage), reason].filter(Boolean).join(" · "));
+        if (canRetryJob(activeRun, job)) matches.push(job);
       }
+      const scoped = jobs.length > 1 && (selected !== "all" || query !== "");
+      retryFilteredBtn.classList.toggle("hidden", jobs.length < 2);
+      retryFilteredBtn.disabled = !scoped || !matches.length || runState !== "error" || jobs.some(job => !job.result);
+      ui.set(retryFilteredBtn, scoped
+        ? ui.msg("仅重试筛选项（" + matches.length + "）", "Retry matches only (" + matches.length + ")")
+        : ui.msg("仅重试筛选项（请先筛选）", "Retry matches only (set a filter)"));
       ui.set(batchMatchCount, ui.msg(`显示 ${lines.length} / ${jobs.length} 个文件`, `Showing ${lines.length} of ${jobs.length} files`));
       batchFailures.classList.toggle("failed", (selected === "failed" || isFailedStatus(selected) ||
         selected.startsWith("category:")) && lines.length > 0);
       const text = lines.join("\n") || ui.choose("没有符合条件的文件。", "No files match these filters.");
       if (batchFailures.textContent !== text) batchFailures.textContent = text;
+      return matches;
     }
 
     batchFileSearch.addEventListener("input", filterBatchFiles);
@@ -10711,6 +11045,7 @@
       const show = (jobs.length > 1 || retrySingle) && runState !== "idle" && runState !== "stopped"
         && (runState !== "error" || jobs.some(job => job.task_id));
       batchFeedback.classList.toggle("hidden", !show);
+      document.getElementById("batchChosenOption").hidden = !activeRun?.retrySelection;
       if (!show) {
         ui.set(batchSummary, "");
         batchStatusFilter.value = "all";
@@ -10720,7 +11055,7 @@
         ui.set(batchMatchCount, "");
         batchFailures.textContent = "";
         batchActions.classList.add("hidden");
-        retryFailedBtn.disabled = exportSuccessfulBtn.disabled = true;
+        retryFilteredBtn.disabled = retryFailedBtn.disabled = exportSuccessfulBtn.disabled = true;
         return;
       }
       const failed = jobs.filter(taskFailed);
@@ -10750,9 +11085,7 @@
       const retryable = failed.filter(job => canRetryJob(activeRun, job));
       retryFailedBtn.disabled = !review || !retryable.length;
       ui.set(retryFailedBtn, retrySingle ? ui.msg("重新上传并提取", "Upload again and retry") :
-        retryable.length && (extra.total || retryable.length < failed.length)
-        ? ui.msg(`重试可恢复的 ${retryable.length} 项`, `Retry ${retryable.length} available`)
-        : ui.msg("重试失败文件", "Retry failed files"));
+        ui.msg("重试全部可重试项（" + retryable.length + "）", "Retry all available (" + retryable.length + ")"));
       exportSuccessfulBtn.disabled = !review || !count || Boolean(needsOutputTemplate(activeRun));
       exportSuccessfulBtn.classList.toggle("hidden", !count);
       ui.set(exportSuccessfulBtn, ui.msg(`仅导出成功的 ${count} 个文件`, `Export only ${ui.count(count, "successful file")}`));
@@ -10762,18 +11095,38 @@
       document.getElementById(id).addEventListener("change", refreshBatchFeedback);
     }
 
-    retryFailedBtn.addEventListener("click", async () => {
+    retryFailedBtn.addEventListener("click", () => retryBatchFiles(false));
+    retryFilteredBtn.addEventListener("click", () => retryBatchFiles(true));
+
+    async function retryBatchFiles(filtered) {
       if (runState !== "error" || retryFailedBtn.disabled || !activeRun) return;
+      const retryable = filtered ? filterBatchFiles() : activeRun.jobs.filter(job => canRetryJob(activeRun, job));
+      if (!retryable.length || (filtered && retryFilteredBtn.disabled)) return;
+      const targets = new Set(retryable);
+      if (filtered || activeRun.retrySelection) {
+        const id = activeRun.serverBatchId || currentBatchId;
+        const title = filtered ? ui.choose("仅重试筛选项", "Retry matches only") : ui.choose("重试全部可重试项", "Retry all available");
+        const names = retryable.map(job => jobFilename(job) + " (" + job.task_id + ")").join("\n");
+        const scope = [id, activeRun.templateName, activeRun.sheetName].filter(Boolean).join(" · ");
+        if (!confirm([title + " (" + targets.size + ")", scope, names,
+          ui.choose("其他文件保持不变。继续吗？", "Other files will stay unchanged. Continue?")].filter(Boolean).join("\n"))) return;
+      }
       const previous = activeRun.jobs;
+      const selection = activeRun.retrySelection;
+      const previousFilter = batchStatusFilter.value;
+      const previousQuery = batchFileSearch.value;
       const failed = [];
       const jobs = previous.map(job => {
-        if (!canRetryJob(activeRun, job)) return job;
-        const retry = { ...job, phase: "", metric: null, result: null };
+        if (!targets.has(job)) return job;
+        const retry = { ...job, phase: "", metric: null, usage: null, result: null };
         // A failed GET does not mean parsing failed. Recheck its existing ID.
         if (!job.result.readError) failed.push(retry);
         return retry;
       });
-      const run = { ...activeRun, jobs, timer: null, pauseVersion: 0 };
+      const run = { ...activeRun, jobs, retrySelection: null, timer: null, pauseVersion: 0 };
+      batchStatusFilter.value = "all";
+      batchFileSearch.value = "";
+      invalidateTaskCenter();
       activeRun = run;
       runState = "running";
       progress = 0;
@@ -10789,21 +11142,25 @@
       } catch (error) {
         if (run !== activeRun) return;
         run.jobs = previous;
+        run.retrySelection = selection;
         if (run.serverBatchId && error.message === "The source file is unavailable. Select the failed file again.") {
           const unavailable = new Set(failed.map(job => job.task_id));
           previous.forEach(job => { if (unavailable.has(job.task_id)) job.unavailable = true; });
         }
         runState = "error";
         refreshProgress();
+        batchStatusFilter.value = previousFilter;
+        batchFileSearch.value = previousQuery;
+        filterBatchFiles();
         alert(ui.text(ui.failure("重试提交失败", "Could not retry failed files", error)));
       }
-    });
+    }
 
     function publishResults(run, jobs) {
       currentTaskIds = jobs.map(job => job.task_id);
       currentResults = jobs.map(({ task_id, result }) => {
         // Strip only response metadata. Identically named user fields inside rows/fields are data.
-        const { queue_scope, queue_position, batch_position, elapsed_seconds, error_category, ...payload } = result;
+        const { queue_scope, queue_position, batch_position, elapsed_seconds, error_category, usage, batch_usage, daily_usage, ...payload } = result;
         return { task_id, result: payload };
       });
       renderResults();
@@ -10921,7 +11278,9 @@
             runState = "error";
             refreshProgress();
             if (total === 1 && failed[0].result.status === "error") alert(ui.text(ui.failure("解析失败", "Parsing failed", taskFailureReason(failed[0].result))));
-            else batchFeedback.scrollIntoView?.({ block: "nearest" });
+            else if (run.retrySelection && !resumeTemplateBtn.classList.contains("hidden")) {
+              batchResumePanel.scrollIntoView?.({ block: "nearest" });
+            } else batchFeedback.scrollIntoView?.({ block: "nearest" });
             return;
           }
 
@@ -11122,6 +11481,7 @@
       }
 
       const run = { pauseVersion: 0, mode, jobs: files.map(file => ({ file, task_id: "", result: null })) };
+      invalidateTaskCenter();
       forgetBatchRecord();
       activeRun = run;
       try {

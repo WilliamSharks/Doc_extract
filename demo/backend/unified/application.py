@@ -94,7 +94,7 @@ def __dir__():
 
 # ==================== UNIFIED PUBLIC ROUTER ====================
 from fastapi import UploadFile, File, Form, Depends, BackgroundTasks, HTTPException, Body, Request, Response, Query
-from backend import batch_history, storage_cleanup
+from backend import batch_history, model_usage, storage_cleanup
 from backend.api_security import EXPORT_SUMMARY_HEADER, LOCAL_SESSION_COOKIE, LOCAL_SESSION_PATH, create_app
 from backend.database import BatchResult
 from backend.file_storage import (
@@ -102,10 +102,10 @@ from backend.file_storage import (
     safe_filename, store_sources, stored_history_path, validate_upload, queue_parse, TEMPLATE_TYPES,
 )
 from backend.local_config import PROJECT_ROOT, delete_model_settings, save_provider
-from backend.model_endpoint import model_http_client, validate_base_url
+from backend.model_endpoint import ModelRequestError, model_http_client, validate_base_url
 from backend.parser import DocumentReadError, read_text_file
 from backend.template_matching import detail_rows, parse_mapping
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from pathlib import Path
@@ -225,6 +225,8 @@ def test_llm_connection(payload: dict = Body(...)):
         reply = response.json()["choices"][0]["message"]["content"]
         if not isinstance(reply, str) or not reply.strip():
             return {"ok": False, "error": "The model service did not return a valid reply."}
+    except ModelRequestError as exc:
+        return {"ok": False, "error": str(exc), "error_category": exc.category}
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
         return {"ok": False, "error": "Connection failed or the model service returned an invalid response."}
     return {"ok": True, "provider_type": config["provider_type"], "provider": config["provider"],
@@ -965,6 +967,20 @@ async def batch_parse_documents(
     background_tasks.add_task(batch_history.release_requirement, batch_id, [job["task_id"] for job in tasks])
     return {"message": f"Files received and queued for processing: {len(tasks)}.",
             "batch_id": batch_id, "tasks": tasks, "recoverable": True, "sheet_name": sheet_name}
+
+
+@app.get("/tasks")
+def list_tasks(response: Response, limit: int = Query(20, ge=1, le=100),
+               offset: int = Query(0, ge=0, le=2**63 - 1), status: str | None = Query(None),
+               error_category: str | None = Query(None), db: Session = Depends(main_excel.get_db)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return batch_history.task_page(db, limit, offset, status, error_category)
+
+
+@app.get("/usage/today")
+def get_daily_usage(response: Response, db: Session = Depends(main_excel.get_db)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return model_usage.today(db)
 
 
 @app.get("/batches")
@@ -2514,6 +2530,9 @@ async def ai_adjust_table_edit(payload: dict = Body(...)):
     try:
         adjusted = await run_in_threadpool(_call_ai_adjust_table, rows=rows, command=command,
                                            engine_name=engine_name, selection=selection)
+    except ModelRequestError as exc:
+        status = 429 if isinstance(exc, model_usage.BudgetExceeded) else 500
+        return JSONResponse(status_code=status, content={"detail": str(exc), "error_category": exc.category})
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"AI table edit failed: {exc}") from exc
 

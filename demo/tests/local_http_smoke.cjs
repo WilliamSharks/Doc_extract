@@ -1,4 +1,4 @@
-// Use the served page's session and API scripts. No external scripts or model calls.
+// Use the served page's session and API scripts. The server mocks the model transport.
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 
@@ -58,10 +58,97 @@ async function loadApi() {
   };
 }
 
+async function waitUntilSettled(api, path) {
+  const until = Date.now() + 8000;
+  do {
+    const result = await api(path);
+    const tasks = result.tasks || [result];
+    if (tasks.every(task => !['queued', 'processing'].includes(task.status))) return result;
+    await new Promise(resolve => setTimeout(resolve, 40));
+  } while (Date.now() < until);
+  assert.fail(path + ' did not finish');
+}
+
+async function checkUsageAndRetry(api, submit) {
+  const before = await api('/usage/today');
+  assert.match(before.date, /^\d{4}-\d{2}-\d{2}$/);
+  assert.equal(before.blocked, false);
+  assert.equal(before.token_limit, null);
+  const form = new FormData();
+  for (const name of ['network-a.txt', 'format.txt', 'ok.txt', 'network-b.txt']) {
+    form.append('files', new Blob([name], { type: 'text/plain' }), name);
+  }
+  const batch = await api('/llm/parse/batch', { method: 'POST', body: form });
+  const url = '/batches/' + encodeURIComponent(batch.batch_id);
+  const initial = await waitUntilSettled(api, url);
+  const [first, format, success, last] = initial.tasks;
+  assert.deepEqual(initial.tasks.map(job => job.status), ['error', 'error', 'parsed', 'error']);
+  assert.equal(format.error_category, 'file_format');
+  assert.equal(success.usage.total_tokens, 7);
+  assert.equal(initial.usage.requests, 3);
+  assert.equal(initial.usage.unreported_requests, 2);
+  const entry = (await api('/batches')).batches.find(item => item.batch_id === batch.batch_id);
+  assert.deepEqual(entry.usage, initial.usage);
+  assert.deepEqual(entry.tasks.map(t => t.usage), initial.tasks.map(t => t.usage));
+
+  const query = '/tasks?status=error&error_category=network';
+  const filtered = await api(query + '&limit=20&offset=0');
+  assert.equal(filtered.total, 2);
+  assert.equal(filtered.daily_usage.requests, before.requests + 3);
+  const selected = filtered.tasks.filter(t => t.batch_id === batch.batch_id && t.retryable);
+  const ids = selected.map(job => job.task_id);
+  assert.deepEqual(ids.slice().sort(), [first.task_id, last.task_id].sort());
+  for (const task of selected) {
+    assert.equal(task.status, 'error');
+    assert.equal(task.error_category, 'network');
+    assert.equal(task.usage.requests, 1);
+    assert.equal(task.usage.total_tokens, null);
+    assert.deepEqual(task.batch_usage, initial.usage);
+  }
+  const page = await api(query + '&limit=1&offset=1');
+  assert.equal(page.total, filtered.total);
+  assert.deepEqual(page.tasks.map(t => t.task_id), ids.slice(1));
+
+  const retry = status => api(url + '/retry', {
+    method: 'POST', body: new URLSearchParams({task_ids: ids.join(',')})
+  }, status);
+  await retry(200);
+  const updated = await waitUntilSettled(api, url);
+  assert.deepEqual(updated.tasks.map(job => job.status), ['parsed', 'error', 'parsed', 'parsed']);
+  assert.deepEqual(updated.tasks.slice(1, 3).map(job => job.task_id), [format.task_id, success.task_id]);
+  assert.ok(updated.tasks.every(job => !ids.includes(job.task_id)));
+  assert.equal(updated.usage.requests, 5); // Includes both superseded attempts.
+  assert.equal(updated.usage.total_tokens, 21);
+  const old = await api(query);
+  assert.deepEqual(old.tasks.map(t => t.task_id), ids);
+  assert.ok(old.tasks.every(t => !t.retryable && t.batch_id === null));
+  await retry(409); // The same selection is stale after the server assigns replacement IDs.
+  const parsed = await api('/task/' + updated.tasks[0].task_id + '/result');
+  assert.deepEqual(parsed.usage, updated.tasks[0].usage);
+  assert.equal(parsed.usage.reported_requests, 1);
+  assert.equal(parsed.usage.total_tokens, 7);
+
+  const spent = await api('/usage/today');
+  assert.equal(spent.requests, before.requests + 5);
+  assert.equal(spent.request_limit, spent.requests);
+  assert.equal(spent.blocked, true);
+  assert.equal(spent.blocked_by, 'requests');
+  const extra = await submit('budget.txt');
+  const denied = await waitUntilSettled(api, extra + '/result');
+  assert.equal(denied.status, 'error');
+  assert.equal(denied.error_category, 'budget_exceeded');
+  assert.equal(denied.usage.requests, 0);
+  const blocked = await api('/tasks?status=failed&error_category=budget_exceeded');
+  assert.deepEqual(blocked.tasks.map(t => t.filename), ['budget.txt']);
+  assert.deepEqual(blocked.daily_usage, spent);
+}
+
 async function run() {
-  const denied = await localFetch('/llm/config/status');
-  assert.equal(denied.status, 401);
-  await denied.json();
+  for (const path of ['/llm/config/status', '/usage/today', '/tasks']) {
+    const denied = await localFetch(path);
+    assert.equal(denied.status, 401);
+    await denied.json();
+  }
   const api = await loadApi();
   const form = new FormData();
   form.append('file', new Blob(['document'], { type: 'text/plain' }), 'smoke.txt');
@@ -103,7 +190,7 @@ async function run() {
   // Real HTTP clients can read a queued response while the ASGI background task is still alive.
   async function submit(name) {
     const upload = new FormData();
-    upload.append('file', new Blob(['offline'], { type: 'text/plain' }), name);
+    upload.append('file', new Blob([name], { type: 'text/plain' }), name);
     const {task_id} = await api('/upload', { method: 'POST', body: upload });
     const body = new URLSearchParams({task_id, user_requirement:'city'});
     const receipt = await api('/llm/parse', { method: 'POST', body });
@@ -139,6 +226,7 @@ async function run() {
   assert.ok(stopped.elapsed_seconds >= running.elapsed_seconds);
   assert.equal(skipped.error_category, 'cancelled');
   assert.ok(!Object.hasOwn(skipped, 'queue_position') && !Object.hasOwn(skipped, 'elapsed_seconds'));
+  await checkUsageAndRetry(api, submit);
 }
 
 run().catch(error => { console.error(error); process.exitCode = 1; });

@@ -8,23 +8,26 @@ import re
 import uuid
 
 from fastapi import HTTPException, UploadFile
-from sqlalchemy import case, delete, func, insert, literal, select, update
+from sqlalchemy import case, delete, func, insert, literal, or_, select, update
 
+from backend import model_usage
 from backend.database import (
-    BatchResult, ParseBatch, ParseTask, ParseTaskMetrics, SessionLocal, insert_parse_tasks,
+    BatchResult, ParseBatch, ParseTask, ParseTaskMetrics, SessionLocal, TaskModelUsage, insert_parse_tasks,
     recover_interrupted, write_with_retry,
 )
 from backend.file_storage import (
-    PARSE_TEMPLATE_TYPES, classify_error, max_batch_files, max_upload_bytes, queue_positions, safe_filename, save_upload,
-    stored_history_path, validate_upload,
+    _ERROR_CATEGORIES, PARSE_TEMPLATE_TYPES, classify_error, max_batch_files, max_upload_bytes, queue_positions,
+    safe_filename, save_upload, stored_history_path, validate_upload,
 )
 
 _ID = re.compile(r'[a-zA-Z0-9_-]{1,64}')
 _CHANGED = 'The batch has changed. Refresh the batch history.'
 _UNAVAILABLE = 'The source file is unavailable. Select the failed file again.'
 _FINISHED = ('parsed', 'completed')
-_RUNNING = ('queued', 'processing', 'uploaded')
+_ACTIVE = ('queued', 'processing')
+_RUNNING = (*_ACTIVE, 'uploaded')
 _RETRYABLE = ('error', 'interrupted', 'timed_out', 'cancelled')
+_SUBMITTED = (*_ACTIVE, *_FINISHED, *_RETRYABLE)
 _REMOVED = 'removed'
 
 
@@ -38,7 +41,7 @@ def register(db, sources, mode, template_name, requirement, sheet_name=''):
 
     def write():
         db.execute(stmt)
-        insert_parse_tasks(db, sources, 'queued', result_json='')
+        insert_parse_tasks(db, sources, 'queued', result_json='', batch_id=batch_id)
 
     write_with_retry(db, write)
     return batch_id
@@ -104,23 +107,33 @@ def _jobs(record):
     return []
 
 
+def _task_query(*, observe=False):
+    stmt = select(ParseTask.task_id, ParseTask.file_name, ParseTask.file_path, ParseTask.status, ParseTask.created_at)
+    if not observe:
+        return stmt
+    # Only old failures need a bounded diagnostic for classification. Never
+    # copy successful result bodies into a history or task-center response.
+    legacy_error = case((
+        (ParseTask.status == 'error') & ParseTaskMetrics.error_category.is_(None),
+        func.substr(ParseTask.result_json, 1, 2048),
+    )).label('legacy_error')
+    return stmt.outerjoin(ParseTaskMetrics, ParseTaskMetrics.task_id == ParseTask.task_id).add_columns(
+        ParseTaskMetrics.started_at, ParseTaskMetrics.finished_at, ParseTaskMetrics.batch_position,
+        ParseTaskMetrics.error_category, legacy_error)
+
+
 def _tasks(db, ids, *, observe=False):
     tasks = {}
+    base = _task_query(observe=observe)
     for i in range(0, len(ids), 500):
-        stmt = select(ParseTask.task_id, ParseTask.file_name, ParseTask.file_path, ParseTask.status).where(
-            ParseTask.task_id.in_(ids[i:i + 500]))
-        if observe:
-            # Use compact metadata for new tasks. Only old failures need a bounded
-            # diagnostic for classification. Never fetch successful result bodies here.
-            legacy_error = case((
-                (ParseTask.status == 'error') & ParseTaskMetrics.error_category.is_(None),
-                func.substr(ParseTask.result_json, 1, 2048),
-            )).label("legacy_error")
-            stmt = stmt.outerjoin(ParseTaskMetrics, ParseTaskMetrics.task_id == ParseTask.task_id).add_columns(
-                ParseTaskMetrics.started_at, ParseTaskMetrics.finished_at, ParseTaskMetrics.batch_position,
-                ParseTaskMetrics.error_category, legacy_error)
+        stmt = base.where(ParseTask.task_id.in_(ids[i:i + 500]))
         tasks.update((row.task_id, row) for row in db.execute(stmt))
     return tasks
+
+
+def _category(task):
+    error = {'error_category': task.error_category} if task.error_category else task.legacy_error
+    return classify_error(error, task.status)
 
 
 def _observations(task, positions, batch_position=None):
@@ -136,8 +149,7 @@ def _observations(task, positions, batch_position=None):
         else:
             result['queue_scope'] = 'batch' if position else 'unknown'
     if task.status in _RETRYABLE:
-        error = {'error_category': task.error_category} if task.error_category else task.legacy_error
-        result['error_category'] = classify_error(error, task.status)
+        result['error_category'] = _category(task)
     # No clock is inferred from the upload timestamp or time spent offline before recovery.
     if task.started_at and task.status not in ('queued', 'uploaded', 'interrupted'):
         end = datetime.now(timezone.utc).replace(tzinfo=None) if task.status == 'processing' else task.finished_at
@@ -148,8 +160,12 @@ def _observations(task, positions, batch_position=None):
 
 def add_task_observations(db, task_id, result):
     """Attach live metadata to the response, keeping extracted rows and saved JSON intact."""
-    for key in ('batch_position', 'queue_scope', 'queue_position', 'elapsed_seconds', 'error_category'):
+    for key in ('batch_position', 'queue_scope', 'queue_position', 'elapsed_seconds', 'error_category',
+                'usage', 'batch_usage'):
         result.pop(key, None)
+    usage = model_usage.task_totals(db, [task_id]).get(task_id)
+    if usage is not None:
+        result['usage'] = usage
     task = _tasks(db, [task_id], observe=True).get(task_id)
     status = result.get('status')
     if task and status == task.status:
@@ -176,6 +192,114 @@ def _source(job, task):
     return None
 
 
+def _retryable(record, job, task):
+    return bool(record.has_requirement and task and task.status in _RETRYABLE and _source(job, task))
+
+
+def _task_rows(db, limit, offset, status, category):
+    """Paginate submitted tasks, including pre-metrics failures with recognizable errors."""
+    if status is not None and status not in (*_SUBMITTED, 'failed'):
+        raise HTTPException(422, 'Invalid task status.')
+    if category is not None and category not in _ERROR_CATEGORIES:
+        raise HTTPException(422, 'Invalid error category.')
+    statuses = _SUBMITTED if status is None else _RETRYABLE if status == 'failed' else (status,)
+    if category:
+        statuses = tuple(s for s in statuses if s == 'error' or (s in _RETRYABLE and classify_error(None, s) == category))
+    if not statuses:
+        return [], 0
+    stmt = _task_query(observe=True).where(ParseTask.status.in_(statuses))
+    order = (case((ParseTask.status.in_(_ACTIVE), 0), else_=1), ParseTask.created_at.desc(), ParseTask.task_id.desc())
+    if category and 'error' in statuses:
+        code = ParseTaskMetrics.error_category
+        match = code.not_in(_ERROR_CATEGORIES - {'unknown'}) if category == 'unknown' else code == category
+        stmt = stmt.where(or_(ParseTask.status != 'error', match, code.is_(None)))
+        legacy = stmt.with_only_columns(ParseTask.task_id).where(ParseTask.status == 'error', code.is_(None))
+        if db.scalar(legacy.limit(1)) is not None:
+            # Classify before slicing so old diagnostics cannot create gaps or
+            # inflate totals. Stream just the filtered failure metadata.
+            rows, total = [], 0
+            for task in db.execute(stmt.order_by(*order).execution_options(yield_per=128)):
+                if _category(task) == category:
+                    if offset <= total < offset + limit:
+                        rows.append(task)
+                    total += 1
+            return rows, total
+    total = db.scalar(stmt.with_only_columns(func.count(ParseTask.task_id)))
+    return db.execute(stmt.order_by(*order).offset(offset).limit(limit)).all(), total
+
+
+def _memberships(db, ids):
+    """A usage link survives retries. Only a current, visible job can grant retry access."""
+    if not ids:
+        return {}
+    linked = dict(db.execute(select(TaskModelUsage.task_id, TaskModelUsage.batch_id)
+                             .where(TaskModelUsage.task_id.in_(ids))).all())
+    old = set(ids) - linked.keys()
+    batches = {batch_id for batch_id in linked.values() if batch_id}
+    if not old and not batches:
+        return {}
+    current, legacy = _records()
+    if not old:
+        current = current.where(ParseBatch.batch_id.in_(batches))
+    found = {}
+    current = current.order_by(ParseBatch.created_at.desc(), ParseBatch.batch_id.desc())
+    for record in db.execute(current.execution_options(yield_per=64)):
+        if not old and record.batch_id not in batches:
+            continue
+        jobs = _jobs(record)
+        for index, job in enumerate(jobs, 1):
+            key = job['task_id']
+            if key in old or linked.get(key) == record.batch_id:
+                found[key] = record, job, index, sheet_name(jobs)
+                old.discard(key)
+        batches.discard(record.batch_id)
+        if not old and not batches:
+            return found
+    if old:
+        # Older saved exports may list unrelated or missing IDs. Link only an
+        # entry that history itself can display. Its order is not a queue rank.
+        legacy = legacy.order_by(BatchResult.created_at.desc(), BatchResult.batch_id.desc())
+        for record in db.execute(legacy.execution_options(yield_per=64)):
+            matches = old.intersection(job['task_id'] for job in _jobs(record))
+            if matches and next(_summaries(db, [record]), None):
+                for key in matches:
+                    found[key] = record, None, None, ''
+                old.difference_update(matches)
+                if not old:
+                    break
+    return found
+
+
+def _public_name(value, fallback=''):
+    try:
+        return safe_filename(value) if value else fallback
+    except HTTPException:
+        return fallback
+
+
+def task_page(db, limit, offset, status=None, error_category=None):
+    """Public task metadata only. Source paths, prompts and result bodies stay on the server."""
+    rows, total = _task_rows(db, limit, offset, status, error_category)
+    ids = [row.task_id for row in rows]
+    links = _memberships(db, ids)
+    usage = model_usage.task_totals(db, ids)
+    batch_usage = model_usage.batch_totals(db, list({record.batch_id for record, *_ in links.values()}))
+    positions = queue_positions(db) if any(row.status == 'queued' for row in rows) else {}
+    tasks = []
+    for task in rows:
+        key = task.task_id
+        record, job, index, sheet = links.get(key, (None, None, None, ''))
+        batch_id = record.batch_id if record else None
+        created = task.created_at.replace(tzinfo=timezone.utc) if task.created_at else None
+        tasks.append(dict(
+            task_id=key, filename=_public_name(task.file_name, 'Document'), status=task.status, created_at=created,
+            batch_id=batch_id, template_name=_public_name(record.template_name) if record else '', sheet_name=sheet,
+            retryable=_retryable(record, job, task) if record else False, usage=usage.get(key),
+            batch_usage=batch_usage.get(batch_id), **_observations(task, positions, index),
+        ))
+    return dict(tasks=tasks, total=total, limit=limit, offset=offset, daily_usage=model_usage.today(db))
+
+
 def _summaries(db, records):
     rows = [(row, _jobs(row)) for row in records]
     known = _tasks(db, [job['task_id'] for _, jobs in rows for job in jobs], observe=True)
@@ -192,7 +316,7 @@ def _summaries(db, records):
             except HTTPException:
                 break  # Incomplete or malformed legacy aggregate.
             status = task.status if task else 'missing'
-            retryable = bool(row.has_requirement and status in _RETRYABLE and _source(job, task))
+            retryable = _retryable(row, job, task)
             extra = _observations(task, positions, index if row.mode is not None else None) if task else {}
             tasks.append(dict(task_id=job['task_id'], filename=name, status=status, retryable=retryable, **extra))
         else:
@@ -200,6 +324,18 @@ def _summaries(db, records):
                        mode=row.mode or 'pro', template_name=row.template_name, tasks=tasks,
                        sheet_name=sheet_name(jobs), recoverable=row.mode is not None,
                        can_remove=row.mode is not None and not any(task['status'] in _RUNNING for task in tasks))
+
+
+def _attach_usage(db, batches):
+    """Aggregate once per visible page, counting replaced attempts only in the batch totals."""
+    totals = model_usage.batch_totals(db, [batch['batch_id'] for batch in batches])
+    tasks = model_usage.task_totals(db, [task['task_id'] for batch in batches for task in batch['tasks']])
+    for batch in batches:
+        batch['usage'] = totals.get(batch['batch_id'])
+        for task in batch['tasks']:
+            if task['task_id'] in tasks:
+                task['usage'] = tasks[task['task_id']]
+    return batches
 
 
 def page(db, limit, offset):
@@ -223,7 +359,7 @@ def page(db, limit, offset):
     rows = db.execute(current.offset(start).limit(offset + limit - start))
     entries = old + list(_summaries(db, rows))
     entries.sort(key=lambda entry: (entry['created_at'], entry['batch_id']), reverse=True)
-    return dict(total=total, batches=entries[offset - start:offset - start + limit])
+    return dict(total=total, batches=_attach_usage(db, entries[offset - start:offset - start + limit]))
 
 
 def detail(db, batch_id):
@@ -232,7 +368,7 @@ def detail(db, batch_id):
     batch = next(_summaries(db, db.execute(rows)), None)
     if not batch:
         raise HTTPException(404, 'Batch not found.')
-    return batch
+    return _attach_usage(db, [batch])[0]
 
 
 def _drop_index(db, row, ids, *, completed_only):
@@ -357,7 +493,7 @@ def prepare_retry(db, batch_id, task_ids, mode, template_file):
             if db.execute(claim).rowcount != 1:
                 raise HTTPException(409, _CHANGED)
             positions = {job['task_id']: i for i, job in enumerate(jobs, 1)}
-            insert_parse_tasks(db, sources, 'queued', result_json='', batch_positions=positions)
+            insert_parse_tasks(db, sources, 'queued', result_json='', batch_positions=positions, batch_id=batch_id)
 
         write_with_retry(db, write)
     except BaseException:

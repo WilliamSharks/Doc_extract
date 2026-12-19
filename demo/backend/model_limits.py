@@ -77,8 +77,9 @@ class RequestGate:
         return max(self._cooldown, self._last_start + policy.interval) - time.monotonic()
 
     @contextmanager
-    def slot(self, policy):
-        from backend.file_storage import ensure_parse_active
+    def slot(self, policy, *, retry):
+        from backend.file_storage import current_parse
+        from backend.model_usage import reserve
         ticket = object()
         with self._condition:
             self._waiting.append(ticket)
@@ -92,20 +93,25 @@ class RequestGate:
                     if not first or self._active >= policy.concurrency or delay > 0:
                         self._condition.wait(min(_POLL, delay) if first and delay > 0 else _POLL)
                         continue
-                # Check durable cancellation at the point of dispatch. Never do
-                # database I/O under the lock, even if a writer is contending.
-                ensure_parse_active()
-                with self._condition:
-                    if self._delay(policy) > 0:  # A sibling received a 429.
-                        continue
-                    _check_active()
-                    self._waiting.popleft()
-                    self._active += 1
-                    self._last_start = time.monotonic()
-                    admitted = True
-                    self._condition.notify_all()
-                    break
-            yield
+                # Only the head reserves quota. Check cancellation and budget in
+                # the same transaction, outside the condition and before pacing.
+                run = current_parse.get()
+                charge = reserve(run.task_id if run else None, retry=retry, check_active=_check_active)
+                try:
+                    with self._condition:
+                        if self._delay(policy) > 0:  # A sibling received a 429.
+                            continue
+                        _check_active()
+                        self._waiting.popleft()
+                        self._active += 1
+                        self._last_start = time.monotonic()
+                        admitted = True
+                        self._condition.notify_all()
+                        break
+                finally:
+                    if not admitted:
+                        charge.discard()
+            yield charge
         finally:
             with self._condition:
                 if admitted:
@@ -171,12 +177,20 @@ def _wait(delay):
 
 def send_with_limits(send, *, replayable):
     """Replay only buffered requests. Leave final error sanitization to the caller."""
+    from backend.model_usage import Budget, check_available
     policy = ModelLimits.configured()
+    budget = Budget.configured()
+    check_available(budget)
+    if budget.tokens:
+        # Token cost is only known after the reply. Serialize metered requests
+        # so the next one sees its predecessor's actual reported consumption.
+        policy = ModelLimits(1, policy.interval, policy.retries)
     retries = policy.retries if replayable else 0
     for attempt in range(retries + 1):
         try:
-            with _gate.slot(policy):
+            with _gate.slot(policy, retry=attempt > 0) as charge:
                 response = send()
+                charge.record(response)
                 if response.status_code != 429:
                     return response
                 requested = _retry_after(response)
@@ -189,4 +203,5 @@ def send_with_limits(send, *, replayable):
             if attempt == retries or not _transient(exc):
                 raise
             delay = _backoff(attempt)
+        check_available(budget)
         _wait(delay)

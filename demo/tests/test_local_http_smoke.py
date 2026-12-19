@@ -1,6 +1,7 @@
 """Run the served page's API client against an ephemeral loopback Uvicorn server."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 import shutil
@@ -11,10 +12,13 @@ import time
 import unittest
 from unittest.mock import patch
 
+import httpx
+from sqlalchemy import create_engine
 import uvicorn
 
 from tests.isolated_runtime import TEST_ROOT, load_test_app, offline_network
-from backend import file_storage, local_config
+from backend import database, file_storage, local_config, model_endpoint
+from backend.parser import DocumentReadError
 
 
 class LocalHttpSmokeTests(unittest.TestCase):
@@ -25,18 +29,50 @@ class LocalHttpSmokeTests(unittest.TestCase):
         self.enterContext(offline_network())
         app = load_test_app().app
         from backend.embedded import excel_backend
-        started = []
-
-        def hold_first(task_id, path, *_):
-            started.append(Path(path).name)
-            file_storage.current_parse.get().stop.wait(6)
-
-        self.enterContext(patch.object(excel_backend, "excel_background_parse_task", hold_first))
         root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=TEST_ROOT)))
         history = root / "history"
-        self.enterContext(patch.dict(os.environ, {"HISTORY_FILE_DIR": str(history), "A23_MAX_CONCURRENT_TASKS": "1",
-                                                "A23_STORAGE_RETENTION_DAYS": "40", "A23_TEMP_RETENTION_HOURS": "8"}))
+        self.enterContext(patch.dict(os.environ, {
+            "HISTORY_FILE_DIR": str(history), "A23_MAX_CONCURRENT_TASKS": "1",
+            "A23_STORAGE_RETENTION_DAYS": "40", "A23_TEMP_RETENTION_HOURS": "8",
+            "A23_DAILY_REQUEST_BUDGET": "5", "A23_DAILY_TOKEN_BUDGET": "0",
+            "A23_MODEL_MAX_RETRIES": "0", "A23_MODEL_MIN_INTERVAL_MS": "0",
+        }))
         self.enterContext(patch.object(local_config, "CONFIG_PATH", root / "models.json"))
+        # Keep today's counters and batch history independent of test discovery order.
+        engine = create_engine(f"sqlite:///{root / 'http.db'}", connect_args={"check_same_thread": False})
+        self.addCleanup(engine.dispose)
+        with engine.begin() as db:
+            db.exec_driver_sql("PRAGMA journal_mode=WAL")
+            database.Base.metadata.create_all(db)
+        database.SessionLocal.configure(bind=engine)
+        self.addCleanup(database.SessionLocal.configure, bind=database.engine)
+
+        started, sent = [], []
+
+        def model_response(transport, request):
+            name = json.loads(request.content)["document"]
+            sent.append(name)
+            if name.startswith("network-") and sent.count(name) == 1:
+                raise httpx.ConnectError("offline fixture", request=request)
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": '[{"city":"North"},{"city":"South"}]'}}],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7},
+            })
+
+        def analyze(file_path, **kwargs):
+            name = Path(file_path).read_text(encoding="utf-8")
+            if name in ("first.txt", "second.txt"):
+                started.append(name)
+                file_storage.current_parse.get().stop.wait(6)
+                return "[]"
+            if name == "format.txt":
+                raise DocumentReadError("Could not read the text file.")
+            with model_endpoint.model_http_client() as client, model_endpoint.model_request_errors():
+                reply = client.post("http://127.0.0.1/v1/chat/completions", json={"document": name})
+                return reply.raise_for_status().json()["choices"][0]["message"]["content"]
+
+        self.enterContext(patch.object(httpx.HTTPTransport, "handle_request", model_response))
+        self.enterContext(patch.object(excel_backend, "excel_analyze_document", analyze))
         self.assertEqual(file_storage.history_dir(), history)
         expired = history / "Smart_Extraction_Results_4ab836ff.xlsx"
         expired.write_bytes(b"expired output")
@@ -70,8 +106,8 @@ class LocalHttpSmokeTests(unittest.TestCase):
                 server.should_exit = True
                 serving.result(timeout=10)
         self.assertTrue(server.started)
-        self.assertEqual(len(started), 1)
-        self.assertTrue(started[0].endswith("_first.txt"))
+        self.assertEqual(started, ["first.txt"])
+        self.assertCountEqual(sent, ["network-a.txt", "network-b.txt"] * 2 + ["ok.txt"])
         self.assertFalse(expired.exists())
         self.assertEqual(kept.read_bytes(), b"keep")
         self.assertEqual(recent.read_bytes(), b"recent")

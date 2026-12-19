@@ -59,6 +59,21 @@ Each running service process shares one request queue across documents, chunks, 
 
 If the provider returns HTTP 429 or a temporary network error, the service waits before trying that request again. With the defaults, a request gets at most three attempts including the first. A 429 also delays other requests in the same process. An explicit quota exhaustion response or a requested delay above 30 seconds ends the retry sequence. Check your quota before resubmitting. If a connection drops after the provider receives a request, another attempt can incur another charge.
 
+### Model usage and daily budgets
+
+Open **Task center & usage** to see today's requests, automatic retries, reported tokens and budget status. **Refresh tasks and usage** reads the latest snapshot. The day follows the server's local calendar. Counts persist in the database across restarts and cover all models, connection tests and AI edits used through this service.
+
+Set either limit before starting the service. Leave it empty or set it to `0` for unlimited use, the default. A positive limit must contain 1 to 12 decimal digits without spaces, signs or leading zeros. An invalid setting blocks new model requests until corrected.
+
+| Setting | What it limits |
+| --- | --- |
+| `A23_DAILY_REQUEST_BUDGET` | Model attempts per day, including automatic retries, HTTP errors and failed connections |
+| `A23_DAILY_TOKEN_BUDGET` | Reported total tokens per day, checked before each new attempt |
+
+The service counts an upstream total or the exact sum of a complete input and output pair. Missing totals are marked as unreported. A partial total covers only requests with known totals. Use a request limit as a safeguard when the provider omits usage. With a token limit enabled, each service process sends one request at a time. The last request can exceed the limit because its cost arrives with the reply. Separate processes may have requests in flight together.
+
+Once a limit is reached, new model calls stop. Check the daily status before retrying manually. Reopening results and local exports remain available. A manual retry creates new task IDs and the batch retains the usage of earlier attempts. The retries counter includes only automatic attempts after the first.
+
 ### Files and database
 
 Uploads, exports, and file history default to `test_files/` in the application root. `HISTORY_FILE_DIR` accepts an absolute path or a subdirectory relative to that root. The default limits are 20 MiB per file and 20 source files per batch. Use `A23_MAX_UPLOAD_BYTES` and `A23_MAX_BATCH_FILES` to adjust the respective limits.
@@ -95,7 +110,7 @@ These ages determine eligibility for manual cleanup. For unsubmitted uploads and
 - A queue position of 1 means the file is next in this process. Later files in a batch show their original file number until they join the queue. Processing time starts when a file leaves the document queue and includes any waits for model capacity or retries. Older tasks may lack timing information.
 - Filter a batch by name or status. **Cancel queued tasks only** cancels files that are still waiting without calling the model. Files that have already started continue. **Cancel unfinished tasks** also stops tracking active work on the server and prevents late results from replacing cancellation. An in-flight model call may still incur charges and occupies a processing slot until its parser exits. Completed results remain available. **Pause** and **Stop tracking** only affect the browser.
 - Each file has a processing timeout of 1,800 seconds by default, starting when its worker begins. Set `A23_TASK_TIMEOUT_SECONDS` to a finite positive number of seconds to change it. Cancelled and timed-out tasks are never retried automatically. For a single file, **Upload again and retry** starts a fresh task. For batches, review the unsuccessful files before retrying or explicitly exporting just the successful subset.
-- Review the failure category and suggested action for each file. Batch filters distinguish rate limits, network failures, file format issues, template mismatches, model errors, cancellations, timeouts, interruptions and other errors. A filter changes the view only. Manual batch retry still includes all eligible failed files.
+- Review the failure category and suggested action for each file. Filters distinguish daily budgets, provider rate limits, network failures, file format issues, template mismatches, model errors, cancellations, timeouts, interruptions and other errors. After filtering a batch, use **Retry matches only** for the visible eligible files or **Retry all available** for the entire batch.
 - Source lookup pages large result tables. Searching can locate a row on a different page. Exports use the full selected results.
 - Check partial export notices for skipped files and their reasons. Template fills also report omitted records, missing fields, and protected values. If an export fails, correct the mapping or template and retry the export from the completed results.
 
@@ -114,7 +129,7 @@ Refreshing a tab can resume tracking once the service has assigned task IDs. Aft
 
 On startup, a service using a local SQLite file checks queued and processing tasks left by processes that exited. It marks those tasks **Interrupted**. Older tasks without a process record have a 24-hour grace period. Automatic detection requires local file locking.
 
-Restore the batch and inspect **Interrupted only**, **Timed out only** or **Cancelled only**. The retry button submits all eligible unsuccessful files together, regardless of the active filter. Successful files keep their place. Restoration alone never resubmits a file.
+**Task center & usage** lists queued and processing work first, followed by recent tasks. Filter by status and failure category, then select retryable files from one batch on the current page. Choose **Restore and review** to reopen that batch. Check the selected files, choose **Retry matches only** and confirm the scope. Successful files and unselected failures keep their place. Restoration alone never resubmits a file. For a standalone file, use the original extraction screen to upload and retry. Replaced attempts are read-only. Check the latest results before uploading the same file again.
 
 Retry uses retained originals, saved extraction instructions and current model settings. Reselect the original template when prompted, including the original sheet for Excel. If a source was deleted or a legacy batch has no retry metadata, start a new extraction for the named files and supply your instructions again. Older saved batches with verifiable task references are read-only.
 
@@ -134,11 +149,12 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `backend/learning/` | Reference examples, evidence alignment, and few-shot learning |
 | `backend/database.py` | SQLAlchemy data layer |
 | `backend/model_endpoint.py`, `backend/model_limits.py` | Model transport, request concurrency, spacing and bounded retries |
+| `backend/model_usage.py` | Task, batch and daily usage, plus daily budget checks |
 | `backend/batch_history.py` | Ordered batch records, retention, recovery, and retry checks |
 | `backend/file_storage.py`, `backend/storage_cleanup.py` | Uploads, task queue, timeouts, storage inventory, reference checks and cleanup audit |
 | `backend/template_matching.py`, `backend/excel_template.py`, `backend/word_template.py` | Field mapping and safe template filling |
 
-A valid access token or an established local session is required for `/upload`, `/llm/parse`, `/llm/parse/batch`, `/task/{task_id}/result`, `/save`, `/batch/save`, and the export, template filling, editing, Learning center, and model configuration routes. Older code can still access `main.excel_*`, `main.docx_*`, and `main.pdf_*`.
+A valid access token or an established local session is required for `/upload`, `/llm/parse`, `/llm/parse/batch`, `/tasks`, `/usage/today`, `/task/{task_id}/result`, `/save`, `/batch/save`, and the export, template filling, editing, Learning center, and model configuration routes. Older code can still access `main.excel_*`, `main.docx_*`, and `main.pdf_*`.
 
 ## Regression tests and offline benchmarks
 

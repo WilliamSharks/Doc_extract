@@ -220,6 +220,7 @@ TASK_TIMEOUT_MESSAGE = 'Task timed out. Retry extraction.'
 current_parse = ContextVar('current_parse', default=None)
 _STATUS_CATEGORIES = {'cancelled': 'cancelled', 'timed_out': 'timeout', 'interrupted': 'interrupted'}
 _ERROR_CATEGORIES = frozenset({
+    'budget_exceeded',
     'rate_limit', 'network', 'file_format', 'template_mismatch', 'cancelled', 'timeout', 'interrupted', 'model', 'unknown',
 })
 
@@ -245,6 +246,9 @@ def classify_error(error, status='error'):
     if isinstance(category, str) and category in _ERROR_CATEGORIES:
         return category
     text = message.strip().casefold() if isinstance(message, str) else ''
+    if text in ('daily model request budget reached.', 'daily model token budget reached.',
+                'invalid daily model budget configuration.'):
+        return 'budget_exceeded'
     if getattr(error, 'status_code', None) == 429 or 'http 429' in text or 'rate limit' in text:
         return 'rate_limit'
     if isinstance(error, TimeoutError) or 'timed out' in text or 'request timeout' in text:

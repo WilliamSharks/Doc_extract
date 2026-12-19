@@ -91,9 +91,12 @@ class BatchHistoryTests(unittest.TestCase):
             self.assertEqual(history.json()['batches'], [entry.json()])
             self.assertEqual(entry.json()['mode'], 'simple')
             self.assertEqual(entry.json()['template_name'], '')
+            self.assertEqual(entry.json()['usage']['requests'], 0)
             tasks = entry.json()['tasks']
             for task in tasks:
                 self.assertGreaterEqual(task.pop('elapsed_seconds'), 0)
+                usage = task.pop('usage')
+                self.assertEqual((usage['requests'], usage['retries'], usage['total_tokens']), (0, 0, None))
             self.assertEqual(tasks, [
                 {'task_id': ids[0], 'filename': 'first.txt', 'status': 'parsed', 'retryable': False},
                 {'task_id': ids[1], 'filename': 'second.txt', 'status': 'error', 'retryable': True,
