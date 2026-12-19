@@ -33,6 +33,15 @@ MERGE_CONFLICT = "The template has merged cells in the data area. Unmerge them a
 FORMULA_CONFLICT = "The template contains a formula that cannot be extended safely. Check the formulas and try again."
 REPEAT_CONFLICT = ("This Word form cannot be repeated safely. Use a single-section form with body "
                    "placeholders or a detail table.")
+SECTION_CONFLICT = "This Word template has multiple sections. Use a single-section template and try again."
+HEADER_CONFLICT = ("The Word header or footer contains dynamic content. Move record fields into "
+                   "the body or use a static header and footer.")
+LAYOUT_CONFLICT = "The Word template layout is ambiguous. Use one detail table or a separate form with body placeholders."
+ROW_REPEAT_CONFLICT = ("A Word detail row cannot be repeated safely. Add blank rows or remove embedded "
+                       "objects and bookmarks from the row.")
+_UNSAFE_COPY = (".//w:drawing|.//w:object|.//w:pict|.//w:bookmarkStart|.//w:bookmarkEnd|.//w:sdt"
+                "|.//w:commentReference|.//w:commentRangeStart|.//w:commentRangeEnd"
+                "|.//w:footnoteReference|.//w:endnoteReference|.//w:ins|.//w:del")
 _INVALID_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 _TOKEN = re.compile(r"\$?(?:(\{\{)|\{)([^{}\r\n]+)(?(1)\}\}|\})")
 _BRACES = str.maketrans("｛｝", "{}")
@@ -117,6 +126,9 @@ def load_template(source):
         doc = Document(source)
         if len(doc.tables) > 512 or sum(1 for _ in doc.element.iter(qn("w:tc"))) > MAX_CELLS:
             raise HTTPException(413, LIMIT)
+        body = doc.element.body
+        if body.xpath(".//w:pPr/w:sectPr") or len(body.xpath("./w:sectPr")) > 1:
+            raise HTTPException(400, SECTION_CONFLICT)
         return doc
     except HTTPException:
         raise
@@ -184,12 +196,63 @@ def _tokens(text):
     return _TOKEN.finditer(text.translate(_BRACES))
 
 
-def _paragraphs(doc, *, shared_only=False):
+def _shared_parts(doc):
+    # Inspect existing relationships, including first/even pages, without
+    # creating any new headers or footers through the section properties.
+    for rel in doc.part.rels.values():
+        if rel.reltype in (RT.HEADER, RT.FOOTER):
+            if rel.is_external:
+                raise HTTPException(400, HEADER_CONFLICT)
+            yield rel.target_part
+
+
+def _check_page_field(instruction):
+    parts = instruction.strip().split(maxsplit=1)
+    if not parts or parts[0].upper() not in {"PAGE", "NUMPAGES", "SECTIONPAGES"}:
+        raise HTTPException(400, HEADER_CONFLICT)
+
+
+def check_headers(doc, *, allow_placeholders):
+    """Word can refresh field codes on open. Only page counts are record-independent."""
+    for part in _shared_parts(doc):
+        root = part.element
+        if root.xpath(".//w:dataBinding"):
+            raise HTTPException(400, HEADER_CONFLICT)
+        instruction = None
+        # Complex field instructions can span several runs. Inspect the whole
+        # instruction, never just its cached result or the first visible run.
+        for node in root.iter(qn("w:fldSimple"), qn("w:fldChar"), qn("w:instrText")):
+            if node.tag == qn("w:fldSimple"):
+                _check_page_field(node.get(qn("w:instr"), ""))
+            elif node.tag == qn("w:instrText"):
+                if instruction is None:
+                    raise HTTPException(400, HEADER_CONFLICT)
+                instruction.append(node.text or "")
+            else:
+                kind = node.get(qn("w:fldCharType"))
+                if kind == "begin" and instruction is None:
+                    instruction = []
+                elif kind == "end" and instruction is not None:
+                    _check_page_field("".join(instruction))
+                    instruction = None
+                elif kind != "separate" or instruction is None:
+                    raise HTTPException(400, HEADER_CONFLICT)
+        if instruction is not None:
+            raise HTTPException(400, HEADER_CONFLICT)
+        for p in root.iter(qn("w:p")):
+            # Include text in hyperlinks, controls and text boxes that the
+            # ordinary run writer cannot replace safely.
+            text = "".join(p.xpath(".//w:t/text()"))
+            if not any(_tokens(text)):
+                continue
+            if (not allow_placeholders or _protected(p) or text.lstrip().startswith(("=", "＝"))
+                    or p.xpath("ancestor::w:sdt|.//w:sdt|.//w:hyperlink|.//w:ins|.//w:del")):
+                raise HTTPException(400, HEADER_CONFLICT)
+
+
+def _paragraphs(doc):
     # Visiting each XML paragraph once also covers nested tables and merged cells.
-    parts = [] if shared_only else [doc.part]
-    parts.extend(rel.target_part for rel in doc.part.rels.values()
-                 if rel.reltype in (RT.HEADER, RT.FOOTER) and not rel.is_external)
-    for part in parts:
+    for part in (doc.part, *_shared_parts(doc)):
         for p in part.element.iter(qn("w:p")):
             yield Paragraph(p, part)
 
@@ -198,13 +261,21 @@ def _protected_paragraph(paragraph, text):
     return _protected(paragraph._p) or text.lstrip().startswith(("=", "＝"))
 
 
-def field_targets(doc, *, shared_only=False, exclude_tables=()):
+def field_targets(doc, *, exclude_rows=()):
     names = {}
-    for paragraph in _paragraphs(doc, shared_only=shared_only):
-        if exclude_tables and any(table in exclude_tables for table in paragraph._p.iterancestors(qn("w:tbl"))):
+    for paragraph in _paragraphs(doc):
+        if exclude_rows and next(paragraph._p.iterancestors(qn("w:tr")), None) in exclude_rows:
+            continue
+        visible = "".join(node.text or "" for node in paragraph._p.iter(qn("w:t")))
+        if ("{" not in visible and "｛" not in visible) or visible.lstrip().startswith(("=", "＝")):
             continue
         text = "".join(run.text for run in paragraph.runs)
-        if ("{" in text or "｛" in text) and not _protected_paragraph(paragraph, text):
+        # Hyperlinks, revisions and controls can conceal or split runs. Never
+        # join a token across one of them or leave a bound field behind.
+        if paragraph._p.xpath("ancestor::w:sdt|ancestor::w:txbxContent|.//w:sdt|.//w:hyperlink|.//w:ins|.//w:del"):
+            if any(_tokens(visible)) or any(_tokens(text)):
+                raise HTTPException(400, LAYOUT_CONFLICT)
+        if not _protected_paragraph(paragraph, text):
             for match in _tokens(text):
                 if name := match[2].strip():
                     names[name] = None
@@ -265,9 +336,7 @@ def check_repeatable(doc, rows):
     if len(rows) < 2:
         return
     body = doc.element.body
-    if (field_targets(doc, shared_only=True)
-            or body.xpath(".//w:pPr/w:sectPr|.//w:drawing|.//w:object|.//w:pict|.//w:bookmarkStart"
-                          "|.//w:commentReference|.//w:footnoteReference|.//w:endnoteReference|.//w:sdt")):
+    if body.xpath(_UNSAFE_COPY):
         raise HTTPException(400, REPEAT_CONFLICT)
     if (len(body.xml.encode("utf-8")) * len(rows) > MAX_BYTES
             or len(body.xpath(".//w:tc")) * len(rows) > MAX_CELLS):
@@ -429,6 +498,7 @@ def detect_best_target(doc, rows_data, *, allow_unmatched=False):
                     or choices[0]["mode"] != choices[1]["mode"]):
         best = choices[0]
     return dict(best, field_names=fields, table_count=len(doc.tables),
+                form_only=all(t["mode"] == "placeholder_row" and t["header_row_index"] == 0 for t in choices),
                 ambiguous=bool(choices and best["table_index"] is None))
 
 
@@ -446,6 +516,28 @@ def table_targets(table, target):
                 if _locked(cell):
                     names.pop(col, None)
     return [name for col in sorted(names) for name in names[col]]
+
+
+def check_detail_placeholders(doc, tables):
+    """Every editable placeholder must belong to a selected detail row."""
+    allowed = set()
+    for table, target, _ in tables:
+        tokens = target["tokens_by_column"]
+        if not tokens:
+            continue
+        for row in table.rows[target["header_row_index"]:]:
+            if _is_total(row):
+                break
+            found = {}
+            for col, cell in _cells(row):
+                names = [m[2].strip() for m in _tokens(cell.text) if m[2].strip()]
+                if names:
+                    found[col] = names
+            if found != tokens:
+                break
+            allowed.add(row._tr)
+    if field_targets(doc, exclude_rows=allowed):
+        raise HTTPException(400, LAYOUT_CONFLICT)
 
 
 def _locked(cell):
@@ -533,6 +625,7 @@ def write_rows(table, target, rows, stats):
         raise HTTPException(413, LIMIT)
     prototype = deepcopy(existing[0]._tr)
     fixed_references = any(_CELL_REFERENCE.search(s) for s in _formula_texts(prototype))
+    unsafe_copy = bool(prototype.xpath(".//w:vMerge|" + _UNSAFE_COPY))
     next_index = 0
     previous = None
     prototype_size = len(prototype.xml.encode("utf-8"))
@@ -543,14 +636,14 @@ def write_rows(table, target, rows, stats):
         if next_index < len(existing):
             row = existing[next_index]
         else:
-            # Duplicating a vertical merge or an embedded object would change
-            # its scope or duplicate an identifier in the Word package.
-            if prototype.xpath(".//w:vMerge|.//w:drawing|.//w:object|.//w:bookmarkStart"):
-                break
             row = _Row(deepcopy(prototype), table)
         if not _fill_row(row, target, record, stats):
             continue
         if next_index >= len(existing):
+            # Only reject rows that would actually be added. Unmatched records
+            # never require copying a bookmark, embedded object or merge.
+            if unsafe_copy:
+                raise HTTPException(400, ROW_REPEAT_CONFLICT)
             if fixed_references:
                 raise HTTPException(400, FORMULA_CONFLICT)
             stats.reserve(prototype_size)

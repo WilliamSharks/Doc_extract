@@ -586,7 +586,9 @@
     #mappingPanel table { min-width: 460px; width: 100%; table-layout: fixed; font-size: 14px; }
     #mappingPanel th, #mappingPanel td { text-align: left; padding: 9px; overflow-wrap: anywhere; }
     #mappingPanel th { position: sticky; top: 0; background: #f6f8f8; z-index: 1; }
-    #mappingPanel select, #mappingPanel input:not([type="checkbox"]), #batchHistorySelect {
+    .parse-sheet { display: grid; gap: 6px; margin-top: 12px; color: var(--sub); font-size: 14px; text-align: left; }
+    .parse-sheet .btn { justify-self: start; font-size: 13px; padding: 6px 10px; }
+    .parse-sheet select, #mappingPanel select, #mappingPanel input:not([type="checkbox"]), #batchHistorySelect {
       width: 100%; min-width: 0; border: 1px solid #cdd6d5; border-radius: 8px;
       padding: 8px; font: inherit; background: #fff; color: var(--text);
     }
@@ -2781,6 +2783,7 @@
               <select id="batchHistorySelect"></select>
               <button class="btn primary" type="button" id="batchHistoryRestore" data-zh="恢复批次">Restore batch</button>
               <button class="btn" type="button" id="batchHistoryRefresh" data-zh="刷新">Refresh</button>
+              <button class="btn" type="button" id="batchHistoryRemove" data-zh="移出历史">Remove from history</button>
               <button class="btn" type="button" id="batchHistoryPrev" data-zh="上一页">Previous</button>
               <span id="batchHistoryPage"></span>
               <button class="btn" type="button" id="batchHistoryNext" data-zh="下一页">Next</button>
@@ -2837,6 +2840,12 @@
                 <button class="btn" id="chooseStyleBtnSimple" type="button" data-zh="选择样式文件">Choose template</button>
                 <div class="meta" id="styleMetaSimple" data-zh="未选择样式文件">No template selected</div>
                 <div class="file-list style-file-wrap" id="styleFileListSimple"></div>
+              </div>
+              <div class="parse-sheet hidden" id="parseSheetRowSimple">
+                <label for="parseSheetSimple" data-zh="提取字段与填充所用工作表">Worksheet for extraction and filling</label>
+                <select id="parseSheetSimple"></select>
+                <span role="status" id="parseSheetStatusSimple"></span>
+                <button class="btn hidden" type="button" id="parseSheetRetrySimple" data-zh="重新读取工作表">Reload worksheets</button>
               </div>
             </div>
           </section>
@@ -2903,6 +2912,12 @@
                     <button class="btn" id="chooseStyleBtnPro" type="button" data-zh="选择样式文件">Choose template</button>
                     <div class="meta" id="styleMetaPro" data-zh="未选择样式文件">No template selected</div>
                     <div class="file-list style-file-wrap" id="styleFileListPro"></div>
+                  </div>
+                  <div class="parse-sheet hidden" id="parseSheetRowPro">
+                    <label for="parseSheetPro" data-zh="提取字段与填充所用工作表">Worksheet for extraction and filling</label>
+                    <select id="parseSheetPro"></select>
+                    <span role="status" id="parseSheetStatusPro"></span>
+                    <button class="btn hidden" type="button" id="parseSheetRetryPro" data-zh="重新读取工作表">Reload worksheets</button>
                   </div>
                 </div>
               </section>
@@ -3138,7 +3153,8 @@
           <div class="batch-filters">
             <select id="batchStatusFilter" aria-label="Filter files by status" data-zh-aria-label="按文件状态筛选">
               <option value="all" data-zh="全部文件">All files</option>
-              <option value="failed" data-zh="仅失败">Failed only</option>
+              <option value="failed" data-zh="失败或中断">Failed or interrupted</option>
+              <option value="interrupted" data-zh="仅中断">Interrupted only</option>
               <option value="pending" data-zh="待完成">Pending</option>
               <option value="succeeded" data-zh="已成功">Succeeded</option>
             </select>
@@ -3265,6 +3281,15 @@
         "DOCX 模板中未找到任何 {字段名} 占位符": "No {field} placeholders found in the DOCX template.",
         "模板仅支持 .xlsx 或 .docx 格式": "Select an .xlsx or .docx template.",
         "Excel 模板中没有所选工作表，请重新选择。": "The selected worksheet was not found in the Excel template. Select a worksheet and try again.",
+        "只有 Excel 模板支持选择工作表。": "A worksheet can only be selected for an Excel template.",
+        "重试必须使用原工作表。如需更换，请新建提取任务。": "Retry must use the original worksheet. Start a new extraction to change it.",
+        "无法安全调整模板中的命名区域。请使用固定的单元格区域，或在合计行上方预留空白明细行。": "A named range in the Excel template cannot be adjusted safely. Use a fixed cell range or add blank data rows before the totals.",
+        "Word 模板含有多个节，请改用单节模板后重试。": "This Word template has multiple sections. Use a single-section template and try again.",
+        "Word 页眉或页脚包含动态内容。请将记录字段移到正文，或使用静态页眉和页脚。": "The Word header or footer contains dynamic content. Move record fields into the body or use a static header and footer.",
+        "Word 模板布局存在歧义。请只保留一张明细表，或单独使用正文含占位符的表单。": "The Word template layout is ambiguous. Use one detail table or a separate form with body placeholders.",
+        "无法安全复制 Word 明细行。请预留空白行，或移除行中的嵌入对象和书签。": "A Word detail row cannot be repeated safely. Add blank rows or remove embedded objects and bookmarks from the row.",
+        "服务在处理完成前停止，任务已中断。请重试提取。": "The service stopped before processing finished. Retry extraction.",
+        "执行中的批次无法移出历史。": "A running batch cannot be removed.",
         "为保留跨表引用，请保持原工作表的行列数不变。": "Keep the worksheet dimensions unchanged to preserve references between sheets.",
         "找不到该批次。": "Batch not found.",
         "此批次仅支持查看。": "This batch is read-only.",
@@ -3671,6 +3696,7 @@
         missing: ["任务不存在", "Task not found"],
         not_ready: ["尚未完成", "Not ready"],
         failed: ["提取失败", "Extraction failed"],
+        interrupted: ["任务中断", "Interrupted"],
         cancelled: ["已取消", "Cancelled"],
         invalid_result: ["结果损坏", "Invalid result"],
         template_mismatch: ["没有匹配的可写字段", "No matching writable fields"],
@@ -3893,8 +3919,8 @@
     let docUndoInputSessionActive = false;
 
     const state = {
-      simple: { sourceFiles: [], styleFile: null },
-      pro: { sourceFiles: [], styleFile: null }
+      simple: { sourceFiles: [], styleFile: null, worksheet: null },
+      pro: { sourceFiles: [], styleFile: null, worksheet: null }
     };
 
     let activeOutputTemplateFile = null;
@@ -3909,6 +3935,10 @@
       sourceDrop: document.getElementById("sourceDropZoneSimple"),
       chooseSource: document.getElementById("chooseSourceBtnSimple"),
       styleInput: document.getElementById("styleInputSimple"),
+      sheet: document.getElementById("parseSheetSimple"),
+      sheetRow: document.getElementById("parseSheetRowSimple"),
+      sheetStatus: document.getElementById("parseSheetStatusSimple"),
+      sheetRetry: document.getElementById("parseSheetRetrySimple"),
       styleMeta: document.getElementById("styleMetaSimple"),
       styleList: document.getElementById("styleFileListSimple"),
       styleDrop: document.getElementById("styleDropZoneSimple"),
@@ -3923,6 +3953,10 @@
       sourceDrop: document.getElementById("sourceDropZonePro"),
       chooseSource: document.getElementById("chooseSourceBtnPro"),
       styleInput: document.getElementById("styleInputPro"),
+      sheet: document.getElementById("parseSheetPro"),
+      sheetRow: document.getElementById("parseSheetRowPro"),
+      sheetStatus: document.getElementById("parseSheetStatusPro"),
+      sheetRetry: document.getElementById("parseSheetRetryPro"),
       styleMeta: document.getElementById("styleMetaPro"),
       styleList: document.getElementById("styleFileListPro"),
       styleDrop: document.getElementById("styleDropZonePro"),
@@ -4140,9 +4174,58 @@
     }
 
 
+    function updateStartAvailability() {
+      const pending = state[currentMode()].worksheet;
+      startBtn.disabled = ["running", "paused"].includes(runState) || Boolean(pending && !pending.name);
+    }
+
+    async function readTemplateSheets(file) {
+      const form = new FormData();
+      form.append("template_file", file);
+      const result = await apiJson(API_BASE + "/autofill/sheets", { method: "POST", body: form });
+      if (!Array.isArray(result?.sheets) || !result.sheets.length ||
+          !result.sheets.every(name => typeof name === "string" && name.length)) {
+        throw ui.error("工作表列表无效，请重新读取模板。", "Invalid worksheet list. Reload the template.");
+      }
+      return result.sheets;
+    }
+
+    async function loadParseSheets(mode, refs) {
+      const slot = state[mode];
+      const file = slot.styleFile;
+      const choice = isXlsxTemplateFile(file) ? { file, names: [], name: "" } : null;
+      slot.worksheet = choice;
+      refs.sheetRow.classList.toggle("hidden", !choice);
+      refs.sheetRetry.classList.add("hidden");
+      refs.sheet.innerHTML = "";
+      refs.sheet.disabled = true;
+      updateStartAvailability();
+      if (!choice) return;
+      ui.set(refs.sheetStatus, ui.msg("正在读取工作表…", "Reading worksheets…"));
+      try {
+        const sheets = await readTemplateSheets(file);
+        if (slot.worksheet !== choice) return;
+        choice.names = sheets;
+        choice.name = sheets[0];
+        refs.sheet.innerHTML = sheets.map((name, i) =>
+          '<option value="' + i + '">' + escapeHtml(name) + '</option>').join("");
+        refs.sheet.value = "0";
+        refs.sheet.disabled = sheets.length === 1;
+        ui.set(refs.sheetStatus, ui.msg("所选工作表的表头和占位符将用于提示提取字段。",
+          "Headers and placeholders on this sheet guide field extraction."));
+      } catch (error) {
+        if (slot.worksheet !== choice) return;
+        ui.set(refs.sheetStatus, ui.failure("读取工作表失败", "Could not read worksheets", error));
+        refs.sheetRetry.classList.remove("hidden");
+      } finally {
+        updateStartAvailability();
+      }
+    }
+
     function removeStyleFile(mode, refs) {
       state[mode].styleFile = null;
       renderStyleFile(mode, refs);
+      loadParseSheets(mode, refs);
     }
 
     function bindSource(mode, refs) {
@@ -4190,12 +4273,18 @@
           assertSupportedOutputTemplate(file);
           if (file?.size === 0) throw ui.error(`模板为空：${file.name}`, `Empty template: ${file.name}`);
           state[mode].styleFile = file || null;
+          loadParseSheets(mode, refs);
         } catch (error) {
           alert(ui.text(ui.reason(error)));
         }
         renderStyleFile(mode, refs);
       }
 
+      refs.sheet.addEventListener("change", () => {
+        const choice = state[mode].worksheet;
+        if (choice && choice.names[Number(refs.sheet.value)]) choice.name = choice.names[Number(refs.sheet.value)];
+      });
+      refs.sheetRetry.addEventListener("click", () => loadParseSheets(mode, refs));
       refs.chooseStyle.addEventListener("click", (e) => {
         e.stopPropagation();
         refs.styleInput.click();
@@ -4255,6 +4344,7 @@
           simpleProgressPanel.classList.add("show");
         }
       }
+      updateStartAvailability();
       updateMenuAvailability();
       if (activeRun) {
         updateBatchRecord();
@@ -5765,6 +5855,7 @@
           (record.batchId !== "" && !validId(record.batchId)) ||
           (record.serverBatchId !== undefined && !validId(record.serverBatchId)) ||
           (record.templateName !== "" && !(validName(record.templateName) && /\.(xlsx|docx|pdf)$/i.test(record.templateName))) ||
+          (record.sheetName !== undefined && (typeof record.sheetName !== "string" || !/\.xlsx$/i.test(record.templateName))) ||
           !Array.isArray(record.jobs) || record.jobs.length < 2 ||
           !record.jobs.every(job => validId(job?.task_id) && validName(job.name))) return false;
       const ids = new Set(record.jobs.map(job => job.task_id));
@@ -5776,7 +5867,8 @@
     function batchRecordFromServer(batch, prior = null) {
       const jobs = batch.tasks.map(task => ({
         task_id: task.task_id, name: task.filename,
-        unavailable: ["missing", "cancelled"].includes(task.status) || (task.status === "error" && !task.retryable)
+        unavailable: ["missing", "cancelled"].includes(task.status) ||
+          (["error", "interrupted"].includes(task.status) && !task.retryable)
       }));
       const unchanged = prior && prior.jobs.length === jobs.length &&
         jobs.every((job, i) => job.task_id === prior.jobs[i].task_id);
@@ -5787,6 +5879,7 @@
         serverBatchId: batch.recoverable === true ? batch.batch_id : undefined,
         templateName: batch.template_name || "", jobs, approved
       };
+      if (batch.sheet_name) record.sheetName = batch.sheet_name;
       if (!validBatchRecord(record) || (prior && prior.serverBatchId !== batch.batch_id)) {
         throw ui.error("批次信息无效，请刷新列表。", "Invalid batch data. Refresh the list.");
       }
@@ -5803,10 +5896,12 @@
         const time = new Date(batch.created_at).toLocaleString(ui.choose("zh-CN", "en-US"));
         const done = batch.tasks.filter(t => ["completed", "parsed"].includes(t.status)).length;
         const failed = batch.tasks.filter(t => ["missing", "error", "cancelled"].includes(t.status)).length;
-        const pending = batch.tasks.length - done - failed;
+        const interrupted = batch.tasks.filter(t => t.status === "interrupted").length;
+        const pending = batch.tasks.length - done - failed - interrupted;
         const label = time + " · " + batch.tasks[0].filename + " · " +
           ui.choose(done + " 成功 / " + failed + " 失败 / " + pending + " 待完成",
-            done + " succeeded / " + failed + " failed / " + pending + " pending");
+            done + " succeeded / " + failed + " failed / " + pending + " pending") +
+          (interrupted ? ui.choose(" / " + interrupted + " 中断", " / " + interrupted + " interrupted") : "");
         return '<option value="' + index + '">' + escapeHtml(label) + '</option>';
       }).join("");
       selector.value = String(selected);
@@ -5817,10 +5912,12 @@
       historyControl("Next").disabled = busy || offset + limit >= total;
       historyControl("Page").textContent = total ? (Math.floor(offset / limit) + 1) + " / " + Math.ceil(total / limit) : "";
       const batch = batches[selected];
+      historyControl("Remove").disabled = busy || !batch?.can_remove;
       if (busy) {
         ui.set(historyControl("Status"), ui.msg("正在读取批次…", "Loading batches…"));
       } else if (batch) {
-        const label = batch.batch_id + " · " + batch.tasks.map(task => task.filename).join(", ");
+        const label = batch.batch_id + (batch.sheet_name ? " · " + batch.sheet_name : "") +
+          " · " + batch.tasks.map(task => task.filename).join(", ");
         ui.set(historyControl("Status"), !batch.recoverable
           ? ui.msg("旧批次仅支持查看和导出。" + label, "Older batch. View and export only. " + label)
           : ui.msg("恢复仅查询已有任务，重试需手动确认。" + label, "Restore checks existing tasks. Retries are manual. " + label));
@@ -5880,6 +5977,31 @@
     historyControl("Toggle").addEventListener("click", () => toggleBatchHistory(!batchList.open));
     historyControl("Restore").addEventListener("click", () => loadBatchHistory(0, true));
     historyControl("Refresh").addEventListener("click", () => loadBatchHistory());
+    historyControl("Remove").addEventListener("click", async () => {
+      const batch = batchList.batches[batchList.selected];
+      if (batchList.busy || !batch?.can_remove) return;
+      const id = batch.batch_id;
+      if (!confirm(ui.choose("将批次 " + id + " 移出服务端历史？此操作会清除恢复和重试信息，保留文件及任务结果。",
+        "Remove batch " + id + " from server history? This clears recovery and retry information. Files and task results are kept."))) return;
+      batchList.busy = true;
+      renderBatchHistory();
+      try {
+        await apiJson(API_BASE + "/batches/" + encodeURIComponent(id), { method: "DELETE" });
+        if (activeRun?.serverBatchId === id) {
+          activeRun.serverBatchId = undefined;
+          activeRun.skipResume = forgetBatchRecord() ? "cleared" : "unavailable";
+          refreshProgress();
+        }
+      } catch (error) {
+        batchList.busy = false;
+        renderBatchHistory();
+        ui.set(historyControl("Status"), ui.failure("移除历史批次失败", "Could not remove batch", error));
+        return;
+      }
+      batchList.busy = false;
+      const previous = batchList.offset - batchList.limit;
+      await loadBatchHistory(batchList.batches.length === 1 ? Math.max(0, previous) : batchList.offset);
+    });
     historyControl("Prev").addEventListener("click", () => loadBatchHistory(batchList.offset - batchList.limit));
     historyControl("Next").addEventListener("click", () => loadBatchHistory(batchList.offset + batchList.limit));
     historyControl("Select").addEventListener("change", () => {
@@ -5928,6 +6050,7 @@
           approved: run.approved || null
         };
         if (run.serverBatchId) record.serverBatchId = run.serverBatchId;
+        if (run.sheetName) record.sheetName = run.sheetName;
         const encoded = JSON.stringify(record);
         if (encoded !== run.lastRecord) {
           try {
@@ -5943,6 +6066,7 @@
       const messages = [];
       if (run.restored) {
         messages.push(ui.msg("已在本标签页恢复批次。", "Batch restored in this tab."));
+        if (run.sheetName) messages.push(ui.msg("原工作表为“" + run.sheetName + "”。", "Original worksheet: " + run.sheetName + "."));
         const failed = run.jobs.filter(job => taskFailed(job) && !job.result.readError);
         const missing = failed.filter(job => !run.serverBatchId || job.unavailable);
         if (failed.length > missing.length) {
@@ -5994,6 +6118,23 @@
         refreshProgress();
         return;
       }
+      if (run.sheetName) {
+        resumeTemplateBtn.disabled = true;
+        try {
+          const sheets = await readTemplateSheets(file);
+          if (run !== activeRun) return;
+          if (!sheets.includes(run.sheetName)) {
+            alert(ui.choose("请重新选择包含原工作表“" + run.sheetName + "”的模板。",
+              "Select a template containing the original worksheet “" + run.sheetName + "”."));
+            return;
+          }
+        } catch (error) {
+          if (run === activeRun) alert(ui.text(ui.failure("读取工作表失败", "Could not read worksheets", error)));
+          return;
+        } finally {
+          if (run === activeRun) resumeTemplateBtn.disabled = false;
+        }
+      }
       activeOutputTemplateFile = file;
       activeOutputTemplateKind = assertSupportedOutputTemplate(file);
       updateExportButtonByTemplate(file);
@@ -6033,6 +6174,7 @@
         mode: record.mode, restored: true, pauseVersion: 0,
         jobs: record.jobs.map(({ task_id, name, unavailable }) => ({ task_id, name, unavailable, file: null, result: null })),
         serverBatchId: record.serverBatchId,
+        sheetName: record.sheetName || "",
         templateName: record.templateName, approved: record.approved,
         // The API also accepts a PDF guide for extraction only.
         guideOnly: /\.pdf$/i.test(record.templateName)
@@ -6068,13 +6210,15 @@
         runState === "paused" ? ui.msg(`已暂停 ${progress}%`, `Paused ${progress}%`) :
         runState === "stopped" ? "已终止" :
         runState === "done" ? "已完成" :
+        runState === "error" && activeRun?.jobs?.some(job => job.result?.status === "interrupted")
+          ? ui.msg("有任务中断", "Tasks interrupted") :
         runState === "error" && activeRun?.jobs?.some(taskSucceeded)
           ? ui.msg("部分文件失败", "Some files failed") :
         runState === "error" ? "解析失败" :
         "未开始";
 
       const active = runState === "running" || runState === "paused";
-      startBtn.disabled = active;
+      updateStartAvailability();
       pauseResumeBtn.disabled = !active || progress === 0;
       ui.set(pauseResumeBtn, runState === "paused" ? "继续" : "暂停");
       stopBtn.disabled = simpleStopBtn.disabled = !active;
@@ -6161,6 +6305,7 @@
       form.append("task_ids", failed.map(job => job.task_id).join(","));
       const template = run.guideFile || activeOutputTemplateFile;
       if (template) form.append("template_file", template);
+      if (run.sheetName) form.append("sheet_name", run.sheetName);
       const result = await apiJson(API_BASE + "/batches/" + encodeURIComponent(run.serverBatchId) + "/retry",
         { method: "POST", body: form });
       if (run !== activeRun) return;
@@ -6185,6 +6330,8 @@
     async function startBackendFlow(mode, run) {
       const styleFile = freezeActiveOutputTemplate(mode);
       run.templateName = styleFile?.name || "";
+      const choice = state[mode].worksheet;
+      run.sheetName = choice && choice.file === styleFile ? choice.name : "";
       explainDocxSourceWithoutTemplate(mode);
       const prompt = getCurrentPrompt(mode) || "请根据用户要求从目标文件中提取信息并输出 JSON";
       currentBatchId = "";
@@ -6206,6 +6353,7 @@
         parseForm.append("user_requirement", prompt);
         if (styleFile) {
           parseForm.append("template_file", styleFile);
+          if (run.sheetName) parseForm.append("sheet_name", run.sheetName);
         }
 
         await apiJson(`${API_BASE}/llm/parse`, {
@@ -6222,6 +6370,7 @@
         appendLLMConfigToFormData(run.batchOptions, mode);
         run.batchOptions.append("user_requirement", prompt);
         if (styleFile) run.batchOptions.append("template_file", styleFile);
+        if (run.sheetName) run.batchOptions.append("sheet_name", run.sheetName);
         await submitBatch(run, run.jobs);
       }
     }
@@ -9902,7 +10051,7 @@
       renderTemplateMapping();
     }
 
-    async function previewTemplateMapping(sheetName = "") {
+    async function previewTemplateMapping(sheetName = activeRun?.sheetName || "") {
       const file = activeOutputTemplateFile;
       if (!hasExportableResults() || !file || !activeRun) return false;
       if (mappingIsCurrent()) invalidateMappedDownload(mappingReview);
@@ -10256,10 +10405,12 @@
     }
 
     function taskFailed(job) {
-      return job.result?.status === "error";
+      return job.result?.status === "error" || job.result?.status === "interrupted";
     }
 
     function taskFailureReason(result) {
+      if (result.status === "interrupted") return ui.choose("服务在处理完成前停止，任务已中断。请重试提取。",
+        "The service stopped before processing finished. Retry extraction.");
       if (result.readError) return ui.text(result.readError);
       let details = result.details;
       if (typeof details === "string") {
@@ -10276,17 +10427,19 @@
       const lines = [];
       for (const job of jobs) {
         const status = taskFailed(job) ? "failed" : taskSucceeded(job) ? "succeeded" : "pending";
-        if (selected !== "all" && selected !== status) continue;
+        const interrupted = job.result?.status === "interrupted";
+        if (selected === "interrupted" ? !interrupted : selected !== "all" && selected !== status) continue;
         const name = jobFilename(job);
         const reason = status === "failed" ? taskFailureReason(job.result) : "";
         if (query && !(name + " " + reason).toLowerCase().includes(query)) continue;
-        const label = status === "failed" ? ui.choose("失败", "Failed")
+        const label = interrupted ? ui.choose("已中断", "Interrupted")
+          : status === "failed" ? ui.choose("失败", "Failed")
           : status === "succeeded" ? ui.choose("成功", "Succeeded")
           : job.task_id ? ui.choose("待完成", "Pending") : ui.choose("等待提交", "Queued");
         lines.push(`${name} — ${label}${reason ? " · " + reason : ""}`);
       }
       ui.set(batchMatchCount, ui.msg(`显示 ${lines.length} / ${jobs.length} 个文件`, `Showing ${lines.length} of ${jobs.length} files`));
-      batchFailures.classList.toggle("failed", selected === "failed" && lines.length > 0);
+      batchFailures.classList.toggle("failed", ["failed", "interrupted"].includes(selected) && lines.length > 0);
       const text = lines.join("\n") || ui.choose("没有符合条件的文件。", "No files match these filters.");
       if (batchFailures.textContent !== text) batchFailures.textContent = text;
     }
@@ -10311,13 +10464,23 @@
         return;
       }
       const failed = jobs.filter(taskFailed);
+      const interrupted = failed.filter(job => job.result.status === "interrupted").length;
+      const failureCount = failed.length - interrupted;
+      const interruptionZh = interrupted ? "，中断 " + interrupted + " 个" : "";
+      const interruptionEn = interrupted ? " · " + interrupted + " interrupted" : "";
       const count = jobs.filter(taskSucceeded).length;
       const pending = jobs.length - count - failed.length;
       const review = runState === "error" && !pending && failed.length > 0;
       const scope = runState === "done" && failed.length > 0;
-      ui.set(batchSummary, scope
-        ? ui.msg(`仅导出成功的 ${count} 个文件，已排除 ${failed.length} 个失败文件。`, `Export includes only ${ui.count(count, "successful file")}. Failed files excluded: ${failed.length}.`)
-        : ui.msg(`共 ${jobs.length} 个文件，成功 ${count} 个，失败 ${failed.length} 个，待完成 ${pending} 个。`, `${ui.count(jobs.length, "file")} · ${count} succeeded · ${failed.length} failed · ${pending} pending`));
+      if (scope) {
+        ui.set(batchSummary, interrupted
+          ? ui.msg(`仅导出成功的 ${count} 个文件，已排除失败 ${failureCount} 个${interruptionZh}。`,
+              `Export includes only ${ui.count(count, "successful file")}. Excluded: ${failureCount} failed${interruptionEn}.`)
+          : ui.msg(`仅导出成功的 ${count} 个文件，已排除 ${failed.length} 个失败文件。`, `Export includes only ${ui.count(count, "successful file")}. Failed files excluded: ${failed.length}.`));
+      } else {
+        ui.set(batchSummary, ui.msg(`共 ${jobs.length} 个文件，成功 ${count} 个，失败 ${failureCount} 个${interruptionZh}，待完成 ${pending} 个。`,
+          `${ui.count(jobs.length, "file")} · ${count} succeeded · ${failureCount} failed${interruptionEn} · ${pending} pending`));
+      }
       batchProgress.max = jobs.length;
       batchProgress.value = count + failed.length;
       filterBatchFiles();
@@ -10417,7 +10580,7 @@
             if (job.result) return job.result;
             try {
               const result = await apiJson(`${API_BASE}/task/${encodeURIComponent(job.task_id)}/result`);
-              if (!["processing", "parsed", "completed", "error", "cancelled"].includes(result?.status)) {
+              if (!["processing", "parsed", "completed", "error", "interrupted", "cancelled"].includes(result?.status)) {
                 throw ui.error("服务未返回有效的任务状态。", "The server returned an invalid task status.");
               }
               if (run.restored && result.status === "cancelled") return { status: "error", unavailable: true, message: "Task cancelled." };
@@ -10437,7 +10600,7 @@
 
           // Cache only terminal responses, after the stale-response check.
           results.forEach((result, index) => {
-            if (["parsed", "completed", "error"].includes(result.status)) run.jobs[index].result = result;
+            if (["parsed", "completed", "error", "interrupted"].includes(result.status)) run.jobs[index].result = result;
             if (result.unavailable) run.jobs[index].unavailable = true;
           });
           const doneCount = run.jobs.filter(taskSucceeded).length;

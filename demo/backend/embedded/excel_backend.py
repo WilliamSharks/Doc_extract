@@ -1655,6 +1655,23 @@ def excel_open_template_workbook(template_path):
         raise excel_HTTPException(400, 'Could not read the Excel template. Check the file and upload it again.') from exc
 
 
+def excel_template_sheet_names(upload):
+    """Read sheet titles without writing a temporary parse template or loading cell data."""
+    from contextlib import closing
+
+    storage.validate_upload(upload, {'.xlsx'})
+    try:
+        with closing(excel_openpyxl.load_workbook(upload.file, read_only=True, keep_links=False)) as book:
+            names = [ws.title for ws in book.worksheets]
+            if not names:
+                raise ValueError('Template has no worksheets')
+            return names
+    except Exception as exc:
+        raise excel_HTTPException(400, 'Could not read the Excel template. Check the file and upload it again.') from exc
+    finally:
+        upload.file.seek(0)
+
+
 def _template_worksheet(workbook, sheet_name):
     """Use the first data sheet by default, regardless of the active Excel tab."""
     sheets = workbook.worksheets
@@ -2470,14 +2487,14 @@ async def excel_upload_file(file: excel_UploadFile=excel_File(...), db: excel_Se
     return {'message': 'File uploaded and saved.', 'task_id': task_id}
 
 @excel_app.post('/llm/parse/batch')
-async def excel_batch_parse_documents(background_tasks: excel_BackgroundTasks, files: excel_List[excel_UploadFile]=excel_File(...), model: str=excel_Form('DeepSeek'), user_requirement: str=excel_Form('请智能提取文档中的核心实体要素'), template_file: excel_UploadFile=excel_File(None), db: excel_Session=excel_Depends(excel_get_db)):
+async def excel_batch_parse_documents(background_tasks: excel_BackgroundTasks, files: excel_List[excel_UploadFile]=excel_File(...), model: str=excel_Form('DeepSeek'), user_requirement: str=excel_Form('请智能提取文档中的核心实体要素'), template_file: excel_UploadFile=excel_File(None), db: excel_Session=excel_Depends(excel_get_db), *, sheet_name: str=''):
     engine_name = _a23_resolve_backend_engine(model)
     batch_id = str(excel_uuid.uuid4())[:12]
     response_tasks = []
     with storage.store_sources(files, template_file) as (sources, shared_template_path):
         readers = storage.parse_background_tasks(background_tasks, shared_template_path, excel_safe_remove_file)
         for task_id, name, path in sources:
-            readers.add_task(excel_background_parse_task, task_id, path, engine_name, user_requirement, shared_template_path)
+            storage.queue_parse(readers, excel_background_parse_task, task_id, path, engine_name, user_requirement, shared_template_path, sheet_name)
             response_tasks.append({'task_id': task_id, 'filename': name})
         create_parse_tasks(db, sources, 'processing', result_json='')
     return {'message': f'Files received and queued for processing: {len(files)}.', 'batch_id': batch_id, 'tasks': response_tasks}
@@ -2533,7 +2550,7 @@ def excel_sort_rows_by_source_order(rows_data: excel_List[excel_Dict[str, excel_
     decorated.sort(key=lambda x: (x[0], x[1]))
     return [row for _, _, row in decorated]
 
-def excel_background_parse_task(task_id: str, file_path: str, engine_name: str, user_requirement: str, template_path: str=''):
+def excel_background_parse_task(task_id: str, file_path: str, engine_name: str, user_requirement: str, template_path: str='', *, sheet_name: str=''):
     db_gen = excel_get_db()
     db = next(db_gen)
     try:
@@ -2549,7 +2566,7 @@ def excel_background_parse_task(task_id: str, file_path: str, engine_name: str, 
             try:
                 if excel_is_task_cancelled(db, task_id):
                     return
-                template_info = excel_extract_template_headers_from_workbook(template_path)
+                template_info = excel_extract_template_headers_from_workbook(template_path, sheet_name=sheet_name)
                 if excel_is_task_cancelled(db, task_id):
                     return
                 template_headers = excel_unique_non_empty(template_info.get('headers', []) + template_info.get('placeholder_names', []))
@@ -2714,7 +2731,7 @@ def excel_background_parse_task(task_id: str, file_path: str, engine_name: str, 
         db.close()
 
 @excel_app.post('/llm/parse')
-async def excel_parse_document(background_tasks: excel_BackgroundTasks, task_id: str=excel_Form(...), model: str=excel_Form('DeepSeek'), user_requirement: str=excel_Form('请智能提取文档中的核心实体要素'), template_file: excel_UploadFile=excel_File(None), db: excel_Session=excel_Depends(excel_get_db)):
+async def excel_parse_document(background_tasks: excel_BackgroundTasks, task_id: str=excel_Form(...), model: str=excel_Form('DeepSeek'), user_requirement: str=excel_Form('请智能提取文档中的核心实体要素'), template_file: excel_UploadFile=excel_File(None), db: excel_Session=excel_Depends(excel_get_db), *, sheet_name: str=''):
     task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
     if not task:
         raise excel_HTTPException(status_code=404, detail='Task not found.')
@@ -2726,7 +2743,7 @@ async def excel_parse_document(background_tasks: excel_BackgroundTasks, task_id:
         template_path = storage.save_upload(template_file, prefix, storage.PARSE_TEMPLATE_TYPES)
     try:
         readers = storage.parse_background_tasks(background_tasks, template_path, excel_safe_remove_file)
-        readers.add_task(excel_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path)
+        storage.queue_parse(readers, excel_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path, sheet_name)
         update_task(db, task_id, 'processing')
     except Exception:
         excel_safe_remove_file(template_path)
@@ -2740,8 +2757,9 @@ async def excel_get_task_result(task_id: str, db: excel_Session=excel_Depends(ex
         raise excel_HTTPException(status_code=404, detail='Task not found.')
     if task.status in ['uploaded', 'processing']:
         return {'status': 'processing', 'message': 'The model is processing the document. Please wait...'}
-    elif task.status == 'error':
-        return {'status': 'error', 'message': 'Parsing failed', 'details': public_task_result(task.result_json, error=True)}
+    elif task.status in ('error', 'interrupted'):
+        message = 'The service stopped before processing finished. Retry extraction.' if task.status == 'interrupted' else 'Parsing failed'
+        return {'status': task.status, 'message': message, 'details': public_task_result(task.result_json, error=True)}
     elif task.status == excel_CANCELLED_STATUS:
         try:
             result_data = excel_json.loads(public_task_result(task.result_json))

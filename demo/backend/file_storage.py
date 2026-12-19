@@ -200,6 +200,12 @@ def save_upload(upload, prefix, allowed=SOURCE_TYPES):
     return save_upload_at(upload, filename, allowed)
 
 
+def queue_parse(readers, worker, task_id, source, engine, requirement, template_path, sheet_name=""):
+    """Bind the sheet to this request, retaining the original worker call for other inputs."""
+    options = {"sheet_name": sheet_name} if sheet_name else {}
+    readers.add_task(worker, task_id, source, engine, requirement, template_path, **options)
+
+
 def parse_background_tasks(background_tasks, template_path, release_template):
     """Keep one request's template until all of its background readers finish."""
     if not template_path:

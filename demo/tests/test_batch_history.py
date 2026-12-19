@@ -1,10 +1,14 @@
 """Integration checks for authenticated batch recovery without a browser session."""
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from io import BytesIO
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
+import textwrap
 from threading import Barrier
 import unittest
 from unittest.mock import patch
@@ -14,13 +18,15 @@ from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app, offline
 from backend import batch_history, database, llm_gateway, local_config
 from fastapi import HTTPException
 from openpyxl import Workbook, load_workbook
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
 
 
 class BatchHistoryTests(unittest.TestCase):
     def setUp(self):
         self.main = load_test_app()
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=TEST_ROOT)))
-        self.enterContext(patch.dict(os.environ, {'HISTORY_FILE_DIR': str(self.root)}))
+        self.enterContext(patch.dict(os.environ, {'HISTORY_FILE_DIR': str(self.root), 'A23_BATCH_HISTORY_LIMIT': '100'}))
         self.enterContext(patch.object(local_config, 'CONFIG_PATH', self.root / 'settings.json'))
         self.enterContext(offline_network())
         self.client = self.enterContext(api_client(self.main.app))
@@ -180,11 +186,36 @@ class BatchHistoryTests(unittest.TestCase):
         item = self.client.get(url)
         item.raise_for_status()
         self.assertFalse(item.json()['recoverable'])
+        self.assertFalse(item.json()['can_remove'])
         self.assertFalse(any(task['retryable'] for task in item.json()['tasks']))
         self.assertNotIn('sensitive', item.text)
         self.assertIn(item.json(), self.client.get('/batches?limit=100').json()['batches'])
         self.assertEqual(self.client.post(url + '/retry', data={'task_ids': ids[1]}).status_code, 409)
+        self.assertEqual(self.client.delete(url).status_code, 409)
         self.assertEqual(len(self.calls), 2)
+
+    def test_delete_only_forgets_the_index_and_preserves_sources_tasks_and_saved_results(self):
+        batch, ids = self.submit()
+        url = '/batches/' + batch
+        self.assertTrue(self.client.get(url).json()['can_remove'])
+        self.client.post('/batch/save', json={'batch_id': batch, 'task_ids': ids, 'mode': 'rows',
+                                              'columns': ['name'], 'rows': [{'name': 'saved'}]}).raise_for_status()
+        source = Path(self.calls[1][2])
+        with api_client(self.main.app, authenticated=False) as public:
+            self.assertEqual(public.delete(url).status_code, 401)
+        self.assertEqual(self.client.delete(url).json(), {'batch_id': batch})
+        self.assertEqual(self.client.get(url).status_code, 404)
+        self.assertEqual(self.client.delete(url).status_code, 404)
+        self.assertEqual(self.client.post(url + '/retry', data={'task_ids': ids[1]}).status_code, 404)
+        self.assertNotIn(batch, [entry['batch_id'] for entry in self.client.get('/batches').json()['batches']])
+        self.assertEqual(source.read_bytes(), b'failed file')
+        self.assertEqual(self.client.get('/task/' + ids[0] + '/result').json()['status'], 'parsed')
+        self.assertEqual(self.client.get('/task/' + ids[1] + '/result').json()['status'], 'error')
+        download = self.client.get('/export/excel/batch', params={'batch_id': batch})
+        download.raise_for_status()
+        book = load_workbook(BytesIO(download.content), read_only=True)
+        self.assertEqual(list(book.active.values), [('name',), ('saved',)])
+        book.close()
 
     def test_invalid_legacy_references_do_not_displace_a_page_or_override_a_current_batch(self):
         first, ids = self.submit()
@@ -211,6 +242,8 @@ class BatchHistoryTests(unittest.TestCase):
             detail = self.client.get(url).json()
             self.assertEqual([job['status'] for job in detail['tasks']], ['processing', 'processing'])
             self.assertFalse(any(job['retryable'] for job in detail['tasks']))
+            self.assertFalse(detail['can_remove'])
+            self.assertEqual(self.client.delete(url).status_code, 409)
             retry = self.client.post(url + '/retry', data={'task_ids': detail['tasks'][0]['task_id']})
             self.assertEqual(retry.status_code, 409)
             self.assertEqual(worker.call_count, 2)
@@ -233,6 +266,139 @@ class BatchHistoryTests(unittest.TestCase):
             self.assertEqual(sorted(f.result() for f in attempts), [200, 409])
         with database.SessionLocal() as db:
             self.assertEqual(db.query(database.ParseTask).filter_by(file_path=self.calls[1][2]).count(), 2)
+
+    def test_startup_recovers_a_crashed_worker_and_never_claims_a_live_peer(self):
+        # Use the same isolated SQLite file in a second interpreter. An immediate
+        # exit skips Python cleanup and tests actual OS lock release.
+        code = '''
+            from backend import batch_history, database
+            from pathlib import Path
+            from uuid import uuid4
+            import os, sys
+            root = Path(os.environ['HISTORY_FILE_DIR'])
+            sources = []
+            for name in ('first.txt', 'second.txt'):
+                task_id = uuid4().hex[:8]
+                path = root / (task_id + '_' + name)
+                path.write_bytes(b'private')
+                sources.append((task_id, name, str(path)))
+            with database.SessionLocal() as db:
+                batch = batch_history.register(db, sources, 'pro', '', 'preserve this instruction')
+                database.update_task(db, sources[0][0], 'parsed', '{"mode":"fields","fields":{"City":{"value":"Rome"}}}')
+            print(batch, flush=True)
+            sys.stdin.read(1)
+            os._exit(17)
+        '''
+        with subprocess.Popen([sys.executable, '-B', '-W', 'default', '-c', textwrap.dedent(code)],
+                              cwd=local_config.PROJECT_ROOT, stdout=subprocess.PIPE, stdin=subprocess.PIPE,
+                              text=True) as child:
+            try:
+                batch = child.stdout.readline().strip()
+                self.assertTrue(batch)
+                url = '/batches/' + batch
+                with api_client(self.main.app) as running:
+                    current = running.get(url).json()
+                    self.assertFalse(current['can_remove'])
+                    self.assertEqual([t['status'] for t in current['tasks']], ['parsed', 'processing'])
+                    old_ids = [t['task_id'] for t in current['tasks']]
+            finally:
+                child.communicate('x', timeout=20)
+        self.assertEqual(child.returncode, 17)
+        with api_client(self.main.app) as restarted:
+            current = restarted.get(url).json()
+            self.assertTrue(current['can_remove'])
+            self.assertEqual([t['status'] for t in current['tasks']], ['parsed', 'interrupted'])
+            self.assertTrue(current['tasks'][1]['retryable'])
+            result = restarted.get('/task/' + old_ids[1] + '/result').json()
+            self.assertEqual(result['status'], 'interrupted')
+            self.assertEqual(json.loads(result['details'])['code'], 'interrupted')
+            self.assertNotIn('preserve this instruction', str(result))
+            for kind in ('excel', 'word'):
+                download = restarted.get(f'/export/{kind}/batch', params={'task_ids': ','.join(old_ids)})
+                download.raise_for_status()
+                summary = json.loads(download.headers['X-A23-Export-Summary'])
+                self.assertEqual(summary['exported'], 1)
+                self.assertEqual(summary['reasons'], {'interrupted': 1})
+                self.assertEqual(summary['items'], [{'index': 2, 'reason': 'interrupted'}])
+            self.assertFalse(self.calls)
+            self.fail.clear()
+            retry = restarted.post(url + '/retry', data={'task_ids': old_ids[1]})
+            retry.raise_for_status()
+            ids = [t['task_id'] for t in retry.json()['tasks']]
+            self.assertEqual(ids[0], old_ids[0])
+            self.assertNotEqual(ids[1], old_ids[1])
+            self.assertEqual([t['status'] for t in restarted.get(url).json()['tasks']], ['parsed', 'parsed'])
+            self.assertEqual(len(self.calls), 1)
+            self.assertEqual(self.calls[0][3], 'preserve this instruction')
+            self.assertEqual(restarted.post(url + '/retry', data={'task_ids': old_ids[1]}).status_code, 409)
+        with database.SessionLocal() as db:
+            self.assertFalse(db.query(database.ParseTaskOwner).filter(
+                database.ParseTaskOwner.task_id.in_(ids + old_ids)).count())
+        lock = Path(str(database.engine.url.database) + '-workers.lock')
+        self.assertEqual(lock.stat().st_size, 0)
+
+    def test_legacy_grace_period_and_active_local_owners_survive_concurrent_startup(self):
+        now = database._naive_utc_now()
+        old = now - timedelta(days=3)
+        statuses = ['processing', 'processing', 'uploaded', 'error', 'cancelled', 'completed', 'parsed']
+        ids = [uuid4().hex for _ in statuses]
+        active = uuid4().hex
+        with database.SessionLocal() as db:
+            for i, status in enumerate(statuses):
+                db.add(database.ParseTask(task_id=ids[i], status=status, created_at=now if i == 1 else old))
+            db.add(database.ParseTask(task_id=active, status='uploaded', created_at=old))
+            db.commit()
+            database.update_task(db, active, 'processing')
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(lambda _: batch_history.maintain_history(), range(2)))
+        with database.SessionLocal() as db:
+            self.assertEqual([db.get(database.ParseTask, item).status for item in ids], ['interrupted', *statuses[1:]])
+            self.assertEqual(db.get(database.ParseTask, active).status, 'processing')
+            self.assertIsNotNone(db.get(database.ParseTaskOwner, active))
+            database.cancel_parse_task(db, active)
+            self.assertIsNone(db.get(database.ParseTaskOwner, active))
+            self.assertEqual(database.recover_interrupted(db), 0)
+
+    def test_retention_prunes_only_older_finished_indexes_and_never_revives_saved_exports(self):
+        isolated = create_engine('sqlite://')
+        self.addCleanup(isolated.dispose)
+        database.Base.metadata.create_all(isolated)
+        source = self.root / 'untouched.txt'
+        source.write_bytes(b'original')
+        with Session(isolated) as db, patch.dict(os.environ, {'A23_BATCH_HISTORY_LIMIT': '1'}):
+            cases = [('plain', 'completed'), ('aggregate', 'parsed'), ('newest', 'parsed'), ('failed', 'error'),
+                     ('orphan', 'interrupted'), ('running', 'processing'), ('uploaded', 'uploaded')]
+            for order, (batch, status) in enumerate(cases):
+                ids = [batch + '_a', batch + '_b']
+                jobs = [dict(task_id=item, source_id=item, filename=item + '.txt') for item in ids]
+                db.add(database.ParseBatch(batch_id=batch, mode='pro', jobs_json=json.dumps(jobs),
+                                           created_at=database._naive_utc_now() + timedelta(minutes=order),
+                                           template_name='guide.xlsx', requirement='private'))
+                for i, item in enumerate(ids):
+                    db.add(database.ParseTask(task_id=item, status=status if i else 'parsed', result_json='original',
+                                              file_name=item + '.txt', file_path=str(source)))
+                if batch == 'aggregate':
+                    db.add(database.BatchResult(batch_id=batch, task_ids_json=json.dumps(ids), result_json='saved'))
+            db.commit()
+            self.assertEqual(batch_history.prune_history(db), 2)
+            self.assertEqual(batch_history.prune_history(db), 0)
+            self.assertIsNone(db.get(database.ParseBatch, 'plain'))
+            marker = db.get(database.ParseBatch, 'aggregate')
+            self.assertEqual((marker.requirement, marker.template_name, marker.jobs_json), (None, '', '[]'))
+            self.assertEqual(db.get(database.BatchResult, 'aggregate').result_json, 'saved')
+            self.assertEqual(db.query(database.ParseTask).filter_by(result_json='original').count(), len(cases) * 2)
+            self.assertEqual(source.read_bytes(), b'original')
+            history = batch_history.page(db, 20, 0)
+            self.assertEqual(history['total'], len(cases) - 2)
+            self.assertEqual([item['batch_id'] for item in history['batches']], [b for b, _ in reversed(cases[2:])])
+            for batch in ('plain', 'aggregate'):
+                with self.assertRaises(HTTPException) as caught:
+                    batch_history.detail(db, batch)
+                self.assertEqual(caught.exception.status_code, 404)
+            for batch in ('running', 'uploaded'):
+                with self.assertRaises(HTTPException) as caught:
+                    batch_history.remove(db, batch)
+                self.assertEqual(caught.exception.status_code, 409)
 
     def test_transaction_failure_rolls_back_batch_and_cleans_temporary_files(self):
         batch, ids = self.submit(template=True)

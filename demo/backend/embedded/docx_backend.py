@@ -1451,19 +1451,19 @@ def docx_detect_field_mode(parsed_data: docx_JsonType, filename: str) -> dict:
             formatted_fields[safe_key] = {'value': str(value_obj), 'quote': '', 'source_file': filename}
     return {'mode': 'fields', 'fields': formatted_fields}
 
-def docx_extract_template_headers_from_workbook(template_path: str) -> docx_Dict[str, docx_Any]:
-    return _excel_shared.excel_extract_template_headers_from_workbook(template_path)
+def docx_extract_template_headers_from_workbook(template_path: str, *, sheet_name='') -> docx_Dict[str, docx_Any]:
+    return _excel_shared.excel_extract_template_headers_from_workbook(template_path, sheet_name=sheet_name)
 
-def docx_get_cached_template_metadata(template_path: str, engine_name: str) -> docx_Dict[str, docx_Any]:
+def docx_get_cached_template_metadata(template_path: str, engine_name: str, *, sheet_name='') -> docx_Dict[str, docx_Any]:
     if not template_path or not docx_os.path.exists(template_path) or (not template_path.lower().endswith('.xlsx')):
         return {'row_index': None, 'headers': [], 'template_header_to_standard': {}}
-    cache_key = docx__file_cache_key(template_path, 'headers_only')
+    cache_key = docx__file_cache_key(template_path, 'headers_only' + sheet_name)
     with docx__TEMPLATE_CACHE_LOCK:
         cached = docx__TEMPLATE_CACHE.get(cache_key)
         if cached:
             return {'row_index': cached.get('row_index'), 'headers': list(cached.get('headers', [])), 'template_header_to_standard': dict(cached.get('template_header_to_standard', {}))}
-    template_info = docx_extract_template_headers_from_workbook(template_path)
-    headers = docx_unique_non_empty(template_info.get('headers', []) or [])
+    template_info = docx_extract_template_headers_from_workbook(template_path, sheet_name=sheet_name)
+    headers = docx_unique_non_empty(template_info.get('headers', []) + template_info.get('placeholder_names', []))
     row_index = template_info.get('row_index')
     header_map = {h: h for h in headers}
     payload = {'row_index': row_index, 'headers': headers, 'template_header_to_standard': header_map}
@@ -1519,6 +1519,7 @@ def docx_detect_best_docx_table_and_header(doc, field_names):
 
 def docx_replace_docx_placeholders(template_path: str, output_path: str, flat_data: dict) -> int:
     doc = word_template.load_template(template_path)
+    word_template.check_headers(doc, allow_placeholders=True)
     stats = word_template.FillStats()
     word_template.fill_fields(doc, flat_data, stats)
     if stats.hits:
@@ -1647,6 +1648,7 @@ def docx__fill_template_rows(doc, rows, stats, *, grouped=None):
 
 def docx__fill_table_file(template_path, output_path, rows_data, grouped):
     doc = word_template.load_template(template_path)
+    word_template.check_headers(doc, allow_placeholders=False)
     stats = word_template.FillStats()
     details = docx__fill_template_rows(doc, rows_data, stats, grouped=grouped)
     if stats.hits:
@@ -1984,11 +1986,11 @@ async def docx_upload_file(file: docx_UploadFile=docx_File(...), db: docx_Sessio
         task_id = sources[0][0]
     return {'message': 'File uploaded and saved.', 'task_id': task_id}
 
-def docx_parse_background_tasks(background_tasks, template_path):
+def docx_parse_background_tasks(background_tasks, template_path, sheet_name=''):
     if not template_path or not template_path.lower().endswith('.xlsx'):
         return storage.parse_background_tasks(background_tasks, template_path, docx_safe_remove_file)
     # Capture the key before cleanup, while the file's metadata is available.
-    key = docx__file_cache_key(template_path, 'headers_only')
+    key = docx__file_cache_key(template_path, 'headers_only' + sheet_name)
 
     def release_template(path):
         with docx__TEMPLATE_CACHE_LOCK:
@@ -1999,18 +2001,18 @@ def docx_parse_background_tasks(background_tasks, template_path):
 
 
 @docx_app.post('/llm/parse/batch')
-async def docx_batch_parse_documents(background_tasks: docx_BackgroundTasks, files: docx_List[docx_UploadFile]=docx_File(...), model: str=docx_Form('DeepSeek'), user_requirement: str=docx_Form('请智能提取文档中的核心实体要素'), template_file: docx_UploadFile=docx_File(None), db: docx_Session=docx_Depends(docx_get_db)):
+async def docx_batch_parse_documents(background_tasks: docx_BackgroundTasks, files: docx_List[docx_UploadFile]=docx_File(...), model: str=docx_Form('DeepSeek'), user_requirement: str=docx_Form('请智能提取文档中的核心实体要素'), template_file: docx_UploadFile=docx_File(None), db: docx_Session=docx_Depends(docx_get_db), *, sheet_name: str=''):
     engine_name = _a23_resolve_backend_engine(model)
     response_tasks = []
     with storage.store_sources(files, template_file) as (sources, shared_template_path):
-        readers = docx_parse_background_tasks(background_tasks, shared_template_path)
+        readers = docx_parse_background_tasks(background_tasks, shared_template_path, sheet_name)
         for task_id, name, path in sources:
-            readers.add_task(docx_background_parse_task, task_id, path, engine_name, user_requirement, shared_template_path)
+            storage.queue_parse(readers, docx_background_parse_task, task_id, path, engine_name, user_requirement, shared_template_path, sheet_name)
             response_tasks.append({'task_id': task_id, 'filename': name})
         create_parse_tasks(db, sources, 'processing', result_json='')
     return {'message': f'Files received and queued for processing: {len(files)}.', 'tasks': response_tasks}
 
-def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, user_requirement: str, template_path: str=''):
+def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, user_requirement: str, template_path: str='', *, sheet_name: str=''):
     db_gen = docx_get_db()
     db = next(db_gen)
     filename = docx_os.path.basename(file_path)
@@ -2027,12 +2029,14 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
             try:
                 if docx_is_task_cancelled(db, task_id):
                     return
-                template_meta = docx_get_cached_template_metadata(template_path, engine_name)
+                template_meta = docx_get_cached_template_metadata(template_path, engine_name, sheet_name=sheet_name)
                 if docx_is_task_cancelled(db, task_id):
                     return
                 template_headers = docx_unique_non_empty(template_meta.get('headers', []) or [])
                 template_row_index = template_meta.get('row_index')
                 template_header_to_standard = template_meta.get('template_header_to_standard', {}) or {}
+            except docx_HTTPException as exc:
+                raise DocumentReadError(str(exc.detail)) from exc
             except Exception:
                 template_headers = []
                 template_header_to_standard = {}
@@ -2162,7 +2166,7 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
         db.close()
 
 @docx_app.post('/llm/parse')
-async def docx_parse_document(background_tasks: docx_BackgroundTasks, task_id: str=docx_Form(...), model: str=docx_Form('DeepSeek'), user_requirement: str=docx_Form('请智能提取文档中的核心实体要素'), template_file: docx_UploadFile=docx_File(None), db: docx_Session=docx_Depends(docx_get_db)):
+async def docx_parse_document(background_tasks: docx_BackgroundTasks, task_id: str=docx_Form(...), model: str=docx_Form('DeepSeek'), user_requirement: str=docx_Form('请智能提取文档中的核心实体要素'), template_file: docx_UploadFile=docx_File(None), db: docx_Session=docx_Depends(docx_get_db), *, sheet_name: str=''):
     task = db.query(docx_ParseTask).filter(docx_ParseTask.task_id == task_id).first()
     if not task:
         raise docx_HTTPException(status_code=404, detail='Task not found.')
@@ -2173,8 +2177,8 @@ async def docx_parse_document(background_tasks: docx_BackgroundTasks, task_id: s
         prefix = f'template_{task_id}_{docx_uuid.uuid4().hex[:8]}'
         template_path = storage.save_upload(template_file, prefix, storage.PARSE_TEMPLATE_TYPES)
     try:
-        readers = docx_parse_background_tasks(background_tasks, template_path)
-        readers.add_task(docx_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path)
+        readers = docx_parse_background_tasks(background_tasks, template_path, sheet_name)
+        storage.queue_parse(readers, docx_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path, sheet_name)
         update_task(db, task_id, 'processing')
     except Exception:
         docx_safe_remove_file(template_path)
@@ -2188,8 +2192,9 @@ async def docx_get_task_result(task_id: str, db: docx_Session=docx_Depends(docx_
         raise docx_HTTPException(status_code=404, detail='Task not found.')
     if task.status in ['uploaded', 'processing']:
         return {'status': 'processing', 'message': 'The model is processing the document. Please wait...'}
-    elif task.status == 'error':
-        return {'status': 'error', 'message': 'Parsing failed', 'details': public_task_result(task.result_json, error=True)}
+    elif task.status in ('error', 'interrupted'):
+        message = 'The service stopped before processing finished. Retry extraction.' if task.status == 'interrupted' else 'Parsing failed'
+        return {'status': task.status, 'message': message, 'details': public_task_result(task.result_json, error=True)}
     elif task.status == docx_CANCELLED_STATUS:
         try:
             result_data = docx_json.loads(public_task_result(task.result_json))
@@ -2306,31 +2311,34 @@ def docx__prepare_word_template(task_id, template_file, db, *, allow_unmatched):
 def docx__word_layout(doc, rows, *, allow_unmatched, form=False, batch=False):
     """Choose the same physical destinations for preview and actual writing."""
     try:
-        names = word_template.field_targets(doc) if form or batch else []
-        if form and names:
+        scalar = form or (batch and len(rows) == 1 and not doc.tables)
+        word_template.check_headers(doc, allow_placeholders=scalar)
+        names = word_template.field_targets(doc)
+        selection, tables = docx__table_layout(doc, rows, allow_unmatched=allow_unmatched or bool(names))
+        if form and names and selection.get('form_only'):
+            # Several label/value tables in one scalar form share one record.
+            # There is no need to pick a single winning detail table.
             return None, names
-        selection, tables = docx__table_layout(doc, rows, allow_unmatched=allow_unmatched)
+        if selection.get('ambiguous'):
+            raise docx_HTTPException(400, word_template.LAYOUT_CONFLICT)
         targets = list(dict.fromkeys(name for table, target, _ in tables
                                     for name in word_template.table_targets(table, target)))
-        if batch and names:
-            # A rejected group or tied table must not fall back to a form
-            # that writes every record into every section of the document.
-            if not tables and (selection.get('group_field') or selection.get('ambiguous')):
+        if names:
+            # A rejected group must not fall back to a form that writes every
+            # record into every section of the document.
+            if not tables and selection.get('group_field'):
                 raise docx_HTTPException(400, word_template.NO_MATCH)
-            # A placeholder row below table headings repeats in the table. A
-            # standalone form repeats its whole body, including label/value tables.
+            # A detail row and a standalone form have different scopes. Never
+            # leave unrelated body placeholders behind when writing a table.
             detail = selection.get('group_field') or any(
-                target['mode'] == 'placeholder_row' and target['header_row_index'] > 0
-                for _, target, _ in tables)
-            if detail:
-                if (set(names) - docx__placeholder_names(tables, targets)
-                        or word_template.field_targets(doc, exclude_tables={table._tbl for table, _, _ in tables})):
-                    raise docx_HTTPException(400, word_template.REPEAT_CONFLICT)
-            else:
-                if any(t['mode'] == 'header' and t['score'] for _, t, _ in tables):
-                    raise docx_HTTPException(400, word_template.REPEAT_CONFLICT)
+                (t['mode'] == 'placeholder_row' and t['header_row_index'] > 0)
+                or (t['mode'] == 'header' and t['score']) for _, t, _ in tables)
+            if not detail and (form or batch):
                 word_template.check_repeatable(doc, rows)
                 return None, names
+            if scalar:
+                word_template.check_headers(doc, allow_placeholders=False)
+            word_template.check_detail_placeholders(doc, tables)
         return tables, targets
     except (ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError, RecursionError):
         raise docx_HTTPException(422, word_template.UNREADABLE) from None

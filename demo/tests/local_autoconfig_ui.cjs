@@ -261,9 +261,9 @@ async function extractionPage(mode = 'pro', savedStorage) {
     FormData, URLSearchParams,
     setInterval(callback) { timers.add(callback); return callback; },
     clearInterval(callback) { timers.delete(callback); },
-    apiJson(url, { body } = {}) {
+    apiJson(url, { body, method = 'GET' } = {}) {
       const { pathname, searchParams } = new URL(url);
-      return new Promise((resolve, reject) => requests.push({ path: pathname, searchParams, body, resolve, reject }));
+      return new Promise((resolve, reject) => requests.push({ path: pathname, searchParams, method, body, resolve, reject }));
     },
     renderResults() { rendered.push(page.evaluate('currentTaskIds.join(",")')); },
     downloadResult(url) { downloads.push(new URL(url).pathname); }
@@ -347,6 +347,155 @@ async function openArchivedBatch(page, batch = archivedBatch) {
   await page.click('batchHistoryRestore');
   await page.reply('/batches/archived', batch);
 }
+
+async function chooseFile(p, input, name) {
+  const form = new FormData();
+  form.append('file', new Blob([name]), name);
+  p.field(input).files = [form.get('file')];
+  p.field(input).dispatchEvent(new Event('change'));
+  await tick();
+}
+
+test('the upload worksheet is frozen for parsing, preview and download in simple mode', async () => {
+  const p = await extractionPage('simple');
+  const sheets = ['Cover', " Order's & <Rows> "];
+  await chooseFile(p, 'styleInputSimple', 'guide.xlsx');
+  assert.ok(p.field('startBtn').disabled);
+  assert.deepEqual([...p.requests[0].body.keys()], ['template_file']);
+  await p.reply('/autofill/sheets', {sheets});
+  assert.match(p.field('parseSheetSimple').innerHTML, /&amp; &lt;Rows&gt;/);
+  assert.ok(!p.field('startBtn').disabled);
+  p.select('parseSheetSimple', '1');
+  await p.click('startBtn');
+  p.select('parseSheetSimple', '0');
+  await p.reply('/upload', {task_id:'t'});
+  assert.equal(p.requests[0].body.get('sheet_name'), sheets[1]);
+  await p.reply('/llm/parse', {status:'processing'});
+  p.poll();
+  await p.reply('/task/t/result', {status:'parsed'});
+  assert.equal(p.requests[0].body.get('sheet_name'), sheets[1]);
+  await p.reply('/autofill/preview', {...mappingFixture, sheets, sheet_name:sheets[1]});
+  await p.click('mappingDownload');
+  assert.equal(p.requests[0].body.get('sheet_name'), sheets[1]);
+  await p.reply('/autofill', {download_url:'/download/result.xlsx'});
+  assert.deepEqual(p.downloads, ['/download/result.xlsx']);
+});
+
+test('worksheet lookup in Pro ignores stale requests, allows reload and clears on a Word template', async () => {
+  const p = await extractionPage();
+  await chooseFile(p, 'styleInputPro', 'old.xlsx');
+  await chooseFile(p, 'styleInputPro', 'new.xlsx');
+  await p.reply('/autofill/sheets', {sheets:['Stale']});
+  assert.equal(p.field('parseSheetPro').innerHTML, '');
+  await p.reply('/autofill/sheets', new Error('broken'));
+  assert.match(p.field('parseSheetStatusPro').textContent, /Could not read worksheets/);
+  assert.ok(p.field('startBtn').disabled);
+  assert.ok(!p.field('parseSheetRetryPro').classes.has('hidden'));
+  await p.click('simpleModeBtn');
+  assert.ok(!p.field('startBtn').disabled);
+  await p.click('proModeBtn');
+  assert.ok(p.field('startBtn').disabled);
+  await p.click('parseSheetRetryPro');
+  assert.equal(p.requests[0].body.get('template_file').name, 'new.xlsx');
+  await p.reply('/autofill/sheets', {sheets:['Current']});
+  assert.match(p.field('parseSheetPro').innerHTML, /Current/);
+  assert.ok(!p.field('startBtn').disabled);
+  await chooseFile(p, 'styleInputPro', 'form.docx');
+  assert.ok(p.field('parseSheetRowPro').classes.has('hidden'));
+  await p.click('startBtn');
+  await p.reply('/upload', {task_id:'t'});
+  assert.equal(p.requests[0].body.get('sheet_name'), null);
+  await p.reply('/llm/parse', {status:'processing'});
+});
+
+test('an interrupted batch stops polling and retries only that file with the original worksheet', async () => {
+  const p = await extractionPage();
+  p.evaluate('state.pro.sourceFiles = [{name:"a.txt"}, {name:"b.txt"}]');
+  await chooseFile(p, 'styleInputPro', 'guide.xlsx');
+  await p.reply('/autofill/sheets', {sheets:['Cover', 'Rows']});
+  p.select('parseSheetPro', '1');
+  await p.click('startBtn');
+  assert.equal(p.requests[0].body.get('sheet_name'), 'Rows');
+  const batch = {...archivedBatch, mode:'pro', template_name:'guide.xlsx', sheet_name:'Rows'};
+  await p.reply('/llm/parse/batch', batch);
+  assert.equal(JSON.parse(p.session.getItem(resumeKey)).sheetName, 'Rows');
+  p.poll();
+  await p.reply('/task/a/result', {status:'parsed'});
+  await p.reply('/task/b/result', {status:'interrupted'});
+  assert.equal(p.timers.size, 0);
+  assert.match(p.field('batchSummary').textContent, /1 succeeded.*0 failed.*1 interrupted.*0 pending/);
+  p.select('batchStatusFilter', 'interrupted');
+  assert.match(p.field('batchFailures').textContent, /b\.txt.*Interrupted.*Retry/);
+  assert.doesNotMatch(p.field('batchFailures').textContent, /a\.txt/);
+  p.select('languageSelect', 'zh');
+  assert.match(p.field('batchFailures').textContent, /已中断.*重试/);
+  assert.match(p.field('batchSummary').textContent, /失败 0 个，中断 1 个/);
+  p.select('parseSheetPro', '0');
+  await p.click('retryFailedBtn');
+  assert.equal(p.requests[0].body.get('task_ids'), 'b');
+  assert.equal(p.requests[0].body.get('sheet_name'), 'Rows');
+  assert.equal(p.requests[0].body.get('template_file').name, 'guide.xlsx');
+  await p.reply('/batches/archived/retry', {...batch, tasks:[batch.tasks[0],
+    {...batch.tasks[1], task_id:'b2', status:'processing'}]});
+  p.poll();
+  await p.reply('/task/b2/result', {status:'parsed'});
+  assert.deepEqual(p.rendered, ['a,b2']);
+  assert.equal(p.requests[0].body.get('sheet_name'), 'Rows');
+  await p.reply('/autofill/preview', {...mappingFixture,sheets:['Cover','Rows'],sheet_name:'Rows'});
+});
+
+test('reopening interrupted history requires the original worksheet and never resubmits on restore', async () => {
+  const p = await extractionPage();
+  const batch = {...archivedBatch, template_name:'guide.xlsx', sheet_name:'Rows',
+    tasks:[archivedBatch.tasks[0], {...archivedBatch.tasks[1], status:'interrupted'}]};
+  await openArchivedBatch(p, batch);
+  assert.match(p.field('batchHistorySelect').innerHTML, /0 pending.*1 interrupted/);
+  await p.reply('/task/a/result', {status:'parsed'});
+  await p.reply('/task/b/result', {status:'interrupted'});
+  assert.equal(p.requests.length, 0);
+  assert.match(p.field('batchResumeStatus').textContent, /Original worksheet: Rows/);
+  assert.ok(p.field('retryFailedBtn').disabled);
+  await chooseFile(p, 'resumeTemplateInput', 'guide.xlsx');
+  await p.reply('/autofill/sheets', {sheets:['Cover']});
+  assert.match(p.dialogs.pop(), /original worksheet.*Rows/);
+  assert.ok(p.field('retryFailedBtn').disabled);
+  await chooseFile(p, 'resumeTemplateInput', 'guide.xlsx');
+  await p.reply('/autofill/sheets', {sheets:['Rows']});
+  await p.click('retryFailedBtn');
+  assert.equal(p.requests[0].body.get('task_ids'), 'b');
+  assert.equal(p.requests[0].body.get('sheet_name'), 'Rows');
+  await p.reply('/batches/archived/retry', {...batch,tasks:[batch.tasks[0],
+    {...batch.tasks[1],task_id:'b2',status:'processing'}]});
+  await p.reply('/task/b2/result', {status:'completed'});
+  assert.equal(p.requests[0].body.get('sheet_name'), 'Rows');
+  await p.reply('/autofill/preview', {...mappingFixture,sheets:['Rows'],sheet_name:'Rows'});
+  assert.deepEqual(p.rendered, ['a,b2']);
+});
+
+test('removing a history entry needs confirmation, protects active batches and keeps results visible', async () => {
+  const p = await extractionPage();
+  const batch = {...archivedBatch, can_remove:true};
+  await openArchivedBatch(p, batch);
+  await p.reply('/task/a/result', {status:'parsed'});
+  await p.reply('/task/b/result', {status:'error'});
+  await p.click('batchHistoryToggle');
+  const running = {...archivedBatch, batch_id:'running', can_remove:false};
+  await p.reply('/batches', {total:2, batches:[running,batch]});
+  assert.ok(p.field('batchHistoryRemove').disabled);
+  p.select('batchHistorySelect', '1');
+  await p.click('batchHistoryRemove');
+  assert.match(p.dialogs.pop(), /archived.*Files and task results are kept/);
+  assert.equal(p.requests.length, 0);
+  p.evaluate('window').confirm = () => true;
+  await p.click('batchHistoryRemove');
+  assert.equal(p.requests[0].method, 'DELETE');
+  await p.reply('/batches/archived', {removed:true});
+  await p.reply('/batches', {total:1,batches:[running]});
+  assert.equal(p.session.getItem(resumeKey), null);
+  assert.ok(p.field('retryFailedBtn').disabled);
+  assert.equal(p.evaluate('activeRun.jobs[0].result.status'), 'parsed');
+  assert.doesNotMatch(p.field('batchHistoryStatus').textContent, /archived/);
+});
 
 test('fresh browser restores server history without a new upload, retries only failed IDs and preserves order', async () => {
   const p = await extractionPage();
@@ -1418,6 +1567,10 @@ test('server messages and location labels switch between English and Chinese', a
   assert.equal(page.evaluate(message), 'Task not found.');
   page.select('languageSelect', 'zh');
   assert.equal(page.evaluate(message), '任务不存在或已丢失');
+  assert.match(page.evaluate('ui.text("This Word template has multiple sections. Use a single-section template and try again.")'), /单节模板/);
+  assert.match(page.evaluate('ui.text("The Word header or footer contains dynamic content. Move record fields into the body or use a static header and footer.")'), /动态内容/);
+  assert.match(page.evaluate('ui.text("The selected worksheet was not found in the Excel template. Select a worksheet and try again.")'), /重新选择/);
+  assert.match(page.evaluate('ui.text("A named range in the Excel template cannot be adjusted safely. Use a fixed cell range or add blank data rows before the totals.")'), /命名区域/);
   assert.equal(page.evaluate('ui.text("Formatting applied to 3 targets.")'), '已按命令完成格式调整，共应用到 3 个目标。');
   assert.match(page.evaluate('ui.span("No supporting source evidence found")'), /data-zh="未找到可用原文证据"/);
   page.select('languageSelect', 'en');

@@ -1,12 +1,17 @@
+import atexit
 import datetime
+import errno
 import json
+import logging
 import math
 import os
 from pathlib import Path
+import secrets
 import sqlite3
+import threading
 import time
 
-from sqlalchemy import Column, DateTime, String, Text, create_engine, event, func, insert, select, update
+from sqlalchemy import Column, DateTime, Integer, String, Text, create_engine, delete, event, func, insert, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
@@ -52,6 +57,14 @@ class ParseTask(Base):
     created_at = Column(DateTime, default=_naive_utc_now)
 
 
+class ParseTaskOwner(Base):
+    """Only queued and running tasks need a worker claim."""
+    __tablename__ = "parse_task_owners"
+
+    task_id = Column(String, primary_key=True)
+    worker_slot = Column(Integer, nullable=False)
+
+
 class ParseBatch(Base):
     """The current ordered task IDs are independent of any user-edited export."""
     __tablename__ = "parse_batches"
@@ -77,6 +90,113 @@ class BatchResult(Base):
 Base.metadata.create_all(bind=engine)
 
 
+# A single companion file carries nonblocking byte-range locks, not task data.
+# The OS releases them even on a hard exit. Keep one descriptor per process:
+# closing a second descriptor for the same file releases POSIX process locks.
+_worker_mutex = threading.Lock()
+_recovery_mutex = threading.Lock()
+_worker_file = None
+_worker_pid = None
+_worker_slot = None
+
+
+def _lock_slot(slot, *, unlock=False):
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            _worker_file.seek(slot)
+            msvcrt.locking(_worker_file.fileno(), msvcrt.LK_UNLCK if unlock else msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            flag = fcntl.LOCK_UN if unlock else fcntl.LOCK_EX | fcntl.LOCK_NB
+            fcntl.lockf(_worker_file, flag, 1, slot)
+        return True
+    except OSError as exc:
+        if not unlock and exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+            return False
+        raise
+
+
+def _local_worker():
+    global _worker_file, _worker_pid, _worker_slot
+    path = engine.url.database
+    if engine.dialect.name != 'sqlite' or not path or path == ':memory:' or path.startswith('file:'):
+        return None
+    with _worker_mutex:
+        if _worker_pid == os.getpid():
+            return _worker_slot
+        if _worker_file:
+            _worker_file.close()
+        lock = Path(str(Path(path).resolve()) + '-workers.lock')
+        if lock.is_symlink():
+            raise OSError('Invalid worker lock path.')
+        _worker_file = lock.open('a+b', buffering=0)
+        atexit.register(_worker_file.close)
+        for _ in range(16):
+            slot = secrets.randbelow(2**30) + 1
+            if _lock_slot(slot):
+                _worker_pid, _worker_slot = os.getpid(), slot
+                return slot
+        raise OSError('No worker lock available.')
+
+
+def _owner_rows(ids):
+    try:
+        slot = _local_worker()
+    except OSError:
+        # An unknown owner is always protected from automatic recovery.
+        logging.getLogger(__name__).warning('Worker lock unavailable. Interruption detection disabled.')
+        slot = 0
+    return [dict(task_id=task_id, worker_slot=slot) for task_id in ids] if slot is not None else []
+
+
+def recover_interrupted(db):
+    """Recover workers that exited, never active peers or recently started legacy jobs."""
+    # Use a separate mutex from registration. A writer can already own the
+    # SQLite write transaction when it asks for its local worker slot.
+    with _recovery_mutex:
+        inactive = []
+        try:
+            local = _local_worker()
+            if local is None:
+                return 0
+            for slot in db.scalars(select(ParseTaskOwner.worker_slot).distinct()):
+                if slot != local and 0 < slot <= 2**30 and _lock_slot(slot):
+                    inactive.append(slot)
+            # Hold claimed slots through commit so a new process cannot reuse
+            # one in the interval between the probe and the database update.
+            return _mark_interrupted(db, inactive)
+        except OSError:
+            logging.getLogger(__name__).warning('Cannot check worker locks. Leaving processing tasks unchanged.')
+            return 0
+        finally:
+            for slot in inactive:
+                _lock_slot(slot, unlock=True)
+
+
+def _mark_interrupted(db, inactive):
+    cutoff = _naive_utc_now() - datetime.timedelta(hours=24)
+    # A pre-upgrade job has no claim. Give older service versions a grace period.
+    legacy = (ParseTask.created_at < cutoff) & ~select(ParseTaskOwner.task_id).where(
+        ParseTaskOwner.task_id == ParseTask.task_id).exists()
+    orphan = ParseTask.task_id.in_(
+        select(ParseTaskOwner.task_id).where(ParseTaskOwner.worker_slot.in_(inactive)))
+    pending = (ParseTask.status == 'processing') & (orphan | legacy)
+    if not inactive and db.scalar(select(ParseTask.task_id).where(pending).limit(1)) is None:
+        return 0
+    message = json.dumps({'code': 'interrupted', 'error': 'The service stopped before processing finished. Retry extraction.'})
+
+    def write():
+        # Recheck state and ownership at write time, including after SQLite retries.
+        changed = db.execute(update(ParseTask).where(pending).values(
+            status='interrupted', result_json=message)).rowcount
+        if inactive:
+            db.execute(delete(ParseTaskOwner).where(ParseTaskOwner.worker_slot.in_(inactive)))
+        return changed
+
+    return write_with_retry(db, write)
+
+
 def write_with_retry(db, write):
     """Replay only the database mutation after a SQLite lock, including a failed flush/commit."""
     for attempt in range(3):
@@ -100,6 +220,10 @@ def insert_parse_tasks(db, sources, status, result_json=None):
     rows = [dict(task_id=task_id, file_name=name, file_path=path, status=status, result_json=result_json)
             for task_id, name, path in sources]
     db.execute(insert(ParseTask), rows)
+    if status == 'processing':
+        owners = _owner_rows([row['task_id'] for row in rows])
+        if owners:
+            db.execute(insert(ParseTaskOwner), owners)
 
 
 def create_parse_tasks(db, sources, status, result_json=None):
@@ -112,7 +236,18 @@ def update_task(db, task_id, status, result_json=None, *, unless_cancelled=False
         stmt = stmt.values(result_json=result_json)
     if unless_cancelled:
         stmt = stmt.where(ParseTask.status.is_distinct_from("cancelled"))
-    return write_with_retry(db, lambda: db.execute(stmt).rowcount)
+
+    def write():
+        changed = db.execute(stmt).rowcount
+        if changed:
+            db.execute(delete(ParseTaskOwner).where(ParseTaskOwner.task_id == task_id))
+            if status == 'processing':
+                owners = _owner_rows([task_id])
+                if owners:
+                    db.execute(insert(ParseTaskOwner), owners)
+        return changed
+
+    return write_with_retry(db, write)
 
 
 def cancel_parse_task(db, task_id) -> tuple[str | None, bool]:
@@ -127,6 +262,7 @@ def cancel_parse_task(db, task_id) -> tuple[str | None, bool]:
 
     def cancel():
         if db.execute(stmt).rowcount:
+            db.execute(delete(ParseTaskOwner).where(ParseTaskOwner.task_id == task_id))
             return "cancelled", True
         current = db.scalar(select(ParseTask.status).where(ParseTask.task_id == task_id))
         return current, False

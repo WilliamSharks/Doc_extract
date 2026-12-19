@@ -139,8 +139,8 @@ class APIAccessMiddleware:
         return await self.app(scope, limited_receive, send_response)
 
 
-def create_app(*, title, local_sessions=False):
-    app = FastAPI(title=title, docs_url=None, redoc_url=None, openapi_url=None)
+def create_app(*, title, local_sessions=False, lifespan=None):
+    app = FastAPI(title=title, docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.add_middleware(APIAccessMiddleware, token=access_token(), local_sessions=local_sessions)
 
     @app.exception_handler(InvalidModelConfig)

@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+from fastapi import HTTPException
 from openpyxl import Workbook, load_workbook
 from openpyxl.workbook.defined_name import DefinedName
 
@@ -151,14 +152,135 @@ class ExcelSheetTests(unittest.TestCase):
         self.assertIn("formula", result.json()["detail"])
         self.assertFalse(list(self.history.iterdir()))
 
-    def test_defined_name_pointing_to_a_moving_total_cannot_silently_change_meaning(self):
-        self.book.defined_names.add(DefinedName("ReportTotal", attr_text="'O''Brien 明细'!$C$3"))
+    def test_batch_shifts_absolute_defined_names_across_workbook_and_sheet_scopes(self):
+        prefix = "'O''Brien 明细'!"
+        self.book.defined_names.add(DefinedName("ReportTotal", attr_text=prefix + "$C$3", comment="Total"))
+        self.book.defined_names.add(DefinedName("Rows", attr_text=f"{prefix}$B$2:{prefix}$C$2"))
+        self.book.defined_names.add(DefinedName("Rate", attr_text="'Rates'!$A$1"))
+        self.book.defined_names.add(DefinedName("Scale", attr_text="2"))
+        self.detail.defined_names.add(DefinedName("Revenue", attr_text="$B$2:$B$2"))
+        self.cover.defined_names.add(DefinedName("Notes", attr_text=f"{prefix}$A$4:$B$5"))
+        self.rates.defined_names.add(DefinedName("Revenue", attr_text="$B$2:$B$2"))
+        self.detail["C2"] = "=B2*Rate*Scale"
+        self.detail["C3"] = "=SUM(revenue)"
         self.cover["A1"] = "=ReportTotal"
+        self.cover["A2"] = f"=SUM({prefix}Revenue)+SUM(Rows)"
+        self.cover["A3"] = "=COUNTA(Notes)"
+        self.rates["A2"] = "=SUM(Revenue)"
+        ids = ",".join([self.task, self.create_task("上海", "0"), self.create_task("北京", "8")])
+        book = self.download(self.post("/batch", task_ids=ids, sheet_name=self.detail.title))
+        cover, detail, rates = book.worksheets
+        self.assertEqual(book.defined_names["ReportTotal"].attr_text, prefix + "$C$5")
+        self.assertEqual(book.defined_names["ReportTotal"].comment, "Total")
+        self.assertEqual(book.defined_names["Rows"].attr_text, f"{prefix}$B$2:{prefix}$C$4")
+        self.assertEqual(book.defined_names["Rate"].attr_text, "'Rates'!$A$1")
+        self.assertEqual(book.defined_names["Scale"].attr_text, "2")
+        self.assertEqual(detail.defined_names["Revenue"].attr_text, "$B$2:$B$4")
+        self.assertEqual(cover.defined_names["Notes"].attr_text, f"{prefix}$A$6:$B$7")
+        self.assertEqual(rates.defined_names["Revenue"].attr_text, "$B$2:$B$2")
+        self.assertEqual(detail["C4"].value, "=B4*Rate*Scale")
+        self.assertEqual(detail["C5"].value, "=SUM(revenue)")
+        self.assertEqual(list(cover.values), list(self.cover.values))
+        self.assertEqual(rates["A2"].value, "=SUM(Revenue)")
+
+    def test_cross_sheet_aggregate_resolves_local_names_before_workbook_names(self):
+        data = self.book.create_sheet("Data")
+        data.append(["City", "Amount"])
+        data["A3"] = "Total"
+        self.book.defined_names.add(DefinedName("Revenue", attr_text="Data!$B$2:$B$2"))
+        self.cover.defined_names.add(DefinedName("revenue", attr_text="Rates!$B$2:$B$2"))
+        self.cover["A1"] = "=SUM(Revenue)"
+        untouched = self.download(self.post("", sheet_name="Data"))
+        self.assertEqual(untouched["Data"]["B2"].value, "42")
+        self.rates["A2"] = "=SUM(REVENUE)"
+        ids = f"{self.task},{self.create_task('上海', '0')}"
+        book = self.download(self.post("/batch", task_ids=ids, sheet_name="Data"))
+        self.assertEqual([book["Data"][f"B{row}"].value for row in (2, 3)], [42, 0])
+        self.assertEqual(book.defined_names["Revenue"].attr_text, "Data!$B$2:$B$3")
+        self.assertEqual(book[self.cover.title].defined_names["revenue"].attr_text, "Rates!$B$2:$B$2")
+        self.assertEqual(book["Rates"]["A2"].value, "=SUM(REVENUE)")
+
+    def test_unlabelled_named_total_is_moved_instead_of_becoming_a_data_row(self):
+        data = self.book.create_sheet("Data")
+        data.append(["City", "Amount"])
+        data.defined_names.add(DefinedName("Amounts", attr_text="Data!$B$2:$B$2"))
+        data["B3"] = "=SUM(amounts)"
+        ids = f"{self.task},{self.create_task('上海', '0')}"
+        book = self.download(self.post("/batch", task_ids=ids, sheet_name="Data"))
+        self.assertEqual(list(book["Data"].values)[1:], [("杭州", 42), ("上海", 0), (None, "=SUM(amounts)")])
+        self.assertEqual(book["Data"].defined_names["Amounts"].attr_text, "Data!$B$2:$B$3")
+
+    def test_sheet_qualified_total_is_never_used_as_a_detail_row(self):
+        data = self.book.create_sheet("Data")
+        data.append(["City", "Amount"])
+        ids = f"{self.task},{self.create_task('上海', '12')}"
+        for reference in ("Data!$B$2", "Data!$B$2:$B$2"):
+            with self.subTest(reference=reference):
+                data["B3"] = f"=SUM({reference})"
+                book = self.download(self.post("/batch", task_ids=ids, sheet_name="Data"))
+                self.assertEqual(list(book["Data"].values)[1:],
+                                 [("杭州", 42), ("上海", 12), (None, "=SUM(Data!$B$2:$B$3)")])
+
+    def test_named_single_cell_total_cannot_silently_drop_new_amounts(self):
+        data = self.book.create_sheet("Data")
+        data.append(["City", "Amount"])
+        self.book.defined_names.add(DefinedName("AmountCell", attr_text="Data!$B$2"))
+        data["B3"] = "=SUM(AmountCell)"
+        ids = f"{self.task},{self.create_task('上海', '12')}"
+        response = self.post("/batch", task_ids=ids, sheet_name="Data")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("named range", response.json()["detail"])
+        self.assertFalse(list(self.history.iterdir()))
+
+    def test_named_destination_cannot_exceed_excel_row_limit(self):
+        self.book.defined_names.add(DefinedName("LastRow", attr_text="'O''Brien 明细'!$C$1048576"))
         ids = f"{self.task},{self.create_task('上海', '0')}"
         result = self.post("/batch", task_ids=ids, sheet_name=self.detail.title)
         self.assertEqual(result.status_code, 400)
-        self.assertIn("formula", result.json()["detail"])
+        self.assertIn("1,048,576", result.json()["detail"])
         self.assertFalse(list(self.history.iterdir()))
+
+    def test_print_area_follows_inserted_rows_and_moving_footer_on_selected_sheet(self):
+        self.detail.print_area = ["A1:C2", "A3:C4"]
+        self.detail.print_title_rows = "1:1"
+        self.cover.print_area = "A1:B3"
+        ids = f"{self.task},{self.create_task('上海', '0')}"
+        book = self.download(self.post("/batch", task_ids=ids, sheet_name=self.detail.title))
+        detail = book[self.detail.title]
+        self.assertEqual(detail.print_area, "'O''Brien 明细'!$A$1:$C$3,'O''Brien 明细'!$A$4:$C$5")
+        self.assertEqual(detail.print_title_rows, self.detail.print_title_rows)
+        self.assertEqual(book[self.cover.title].print_area, self.cover.print_area)
+
+    def test_unsafe_named_regions_reject_insertion_but_leave_single_row_usable(self):
+        ids = f"{self.task},{self.create_task('上海', '0')}"
+        prefix = "'O''Brien 明细'!"
+        for expression in (
+            f"OFFSET({prefix}$B$2,0,0,2)", f'INDIRECT("{prefix}C3")', f"{prefix}$B$2,{prefix}$C$3",
+            f"{prefix}C3", f"{prefix}$C$3:$C$2", f"{prefix}$C$2:$B$2", "$C$3",
+            "'封面:Rates'!$C$3", f"{prefix}$XFE$3",
+        ):
+            with self.subTest(expression=expression):
+                self.book.defined_names.add(DefinedName("PrivateName", attr_text=expression))
+                result = self.post("/batch", task_ids=ids, sheet_name=self.detail.title)
+                self.assertEqual(result.status_code, 400)
+                self.assertIn("named range", result.json()["detail"])
+                self.assertNotIn("PrivateName", result.text)
+                self.assertFalse(list(self.history.iterdir()))
+        self.book.defined_names.add(DefinedName("PrivateName", attr_text=f"OFFSET({prefix}$B$2,0,0,2)"))
         book = self.download(self.post("", sheet_name=self.detail.title))
-        self.assertEqual(book[self.cover.title]["A1"].value, "=ReportTotal")
-        self.assertEqual(book.defined_names["ReportTotal"].attr_text, "'O''Brien 明细'!$C$3")
+        self.assertEqual(book.defined_names["PrivateName"].attr_text, f"OFFSET({prefix}$B$2,0,0,2)")
+
+    def test_validation_precedes_moving_cells_formulas_or_defined_names(self):
+        from backend.excel_template import fill_rows
+
+        total = "'O''Brien 明细'!$C$3"
+        self.book.defined_names.add(DefinedName("ReportTotal", attr_text=total))
+        self.cover["A1"] = "=" + total
+        self.cover["B1"] = "=OFFSET(ReportTotal,-1,0)"
+        with self.assertRaises(HTTPException) as raised:
+            fill_rows(self.detail, [{"City": "A"}, {"City": "B"}], ["City"], 1, [1])
+        self.assertIn("formula", raised.exception.detail)
+        self.assertEqual(self.book.defined_names["ReportTotal"].attr_text, total)
+        self.assertEqual(self.cover["A1"].value, "=" + total)
+        self.assertEqual(self.detail["A3"].value, "合计")
+        self.assertIsNone(self.detail["A2"].value)

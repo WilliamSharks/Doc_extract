@@ -2,15 +2,16 @@
 from contextlib import contextmanager
 from datetime import timezone
 import json
+import os
 from pathlib import Path
 import re
 import uuid
 
 from fastapi import HTTPException, UploadFile
-from sqlalchemy import func, insert, literal, select, update
+from sqlalchemy import delete, func, insert, literal, select, update
 
 from backend.database import (
-    BatchResult, ParseBatch, ParseTask, SessionLocal, insert_parse_tasks, write_with_retry,
+    BatchResult, ParseBatch, ParseTask, SessionLocal, insert_parse_tasks, recover_interrupted, write_with_retry,
 )
 from backend.file_storage import (
     PARSE_TEMPLATE_TYPES, max_batch_files, max_upload_bytes, safe_filename, save_upload,
@@ -20,11 +21,17 @@ from backend.file_storage import (
 _ID = re.compile(r'[a-zA-Z0-9_-]{1,64}')
 _CHANGED = 'The batch has changed. Refresh the batch history.'
 _UNAVAILABLE = 'The source file is unavailable. Select the failed file again.'
+_FINISHED = ('parsed', 'completed', 'cancelled')
+_RUNNING = ('processing', 'uploaded')
+_RETRYABLE = ('error', 'interrupted')
+_REMOVED = 'removed'
 
 
-def register(db, sources, mode, template_name, requirement):
+def register(db, sources, mode, template_name, requirement, sheet_name=''):
     batch_id = uuid.uuid4().hex[:12]
     jobs = [dict(task_id=task_id, source_id=task_id, filename=name) for task_id, name, _ in sources]
+    if sheet_name:
+        jobs[0]['sheet_name'] = sheet_name
     stmt = insert(ParseBatch).values(batch_id=batch_id, jobs_json=json.dumps(jobs, ensure_ascii=False),
                                      mode=mode, template_name=template_name, requirement=requirement)
 
@@ -36,6 +43,12 @@ def register(db, sources, mode, template_name, requirement):
     return batch_id
 
 
+def sheet_name(jobs):
+    """Only use the stored worksheet, including when retrying a subset of files."""
+    name = jobs[0].get('sheet_name', '') if jobs else ''
+    return name if isinstance(name, str) else ''
+
+
 def release_requirement(batch_id, task_ids):
     """No retry needs the private prompt once every current task has succeeded."""
     with SessionLocal() as db:
@@ -44,12 +57,13 @@ def release_requirement(batch_id, task_ids):
         if not record or [job['task_id'] for job in _jobs(record)] != task_ids:
             return
         completed = select(func.count()).where(
-            ParseTask.task_id.in_(task_ids), ParseTask.status.in_(('parsed', 'completed', 'cancelled')))
+            ParseTask.task_id.in_(task_ids), ParseTask.status.in_(_FINISHED))
         if db.scalar(completed) == len(task_ids):
             stmt = update(ParseBatch).where(
                 ParseBatch.batch_id == batch_id, ParseBatch.jobs_json == record.jobs_json,
             ).values(requirement=None)
             write_with_retry(db, lambda: db.execute(stmt))
+            prune_history(db)
 
 
 def _records():
@@ -57,7 +71,7 @@ def _records():
     # trustworthy source reference or prompt. Do not read their result bodies.
     current = select(ParseBatch.batch_id, ParseBatch.created_at, ParseBatch.mode,
                      ParseBatch.template_name, ParseBatch.jobs_json,
-                     ParseBatch.requirement.is_not(None).label('has_requirement'))
+                     ParseBatch.requirement.is_not(None).label('has_requirement')).where(ParseBatch.mode != _REMOVED)
     legacy = select(BatchResult.batch_id, BatchResult.created_at, literal(None).label('mode'),
                     literal('').label('template_name'), BatchResult.task_ids_json.label('jobs_json'),
                     literal(False).label('has_requirement')).where(
@@ -127,12 +141,13 @@ def _summaries(db, records):
             except HTTPException:
                 break  # Incomplete or malformed legacy aggregate.
             status = task.status if task else 'missing'
-            retryable = bool(row.has_requirement and status == 'error' and _source(job, task))
+            retryable = bool(row.has_requirement and status in _RETRYABLE and _source(job, task))
             tasks.append(dict(task_id=job['task_id'], filename=name, status=status, retryable=retryable))
         else:
             yield dict(batch_id=row.batch_id, created_at=row.created_at.replace(tzinfo=timezone.utc),
                        mode=row.mode or 'pro', template_name=row.template_name, tasks=tasks,
-                       recoverable=row.mode is not None)
+                       sheet_name=sheet_name(jobs), recoverable=row.mode is not None,
+                       can_remove=row.mode is not None and not any(task['status'] in _RUNNING for task in tasks))
 
 
 def page(db, limit, offset):
@@ -140,7 +155,7 @@ def page(db, limit, offset):
     # Legacy IDs came from /batch/save clients, sometimes with no underlying
     # tasks. Exclude them before counting and slicing so pages have no gaps.
     old = []
-    total = db.scalar(select(func.count()).select_from(ParseBatch))
+    total = db.scalar(select(func.count()).select_from(ParseBatch).where(ParseBatch.mode != _REMOVED))
     legacy = legacy.order_by(BatchResult.created_at.desc(), BatchResult.batch_id.desc())
     for rows in db.execute(legacy).partitions(64):
         for item in _summaries(db, rows):
@@ -168,6 +183,76 @@ def detail(db, batch_id):
     return batch
 
 
+def _drop_index(db, row, ids, *, completed_only):
+    """Recheck slots and status in the write itself, including after lock retries."""
+    tasks = select(ParseTask.task_id).where(ParseTask.task_id.in_(ids))
+    if completed_only:
+        allowed = tasks.where(ParseTask.status.in_(_FINISHED)).with_only_columns(func.count(ParseTask.task_id))
+        guard = allowed.scalar_subquery() == len(ids)
+    else:
+        guard = ~tasks.where(ParseTask.status.in_(_RUNNING)).exists()
+    conditions = [ParseBatch.batch_id == row.batch_id, ParseBatch.jobs_json == row.jobs_json, guard]
+    saved = select(BatchResult.batch_id).where(BatchResult.batch_id == row.batch_id).exists()
+    if db.execute(delete(ParseBatch).where(*conditions, ~saved)).rowcount:
+        return True
+    # A saved aggregate would otherwise reappear through the legacy fallback.
+    # Keep only its exclusion marker, without names, prompts or task IDs.
+    marker = update(ParseBatch).where(*conditions, saved).values(
+        jobs_json='[]', mode=_REMOVED, template_name='', requirement=None)
+    return bool(db.execute(marker).rowcount)
+
+
+def remove(db, batch_id):
+    row = db.execute(select(ParseBatch.batch_id, ParseBatch.jobs_json, ParseBatch.mode)
+                     .where(ParseBatch.batch_id == batch_id)).first()
+    jobs = _jobs(row) if row else []
+    if not jobs:
+        detail(db, batch_id)  # Missing, deleted or invalid records already return 404.
+        raise HTTPException(409, 'This batch is read-only.')
+    ids = [job['task_id'] for job in jobs]
+    active = select(ParseTask.task_id).where(ParseTask.task_id.in_(ids), ParseTask.status.in_(_RUNNING))
+    if db.scalar(active.limit(1)):
+        raise HTTPException(409, 'A running batch cannot be removed.')
+    if not write_with_retry(db, lambda: _drop_index(db, row, ids, completed_only=False)):
+        raise HTTPException(409, _CHANGED)
+    return {'batch_id': batch_id}
+
+
+def prune_history(db):
+    """Limit finished indexes only. Running, interrupted and failed batches remain available."""
+    try:
+        limit = int(os.getenv('A23_BATCH_HISTORY_LIMIT', '100'))
+    except ValueError:
+        limit = 100
+    if limit < 1:
+        limit = 100
+    visible = ParseBatch.mode != _REMOVED
+    if db.scalar(select(func.count()).select_from(ParseBatch).where(visible)) <= limit:
+        return 0
+    records = select(ParseBatch.batch_id, ParseBatch.mode, ParseBatch.jobs_json).where(visible).order_by(
+        ParseBatch.created_at.desc(), ParseBatch.batch_id.desc())
+    expired = []
+    for rows in db.execute(records).partitions(64):
+        groups = [(row, [job['task_id'] for job in _jobs(row)]) for row in rows]
+        known = _tasks(db, [task_id for _, ids in groups for task_id in ids])
+        for row, ids in groups:
+            if ids and all(task_id in known and known[task_id].status in _FINISHED for task_id in ids):
+                if limit:
+                    limit -= 1
+                else:
+                    expired.append((row, ids))
+    if not expired:
+        return 0
+    return write_with_retry(db, lambda: sum(
+        _drop_index(db, row, ids, completed_only=True) for row, ids in expired))
+
+
+def maintain_history():
+    with SessionLocal() as db:
+        recover_interrupted(db)
+        prune_history(db)
+
+
 @contextmanager
 def prepare_retry(db, batch_id, task_ids, mode, template_file):
     """Prepare readers first, then atomically claim the selected failed slots."""
@@ -177,7 +262,7 @@ def prepare_retry(db, batch_id, task_ids, mode, template_file):
         raise HTTPException(400, 'Select failed tasks to retry.')
     record = db.execute(select(ParseBatch.batch_id, ParseBatch.jobs_json, ParseBatch.mode, ParseBatch.template_name,
                                ParseBatch.requirement).where(ParseBatch.batch_id == batch_id)).first()
-    if not record:
+    if not record or record.mode == _REMOVED:
         detail(db, batch_id)  # Unknown ID returns 404, known legacy batches are read-only.
         raise HTTPException(409, 'This batch is read-only.')
     jobs = _jobs(record)
@@ -190,7 +275,7 @@ def prepare_retry(db, batch_id, task_ids, mode, template_file):
         task = tasks.get(job['task_id'])
         if not task:
             raise HTTPException(409, _UNAVAILABLE)
-        if task.status != 'error' or record.requirement is None:
+        if task.status not in _RETRYABLE or record.requirement is None:
             raise HTTPException(409, 'Only failed tasks can be retried.')
         path = _source(job, task)
         if not path:
@@ -210,7 +295,7 @@ def prepare_retry(db, batch_id, task_ids, mode, template_file):
         template_path = save_upload(template_file, 'batch_template_' + uuid.uuid4().hex[:8], PARSE_TEMPLATE_TYPES)
     try:
         yield sources, template_path, record.requirement, jobs
-        failed = select(func.count()).where(ParseTask.task_id.in_(ids), ParseTask.status == 'error')
+        failed = select(func.count()).where(ParseTask.task_id.in_(ids), ParseTask.status.in_(_RETRYABLE))
         claim = update(ParseBatch).where(
             ParseBatch.batch_id == batch_id, ParseBatch.jobs_json == record.jobs_json,
             failed.scalar_subquery() == len(ids),

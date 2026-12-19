@@ -3,11 +3,13 @@
 from collections import defaultdict
 from copy import copy
 import re
+from typing import NamedTuple
 
 from fastapi import HTTPException
 from openpyxl.cell.cell import MergedCell
 from openpyxl.formula.tokenizer import Tokenizer, TokenizerError
 from openpyxl.formula.translate import Translator
+from openpyxl.utils import column_index_from_string
 
 from backend.template_matching import is_blank, match_headers
 
@@ -17,14 +19,14 @@ ROW_LIMIT = "The Excel template exceeds the 1,048,576-row limit. Reduce the numb
 CELL_LIMIT = "An Excel cell exceeds the 32,767-character limit. Shorten the value and try again."
 MERGE_CONFLICT = "The template has merged cells in the data area. Unmerge them and try again."
 FORMULA_CONFLICT = "The template contains a formula that cannot be extended safely. Check the formulas and try again."
+NAME_CONFLICT = ("A named range in the Excel template cannot be adjusted safely. "
+                 "Use a fixed cell range or add blank data rows before the totals.")
 LAYOUT_CONFLICT = "The Excel template cannot be expanded safely. Add blank data rows above the totals or notes and try again."
 _FOOTER = re.compile(
     r"^(?:合计|总计|小计|说明|备注|制表人?|审核人?|签名|附注|注|数据来源|(?:grand\s*)?total|sub[- ]?total|notes?|remarks?|source)(?:$|[\s：:])",
     re.I,
 )
-_SUMMARY = re.compile(
-    r"^=(?:SUM|AVERAGE|COUNT|COUNTA|MAX|MIN)\(\s*(?:\$?[A-Z]{1,3}\$?\d+:)?\$?[A-Z]{1,3}\$?(\d+)\s*\)$", re.I
-)
+_SUMMARY = re.compile(r"^=(?:SUM|AVERAGE|COUNT|COUNTA|MAX|MIN)\((.+)\)$", re.I)
 
 
 def _validate_value(value):
@@ -125,21 +127,36 @@ def template_headers(ws, sources=None):
 def _find_footer(ws, first):
     """Recognize total and notes rows, not the per-record formulas above them."""
     boundary = MAX_ROW + 1
+    names = None
     for span in ws.merged_cells.ranges:
         if span.min_row > first and span.min_col != span.max_col and not is_blank(span.start_cell.value):
             boundary = min(boundary, span.min_row)
     for (row, _), cell in ws._cells.items():
         if row < first or row >= boundary or not isinstance(cell.value, str):
             continue
-        summary = _SUMMARY.match(cell.value) if cell.data_type == "f" else None
-        if _FOOTER.match(cell.value.strip()) or (summary and int(summary[1]) == row - 1):
+        if _FOOTER.match(cell.value.strip()):
             boundary = row
+            continue
+        summary = _SUMMARY.match(cell.value) if cell.data_type == "f" else None
+        parts = summary and _RANGE.fullmatch(summary[1].strip())
+        if not parts:
+            continue
+        owner = _range_sheet(parts[1]) if parts[1] else ws.title.casefold()
+        last = _A1.fullmatch(parts[4] or parts[2])
+        if last and _A1.fullmatch(parts[2]) and owner == ws.title.casefold() and int(last[2]) == row - 1:
+            boundary = row
+        elif not parts[4] and not last:
+            if names is None:
+                names = _name_targets(ws.parent)
+            named = _resolve_name(names, owner, parts[2])
+            if named and named.sheet == ws.title.casefold() and named.end_row == row - 1:
+                boundary = row
     return boundary
 
 
 _SHEET_PREFIX = r"((?:'(?:[^']|'')+'|[^'!:\s]+)!)?"
 _RANGE = re.compile(_SHEET_PREFIX + r"([^!:]+)(?::" + _SHEET_PREFIX + r"([^!:]+))?")
-_A1 = re.compile(r"(\$?[A-Z]{1,3}\$?)([1-9]\d{0,6})", re.I)
+_A1 = re.compile(r"(\$?[A-Z]{1,3}\$?)([1-9]\d{0,6})", re.I | re.ASCII)
 _COLUMN = re.compile(r"\$?[A-Z]{1,3}", re.I)
 
 
@@ -150,18 +167,65 @@ def _range_sheet(prefix):
     return name.casefold()
 
 
+def _definitions(workbook):
+    for name in workbook.defined_names.values():
+        yield "", name
+    for ws in workbook.worksheets:
+        for name in ws.defined_names.values():
+            yield ws.title.casefold(), name
+
+
+class _NameTarget(NamedTuple):
+    sheet: str
+    end_row: int | None
+    single_cell: bool
+
+
+def _name_targets(workbook):
+    """Index direct destinations by scope, keeping constants and shadowing names distinct."""
+    targets = {}
+    for scope, name in _definitions(workbook):
+        parts = _RANGE.fullmatch((name.attr_text or "").removeprefix("="))
+        target = ""
+        end_row = None
+        if parts and (_A1.fullmatch(parts[2]) or (parts[4] and _COLUMN.fullmatch(parts[2]))):
+            target = _range_sheet(parts[1]) if parts[1] else scope
+            if last := _A1.fullmatch(parts[4] or parts[2]):
+                end_row = int(last[2])
+        single_cell = end_row is not None and not parts[4]
+        targets[scope, name.name.casefold()] = _NameTarget(target, end_row, single_cell)
+    return targets
+
+
+def _resolve_name(targets, scope, label):
+    # Excel names are case-insensitive and a worksheet-local definition wins.
+    key = label.casefold()
+    return targets.get((scope, key), targets.get(("", key)))
+
+
+def _validate_named_area(start, end):
+    # Relative names depend on the active cell, so only rewrite fixed A1 areas.
+    end = end or start
+    columns = [column_index_from_string(cell[1].strip("$")) for cell in (start, end)]
+    if (start[1].count("$") != 2 or end[1].count("$") != 2
+            or not columns[0] <= columns[1] <= 16_384 or int(end[2]) < int(start[2])):
+        raise HTTPException(400, NAME_CONFLICT)
+
+
 def sheet_uses_formulas(ws):
     """Measures must be numeric when another tab totals this sheet's data."""
     if any(cell.data_type == "f" for cell in ws._cells.values()):
         return True
     title = ws.title.casefold()
     escaped_title = title.replace("'", "''")
+    names = _name_targets(ws.parent)
     for other in ws.parent.worksheets:
         if other is ws:
             continue
         for cell in other._cells.values():
-            if (cell.data_type != "f" or not isinstance(cell.value, str) or "!" not in cell.value
-                    or escaped_title not in cell.value.casefold()):
+            if cell.data_type != "f" or not isinstance(cell.value, str):
+                continue
+            if not names and ("!" not in cell.value or escaped_title not in cell.value.casefold()):
                 continue
             try:
                 tokens = Tokenizer(cell.value).items
@@ -170,49 +234,75 @@ def sheet_uses_formulas(ws):
                 continue
             for token in tokens:
                 parts = token.subtype == "RANGE" and _RANGE.fullmatch(token.value)
-                if parts and parts[1] and _range_sheet(parts[1]) == title:
+                if not parts:
+                    continue
+                owner = _range_sheet(parts[1]) if parts[1] else other.title.casefold()
+                named = _resolve_name(names, owner, parts[2]) if not parts[4] else None
+                if (named.sheet if named else owner) == title:
                     return True
     return False
 
 
-def _shift_formula(formula, sheet, first, boundary, count, *, local, row=0):
+def _shift_formula(formula, sheet, first, boundary, count, *, origin, names, row=0, definition=False):
     """Shift only A1 references to the sheet being extended, wherever they occur."""
-    if not local and isinstance(formula, str) and "!" not in formula and "INDIRECT(" not in formula.upper():
-        return formula
+    target = sheet.title.casefold()
+    local = origin == target
+    conflict = NAME_CONFLICT if definition else FORMULA_CONFLICT
+    if not local and not definition and isinstance(formula, str) and "!" not in formula:
+        upper = formula.upper()
+        if "INDIRECT(" not in upper and not (names and "OFFSET(" in upper):
+            return formula
     try:
         tokens = Tokenizer(formula).items
     except Exception as exc:
-        raise HTTPException(400, FORMULA_CONFLICT) from exc
+        raise HTTPException(400, conflict) from exc
     changed = False
-    target = sheet.title.casefold()
-    default_owner = target if local else ""
+    summary = _SUMMARY.match(formula) if local and row == boundary else None
+    total_argument = summary[1].strip() if summary else None
     uses_offset = any(token.type == "FUNC" and token.value.upper() == "OFFSET(" for token in tokens)
     for token in tokens:
         if token.type == "FUNC" and token.value.upper() == "INDIRECT(":
-            raise HTTPException(400, FORMULA_CONFLICT)
+            raise HTTPException(400, conflict)
         if token.type != "OPERAND" or token.subtype != "RANGE":
             continue
         # Both ends may repeat the sheet name. Quoted titles can contain ! and ''.
         parts = _RANGE.fullmatch(token.value)
         if not parts:
-            raise HTTPException(400, FORMULA_CONFLICT)
+            raise HTTPException(400, conflict)
         prefix, address, last_prefix, last_address = parts.groups()
-        owner = _range_sheet(prefix) if prefix else default_owner
+        owner = _range_sheet(prefix) if prefix else origin
         # A 3-D range spans multiple sheets. Moving just one would change its meaning.
         if ":" in owner and "[" not in owner:
-            raise HTTPException(400, FORMULA_CONFLICT)
+            raise HTTPException(400, conflict)
         if last_prefix and _range_sheet(last_prefix) != owner:
-            raise HTTPException(400, FORMULA_CONFLICT)
+            raise HTTPException(400, conflict)
+        named = _resolve_name(names, owner, address) if not last_address else None
+        if named is not None:
+            # A formula referencing a name needs no edit. Its definition is handled separately.
+            if uses_offset and named.sheet in ("", target):
+                raise HTTPException(400, conflict)
+            # Turning a scalar name into a range could break other formulas using it.
+            if (named.single_cell and named.sheet == target and named.end_row == boundary - 1
+                    and token.value == total_argument):
+                raise HTTPException(400, NAME_CONFLICT)
+            continue
+        if not owner and _A1.fullmatch(address):
+            # A workbook-level name without a sheet cannot be assigned to a tab safely.
+            raise HTTPException(400, conflict)
         if owner != target:
             continue
         if uses_offset:
-            raise HTTPException(400, FORMULA_CONFLICT)
+            raise HTTPException(400, conflict)
         if last_address and _COLUMN.fullmatch(address) and _COLUMN.fullmatch(last_address):
             continue
         match = _A1.fullmatch(address)
         last_match = _A1.fullmatch(last_address) if last_address else None
         if not match or (last_address and not last_match):
-            raise HTTPException(400, FORMULA_CONFLICT)
+            raise HTTPException(400, conflict)
+        if definition:
+            if len(tokens) != 1:
+                raise HTTPException(400, conflict)
+            _validate_named_area(match, last_match)
         col, start = match.groups()
         start = int(start)
         if start >= boundary:
@@ -226,7 +316,7 @@ def _shift_formula(formula, sheet, first, boundary, count, *, local, row=0):
             if end >= boundary or (not in_data_row and end == boundary - 1 and start >= first):
                 end += count
             reference += f":{last_prefix or ''}{last_match[1]}{end}"
-        elif local and row == boundary and start == boundary - 1 and _SUMMARY.match(formula):
+        elif start == boundary - 1 and token.value == total_argument:
             reference += f":{col}{start + count}"
         if start > MAX_ROW or (end and end > MAX_ROW):
             raise HTTPException(400, ROW_LIMIT)
@@ -243,18 +333,27 @@ def _move_footer(ws, first, boundary, count):
     if (ws.tables or ws._charts or ws._images or ws.data_validations.count or ws.conditional_formatting
             or any(span.min_row < boundary <= span.max_row for span in ws.merged_cells.ranges)):
         raise HTTPException(400, LAYOUT_CONFLICT)
-    # Defined names are shared by formulas, charts and validations. Do not move their
-    # destinations without knowing every consumer of the name.
-    for scope in [ws.parent, *ws.parent.worksheets]:
-        for name in scope.defined_names.values():
-            formula = "=" + (name.attr_text or "").removeprefix("=")
-            if _shift_formula(formula, ws, first, boundary, count, local=scope is ws) != formula:
-                raise HTTPException(400, FORMULA_CONFLICT)
+    # Plan names and cell formulas against the same original coordinates before any mutation.
+    names = _name_targets(ws.parent)
+    definitions = []
+    for scope, name in _definitions(ws.parent):
+        text = name.attr_text or ""
+        formula = "=" + text.removeprefix("=")
+        shifted = _shift_formula(formula, ws, first, boundary, count, origin=scope, names=names, definition=True)
+        if shifted != formula:
+            definitions.append((name, shifted if text.startswith("=") else shifted[1:]))
+    # openpyxl keeps the built-in print area outside defined_names. It commonly
+    # starts above the data, so include headers when extending the printed rows.
+    print_area = ws.print_area
+    if print_area:
+        print_area = _shift_formula("=" + print_area, ws, 1, boundary, count,
+                                    origin=ws.title.casefold(), names={})[1:]
     formulas = []
     for sheet in ws.parent.worksheets:
         for cell in sheet._cells.values():
             if cell.data_type == "f":
-                formula = _shift_formula(cell.value, ws, first, boundary, count, local=sheet is ws, row=cell.row)
+                formula = _shift_formula(cell.value, ws, first, boundary, count,
+                                         origin=sheet.title.casefold(), names=names, row=cell.row)
                 if formula != cell.value:
                     formulas.append((cell, formula))
     # Move only materialized cells. insert_rows can expand a sparse worksheet to a huge matrix.
@@ -271,6 +370,10 @@ def _move_footer(ws, first, boundary, count):
             ws.merged_cells.add(span)
     for cell, formula in formulas:
         cell.value = formula
+    for name, text in definitions:
+        name.attr_text = text
+    if print_area and print_area != ws.print_area:
+        ws.print_area = print_area
 
 
 def _extend_row(ws, first, row, prototype):

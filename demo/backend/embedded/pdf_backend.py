@@ -1779,7 +1779,7 @@ def pdf_maybe_improve_pdf_completeness(file_path: str, filename: str, engine_nam
     diagnostics['reason'] = 'additive high-confidence supplement rows accepted'
     return improved
 
-def pdf_background_parse_task(task_id: str, file_path: str, engine_name: str, user_requirement: str, template_path: str=''):
+def pdf_background_parse_task(task_id: str, file_path: str, engine_name: str, user_requirement: str, template_path: str='', *, sheet_name: str=''):
     db_gen = pdf_get_db()
     db = next(db_gen)
     try:
@@ -1795,18 +1795,19 @@ def pdf_background_parse_task(task_id: str, file_path: str, engine_name: str, us
             t_ext = pdf_os.path.splitext(template_path)[1].lower()
             try:
                 if t_ext == '.xlsx':
-                    template_info = pdf_extract_template_headers_from_workbook(template_path)
-                    template_headers = pdf_unique_non_empty(template_info.get('headers', []) or [])
+                    template_info = pdf_extract_template_headers_from_workbook(template_path, sheet_name=sheet_name)
+                    template_headers = pdf_unique_non_empty(template_info.get('headers', []) + template_info.get('placeholder_names', []))
                     template_row_index = template_info.get('row_index')
                 elif t_ext == '.pdf':
                     template_info = pdf_extract_template_headers_from_pdf(template_path)
                     template_headers = pdf_unique_non_empty(template_info.get('headers', []) or [])
                 if template_headers:
                     _, template_header_to_standard = pdf_classify_template_headers_by_ai(template_headers, engine_name)
+            except pdf_HTTPException as exc:
+                raise DocumentReadError(str(exc.detail)) from exc
             except Exception:
-                template_headers = []
-                template_header_to_standard = {}
-                template_row_index = None
+                # A missing AI classification must not discard known worksheet labels.
+                template_header_to_standard = {h: h for h in template_headers}
         if pdf_is_task_cancelled(db, task_id):
             return
         if ext == '.pdf':
@@ -1924,7 +1925,7 @@ async def pdf_upload_file(file: pdf_UploadFile=pdf_File(...), db: pdf_Session=pd
     return {'message': 'File uploaded and saved.', 'task_id': task_id}
 
 @pdf_app.post('/llm/parse')
-async def pdf_parse_document(background_tasks: pdf_BackgroundTasks, task_id: str=pdf_Form(...), model: str=pdf_Form('DeepSeek'), user_requirement: str=pdf_Form('请智能提取文档中的核心实体要素'), template_file: pdf_UploadFile=pdf_File(None), db: pdf_Session=pdf_Depends(pdf_get_db)):
+async def pdf_parse_document(background_tasks: pdf_BackgroundTasks, task_id: str=pdf_Form(...), model: str=pdf_Form('DeepSeek'), user_requirement: str=pdf_Form('请智能提取文档中的核心实体要素'), template_file: pdf_UploadFile=pdf_File(None), db: pdf_Session=pdf_Depends(pdf_get_db), *, sheet_name: str=''):
     task = db.query(pdf_ParseTask).filter(pdf_ParseTask.task_id == task_id).first()
     if not task:
         raise pdf_HTTPException(status_code=404, detail='Task not found.')
@@ -1936,7 +1937,7 @@ async def pdf_parse_document(background_tasks: pdf_BackgroundTasks, task_id: str
         template_path = storage.save_upload(template_file, prefix, storage.PARSE_TEMPLATE_TYPES)
     try:
         readers = storage.parse_background_tasks(background_tasks, template_path, pdf_safe_remove_file)
-        readers.add_task(pdf_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path)
+        storage.queue_parse(readers, pdf_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path, sheet_name)
         update_task(db, task_id, 'processing')
     except Exception:
         pdf_safe_remove_file(template_path)
@@ -1944,14 +1945,14 @@ async def pdf_parse_document(background_tasks: pdf_BackgroundTasks, task_id: str
     return {'message': 'Task queued for processing.', 'task_id': task_id, 'status': 'processing'}
 
 @pdf_app.post('/llm/parse/batch')
-async def pdf_batch_parse_documents(background_tasks: pdf_BackgroundTasks, files: pdf_List[pdf_UploadFile]=pdf_File(...), model: str=pdf_Form('DeepSeek'), user_requirement: str=pdf_Form('请智能提取文档中的核心实体要素'), template_file: pdf_UploadFile=pdf_File(None), db: pdf_Session=pdf_Depends(pdf_get_db)):
+async def pdf_batch_parse_documents(background_tasks: pdf_BackgroundTasks, files: pdf_List[pdf_UploadFile]=pdf_File(...), model: str=pdf_Form('DeepSeek'), user_requirement: str=pdf_Form('请智能提取文档中的核心实体要素'), template_file: pdf_UploadFile=pdf_File(None), db: pdf_Session=pdf_Depends(pdf_get_db), *, sheet_name: str=''):
     engine_name = _a23_resolve_backend_engine(model)
     batch_id = str(pdf_uuid.uuid4())[:12]
     response_tasks = []
     with storage.store_sources(files, template_file) as (sources, shared_template_path):
         readers = storage.parse_background_tasks(background_tasks, shared_template_path, pdf_safe_remove_file)
         for task_id, name, path in sources:
-            readers.add_task(pdf_background_parse_task, task_id, path, engine_name, user_requirement, shared_template_path)
+            storage.queue_parse(readers, pdf_background_parse_task, task_id, path, engine_name, user_requirement, shared_template_path, sheet_name)
             response_tasks.append({'task_id': task_id, 'filename': name})
         create_parse_tasks(db, sources, 'processing', result_json='')
     return {'message': f'PDF files received and queued for processing: {len(files)}.', 'batch_id': batch_id, 'tasks': response_tasks}
@@ -1963,8 +1964,9 @@ async def pdf_get_task_result(task_id: str, db: pdf_Session=pdf_Depends(pdf_get_
         raise pdf_HTTPException(status_code=404, detail='Task not found.')
     if task.status in ['uploaded', 'processing']:
         return {'status': 'processing', 'message': 'The model is processing the document. Please wait...'}
-    elif task.status == 'error':
-        return {'status': 'error', 'message': 'Parsing failed', 'details': public_task_result(task.result_json, error=True)}
+    elif task.status in ('error', 'interrupted'):
+        message = 'The service stopped before processing finished. Retry extraction.' if task.status == 'interrupted' else 'Parsing failed'
+        return {'status': task.status, 'message': message, 'details': public_task_result(task.result_json, error=True)}
     else:
         result_data = pdf_json.loads(public_task_result(task.result_json))
         result_data['status'] = task.status

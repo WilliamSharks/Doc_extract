@@ -67,15 +67,20 @@ export A23_DATABASE_URL=sqlite:///./your_data.db
 
 Choose an Excel or Word template before starting a single file or a batch. Review the source and target labels before filling. The app distinguishes exact matches, normalized spelling, bilingual synonyms, sources that vary by row, ambiguous choices, and unmatched fields. Pick a source, skip a field, or restore automatic matching. Confirm with **Fill and download**. Professional mode also offers **Fill and preview**.
 
-- **Excel** uses the first worksheet by default. Select another worksheet in the mapping panel to refresh the preview before filling. Switching worksheets discards unsaved mappings. Extraction hints still use the first sheet, so include any additional fields in your instructions. Supported cross-sheet references are adjusted when totals move. If a formula cannot be safely adjusted, reserve blank detail rows in the template.
-- **Word** can fill a detail table in source order or repeat a simple form on a new page for each usable record in a batch. Use a single-section form with body placeholders for repeated pages. Complex layouts with embedded objects, variable headers or footers, or competing tables may need a simpler template.
+- **Excel** lists worksheets as soon as you select the template in either mode. Choose the sheet with your headers or placeholders before starting extraction. The first worksheet is selected by default. The same sheet opens in mapping preview. Changing it there affects only the fill and discards unsaved mappings. Start a new extraction if you need different field hints.
+- When Excel totals move down, the app adjusts supported cross-sheet A1 references, fixed named ranges and print areas. Use absolute addresses and include the sheet name for workbook-wide names. For a named range that should grow with a one-row detail area, use a range such as `Data!$B$2:$B$2`. A name pointing to a single cell can also be used as a scalar, so the app blocks unsafe expansion. You can also reserve blank detail rows above the totals.
+- **Word** fills a detail table in source order or repeats a simple body form on a new page per usable batch record. Use a single section with static headers and footers. Standard page numbers are supported. Move record fields into the body for repeated forms. Multiple sections, unsafe dynamic fields, ambiguous layouts or rows that cannot be copied safely block the fill. For rows containing objects or bookmarks, try reserving enough blank rows in the template.
 - **Save local rule** stores your manual choices under a name for the same template type and target labels. A blank name selects the default rule. Use **Export rule** to transfer the selected rule as JSON. In the other browser, preview a compatible template, choose **Import rule**, then **Apply local rule** and review the result. The file includes field names and your rule name, so check them before sharing. It contains no record values or credentials.
 
 ### Recover a batch
 
 Refreshing a tab can resume tracking once the service has assigned task IDs. After closing the browser, reopen the app, select **Batch history**, choose a batch, then select **Restore batch**. Restoration reads existing task results without starting a new extraction or download. History is shared by authenticated clients of the same service. Clearing a tab record leaves the server history intact.
 
-The service keeps a batch index in its database. It retains extraction instructions for retry while failures remain. Retry uses retained originals, the saved instructions, and the current model settings. Reselect the original template when prompted. If a source was deleted or a legacy batch has no retry metadata, start a new extraction for the named files and supply your instructions again. Older saved batches can be listed when their task references are available. A service restart does not restart interrupted background work.
+On startup, a service using a local SQLite file checks for unfinished work left by processes that exited. It marks those tasks **Interrupted**. It never resubmits them automatically. Restore the batch, use **Interrupted only** to inspect affected files, then select **Retry failed files** to retry eligible failures and interruptions together. Successful files keep their place. Older tasks without a process record have a 24-hour grace period. Automatic detection requires local file locking.
+
+Retry uses retained originals, saved extraction instructions and current model settings. Reselect the original template when prompted, including the original sheet for Excel. If a source was deleted or a legacy batch has no retry metadata, start a new extraction for the named files and supply your instructions again. Older saved batches with verifiable task references are read-only.
+
+The service keeps the newest 100 finished batch entries by default. Set `A23_BATCH_HISTORY_LIMIT` to a positive integer to change this limit. Running, failed and interrupted batches are protected from automatic cleanup. **Remove from history** clears a non-running batch's recovery and retry information for everyone using the service after confirmation. Both cleanup methods keep uploaded files, task results and saved exports. Manage disk space separately.
 
 ## Application structure
 
@@ -90,7 +95,7 @@ The service keeps a batch index in its database. It retains extraction instructi
 | `backend/generic_regex_rule_library.py` | Local pattern matching rules |
 | `backend/learning/` | Reference examples, evidence alignment, and few-shot learning |
 | `backend/database.py` | SQLAlchemy data layer |
-| `backend/batch_history.py` | Ordered batch records, recovery, and retry checks |
+| `backend/batch_history.py` | Ordered batch records, retention, recovery, and retry checks |
 | `backend/template_matching.py`, `backend/excel_template.py`, `backend/word_template.py` | Field mapping and safe template filling |
 
 A valid access token or an established local session is required for `/upload`, `/llm/parse`, `/llm/parse/batch`, `/task/{task_id}/result`, `/save`, `/batch/save`, and the export, template filling, editing, Learning center, and model configuration routes. Older code can still access `main.excel_*`, `main.docx_*`, and `main.pdf_*`.

@@ -99,7 +99,7 @@ from backend.api_security import EXPORT_SUMMARY_HEADER, LOCAL_SESSION_COOKIE, LO
 from backend.database import BatchResult
 from backend.file_storage import (
     download_history_file, history_dir as _history_base_dir, history_files, history_path,
-    is_raw_debug_file, safe_filename, store_sources, stored_history_path, validate_upload, TEMPLATE_TYPES,
+    is_raw_debug_file, safe_filename, store_sources, stored_history_path, validate_upload, queue_parse, TEMPLATE_TYPES,
 )
 from backend.local_config import PROJECT_ROOT, delete_model_settings, save_provider
 from backend.model_endpoint import model_http_client, validate_base_url
@@ -107,8 +107,10 @@ from backend.parser import DocumentReadError, read_text_file
 from backend.template_matching import detail_rows, parse_mapping
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 from pathlib import Path
 from collections import Counter
+from contextlib import asynccontextmanager
 from copy import copy
 import os
 import ntpath
@@ -122,7 +124,14 @@ import openpyxl
 import docx
 from backend.excel_template import MAX_ROW, ROW_LIMIT, write_value
 
-app = create_app(title="Smart Document Extraction", local_sessions=True)
+
+@asynccontextmanager
+async def _lifespan(app):
+    await run_in_threadpool(batch_history.maintain_history)
+    yield
+
+
+app = create_app(title="Smart Document Extraction", local_sessions=True, lifespan=_lifespan)
 
 
 # ==================== A23 系统学习中心 V1（增量模块） ====================
@@ -313,12 +322,12 @@ def _backend_for_source(source_name: str, template_file: UploadFile | None):
     return main_excel
 
 
-def _queue_batch(background_tasks, sources, template_file, template_path, engine, requirement):
+def _queue_batch(background_tasks, sources, template_file, template_path, engine, requirement, sheet_name=""):
     # Mixed batches and retries must always use the same source-specific worker.
-    readers = main_docx.parse_background_tasks(background_tasks, template_path)
+    readers = main_docx.parse_background_tasks(background_tasks, template_path, sheet_name)
     for task_id, name, path in sources:
         worker = _backend_for_source(name, template_file).background_parse_task
-        readers.add_task(worker, task_id, path, engine, requirement, template_path)
+        queue_parse(readers, worker, task_id, path, engine, requirement, template_path, sheet_name)
 
 
 def _batch_requirement(requirement, names):
@@ -856,6 +865,23 @@ async def upload_file(file: UploadFile = File(...), db: Session = Depends(main_e
     return await main_excel.upload_file(file=file, db=db)
 
 
+@app.post("/autofill/sheets")
+def list_template_sheets(template_file: UploadFile = File(...)):
+    """Offer a worksheet choice before any source upload or model request."""
+    sheets = main_excel.template_sheet_names(template_file)
+    return {"sheets": sheets, "sheet_name": sheets[0]}
+
+
+async def _validate_parse_sheet(template_file, sheet_name):
+    if not sheet_name:
+        return
+    if not template_file or Path(template_file.filename or "").suffix.lower() != ".xlsx":
+        raise HTTPException(400, "A worksheet can only be selected for an Excel template.")
+    sheets = await run_in_threadpool(main_excel.template_sheet_names, template_file)
+    if sheet_name not in sheets:
+        raise HTTPException(400, "The selected worksheet was not found in the Excel template. Select a worksheet and try again.")
+
+
 @app.post("/llm/parse")
 async def parse_document(
     background_tasks: BackgroundTasks,
@@ -863,6 +889,7 @@ async def parse_document(
     model: str = Form(""),
     user_requirement: str = Form(...),
     template_file: UploadFile = File(None),
+    sheet_name: str = Form(""),
     provider_type: str = Form(""),
     provider: str = Form(""),
     llm_model: str = Form(""),
@@ -870,6 +897,7 @@ async def parse_document(
     api_key: str = Form(""),
     db: Session = Depends(main_excel.get_db),
 ):
+    await _validate_parse_sheet(template_file, sheet_name)
     # A23 系统学习：仅在学习中心开启后增强提示词；关闭或异常时完全沿用原 user_requirement。
     if a23_learning_service is not None:
         try:
@@ -897,6 +925,7 @@ async def parse_document(
         model=effective_model,
         user_requirement=user_requirement,
         template_file=template_file,
+        sheet_name=sheet_name,
         db=db,
     )
 
@@ -908,6 +937,7 @@ async def batch_parse_documents(
     model: str = Form(""),
     user_requirement: str = Form("请智能提取文档中的核心实体要素"),
     template_file: UploadFile = File(None),
+    sheet_name: str = Form(""),
     provider_type: str = Form(""),
     provider: str = Form(""),
     llm_model: str = Form(""),
@@ -916,6 +946,7 @@ async def batch_parse_documents(
     mode: str = Form("pro"),
     db: Session = Depends(main_excel.get_db),
 ):
+    await _validate_parse_sheet(template_file, sheet_name)
     requirement = _batch_requirement(user_requirement, [file.filename or "" for file in files])
     effective_model = _route_effective_model(
         legacy_model=model,
@@ -929,21 +960,21 @@ async def batch_parse_documents(
         backend = _backend_for_source(files[0].filename, template_file)
         return await backend.batch_parse_documents(
             background_tasks=background_tasks, files=files, model=effective_model,
-            user_requirement=requirement, template_file=template_file, db=db,
+            user_requirement=requirement, template_file=template_file, db=db, sheet_name=sheet_name,
         )
     engine = _a23_resolve_backend_engine(effective_model)
     with store_sources(files, template_file) as (sources, shared_template_path):
-        _queue_batch(background_tasks, sources, template_file, shared_template_path, engine, requirement)
+        _queue_batch(background_tasks, sources, template_file, shared_template_path, engine, requirement, sheet_name)
         # Save the original instructions only, never model configuration or extra learned context.
         original = redact_model_text(user_requirement, model_kwargs_from_engine(engine))
         batch_id = batch_history.register(
             db, sources, "simple" if mode == "simple" else "pro",
-            safe_filename(template_file.filename) if template_file else "", original,
+            safe_filename(template_file.filename) if template_file else "", original, sheet_name=sheet_name,
         )
     tasks = [{"task_id": task_id, "filename": name} for task_id, name, _ in sources]
     background_tasks.add_task(batch_history.release_requirement, batch_id, [job["task_id"] for job in tasks])
     return {"message": f"Files received and queued for processing: {len(tasks)}.",
-            "batch_id": batch_id, "tasks": tasks, "recoverable": True}
+            "batch_id": batch_id, "tasks": tasks, "recoverable": True, "sheet_name": sheet_name}
 
 
 @app.get("/batches")
@@ -959,16 +990,27 @@ def get_parse_batch(batch_id: str, response: Response, db: Session = Depends(mai
     return batch_history.detail(db, batch_id)
 
 
+@app.delete("/batches/{batch_id}")
+def remove_batch_history(batch_id: str, db: Session = Depends(main_excel.get_db)):
+    """Forget a batch's recovery information. Leave files and task results intact."""
+    return batch_history.remove(db, batch_id)
+
+
 @app.post("/batches/{batch_id}/retry")
 async def retry_parse_batch(batch_id: str, background_tasks: BackgroundTasks, task_ids: str = Form(""),
                             mode: str = Form(""), template_file: UploadFile = File(None),
+                            sheet_name: str = Form(""),
                             db: Session = Depends(main_excel.get_db)):
     mode = mode if mode in {"simple", "pro"} else ""
     engine = _a23_resolve_backend_engine(_route_effective_model())
     with batch_history.prepare_retry(db, batch_id, task_ids, mode, template_file) as retry:
         sources, template_path, original, jobs = retry
+        original_sheet = batch_history.sheet_name(jobs)
+        if sheet_name and sheet_name != original_sheet:
+            raise HTTPException(409, "Retry must use the original worksheet. Start a new extraction to change it.")
+        await _validate_parse_sheet(template_file, original_sheet)
         requirement = _batch_requirement(original, [job["filename"] for job in jobs])
-        _queue_batch(background_tasks, sources, template_file, template_path, engine, requirement)
+        _queue_batch(background_tasks, sources, template_file, template_path, engine, requirement, original_sheet)
     background_tasks.add_task(batch_history.release_requirement, batch_id, [job["task_id"] for job in jobs])
     return batch_history.detail(db, batch_id)
 
@@ -1174,7 +1216,7 @@ def _export_task_data(task) -> tuple[dict | None, str]:
         return None, "missing"
     status = (task.status or "").lower()
     if status not in {"parsed", "completed"}:
-        return None, {"error": "failed", "cancelled": "cancelled"}.get(status, "not_ready")
+        return None, {"error": "failed", "cancelled": "cancelled", "interrupted": "interrupted"}.get(status, "not_ready")
     if not task.result_json:
         return None, "empty_result"
     try:

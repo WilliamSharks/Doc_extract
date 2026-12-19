@@ -36,6 +36,22 @@ def add_formula(cell, formula):
     cell.paragraphs[0]._p.append(field)
 
 
+def add_complex_field(paragraph, *instructions):
+    def marker(kind):
+        node = OxmlElement("w:fldChar")
+        node.set(qn("w:fldCharType"), kind)
+        paragraph.add_run()._r.append(node)
+
+    marker("begin")
+    for instruction in instructions:
+        code = OxmlElement("w:instrText")
+        code.text = instruction
+        paragraph.add_run()._r.append(code)
+    marker("separate")
+    paragraph.add_run("1")
+    marker("end")
+
+
 class WordTemplateTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(offline_network())
@@ -90,6 +106,137 @@ class WordTemplateTests(unittest.TestCase):
         download = self.client.get(info["download_url"])
         download.raise_for_status()
         return Document(BytesIO(download.content)), info
+
+    def assert_layout_rejected(self, doc, other, message):
+        before = set(self.root.iterdir())
+        ids = [self.task, other]
+        for response in (self.preview(doc), self.fill(doc), self.batch(doc, ids, preview=True), self.batch(doc, ids)):
+            self.assertEqual(response.status_code, 400, response.text)
+            self.assertEqual(response.json()["detail"], message)
+        self.assertEqual(set(self.root.iterdir()), before)
+
+    def test_multi_section_forms_and_detail_tables_rejected_before_writing(self):
+        self.save(fields={"姓名": "甲"})
+        other = self.another_task(fields={"姓名": "乙"})
+        doc = Document()
+        doc.add_paragraph("{Name}")
+        doc.add_section()
+        doc.add_paragraph("{姓名}")
+        self.assert_layout_rejected(doc, other, word_template.SECTION_CONFLICT)
+        doc = Document()
+        table_with_headers(doc, "姓名")
+        doc.add_section()
+        doc.add_paragraph("签名")
+        self.assert_layout_rejected(doc, other, word_template.SECTION_CONFLICT)
+
+    def test_dynamic_header_fields_include_first_and_even_parts_and_split_instructions(self):
+        self.save(fields={"姓名": "甲"})
+        other = self.another_task(fields={"姓名": "乙"})
+        doc = Document()
+        doc.add_paragraph("{Name}")
+        doc.sections[0].different_first_page_header_footer = True
+        add_formula(doc.sections[0].first_page_footer, " DOCPROPERTY Client ")
+        self.assert_layout_rejected(doc, other, word_template.HEADER_CONFLICT)
+        doc = Document()
+        doc.settings.odd_and_even_pages_header_footer = True
+        table_with_headers(doc, "姓名")
+        add_complex_field(doc.sections[0].even_page_header.paragraphs[0], " MERGE", "FIELD Customer ")
+        self.assert_layout_rejected(doc, other, word_template.HEADER_CONFLICT)
+
+    def test_shared_header_tokens_are_never_left_in_single_task_detail_tables(self):
+        self.save(rows=[{"姓名": "甲"}, {"姓名": "乙"}])
+        other = self.another_task(fields={"姓名": "丙"})
+        doc = Document()
+        table_with_headers(doc, "Name")
+        header = doc.sections[0].header.paragraphs[0]
+        header.add_run("负责人 ｛姓")
+        header.add_run("名｝")
+        self.assert_layout_rejected(doc, other, word_template.HEADER_CONFLICT)
+        # A field and an ordinary token in the same paragraph cannot be
+        # rewritten independently without risking the field.
+        self.save(fields={"姓名": "甲"})
+        add_complex_field(header, " PAGE ")
+        self.assert_layout_rejected(doc, other, word_template.HEADER_CONFLICT)
+
+    def test_page_number_fields_and_static_headers_survive_repeated_forms(self):
+        self.save(fields={"姓名": "甲"})
+        other = self.another_task(fields={"姓名": "乙"})
+        doc = Document()
+        doc.add_paragraph("{Name}")
+        doc.sections[0].header.paragraphs[0].text = "固定页眉"
+        footer = doc.sections[0].footer
+        add_formula(footer, " PAGE ")
+        add_complex_field(footer.paragraphs[0], " NUM", "PAGES \\* MERGEFORMAT ")
+        self.assertEqual(self.preview(doc).status_code, 200)
+        output, _ = self.result(doc)
+        repeated, _ = self.batch_result(doc, [self.task, other])
+        for result in (output, repeated):
+            self.assertEqual(result.sections[0].header.paragraphs[0].text, "固定页眉")
+            xml = result.sections[0].footer.paragraphs[0]._p.xml
+            self.assertIn('w:instr=" PAGE "', xml)
+            self.assertIn("PAGES \\* MERGEFORMAT", xml)
+        self.assertEqual([p.text for p in repeated.paragraphs if p.text], ["甲", "乙"])
+
+    def test_single_task_mixed_body_and_summary_placeholders_cannot_be_silently_skipped(self):
+        self.save(rows=[{"姓名": "甲"}, {"姓名": "乙"}])
+        other = self.another_task(fields={"姓名": "丙"})
+        doc = Document()
+        doc.add_paragraph("负责人 {Name}")
+        table_with_headers(doc, "姓名")
+        self.assert_layout_rejected(doc, other, word_template.LAYOUT_CONFLICT)
+        doc = Document()
+        table = table_with_headers(doc, "姓名", rows=3)
+        table.cell(1, 0).text = "{Name}"
+        table.cell(2, 0).text = "注：签名 {Name}"
+        self.assert_layout_rejected(doc, other, word_template.LAYOUT_CONFLICT)
+
+    def test_single_record_form_can_have_multiple_label_value_tables(self):
+        self.save(fields={"姓名": "甲", "数量": 0})
+        doc = Document()
+        for label, marker in (("成员", "{Name}"), ("数量", "{Qty}")):
+            table = doc.add_table(rows=1, cols=2)
+            table.cell(0, 0).text = label
+            table.cell(0, 1).text = marker
+        self.assertEqual(self.preview(doc).status_code, 200)
+        result, _ = self.result(doc)
+        self.assertEqual([table.cell(0, 1).text for table in result.tables], ["甲", "0"])
+
+    def test_unwritable_body_control_does_not_produce_partially_filled_forms(self):
+        self.save(fields={"姓名": "甲", "数量": 1})
+        other = self.another_task(fields={"姓名": "乙", "数量": 2})
+        doc = Document()
+        doc.add_paragraph("{Name}")
+        p = doc.add_paragraph()
+        control = OxmlElement("w:sdt")
+        content = OxmlElement("w:sdtContent")
+        content.append(p.add_run("{Qty}")._r)
+        control.append(content)
+        p._p.append(control)
+        self.assert_layout_rejected(doc, other, word_template.LAYOUT_CONFLICT)
+
+    def test_unsafe_detail_row_expansion_never_returns_first_record_as_success(self):
+        self.save(rows=[{"姓名": "甲"}, {"姓名": "乙"}])
+        other = self.another_task(fields={"姓名": "丙"})
+        doc = Document()
+        table = table_with_headers(doc, "Name")
+        p = table.cell(1, 0).paragraphs[0]._p
+        for kind in ("bookmarkStart", "bookmarkEnd"):
+            node = OxmlElement("w:" + kind)
+            node.set(qn("w:id"), "1")
+            if kind == "bookmarkStart":
+                node.set(qn("w:name"), "record")
+            p.append(node)
+        before = set(self.root.iterdir())
+        for response in (self.fill(doc), self.batch(doc, [self.task, other])):
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.json()["detail"], word_template.ROW_REPEAT_CONFLICT)
+        self.assertEqual(set(self.root.iterdir()), before)
+        table.add_row()
+        table.add_row()
+        result, info = self.batch_result(doc, [self.task, other])
+        self.assertEqual([row.cells[0].text for row in result.tables[0].rows[1:]], ["甲", "乙", "丙"])
+        self.assertEqual(len(result.element.xpath(".//w:bookmarkStart")), 1)
+        self.assertEqual(info["fill_summary"]["written_rows"], 3)
 
     def test_batch_detail_preview_matches_mixed_records_and_reports_exact_skips(self):
         self.save(rows=[{"姓名": "甲", "数量": 0}, None, {"姓名": "乙", "数量": 1}])
@@ -224,7 +371,7 @@ class WordTemplateTests(unittest.TestCase):
         for preview in (True, False):
             response = self.batch(doc, ids, preview=preview)
             self.assertEqual(response.status_code, 400)
-            self.assertEqual(response.json()["detail"], word_template.REPEAT_CONFLICT)
+            self.assertEqual(response.json()["detail"], word_template.HEADER_CONFLICT)
             self.assertEqual(self.batch(b"bad", ids, preview=preview).status_code, 415)
             with patch.object(word_template, "MAX_ROWS", 1):
                 self.assertEqual(self.batch(doc, ids, preview=preview).status_code, 413)
@@ -250,8 +397,7 @@ class WordTemplateTests(unittest.TestCase):
             for preview in (True, False):
                 response = self.batch(doc, ids, preview=preview)
                 self.assertEqual(response.status_code, 400, response.text)
-                expected = word_template.NO_MATCH if ambiguous else word_template.REPEAT_CONFLICT
-                self.assertEqual(response.json()["detail"], expected)
+                self.assertEqual(response.json()["detail"], word_template.LAYOUT_CONFLICT)
         self.assertEqual(set(self.root.iterdir()), before)
 
     def test_preview_form_and_override_split_tokens_without_writing_preview_or_values(self):
@@ -380,7 +526,7 @@ class WordTemplateTests(unittest.TestCase):
         table_with_headers(doc, "目标三", "目标四")
         response = self.preview(doc)
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.json()["detail"], word_template.NO_MATCH)
+        self.assertEqual(response.json()["detail"], word_template.LAYOUT_CONFLICT)
         self.assertEqual(self.fill(doc, mapping={"目标三": "数量"}).status_code, 400)
         self.assertEqual(self.preview(b"not a document").status_code, 415)
         doc = Document()
