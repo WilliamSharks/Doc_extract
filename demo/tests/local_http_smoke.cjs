@@ -54,7 +54,7 @@ async function loadApi() {
   return async (path, options, status = 200) => {
     const result = await page.apiFetch(path, options);
     assert.equal(result.status, status, path + ' returned HTTP ' + result.status);
-    return result.json();
+    return result.headers.get('content-type').startsWith('text/csv') ? result.text() : result.json();
   };
 }
 
@@ -95,6 +95,11 @@ async function checkUsageAndRetry(api, submit) {
   const filtered = await api(query + '&limit=20&offset=0');
   assert.equal(filtered.total, 2);
   assert.equal(filtered.daily_usage.requests, before.requests + 3);
+  assert.equal(filtered.daily_usage.blocked, false);
+  assert.deepEqual(filtered.daily_usage.warnings, ['requests']);
+  assert.equal(filtered.has_active, false);
+  const match = await api(query + '&q=NETWORK-A');
+  assert.deepEqual(match.tasks.map(t => t.filename), ['network-a.txt']);
   const selected = filtered.tasks.filter(t => t.batch_id === batch.batch_id && t.retryable);
   const ids = selected.map(job => job.task_id);
   assert.deepEqual(ids.slice().sort(), [first.task_id, last.task_id].sort());
@@ -122,6 +127,9 @@ async function checkUsageAndRetry(api, submit) {
   const old = await api(query);
   assert.deepEqual(old.tasks.map(t => t.task_id), ids);
   assert.ok(old.tasks.every(t => !t.retryable && t.batch_id === null));
+  const firstRetry = (await api('/tasks?q=' + updated.tasks[0].task_id)).tasks[0];
+  assert.equal(firstRetry.retry_of, first.task_id);
+  assert.equal(old.tasks.find(t => t.task_id === first.task_id).retried_as, firstRetry.task_id);
   await retry(409); // The same selection is stale after the server assigns replacement IDs.
   const parsed = await api('/task/' + updated.tasks[0].task_id + '/result');
   assert.deepEqual(parsed.usage, updated.tasks[0].usage);
@@ -133,6 +141,16 @@ async function checkUsageAndRetry(api, submit) {
   assert.equal(spent.request_limit, spent.requests);
   assert.equal(spent.blocked, true);
   assert.equal(spent.blocked_by, 'requests');
+  assert.deepEqual(spent.warnings, []);
+  const history = await api('/usage/history?days=7');
+  assert.equal(history.daily.length, 7);
+  assert.equal(history.models.length, 1);
+  assert.deepEqual(history.models[0], {model: 'offline:smoke', ...history.summary});
+  assert.equal(history.summary.total_tokens, 21);
+  assert.deepEqual(await api('/usage/export?days=7&format=json'), history);
+  const csv = await api('/usage/export?days=30&format=csv');
+  assert.match(csv, /,offline:smoke,5,0,3,2,12,9,21/);
+  assert.ok(!csv.includes('network-a.txt'));
   const extra = await submit('budget.txt');
   const denied = await waitUntilSettled(api, extra + '/result');
   assert.equal(denied.status, 'error');
@@ -144,7 +162,7 @@ async function checkUsageAndRetry(api, submit) {
 }
 
 async function run() {
-  for (const path of ['/llm/config/status', '/usage/today', '/tasks']) {
+  for (const path of ['/llm/config/status', '/usage/today', '/usage/history', '/usage/export', '/tasks']) {
     const denied = await localFetch(path);
     assert.equal(denied.status, 401);
     await denied.json();

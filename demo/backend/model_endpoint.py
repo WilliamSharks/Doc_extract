@@ -83,11 +83,12 @@ class ModelRequestError(RuntimeError):
 
 class _ModelClient(DefaultHttpxClient):
     def send(self, request, **kwargs):
+        from backend.model_usage import request_model
         # All current model operations are buffered JSON calls. Hold admission
         # through the body read, including SDK and LangChain requests.
         send = super().send
         replayable = isinstance(request.stream, httpx.ByteStream) and not kwargs.get('stream')
-        return send_with_limits(lambda: send(request, **kwargs), replayable=replayable)
+        return send_with_limits(lambda: send(request, **kwargs), replayable=replayable, model=request_model(request))
 
 
 def model_http_client(*, probe=False):

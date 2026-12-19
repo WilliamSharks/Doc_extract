@@ -167,7 +167,7 @@ def extract_source_text(path: Path) -> str:
         try:
             import pdfplumber
         except Exception as exc:
-            raise LearningError(f"Reading a reference PDF requires pdfplumber: {exc}")
+            raise LearningError("Reading a reference PDF requires pdfplumber.") from exc
         parts: list[str] = []
         with pdfplumber.open(str(path)) as pdf:
             for i, page in enumerate(pdf.pages):

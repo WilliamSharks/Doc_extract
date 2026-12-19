@@ -67,7 +67,8 @@ class TaskCenterTests(unittest.TestCase):
             self.assertEqual(today.headers['cache-control'], 'private, no-store')
             self.assertEqual(today.json()['request_limit'], 11)
             self.assertIsNone(today.json()['total_tokens'])
-            self.assertEqual(self.page(), dict(tasks=[], total=0, limit=20, offset=0, daily_usage=today.json()))
+            self.assertEqual(self.page(), dict(tasks=[], total=0, limit=20, offset=0, has_active=False,
+                                               daily_usage=today.json()))
 
     def test_active_order_pagination_and_legacy_category_filters(self):
         states = ('queued', 'processing', 'parsed', 'completed', 'error', 'cancelled',
@@ -101,6 +102,33 @@ class TaskCenterTests(unittest.TestCase):
         page = self.page(error_category='timeout', status='failed', limit=1, offset=1)
         self.assertEqual((page['total'], page['tasks'][0]['task_id']), (2, '6'))
         self.assertEqual(self.tasks(error_category='timeout', status='parsed'), {})
+        self.assertTrue(self.page(status='parsed', q='absent', offset=100)['has_active'])
+        self.assertEqual(self.tasks(q='private'), {})
+
+    def test_keyword_search_is_literal_case_insensitive_and_limited_to_public_metadata(self):
+        batch = self.batch(template='sensitive.xlsx', sheet='sensitive')
+        with self.session() as db:
+            for key, name in [('alpha', 'Päris_利润%年报.txt'), ('other', 'report.txt')]:
+                db.add(ParseTask(task_id=key, file_name=name, file_path='sensitive', status='parsed',
+                                 result_json='{"rows":[{"sensitive":1}]}'))
+            db.commit()
+        for query in ('  päRIS  ', '利润', '_', '%', '_利润%', 'ALphA'):
+            with self.subTest(query=query):
+                self.assertEqual(list(self.tasks(q=query)), ['alpha'])
+        self.assertEqual(list(self.tasks(q='BBcc01')), ['aabbcc01'])
+        self.assertEqual(self.tasks(q='sensitive'), {})
+        self.assertEqual(self.tasks(q='private'), {})
+        self.assertEqual(self.tasks(q='%.txt'), {})
+        self.assertEqual(self.page(q='  ')['total'], 4)
+        self.assertEqual(self.page(q='x' * 128)['total'], 0)
+        invalid = self.client.get('/tasks', params={'q': 'x' * 129})
+        self.assertEqual(invalid.status_code, 422)
+        self.assertEqual(invalid.json()['detail'], 'Search text must be at most 128 characters.')
+        visible = self.tasks(q=batch.upper())
+        self.assertEqual(set(visible), {'aabbcc01', 'aabbcc02'})
+        result = self.page(q=batch, status='queued', offset=1, limit=1)
+        self.assertEqual((result['total'], result['tasks'][0]['task_id']), (2, list(visible)[1]))
+        self.assertEqual(self.tasks(q=batch, status='failed'), {})
 
     def test_large_modern_page_fetches_usage_in_bulk_and_does_not_scan_legacy_exports(self):
         with self.session() as db:
@@ -136,7 +164,7 @@ class TaskCenterTests(unittest.TestCase):
             # No task ledger or batch ID index existed on installations before this upgrade.
             db.execute(delete(TaskModelUsage))
             db.commit()
-        row = self.tasks(error_category='budget_exceeded')['aabbcc01']
+        row = self.tasks(q=batch, error_category='budget_exceeded')['aabbcc01']
         self.assertEqual(row['batch_id'], batch)
         self.assertIsNone(row['usage'])
         self.assertIsNone(row['batch_usage'])
@@ -154,6 +182,8 @@ class TaskCenterTests(unittest.TestCase):
         legacy = self.tasks()['x']
         self.assertEqual(legacy['batch_id'], 'legacy')
         self.assertFalse(legacy['retryable'])
+        self.assertEqual(set(self.tasks(q='LEGACY')), {'x', 'y'})
+        self.assertEqual(self.tasks(q='invalid'), {})
         self.assertEqual(self.client.post('/batches/legacy/retry', data={'task_ids': 'x'}).status_code, 409)
 
     def test_retry_preserves_cumulative_usage_and_detaches_the_old_task(self):
@@ -192,6 +222,12 @@ class TaskCenterTests(unittest.TestCase):
             self.assertEqual(self.client.post(retry, data={'task_ids': 'aabbcc01'}).status_code, 409)
         tasks = self.tasks()
         old = tasks['aabbcc01']
+        self.assertFalse(self.page()['has_active'])
+        self.assertEqual(self.tasks(q='aabbcc01', status='error')['aabbcc01']['retried_as'], new_id)
+        self.assertEqual(self.tasks(q=new_id)[new_id]['retry_of'], 'aabbcc01')
+        self.assertEqual(set(self.tasks(q=batch)), {new_id, 'aabbcc02'})
+        self.assertIsNone(tasks['aabbcc02']['retry_of'])
+        self.assertIsNone(tasks['aabbcc02']['retried_as'])
         self.assertEqual(old['usage'], failed['usage'])
         self.assertFalse(old['retryable'])
         self.assertIsNone(old['batch_id'])
@@ -216,7 +252,52 @@ class TaskCenterTests(unittest.TestCase):
         with self.session() as db:
             self.assertEqual(db.get(ParseTask, new_id).result_json, raw)
         self.client.delete('/batches/' + batch).raise_for_status()
+        self.assertEqual(self.tasks(q=batch), {})
         for task in self.tasks().values():
+            self.assertIsNone(task['retry_of'])
+            self.assertIsNone(task['retried_as'])
             self.assertIsNone(task['batch_id'])
             self.assertIsNone(task['batch_usage'])
             self.assertFalse(task['retryable'])
+
+    def test_retry_chains_follow_each_slot_across_upgrades_and_retention(self):
+        batch = self.batch()
+        originals = ['aabbcc01', 'aabbcc02']
+        with self.session() as db:
+            for key in originals:
+                database.update_task(db, key, 'error', '{"error_category":"network"}')
+            db.execute(delete(TaskModelUsage))
+            db.commit()
+            # Select both slots in reverse order. The replacement IDs must
+            # still point to their own originals, even without old ledgers.
+            with batch_history.prepare_retry(db, batch, ','.join(reversed(originals)), '', None) as retry:
+                first, second = [source[0] for source in retry[0]]
+            database.update_task(db, first, 'error', '{"error_category":"network"}')
+            database.update_task(db, second, 'parsed', '{"rows":[]}')
+            with batch_history.prepare_retry(db, batch, first, '', None) as retry:
+                latest = retry[0][0][0]
+            database.update_task(db, latest, 'parsed', '{"rows":[]}')
+        tasks = self.tasks()
+        self.assertEqual(tasks[originals[0]]['retried_as'], first)
+        self.assertEqual(tasks[originals[1]]['retried_as'], second)
+        self.assertIsNone(tasks[originals[0]]['usage'])
+        self.assertEqual(tasks[first]['retry_of'], originals[0])
+        self.assertEqual(tasks[first]['retried_as'], latest)
+        self.assertIsNone(tasks[first]['batch_id'])
+        self.assertEqual(self.tasks(q=latest)[latest]['retry_of'], first)
+        self.assertEqual(set(self.tasks(q=batch)), {latest, second})
+        with self.session() as db, patch.dict(os.environ, {'A23_BATCH_HISTORY_LIMIT': '1'}):
+            db.add(BatchResult(batch_id=batch, task_ids_json=json.dumps([latest, second])))
+            db.get(database.ParseBatch, batch).created_at = datetime(2001, 1, 1)
+            newer = [('ccdd0001', 'one.txt', ''), ('ccdd0002', 'two.txt', '')]
+            batch_history.register(db, newer, 'pro', '', '')
+            for key, *_ in newer:
+                database.update_task(db, key, 'parsed', '{"rows":[]}')
+            self.assertEqual(batch_history.prune_history(db), 1)
+        self.assertEqual(self.tasks(q=batch), {})
+        for key, row in self.tasks().items():
+            if key in tasks:
+                self.assertIsNone(row['retry_of'])
+                self.assertIsNone(row['retried_as'])
+                self.assertIsNone(row['batch_id'])
+                self.assertFalse(row['retryable'])

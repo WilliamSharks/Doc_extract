@@ -169,24 +169,21 @@ def pdf_analyze_document(file_path: str, engine: str='DeepSeek', user_requiremen
     _, ext = pdf_os.path.splitext(str(file_path or '').lower())
     if ext == '.pdf':
         return pdf__analyze_document_with_openai_sdk(file_path=file_path, engine_name=engine, user_requirement=user_requirement)
-    primary_err_msg = ''
     try:
         raw = pdf__primary_analyze_document(file_path, engine=engine, user_requirement=user_requirement)
         if not pdf__is_primary_unsupported_error(raw):
             return raw
-        primary_err_msg = f'The primary parser does not support this file format: {raw[:200]}'
-        pdf_logger.warning('Primary controller returned unsupported-format, switching to openai-sdk fallback. %s', primary_err_msg)
+        pdf_logger.debug('Unsupported primary format. Switching to the OpenAI SDK parser.')
     except (TimeoutError, ModelRequestError):
         raise
     except Exception as primary_err:
-        primary_err_msg = str(primary_err)
         pdf_logger.debug('Switching to the OpenAI SDK parser (%s).', type(primary_err).__name__)
     try:
         return pdf__analyze_document_with_openai_sdk(file_path=file_path, engine_name=engine, user_requirement=user_requirement)
     except (DocumentReadError, TimeoutError, ModelRequestError):
         raise
     except Exception as fallback_err:
-        raise RuntimeError(f'Primary parser failed: {primary_err_msg}. OpenAI SDK fallback failed: {fallback_err}') from fallback_err
+        raise ModelRequestError('Parsing failed. Check the document and model settings.', 'model') from fallback_err
 pdf_CANCELLED_STATUS = 'cancelled'
 
 pdf_is_task_cancelled = excel_is_task_cancelled  # shared identical helper

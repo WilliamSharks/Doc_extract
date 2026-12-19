@@ -94,7 +94,8 @@ def __dir__():
 
 # ==================== UNIFIED PUBLIC ROUTER ====================
 from fastapi import UploadFile, File, Form, Depends, BackgroundTasks, HTTPException, Body, Request, Response, Query
-from backend import batch_history, model_usage, storage_cleanup
+import anyio
+from backend import batch_history, model_usage, storage_cleanup, usage_reports
 from backend.api_security import EXPORT_SUMMARY_HEADER, LOCAL_SESSION_COOKIE, LOCAL_SESSION_PATH, create_app
 from backend.database import BatchResult
 from backend.file_storage import (
@@ -125,10 +126,22 @@ import docx
 from backend.excel_template import MAX_ROW, ROW_LIMIT, write_value
 
 
+async def _daily_cleanup():
+    while True:
+        await anyio.sleep(24 * 60 * 60)
+        await run_in_threadpool(usage_reports.maintain)
+
+
 @asynccontextmanager
 async def _lifespan(app):
     await run_in_threadpool(batch_history.maintain_history)
-    yield
+    await run_in_threadpool(usage_reports.maintain)
+    async with anyio.create_task_group() as group:
+        group.start_soon(_daily_cleanup)
+        try:
+            yield
+        finally:
+            group.cancel_scope.cancel()
 
 
 app = create_app(title="Smart Document Extraction", local_sessions=True, lifespan=_lifespan)
@@ -301,7 +314,7 @@ def use_main_pdf(template_file: UploadFile | None) -> bool:
 
 def _require_main_pdf():
     if main_pdf is None:
-        raise HTTPException(status_code=500, detail=f"Could not load the PDF module main_pdf: {MAIN_PDF_IMPORT_ERROR}")
+        raise HTTPException(status_code=500, detail="The PDF module is unavailable.")
     return main_pdf
 
 
@@ -972,15 +985,36 @@ async def batch_parse_documents(
 @app.get("/tasks")
 def list_tasks(response: Response, limit: int = Query(20, ge=1, le=100),
                offset: int = Query(0, ge=0, le=2**63 - 1), status: str | None = Query(None),
-               error_category: str | None = Query(None), db: Session = Depends(main_excel.get_db)):
+               error_category: str | None = Query(None), q: str = Query(""),
+               db: Session = Depends(main_excel.get_db)):
     response.headers["Cache-Control"] = "private, no-store"
-    return batch_history.task_page(db, limit, offset, status, error_category)
+    return batch_history.task_page(db, limit, offset, status, error_category, q)
 
 
 @app.get("/usage/today")
 def get_daily_usage(response: Response, db: Session = Depends(main_excel.get_db)):
     response.headers["Cache-Control"] = "private, no-store"
     return model_usage.today(db)
+
+
+@app.get("/usage/history")
+def get_usage_history(response: Response, days: int = Query(7), db: Session = Depends(main_excel.get_db)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return usage_reports.history(db, days)
+
+
+@app.get("/usage/export")
+def export_usage(days: int = Query(7), output: str = Query("csv", alias="format"),
+                 db: Session = Depends(main_excel.get_db)):
+    if output not in ("json", "csv"):
+        raise HTTPException(422, "Choose CSV or JSON for the usage export.")
+    report = usage_reports.history(db, days)
+    filename = f"usage-{report['start_date']}-{report['end_date']}.{output}"
+    headers = {"Cache-Control": "private, no-store", "Content-Disposition": f'attachment; filename="{filename}"',
+               "X-Content-Type-Options": "nosniff"}
+    if output == "json":
+        return JSONResponse(content=report, headers=headers)
+    return Response(content=usage_reports.csv_bytes(report), media_type="text/csv", headers=headers)
 
 
 @app.get("/batches")
@@ -1977,11 +2011,11 @@ def _call_openai_compatible_chat(system_prompt: str, user_prompt: str, engine_na
     url = _chat_completions_url(config.get("base_url"), config.get("provider_type", "cloud"))
 
     if not api_key:
-        raise RuntimeError("Enter the API key for the current provider to edit tables with AI.")
+        raise ModelRequestError("Enter the API key for the current provider to edit tables with AI.", "model")
     if not model:
-        raise RuntimeError("Set a model name to edit tables with AI.")
+        raise ModelRequestError("Set a model name to edit tables with AI.", "model")
     if not url:
-        raise RuntimeError("Set base_url to edit tables with AI.")
+        raise ModelRequestError("Set base_url to edit tables with AI.", "model")
 
     request_body = {
         "model": model,
@@ -1996,10 +2030,11 @@ def _call_openai_compatible_chat(system_prompt: str, user_prompt: str, engine_na
         with model_http_client() as client:
             response = client.post(url, json=request_body, headers={"Authorization": f"Bearer {api_key}"})
         if not response.is_success:
-            raise RuntimeError(f"AI request failed (HTTP {response.status_code}).")
+            category = "rate_limit" if response.status_code == 429 else "model"
+            raise ModelRequestError(f"AI request failed (HTTP {response.status_code}).", category)
         return redact_model_text(str(response.json()["choices"][0]["message"]["content"] or "").strip(), config)
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
-        raise RuntimeError("Could not connect to the AI service or the response was invalid.") from exc
+        raise ModelRequestError("Could not connect to the AI service or the response was invalid.", "model") from exc
 
 
 def _call_ai_adjust_table(rows: list[list[str]], command: str, engine_name: str, selection: dict | None = None) -> dict:
@@ -2470,7 +2505,7 @@ def _save_html_table_as_docx(body_html: str, source_filename: str = "") -> str:
         try:
             document = docx.Document(str(source_path))
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Could not open the original DOCX file: {exc}") from exc
+            raise HTTPException(status_code=500, detail="Could not open the original DOCX file.") from exc
 
         _remove_unnecessary_docx_titles(document)
         target_table = _select_docx_table_for_rows(document, rows)
@@ -2534,7 +2569,7 @@ async def ai_adjust_table_edit(payload: dict = Body(...)):
         status = 429 if isinstance(exc, model_usage.BudgetExceeded) else 500
         return JSONResponse(status_code=status, content={"detail": str(exc), "error_category": exc.category})
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"AI table edit failed: {exc}") from exc
+        raise HTTPException(status_code=500, detail="AI table edit failed. Check the table and try again.") from exc
 
     adjusted_rows = adjusted.get("rows") or rows
     style_updates = adjusted.get("style_updates") or []

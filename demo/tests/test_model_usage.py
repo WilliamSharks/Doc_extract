@@ -218,10 +218,10 @@ class ModelUsageTests(unittest.TestCase):
                                                         return_value=reply(total_tokens=12)) as send:
             original = model_usage._change
 
-            def fail_record(db, task_id, day, changes):
+            def fail_record(db, attempt, changes):
                 if 'total_tokens' in changes:
                     raise SQLAlchemyError('private path')
-                original(db, task_id, day, changes)
+                original(db, attempt, changes)
 
             with patch.object(model_usage, '_change', side_effect=fail_record), self.assertRaises(ModelRequestError) as exc:
                 client.post(URL, json={})

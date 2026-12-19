@@ -61,7 +61,9 @@ If the provider returns HTTP 429 or a temporary network error, the service waits
 
 ### Model usage and daily budgets
 
-Open **Task center & usage** to see today's requests, automatic retries, reported tokens and budget status. **Refresh tasks and usage** reads the latest snapshot. The day follows the server's local calendar. Counts persist in the database across restarts and cover all models, connection tests and AI edits used through this service.
+Open **Task center & usage** to see today's requests, automatic retries, reported tokens and budget status. The day follows the server's local calendar. Counts persist across restarts and cover all models, connection tests and AI edits used through this service.
+
+Open **Usage trends and export** and choose the last 7 or 30 days, including today. The summary, daily trend and totals by requested model use one snapshot. **Refresh statistics** updates this view. **Export CSV** and **Export JSON** download a fresh report for the selected period. Exports contain only dates, reporting dimensions and counters. Missing token counts are blank in CSV and null in JSON. Older usage without a model, path-like names and unsafe identifiers appear under **Unclassified**.
 
 Set either limit before starting the service. Leave it empty or set it to `0` for unlimited use, the default. A positive limit must contain 1 to 12 decimal digits without spaces, signs or leading zeros. An invalid setting blocks new model requests until corrected.
 
@@ -73,6 +75,10 @@ Set either limit before starting the service. Leave it empty or set it to `0` fo
 The service counts an upstream total or the exact sum of a complete input and output pair. Missing totals are marked as unreported. A partial total covers only requests with known totals. Use a request limit as a safeguard when the provider omits usage. With a token limit enabled, each service process sends one request at a time. The last request can exceed the limit because its cost arrives with the reply. Separate processes may have requests in flight together.
 
 Once a limit is reached, new model calls stop. Check the daily status before retrying manually. Reopening results and local exports remain available. A manual retry creates new task IDs and the batch retains the usage of earlier attempts. The retries counter includes only automatic attempts after the first.
+
+Set `A23_BUDGET_WARNING_PERCENT` to an integer from 1 to 99 for an early warning when a configured daily limit reaches that percentage. The default is 80. Set it to 0 to turn warnings off. A warning allows requests to continue until a limit is reached.
+
+Set `A23_USAGE_RETENTION_DAYS` to 30 through 3650 days (default 90). At startup and every 24 hours the service expires old daily and per-model counters and eligible task usage and timing records. Active work and attempts linked to retained batches keep their task statistics. This cleanup leaves task results, saved exports and files in place. Invalid warning and retention values use their defaults.
 
 ### Files and database
 
@@ -129,7 +135,11 @@ Refreshing a tab can resume tracking once the service has assigned task IDs. Aft
 
 On startup, a service using a local SQLite file checks queued and processing tasks left by processes that exited. It marks those tasks **Interrupted**. Older tasks without a process record have a 24-hour grace period. Automatic detection requires local file locking.
 
-**Task center & usage** lists queued and processing work first, followed by recent tasks. Filter by status and failure category, then select retryable files from one batch on the current page. Choose **Restore and review** to reopen that batch. Check the selected files, choose **Retry matches only** and confirm the scope. Successful files and unselected failures keep their place. Restoration alone never resubmits a file. For a standalone file, use the original extraction screen to upload and retry. Replaced attempts are read-only. Check the latest results before uploading the same file again.
+**Task center & usage** lists queued and processing work first, followed by recent tasks. While open, the list refreshes every five seconds when work is active. Selecting files pauses automatic refresh. It stops when the service is idle or the panel closes. Use **Refresh tasks and usage** to check for new work from another browser.
+
+Search by filename, task ID or current batch ID and combine the search with status and failure filters. Follow a previous or next attempt ID to inspect a manual retry. Links are available for retries recorded since this feature was added while their batches remain in history.
+
+Select retryable files from one batch on the current page. Choose **Restore and review** to reopen that batch. Check the selected files, choose **Retry matches only** and confirm the scope. Successful files and unselected failures keep their place. Restoration alone never resubmits a file. For a standalone file, use the original extraction screen to upload and retry. Replaced attempts are read-only. Check the latest results before uploading the same file again.
 
 Retry uses retained originals, saved extraction instructions and current model settings. Reselect the original template when prompted, including the original sheet for Excel. If a source was deleted or a legacy batch has no retry metadata, start a new extraction for the named files and supply your instructions again. Older saved batches with verifiable task references are read-only.
 
@@ -149,12 +159,12 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `backend/learning/` | Reference examples, evidence alignment, and few-shot learning |
 | `backend/database.py` | SQLAlchemy data layer |
 | `backend/model_endpoint.py`, `backend/model_limits.py` | Model transport, request concurrency, spacing and bounded retries |
-| `backend/model_usage.py` | Task, batch and daily usage, plus daily budget checks |
+| `backend/model_usage.py`, `backend/usage_reports.py` | Usage counters, budgets, warnings, trends, exports and retention |
 | `backend/batch_history.py` | Ordered batch records, retention, recovery, and retry checks |
 | `backend/file_storage.py`, `backend/storage_cleanup.py` | Uploads, task queue, timeouts, storage inventory, reference checks and cleanup audit |
 | `backend/template_matching.py`, `backend/excel_template.py`, `backend/word_template.py` | Field mapping and safe template filling |
 
-A valid access token or an established local session is required for `/upload`, `/llm/parse`, `/llm/parse/batch`, `/tasks`, `/usage/today`, `/task/{task_id}/result`, `/save`, `/batch/save`, and the export, template filling, editing, Learning center, and model configuration routes. Older code can still access `main.excel_*`, `main.docx_*`, and `main.pdf_*`.
+A valid access token or an established local session is required for `/upload`, `/llm/parse`, `/llm/parse/batch`, `/tasks`, `/usage/today`, `/usage/history`, `/usage/export`, `/task/{task_id}/result`, `/save`, `/batch/save`, and the export, template filling, editing, Learning center, and model configuration routes. Older code can still access `main.excel_*`, `main.docx_*`, and `main.pdf_*`.
 
 ## Regression tests and offline benchmarks
 

@@ -554,8 +554,20 @@
     .usage-line:empty { display: none; }
     .usage-line:not(:empty) { margin: 6px 0; }
     #taskCenterDaily { padding: 10px; background: #eff5fa; border-radius: 8px; line-height: 1.6; overflow-wrap: anywhere; }
+    #taskCenterDaily.warning { background: #fff6d8; color: #714900; }
     #taskCenterDaily.blocked { background: #fff1e8; color: #923d10; }
     #taskCenterStatus { overflow-wrap: anywhere; }
+    .task-relation { display: block; color: #175491; background: none; border: 0; padding: 0; cursor: pointer;
+      font-size: 13px; text-align: left; text-decoration: underline; overflow-wrap: anywhere; }
+    #taskCenterUsagePanel { padding: 8px 0; margin: 8px 0; border-bottom: 1px solid var(--line); }
+    .usage-table { max-height: 19rem; overflow: auto; margin: 10px 0; }
+    .usage-table table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: 13px; }
+    .usage-table caption { text-align: left; font-size: 14px; font-weight: 650; margin-bottom: 6px; }
+    .usage-table td, .usage-table th { padding: 6px 10px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+    .usage-table th:first-child { text-align: left; }
+    .usage-table thead th { position: sticky; top: 0; z-index: 1; background: #eff5fa; }
+    .usage-table progress { width: 68px; height: 9px; margin-right: 8px; accent-color: #237eb5; }
+    .usage-table td:nth-child(6) progress { accent-color: #198665; }
     @media (max-width: 680px) {
       .task-center-row { grid-template-columns: auto minmax(0, 1fr); }
       .task-center-row > span:last-child { grid-column: 2; }
@@ -2643,7 +2655,7 @@
       <div class="llm-simple-section">
         <div class="llm-simple-row-title">
           <strong id="llmGatewayProviderTitle" data-zh="云端供应商">Cloud providers</strong>
-          <span class="llm-gateway-badge" id="llmGatewayTypeBadge">cloud</span>
+          <span class="llm-gateway-badge" id="llmGatewayTypeBadge" data-zh="云端">Cloud</span>
         </div>
         <div class="llm-gateway-provider-grid" id="llmGatewayProviderGrid"></div>
       </div>
@@ -2666,13 +2678,13 @@
         </label>
 
         <label class="llm-gateway-field" for="llmGatewayProvider">
-          <span data-zh="provider">Provider</span>
+          <span data-zh="服务商标识">Provider</span>
           <input id="llmGatewayProvider" placeholder="e.g. ollama / deepseek" data-zh-placeholder="例如 ollama / deepseek" />
         </label>
 
         <label class="llm-gateway-field full" for="llmGatewayApiKey">
-          <span>API Key</span>
-          <input id="llmGatewayApiKey" type="password" placeholder="Enter a valid cloud API key. For local models, enter local or leave blank." data-zh-placeholder="云端填真实 key；本地可填 local 或留空" />
+          <span data-zh="API 密钥">API Key</span>
+          <input id="llmGatewayApiKey" type="password" placeholder="Enter a valid cloud API key. For local models, enter local or leave blank." data-zh-placeholder="云端服务需填写有效的 API 密钥。本地模型可填 local 或留空。" />
         </label>
       </div>
 
@@ -2816,6 +2828,33 @@
           <div id="taskCenterPanel" class="hidden">
             <div class="panel-title" data-zh="任务中心">Task center</div>
             <div id="taskCenterDaily" role="status" class="hidden"></div>
+            <div class="history-actions">
+              <button class="btn" type="button" id="taskCenterUsageToggle" aria-expanded="false" aria-controls="taskCenterUsagePanel" data-zh="用量趋势与导出">Usage trends and export</button>
+              <span id="taskCenterAuto" class="usage-line"></span>
+            </div>
+            <div id="taskCenterUsagePanel" class="hidden">
+              <div class="batch-filters">
+                <label for="taskCenterDays" data-zh="统计范围">Period</label>
+                <select id="taskCenterDays">
+                  <option value="7" data-zh="近 7 天">Last 7 days</option>
+                  <option value="30" data-zh="近 30 天">Last 30 days</option>
+                </select>
+                <button class="btn" type="button" id="taskCenterUsageRefresh" data-zh="刷新统计">Refresh statistics</button>
+                <button class="btn" type="button" id="taskCenterCsv" disabled data-zh="导出 CSV">Export CSV</button>
+                <button class="btn" type="button" id="taskCenterJson" disabled data-zh="导出 JSON">Export JSON</button>
+              </div>
+              <div class="usage-line" data-zh="按服务端日期汇总全部已记录用量，不受任务筛选影响。横条按各列最大值缩放，— 表示无上报值。">Server dates include all recorded usage, independent of task filters. Bars scale to each column’s maximum. A dash means no value was reported.</div>
+              <div class="usage-line" role="status" id="taskCenterUsageStatus"></div>
+              <div id="taskCenterUsageSummary"></div>
+              <div id="taskCenterTrend" class="usage-table"></div>
+              <div id="taskCenterModels" class="usage-table"></div>
+            </div>
+            <div class="batch-filters">
+              <label for="taskCenterSearch" data-zh="搜索任务">Find tasks</label>
+              <input type="search" id="taskCenterSearch" maxlength="128" placeholder="Filename, task ID or batch ID" data-zh-placeholder="文件名、任务编号或批次编号">
+              <button class="btn" type="button" id="taskCenterFind" data-zh="搜索">Search</button>
+              <button class="btn" type="button" id="taskCenterReset" data-zh="清空筛选">Clear filters</button>
+            </div>
             <div class="batch-filters">
               <label for="taskCenterState" data-zh="状态">Status</label>
               <select id="taskCenterState">
@@ -3246,7 +3285,7 @@
               <option value="queued" data-zh="仅排队中">Queued only</option>
               <option value="processing" data-zh="仅处理中">Processing only</option>
               <option value="succeeded" data-zh="已成功">Succeeded</option>
-              <optgroup id="batchFailureCategories" label="Failure category" hidden></optgroup>
+              <optgroup id="batchFailureCategories" label="Failure category" data-zh-label="失败类别" hidden></optgroup>
             </select>
             <input id="batchFileSearch" type="search" aria-label="Filter batch files" data-zh-aria-label="筛选批次文件"
               placeholder="Search filenames or errors" data-zh-placeholder="搜索文件名或失败原因">
@@ -3255,7 +3294,7 @@
           </div>
           <div id="batchFailures"></div>
           <div class="control-row hidden" id="batchActions">
-            <button class="btn primary hidden" type="button" id="retryFilteredBtn" disabled>Retry matches only</button>
+            <button class="btn primary hidden" type="button" id="retryFilteredBtn" disabled data-zh="仅重试筛选项">Retry matches only</button>
             <button class="btn primary" type="button" id="retryFailedBtn" data-zh="仅重试失败文件">Retry failed files only</button>
             <button class="btn" type="button" id="exportSuccessfulBtn" data-zh="仅导出成功文件">Export successful files only</button>
           </div>
@@ -3285,6 +3324,13 @@
         "请先输入服务访问令牌": "Enter the service access token first.",
         "访问令牌无效，请重新输入": "Invalid access token. Please try again.",
         "需要有效的访问令牌": "A valid access token is required.",
+        "连接服务失败，请检查服务是否正在运行。": "Failed to fetch",
+        "网络请求失败，请检查连接后重试。": "NetworkError when attempting to fetch resource.",
+        "服务内部错误，请稍后重试。": "Internal Server Error",
+        "请求参数无效，请检查输入后重试。": "Invalid request. Check your input and try again.",
+        "未找到所请求的资源。": "Not Found",
+        "未配置网站图标。": "favicon not configured",
+        "缺少 demo.html，请将它放在 main.py 所在的目录。": "Missing demo.html. Place it in the same directory as main.py.",
         "云端供应商": "Cloud providers",
         "OpenAI 兼容": "OpenAI-compatible",
         "本地模型": "Local model",
@@ -3330,6 +3376,10 @@
         "非法历史文件路径": "Invalid history file path.",
         "此文件名保留给内部调试": "This file name is reserved for internal use.",
         "不支持的文件类型": "Unsupported file type.",
+        "不支持此文件格式。": "Unsupported file format.",
+        "无法读取 Office 文档，请检查文件后重新上传。": "Could not read the Office document. Check the file and upload it again.",
+        "合并单元格区域无效。": "Invalid merged cell range.",
+        "模板中没有工作表。": "Template has no worksheets",
         "上传文件为空": "The uploaded file is empty.",
         "上传文件超过大小限制": "The file exceeds the upload size limit.",
         "文件内容与 Office 文档类型不符": "The file contents do not match the Office document type.",
@@ -3344,12 +3394,33 @@
         "Excel 工作簿中没有可读取的数据行，请检查表头和数据后重新上传。": "No readable data rows found in the Excel workbook. Check the headers and data, then upload it again.",
         "工作簿中合并的单元格过多，请取消大范围合并后重新上传。": "The Excel workbook contains too many merged cells. Unmerge large ranges and upload it again.",
         "无法读取 PDF，请确认文件完好且未加密后重新上传。": "Could not read the PDF. Check that it is valid and not password-protected, then upload it again.",
+        "PDF 解析模块不可用。": "The PDF module is unavailable.",
+        "无法打开原始 DOCX 文件。": "Could not open the original DOCX file.",
         "PDF 中没有可读取的文字或表格。扫描件请先进行文字识别（OCR），再重新上传。": "No readable text or tables found in the PDF. Run OCR on scanned pages and upload it again.",
         "结果中只有预览数据，请重新解析并保存完整结果后再导出。": "The results contain only preview_rows. Parse the source file again and save all rows before exporting or filling a template.",
+        "结果中只有预览数据，请重新解析并保存完整结果后再导出到 Word。": "The results contain only preview_rows. Parse the source file again and save all rows before exporting to Word.",
+        "导出或填充模板需要完整的行数据。": "Full rows are required to export or fill a template.",
+        "所选批量模板必须是 .xlsx 文件。": "Batch templates must be .xlsx files.",
+        "源表已读取，但没有符合筛选条件的数据行。": "The source table was read successfully, but no rows matched your filters.",
         "无法生成原文预览。": "Could not generate the source preview.",
         "无法定位原文。": "Could not locate the source.",
         "上传文件个数超出允许范围": "The number of uploaded files is outside the allowed range.",
         "任务不存在或已丢失": "Task not found.",
+        "任务状态无效。": "Invalid task status.",
+        "错误类别无效。": "Invalid error category.",
+        "搜索内容不能超过 128 个字符。": "Search text must be at most 128 characters.",
+        "请选择最近 7 天或 30 天的用量报告。": "Choose a 7-day or 30-day usage report.",
+        "请选择 CSV 或 JSON 格式导出用量。": "Choose CSV or JSON for the usage export.",
+        "任务已离开队列。": "The task is no longer queued.",
+        "任务已加入处理队列。": "Task queued for processing.",
+        "正在排队等待解析。": "Waiting for a parsing slot.",
+        "模型正在处理文档，请稍候。": "The model is processing the document. Please wait...",
+        "解析已停止。": "Parsing has stopped.",
+        "模型请求已停止。": "Model request stopped.",
+        "文档分块提取失败。": "Chunk extraction failed.",
+        "表格提取失败。": "Table extraction failed.",
+        "暂无数据，解析可能仍在进行中。": "No data available yet. Parsing may still be in progress.",
+        "未找到结果。": "No results found.",
         "任务已取消。": "Task cancelled.",
         "任务超时，请手动重试提取。": "Task timed out. Retry extraction.",
         "今日模型请求次数已达预算上限。": "Daily model request budget reached.",
@@ -3366,6 +3437,16 @@
         "无法删除历史文件。": "The history file could not be deleted.",
         "文件仍在使用或被已保存的结果引用，无法删除。": "This file is still in use or referenced by saved results.",
         "清理预览已过期或无效，请重新预览。": "The cleanup preview expired or is invalid. Preview the files again.",
+        "请只提交清理预览令牌。": "Provide only the cleanup preview token.",
+        "历史文件已清理。": "History cleanup completed.",
+        "文件已从历史记录中删除。": "File deleted from history.",
+        "已删除上传文件，保留生成结果。": "Uploaded files removed. Generated results kept.",
+        "文件已上传并保存。": "File uploaded and saved.",
+        "结果已保存。": "Results saved.",
+        "批量结果已保存。": "Batch results saved.",
+        "模板已填充。": "Template filled successfully.",
+        "结果已合并并填入模板。": "Results combined and template filled successfully.",
+        "该接口已停用，请改用 /batch/save 保存批量结果。": "This endpoint has been retired. Use /batch/save to save batch results.",
         "无法记录清理操作，请刷新存储统计后再试。": "Could not record the cleanup. Refresh storage usage before trying again.",
         "任务不存在或暂无结果": "Task not found or results not ready.",
         "任务不存在或暂无可导出数据": "Task not found or no data available for export.",
@@ -3376,6 +3457,13 @@
         "模型返回为空": "The model returned no data.",
         "模型返回为空字符串": "The model returned an empty string.",
         "无法从模型输出中解析 JSON": "Could not parse JSON from the model response.",
+        "模型连续两次返回无效的 JSON，请尝试更具体的提取指令。": "The model returned invalid JSON twice. Try a more specific instruction.",
+        "解析失败，请检查文档和模型设置。": "Parsing failed. Check the document and model settings.",
+        "需要 JSON 对象或数组。": "Expected a JSON object or array.",
+        "需要字段数据。": "Expected field data.",
+        "需要行数据。": "Expected row data.",
+        "主解析器失败，LangChain 备用解析器不可用。": "The primary parser failed and LangChain is unavailable.",
+        "主解析器失败，未配置 LangChain 所需的 API 密钥。": "The primary parser failed and no API key is configured for LangChain.",
         "解析失败，模型配置不可用": "Parsing failed. Model settings are unavailable.",
         "未配置可用模型名称": "No model name configured.",
         "缺少 batch_id": "Missing batch_id.",
@@ -3515,17 +3603,26 @@
         "当前结果格式暂不支持在表格编辑器中载入，请先导出为 xlsx。": "The editor does not support this format. Export as .xlsx first.",
         "正在载入主流程生成的结果表格...": "Loading results table…",
         "后端未返回可编辑表格": "The server did not return an editable table.",
-        "当前编辑区只载入了部分行用于预览。为避免导出不完整，请使用主流程“导出/下载”按钮下载完整结果；不要将该预览另存为最终文件。": "This preview contains only some rows. Use Export or Download for the complete results. Do not save this preview as the final file.",
+        "当前仅载入部分行或列。请使用“导出”或“下载”获取完整结果。": "Only some rows or columns are shown. Use Export or Download for the complete results.",
         "已进入结果表格二次处理阶段。编辑完成后可保存为处理后文件。": "You can now edit the results and save a new file.",
         "载入失败。请确认后端已增加 /table/edit/source 与 /document/edit/source 接口，且结果文件仍在 test_files 目录中。": "Could not load the table. Check that the server supports /table/edit/source and /document/edit/source and the file still exists in test_files.",
         "请先载入或生成结果表格。": "Load or generate a results table first.",
-        "请输入要调整表格的自然语言命令。": "Enter instructions for editing the table.",
+        "请输入要调整表格的自然语言命令。": "Describe the changes to make to the table.",
         "当前编辑区没有可调整的表格。": "There is no table to adjust.",
         "AI处理中...": "Working…",
         "AI调整": "Apply AI edit",
         "AI 正在根据命令调整表格...": "Applying your instructions to the table…",
         "后端未返回调整后的表格": "The server did not return the edited table.",
         "AI 已完成表格调整。": "AI edits complete.",
+        "AI 调整表格失败，请检查表格后重试。": "AI table edit failed. Check the table and try again.",
+        "要使用 AI 编辑表格，请填写当前服务商的 API 密钥。": "Enter the API key for the current provider to edit tables with AI.",
+        "要使用 AI 编辑表格，请设置模型名称。": "Set a model name to edit tables with AI.",
+        "要使用 AI 编辑表格，请设置模型服务地址 base_url。": "Set base_url to edit tables with AI.",
+        "无法连接 AI 服务或收到的回复无效。": "Could not connect to the AI service or the response was invalid.",
+        "表格已保存为 Excel 工作簿。": "Edited table saved as an Excel workbook.",
+        "表格已保存为 Word 文档。": "Edited table saved as a Word document.",
+        "编辑后的文档已保存。": "Edited document saved.",
+        "表格为空。": "The table is empty.",
         "已按命令完成标题格式调整，表格内容保持不变。": "Title formatting updated. The table contents are unchanged.",
         "AI 没有返回内容，已保留原表。": "No AI response. The original table has been kept.",
         "AI 返回内容不是合法 JSON，已保留原表。请把命令写得更明确后重试。": "Invalid JSON response. The original table has been kept. Try a more specific instruction.",
@@ -3644,6 +3741,14 @@
         "标准结果只有表头，没有数据行": "The reference table has headers but no data rows.",
         "标准结果工作簿为空": "The reference workbook is empty.",
         "标准结果 DOCX 中没有表格": "No table found in the reference DOCX file.",
+        "读取标准原文 DOCX 需要 python-docx。": "Reading a reference DOCX document requires python-docx.",
+        "读取标准原文 PDF 需要 pdfplumber。": "Reading a reference PDF requires pdfplumber.",
+        "读取标准原文 XLSX 需要 openpyxl。": "Reading a reference XLSX document requires openpyxl.",
+        "读取标准结果 XLSX 需要 openpyxl。": "Reading reference results in XLSX format requires openpyxl.",
+        "读取标准结果 DOCX 需要 python-docx。": "Reading reference results in DOCX format requires python-docx.",
+        "样本编号无效。": "Invalid sample_id.",
+        "样本状态只能是已确认、待确认或已拒绝。": "Status must be verified, candidate, or rejected.",
+        "审核操作只能是确认、手动确认、待审核或拒绝。": "Action must be confirm, manual_confirm, pending, or reject.",
         "JSON 标准结果需为 rows 数组或对象数组": "Reference JSON must contain a rows array or be an array of objects.",
         "标准样本保存失败": "Could not save the reference sample.",
         "标准样本不存在": "Reference sample not found.",
@@ -3655,6 +3760,24 @@
       };
 
       const msg = (zh, en) => ({ zh, en });
+      const chineseMessages = new Map(Object.entries(translations).map(([zh, en]) => [en, zh]));
+
+      // Older saved failures can include exception details after a known system message.
+      function publicError(value) {
+        if (typeof value !== "string") return value;
+        if (value.startsWith("Reading a reference PDF requires pdfplumber: ")) return "Reading a reference PDF requires pdfplumber.";
+        if (value.startsWith("The model returned invalid JSON twice. First error: ")) return "The model returned invalid JSON twice. Try a more specific instruction.";
+        if (value.startsWith("Primary parser failed: ")) return "Parsing failed. Check the document and model settings.";
+        if (value.startsWith("Could not open the original DOCX file: ")) return "Could not open the original DOCX file.";
+        if (value.startsWith("Could not load the PDF module main_pdf: ")) return "The PDF module is unavailable.";
+        if (value.startsWith("AI table edit failed: ")) {
+          const detail = value.slice("AI table edit failed: ".length);
+          return chineseMessages.has(detail) || /^AI request failed \(HTTP \d{3}\)\.$/.test(detail)
+            ? detail : "AI table edit failed. Check the table and try again.";
+        }
+        return value;
+      }
+
       function english(value) {
         if (typeof value !== "string") return value?.en ?? String(value ?? "");
         if (Object.hasOwn(translations, value)) return translations[value];
@@ -3662,17 +3785,32 @@
           .replace(/^模型服务请求失败（HTTP (\d+)）$/, "Model service request failed (HTTP $1).")
           .replace(/^仍有 (\d+) 个黄\/红证据待人工复核$/, "Yellow or red matches pending review: $1.");
       }
-      const chineseMessages = new Map(Object.entries(translations).map(([zh, en]) => [en, zh]));
       function chinese(value) {
         if (typeof value !== "string") return value?.zh ?? String(value ?? "");
+        const partial = value.match(/^The editor submitted (\d+) of (\d+) (rows|columns)\. Saving a partial preview is blocked\. Download the full results or set (EXCEL_SOURCE_PREVIEW_(?:ROWS|COLS)=0) and reload the full table before saving\.$/);
+        if (partial) {
+          const unit = partial[3] === "rows" ? "行" : "列";
+          return "编辑器仅提交了 " + partial[1] + "/" + partial[2] + " " + unit +
+            "，无法保存部分预览。请下载完整结果，或设置 " + partial[4] + " 后重新载入完整表格再保存。";
+        }
         return chineseMessages.get(value) ?? value.replace(/^Formatting applied to (\d+) targets\.$/, "已按命令完成格式调整，共应用到 $1 个目标。")
           .replace(/^Model service request failed \(HTTP (\d+)\)\.$/, "模型服务请求失败（HTTP $1）")
+          .replace(/^AI request failed \(HTTP (\d{3})\)\.$/, "AI 请求失败（HTTP $1）")
+          .replace(/^Model request timed out for chunk (\d+)\.$/, "第 $1 个文档分块的模型请求超时。")
+          .replace(/^(LLM_(?:REQUEST|TEST)_TIMEOUT) must be a finite positive number\.$/, "$1 必须是有限正数。")
+          .replace(/^Files received and queued for processing: (\d+)\.$/, "已接收 $1 个文件，正在排队处理。")
+          .replace(/^PDF files received and queued for processing: (\d+)\.$/, "已接收 $1 个 PDF 文件，正在排队处理。")
+          .replace(/^Batch results saved for (\d+) tasks\.$/, "已保存 $1 个任务的批量结果。")
+          .replace(/^Unsupported reference document format: unknown$/, "无法识别标准原文格式。")
+          .replace(/^Unsupported reference results format: unknown$/, "无法识别标准结果格式。")
+          .replace(/^Unsupported reference document format: (\.\S+)$/, "不支持的标准原文格式：$1")
+          .replace(/^Unsupported reference results format: (\.\S+)$/, "不支持的标准结果格式：$1")
           .replace(/^Yellow or red matches pending review: (\d+)\.$/, "仍有 $1 个黄/红证据待人工复核");
       }
       const text = value => language === "zh" ? chinese(value) : english(value);
       const choose = (zh, en) => language === "zh" ? zh : en;
       const error = (zh, en) => Object.assign(new Error(choose(zh, en)), { uiMessage: msg(zh, en) });
-      const reason = cause => cause?.uiMessage || cause?.message || String(cause);
+      const reason = cause => cause?.uiMessage || publicError(cause?.message || String(cause));
       const failure = (zh, en, cause) => msg(`${zh}：${chinese(reason(cause))}`, `${en}: ${english(reason(cause))}`);
       const count = (number, noun) => `${number} ${noun}${number === 1 ? "" : "s"}`;
       const span = (zh, en = english(zh)) => `<span data-zh="${escapeHtml(chinese(zh))}">${escapeHtml(en)}</span>`;
@@ -3696,7 +3834,7 @@
       }
 
       function bind(root) {
-        for (const property of ["textContent", "title", "aria-label", "placeholder", "data-placeholder"]) {
+        for (const property of ["textContent", "title", "aria-label", "placeholder", "data-placeholder", "label"]) {
           const attribute = property === "textContent" ? "data-zh" : `data-zh-${property}`;
           for (const element of root.querySelectorAll(`[${attribute}]`)) {
             if (bindings.get(element)?.[property] !== undefined) continue;
@@ -3789,7 +3927,7 @@
 
   <script>
     function documentErrorText(message) {
-      return ui.text(String(message || "Unknown error"));
+      return ui.text(ui.reason(message || "Unknown error"));
     }
 
     function exportSummaryMessage(summary) {
@@ -3877,7 +4015,7 @@
           throw ui.error(warning.zh, warning.en);
         }
         const message = typeof detail === "string" ? detail : detail?.message;
-        if (message) throw new Error(documentErrorText(message));
+        if (message) throw ui.error(ui.chinese(message), ui.english(message));
         throw ui.error(`下载失败（HTTP ${response.status}）`, `Download failed (HTTP ${response.status})`);
       }
       const disposition = response.headers.get("Content-Disposition") || "";
@@ -5460,6 +5598,21 @@
       }
     }
 
+    function bindWorkbookNotice(editor, filename, meta) {
+      // Only the XLSX reader generates this paragraph. Never scan document or cell text.
+      if (!/\.xlsx$/i.test(filename)) return;
+      const note = editor.querySelector(":scope > h1:first-child + p");
+      if (!note || note.childElementCount) return;
+      const original = note.textContent;
+      if (meta.previewLimited && /^This preview only shows the first \d+ rows and \d+ columns\. /.test(original)) {
+        const warning = "仅预览前 " + meta.previewRows + " 行、" + meta.previewCols + " 列，不能保存为完整文件。" +
+          "请导出或下载完整结果，或将 EXCEL_SOURCE_PREVIEW_ROWS 和 EXCEL_SOURCE_PREVIEW_COLS 都设为 0 后重新载入完整表格。";
+        ui.set(note, ui.msg(warning, original));
+      } else if (original === "The table is empty.") {
+        ui.set(note, original);
+      }
+    }
+
     async function loadCurrentResultIntoDocEditor(options = {}) {
       const run = activeRun;
       const sourceUrl = currentDownloadUrl;
@@ -5508,6 +5661,7 @@
         }
 
         docEditor.innerHTML = editableHtml || "";
+        bindWorkbookNotice(docEditor, filename, sourceMeta);
         clearTableCellSelection();
         clearDocUndoStack();
         currentDocumentEdit = {
@@ -5531,7 +5685,7 @@
           const rowInfo = currentDocumentEdit.totalRows ? `${currentDocumentEdit.previewRows}/${currentDocumentEdit.totalRows} rows` : "some rows";
           const colInfo = currentDocumentEdit.totalCols ? `${currentDocumentEdit.previewCols}/${currentDocumentEdit.totalCols} columns` : "some columns";
           setDocStatus(ui.msg(`已载入结果表格预览：${filename || "当前提取结果"}（${rowPreviewText}，${colPreviewText}）`, `Preview loaded: ${filename || "current results"} (${rowInfo}, ${colInfo})`));
-          setDocFlowStatus("当前编辑区只载入了部分行用于预览。为避免导出不完整，请使用主流程“导出/下载”按钮下载完整结果；不要将该预览另存为最终文件。");
+          setDocFlowStatus("当前仅载入部分行或列。请使用“导出”或“下载”获取完整结果。");
         } else {
           setDocStatus(ui.msg(`已载入结果表格：${filename || "当前提取结果"}`, `Table loaded: ${filename || "current results"}`));
           setDocFlowStatus("已进入结果表格二次处理阶段。编辑完成后可保存为处理后文件。");
@@ -6025,6 +6179,16 @@
       return ui.msg(describe(true), describe(false));
     }
 
+    function dailyBudgetWarning(daily) {
+      if (daily?.blocked || !(daily?.warning_percent > 0) || !Array.isArray(daily.warnings)) return "";
+      const warnings = [];
+      if (daily.warnings.includes("requests")) warnings.push(ui.choose("请求次数", "requests"));
+      if (daily.warnings.includes("tokens")) warnings.push("Tokens");
+      if (!warnings.length) return "";
+      return ui.choose("预算预警，" + warnings.join("、") + "已达到每日预算的 " + daily.warning_percent + "%。",
+        "Budget warning for " + warnings.join(" and ") + " at " + daily.warning_percent + "% of the daily limit.");
+    }
+
     function dailyUsageText(daily) {
       const usage = usageSummary(daily, true);
       if (!usage) return ui.choose("当日用量暂不可用。", "Today's usage is unavailable.");
@@ -6036,23 +6200,141 @@
         : ui.choose("可继续请求模型。", "Model requests are allowed.");
       if (daily.blocked_by === "configuration") status += ui.choose("请检查每日请求次数和 Token 预算配置。",
         " Check the daily request and token limits.");
-      return [ui.choose("服务端当日 ", "Server day ") + daily.date, ui.text(usage), status].join(" · ");
+      return [ui.choose("服务端当日 ", "Server day ") + daily.date, ui.text(usage),
+        dailyBudgetWarning(daily), status].filter(Boolean).join(" · ");
     }
 
     const centerControl = id => document.getElementById("taskCenter" + id);
     const taskCenter = { open: false, version: 0, busy: false, limit: 20, offset: 0, total: 0,
-      tasks: [], daily: null, selected: new Set(), notice: null };
+      tasks: [], daily: null, selected: new Set(), notice: null, query: "", hasActive: false, timer: null };
+    const usageHistory = { open: false, version: 0, busy: false, data: null, notice: null };
+
+    function usageTable(rows, models) {
+      if (!rows.length) return ui.choose("该时段没有用量记录。", "No usage recorded in this period.");
+      const columns = ["requests", "retries", "input_tokens", "output_tokens", "total_tokens", "unreported_requests"];
+      const labels = [models ? ui.choose("模型", "Model") : ui.choose("日期", "Date"),
+        ui.choose("请求", "Requests"), ui.choose("重试", "Retries"), ui.choose("输入", "Input tokens"),
+        ui.choose("输出", "Output tokens"), ui.choose("总量", "Total tokens"), ui.choose("未上报总量", "Totals not reported")];
+      const caption = models ? ui.choose("模型用量", "Usage by model") : ui.choose("每日趋势", "Daily trend");
+      const peaks = {};
+      for (const key of ["requests", "total_tokens"]) {
+        peaks[key] = rows.reduce((peak, row) => usageCount(row[key]) ? Math.max(peak, row[key]) : peak, 1);
+      }
+      const body = rows.map(row => {
+        const name = models ? row.model || ui.choose("未归类", "Unclassified") : row.date;
+        const cells = columns.map(key => {
+          const value = row[key];
+          if (!usageCount(value)) return "<td>—</td>";
+          const bar = peaks[key] ? '<progress aria-hidden="true" max="' + peaks[key] + '" value="' + value + '"></progress>' : "";
+          return "<td>" + bar + value + "</td>";
+        });
+        return '<tr><th scope="row">' + escapeHtml(name) + '</th>' + cells.join("") + '</tr>';
+      });
+      return '<table><caption>' + caption + '</caption><thead><tr>' +
+        labels.map(label => '<th scope="col">' + label + '</th>').join("") +
+        '</tr></thead><tbody>' + body.join("") + '</tbody></table>';
+    }
+
+    function renderUsageHistory() {
+      const { data, notice, busy } = usageHistory;
+      centerControl("Days").disabled = centerControl("UsageRefresh").disabled = busy;
+      centerControl("Csv").disabled = centerControl("Json").disabled = busy || !data;
+      ui.set(centerControl("UsageStatus"), notice || "");
+      centerControl("UsageSummary").textContent = data
+        ? data.start_date + " – " + data.end_date + " · " + ui.text(usageSummary(data.summary)) : "";
+      centerControl("Trend").innerHTML = data ? usageTable(data.daily, false) : "";
+      centerControl("Models").innerHTML = data ? usageTable(data.models, true) : "";
+    }
+
+    async function loadUsageHistory() {
+      if (!usageHistory.open || usageHistory.busy) return;
+      const days = centerControl("Days").value === "30" ? 30 : 7;
+      const version = ++usageHistory.version;
+      Object.assign(usageHistory, { data: null, busy: true, notice: ui.msg("正在读取用量…", "Loading usage…") });
+      renderUsageHistory();
+      try {
+        const data = await apiJson(API_BASE + "/usage/history?days=" + days);
+        if (version !== usageHistory.version) return;
+        if (data?.days !== days || !data.start_date || !data.end_date || !usageSummary(data.summary) ||
+            !Array.isArray(data.daily) || !Array.isArray(data.models) ||
+            [...data.daily, ...data.models].some(row => !usageCount(row?.requests))) {
+          throw ui.error("用量记录无效，请刷新。", "Invalid usage data. Refresh and try again.");
+        }
+        Object.assign(usageHistory, { data, notice: null });
+      } catch (error) {
+        if (version !== usageHistory.version) return;
+        usageHistory.notice = ui.failure("用量统计读取失败", "Could not load usage", error);
+      }
+      usageHistory.busy = false;
+      renderUsageHistory();
+    }
+
+    function toggleUsageHistory(open) {
+      usageHistory.version++;
+      Object.assign(usageHistory, { open, data: null, notice: null, busy: false });
+      centerControl("UsagePanel").classList.toggle("hidden", !open);
+      centerControl("UsageToggle").setAttribute("aria-expanded", String(open));
+      if (open) return loadUsageHistory();
+      renderUsageHistory();
+    }
+
+    centerControl("UsageToggle").addEventListener("click", () => toggleUsageHistory(!usageHistory.open));
+    centerControl("UsageRefresh").addEventListener("click", loadUsageHistory);
+    centerControl("Days").addEventListener("change", loadUsageHistory);
+    for (const format of ["csv", "json"]) {
+      centerControl(format === "csv" ? "Csv" : "Json").addEventListener("click", async () => {
+        const { data, busy, version } = usageHistory;
+        if (busy || !data || !usageHistory.open) return;
+        usageHistory.busy = true;
+        usageHistory.notice = ui.msg("正在导出用量…", "Exporting usage…");
+        renderUsageHistory();
+        try {
+          await downloadResult(API_BASE + "/usage/export?days=" + data.days + "&format=" + format);
+          if (version !== usageHistory.version) return;
+          usageHistory.notice = ui.msg("已发起用量下载。", "Usage download started.");
+        } catch (error) {
+          if (version !== usageHistory.version) return;
+          usageHistory.notice = ui.failure("用量导出失败", "Could not export usage", error);
+        }
+        usageHistory.busy = false;
+        renderUsageHistory();
+      });
+    }
+
+    function syncTaskTimer() {
+      const { open, hasActive, busy, timer, selected } = taskCenter;
+      const running = open && hasActive && !busy && !selected.size;
+      if (timer && !running) {
+        clearInterval(timer);
+        taskCenter.timer = null;
+      } else if (!timer && running) {
+        const handle = setInterval(() => {
+          if (handle === taskCenter.timer && !usageHistory.busy) void loadTaskCenter(taskCenter.offset, "auto");
+        }, 5000);
+        taskCenter.timer = handle;
+      }
+      const message = !hasActive ? "" : selected.size
+        ? ui.msg("已暂停自动刷新以保留所选文件。清空选择后恢复。", "Auto-refresh paused to keep your selection. Clear it to resume.")
+        : ui.msg("有活动任务，每 5 秒刷新任务列表。", "Active tasks. This list refreshes every 5 seconds.");
+      ui.set(centerControl("Auto"), message);
+    }
 
     function invalidateTaskCenter() {
       taskCenter.version++;
-      Object.assign(taskCenter, { busy: false, tasks: [], daily: null, total: 0, offset: 0,
+      // Check once after submitting new work, even when the previous page was idle.
+      Object.assign(taskCenter, { busy: false, hasActive: taskCenter.open, tasks: [], daily: null, total: 0, offset: 0,
         notice: ui.msg("请刷新任务与用量。", "Refresh to see current tasks and usage.") });
       taskCenter.selected.clear();
+      if (!taskCenter.open) {
+        taskCenter.query = centerControl("Search").value = "";
+        centerControl("Category").value = centerControl("State").value = "all";
+      }
+      if (usageHistory.open) toggleUsageHistory(false);
       renderTaskCenter();
     }
 
     function canSelectTask(task) {
-      return task?.retryable === true && Boolean(task.batch_id) && isFailedStatus(task.status);
+      return task?.retryable === true && !task.retried_as && Boolean(task.batch_id) && isFailedStatus(task.status);
     }
 
     function selectedBatch() {
@@ -6080,6 +6362,13 @@
         "Selected batch " + batch + ". No files will be submitted until you confirm the retry.");
       if (!notice && !batch && tasks.some(canSelectTask)) notice = ui.msg("请先勾选一个文件以确定批次。", "Choose one file to select its batch.");
       ui.set(centerControl("Status"), notice || "");
+      syncTaskTimer();
+    }
+
+    function retryLink(id, label) {
+      if (!id || typeof id !== "string") return "";
+      return '<button type="button" class="task-relation" data-related="' + escapeHtml(id) + '">' +
+        escapeHtml(label + " " + id) + '</button>';
     }
 
     function taskCenterRow(task, index) {
@@ -6097,14 +6386,16 @@
       const total = ui.text(usageSummary(task.batch_usage));
       const select = canSelectTask(task) ? '<input type="checkbox" data-index="' + index + '" aria-label="' +
         escapeHtml(ui.choose("选择 ", "Select ") + task.filename) + '">' : "<span></span>";
-      const unavailable = detached
+      const unavailable = task.retried_as ? "" : detached
         ? ui.choose("请先核对是否已有重试结果。若仍需提取，请重新选择原文件。",
             "Check for a newer retry result before uploading the source file again.")
         : isFailedStatus(task.status) && !canSelectTask(task)
         ? ui.choose("无法从此处重试，请重新选择原文件。", "Retry unavailable here. Select the source file again.") : "";
       return '<div class="task-center-row">' + select + '<span><strong>' + escapeHtml(task.filename) + '</strong>' +
         '<small>' + escapeHtml(when + " · " + task.task_id) + '</small>' + escapeHtml(state) +
-        '<small>' + escapeHtml(meta) + '</small><small>' + escapeHtml(unavailable) + '</small></span>' +
+        '<small>' + escapeHtml(meta) + '</small><small>' + escapeHtml(unavailable) + '</small>' +
+        retryLink(task.retry_of, ui.choose("上次尝试", "Retry of")) +
+        retryLink(task.retried_as, ui.choose("重试后的任务", "Retried as")) + '</span>' +
         '<span>' + escapeHtml(ui.choose("任务用量 · ", "Task usage · ") + usage) +
         (total ? '<small>' + escapeHtml(ui.choose("批次合计 · ", "Batch total · ") + total) + '</small>' : "") +
         (category ? '<small>' + escapeHtml(ui.text(category.action)) + '</small>' : "") + '</span></div>';
@@ -6120,27 +6411,35 @@
       category.value = selected;
       const usage = centerControl("Daily");
       usage.classList.toggle("hidden", !daily && !tasks.length && !total);
+      usage.classList.toggle("warning", Boolean(dailyBudgetWarning(daily)));
       usage.classList.toggle("blocked", Boolean(daily?.blocked));
       usage.textContent = dailyUsageText(daily);
-      centerControl("List").innerHTML = tasks.map(taskCenterRow).join("");
+      const list = centerControl("List");
+      const rows = tasks.map(taskCenterRow).join("");
+      if (list.innerHTML !== rows) list.innerHTML = rows;
       centerControl("Page").textContent = tasks.length ? (offset + 1) + "–" + (offset + tasks.length) + " / " + total : "";
       centerControl("Prev").disabled = busy || !offset;
       centerControl("Next").disabled = busy || offset + limit >= total;
       centerControl("Refresh").disabled = category.disabled = centerControl("State").disabled = busy;
+      centerControl("Find").disabled = centerControl("Reset").disabled = busy;
       updateTaskSelection();
     }
 
-    async function loadTaskCenter(offset = 0) {
+    async function loadTaskCenter(offset = 0, mode = "page") {
       if (!taskCenter.open || taskCenter.busy) return;
       const query = new URLSearchParams({ limit: taskCenter.limit, offset });
       const status = centerControl("State").value;
       const category = centerControl("Category").value;
       if (status && status !== "all") query.set("status", status);
       if (category && category !== "all") query.set("error_category", category);
+      if (taskCenter.query) query.set("q", taskCenter.query);
       const version = ++taskCenter.version;
-      taskCenter.selected.clear();
-      Object.assign(taskCenter, { busy: true, daily: null, tasks: [], total: 0, offset,
-        notice: ui.msg("正在读取任务与用量…", "Loading tasks and usage…") });
+      if (mode === "page") {
+        taskCenter.selected.clear();
+        Object.assign(taskCenter, { daily: null, tasks: [], total: 0, offset, hasActive: false });
+      }
+      taskCenter.busy = true;
+      if (mode !== "auto") taskCenter.notice = ui.msg("正在读取任务与用量…", "Loading tasks and usage…");
       renderTaskCenter();
       try {
         const data = await apiJson(API_BASE + "/tasks?" + query);
@@ -6149,11 +6448,19 @@
             data.tasks.some(task => !task?.task_id || !task.filename || !task.status)) {
           throw ui.error("任务列表无效，请刷新。", "Invalid task list. Refresh and try again.");
         }
-        Object.assign(taskCenter, { tasks: data.tasks, total: data.total, daily: data.daily_usage,
+        const previous = taskCenter.selected;
+        const batch = selectedBatch();
+        taskCenter.selected = new Set(data.tasks.filter(task => previous.has(task.task_id) &&
+          canSelectTask(task) && task.batch_id === batch).map(task => task.task_id));
+        Object.assign(taskCenter, { tasks: data.tasks, total: data.total, daily: data.daily_usage, hasActive: data.has_active === true,
           notice: data.tasks.length ? null : ui.msg("没有符合条件的任务。", "No matching tasks.") });
+        if (previous.size !== taskCenter.selected.size) taskCenter.notice = ui.msg(
+          "已取消勾选本页不再可重试的任务，请重新核对。", "Some selections are no longer retryable on this page. Review the list.");
       } catch (error) {
         if (version !== taskCenter.version) return;
-        taskCenter.notice = ui.failure("任务读取失败", "Could not load tasks", error);
+        taskCenter.hasActive = false;
+        taskCenter.notice = mode === "page" ? ui.failure("任务读取失败", "Could not load tasks", error)
+          : ui.failure("刷新失败，显示上次数据，请手动刷新", "Refresh failed. Showing previous data. Refresh manually", error);
       }
       taskCenter.busy = false;
       renderTaskCenter();
@@ -6168,10 +6475,34 @@
     }
 
     centerControl("Toggle").addEventListener("click", () => toggleTaskCenter(!taskCenter.open));
-    centerControl("Refresh").addEventListener("click", () => loadTaskCenter(taskCenter.offset));
+    centerControl("Refresh").addEventListener("click", () => loadTaskCenter(taskCenter.offset, "refresh"));
     centerControl("Prev").addEventListener("click", () => loadTaskCenter(Math.max(0, taskCenter.offset - taskCenter.limit)));
     centerControl("Next").addEventListener("click", () => loadTaskCenter(taskCenter.offset + taskCenter.limit));
-    for (const id of ["State", "Category"]) centerControl(id).addEventListener("change", () => loadTaskCenter());
+    function searchTasks() {
+      if (!taskCenter.open || taskCenter.busy) return;
+      taskCenter.query = centerControl("Search").value.trim();
+      return loadTaskCenter();
+    }
+
+    function findRelatedTask(id) {
+      if (taskCenter.busy) return;
+      centerControl("Category").value = centerControl("State").value = "all";
+      centerControl("Search").value = id;
+      return searchTasks();
+    }
+
+    centerControl("Find").addEventListener("click", searchTasks);
+    centerControl("Search").addEventListener("keydown", event => {
+      if (event.key === "Enter" && !event.isComposing) {
+        event.preventDefault();
+        searchTasks();
+      }
+    });
+    centerControl("Reset").addEventListener("click", () => findRelatedTask(""));
+    centerControl("List").addEventListener("click", event => {
+      if (event.target.dataset.related) findRelatedTask(event.target.dataset.related);
+    });
+    for (const id of ["State", "Category"]) centerControl(id).addEventListener("change", searchTasks);
     centerControl("List").addEventListener("change", event => {
       const task = taskCenter.tasks[event.target.dataset.index];
       if (taskCenter.busy || !canSelectTask(task) || (taskCenter.selected.size && task.batch_id !== selectedBatch())) return;
@@ -6368,6 +6699,7 @@
       document.getElementById(id).addEventListener("change", () => {
         if (batchList.open) renderBatchHistory();
         if (taskCenter.open) renderTaskCenter();
+        if (usageHistory.open) renderUsageHistory();
         if (activeRun) updateBatchRecord();
       });
     }
@@ -6638,26 +6970,28 @@
       const res = await apiFetch(url, options);
       if (!res.ok) {
         const text = await res.text();
-        if (!text) throw ui.error(`请求失败: ${res.status}`, `Request failed (HTTP ${res.status})`);
-        let message = text;
+        let message = text || ui.msg(`请求失败（HTTP ${res.status}）`, `Request failed (HTTP ${res.status})`);
         try {
           const parsed = JSON.parse(text);
           if (parsed && typeof parsed.detail === "string") {
             message = parsed.detail;
           } else if (parsed?.detail?.message) {
             const { message: reason, file_index: index, submitted, summary } = parsed.detail;
-            message = summary ? ui.text(exportSummaryMessage(summary)) : documentErrorText(reason);
+            message = (summary && exportSummaryMessage(summary)) || reason;
             if (Number.isInteger(index) && index > 0 && submitted === 0) {
               const file = options.body?.getAll?.("files")[index - 1];
               const label = file?.name || "#" + index;
-              message = ui.choose(`${label} — ${message} 本次未提交任何文件，请修正或移除此文件后重试。`,
-                `${label} — ${message} No files were submitted. Fix or remove this file and retry.`);
+              message = ui.msg(`${label} — ${ui.chinese(message)} 本次未提交任何文件，请修正或移除此文件后重试。`,
+                `${label} — ${ui.english(message)} No files were submitted. Fix or remove this file and retry.`);
             }
           } else if (parsed && parsed.detail) {
-            message = JSON.stringify(parsed.detail);
+            // Validation details can contain the submitted values. Keep them out of notices.
+            message = ui.msg("请求参数无效，请检查输入后重试。", "Invalid request. Check your input and try again.");
           }
         } catch (_) {}
-        throw Object.assign(new Error(message), { status: res.status });
+        // Callers compare stable backend messages. Keep both languages for composed notices.
+        const error = typeof message === "string" ? new Error(message) : ui.error(message.zh, message.en);
+        throw Object.assign(error, { status: res.status });
       }
       return res.json();
     }
@@ -11763,6 +12097,18 @@
     return API_BASE;
   }
 
+  function providerTypeLabel(type) {
+    if (type === "cloud") return ui.msg("云端", "Cloud");
+    if (type === "local") return ui.msg("本地", "Local");
+    return ui.msg(type, type);
+  }
+
+  function modelLabel(cfg) {
+    const source = providerTypeLabel(cfg.provider_type);
+    const model = " / " + cfg.provider + " / ";
+    return ui.msg(source.zh + model + (cfg.model || "未填写模型"), source.en + model + (cfg.model || "No model specified"));
+  }
+
   function getConfig() {
     const e = els();
     return {
@@ -11843,8 +12189,8 @@
     document.body.classList.remove("llm-gateway-active");
     restoreBatchAfterLogin();
     updateCurrentModelChip();
-    const model = `${cfg.provider_type} / ${cfg.provider} / ${cfg.model}`;
-    setStatus(ui.msg(`已进入网站：${model}`, `Using ${model}`), "ok");
+    const model = modelLabel(cfg);
+    setStatus(ui.msg(`已进入网站：${model.zh}`, `Using ${model.en}`), "ok");
   }
 
   function showGateway() {
@@ -11860,9 +12206,8 @@
     const providerConfigs = (cfg && typeof cfg.provider_configs === "object") ? cfg.provider_configs : {};
     const activeProvider = cfg.provider || Object.keys(providerConfigs)[0] || "deepseek";
     const activeItem = providerConfigs[activeProvider] || cfg || {};
-    const prefix = `${activeItem.provider_type || cfg.provider_type || "cloud"} / ${activeProvider} / `;
-    const model = activeItem.model || cfg.model;
-    const text = activeProvider ? ui.msg(prefix + (model || "未填写模型"), prefix + (model || "No model specified")) : "未配置";
+    const text = modelLabel({ provider_type: activeItem.provider_type || cfg.provider_type || "cloud",
+      provider: activeProvider, model: activeItem.model || cfg.model });
     if (e.currentText) ui.set(e.currentText, text);
 
     const modelSelect = document.getElementById("modelSelect");
@@ -11893,7 +12238,7 @@
     if (!e.providerGrid) return;
     e.providerGrid.innerHTML = "";
     ui.set(e.providerTitle, state.provider_type === "cloud" ? "云端供应商" : "本地模型服务");
-    e.typeBadge.textContent = state.provider_type;
+    ui.set(e.typeBadge, providerTypeLabel(state.provider_type));
     e.cloudBtn.classList.toggle("active", state.provider_type === "cloud");
     e.localBtn.classList.toggle("active", state.provider_type === "local");
 
@@ -11955,8 +12300,8 @@
     try {
       const cfg = validateConfig();
       const endpoint = `${cfg.api_base.replace(/\/$/, "")}/llm/test`;
-      const model = `${cfg.provider_type} / ${cfg.provider} / ${cfg.model}`;
-      setStatus(ui.msg(`正在真实测试模型连接：${model} ...`, `Testing connection to ${model}…`), "");
+      const model = modelLabel(cfg);
+      setStatus(ui.msg(`正在测试模型连接：${model.zh}…`, `Testing connection to ${model.en}…`), "");
 
       const res = await apiFetch(endpoint, {
         method: "POST",
@@ -11978,7 +12323,7 @@
 
       if (revision !== state.revision) return false;
       state.testedRevision = revision;
-      setStatus(ui.msg(`真实测试通过：${model}`, `Connection successful: ${model}`), "ok");
+      setStatus(ui.msg(`真实测试通过：${model.zh}`, `Connection successful: ${model.en}`), "ok");
       return true;
     } catch (err) {
       if (revision !== state.revision) return false;
@@ -12010,8 +12355,8 @@
     state.savedRevision = state.revision;
     document.body.classList.remove("llm-gateway-active");
     restoreBatchAfterLogin();
-    const model = `${cfg.provider_type} / ${cfg.provider} / ${cfg.model}`;
-    setStatus(ui.msg(`已读取本地模型配置，跳过配置：${model}`, `Using saved model settings: ${model}`), "ok");
+    const model = modelLabel(cfg);
+    setStatus(ui.msg(`已读取本地模型配置，跳过配置：${model.zh}`, `Using saved model settings: ${model.en}`), "ok");
     return true;
   }
 
@@ -12244,7 +12589,7 @@
     const text = await res.text();
     let data = {};
     try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { detail: text }; }
-    if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail || data));
+    if (!res.ok) throw new Error(typeof data.detail === "string" ? ui.reason(data.detail) : "Invalid request. Check your input and try again.");
     return data;
   }
   function confidenceLabel(level){ return level === "high" ? "高可信" : level === "medium" ? "建议核对" : "需要标注"; }
@@ -12338,7 +12683,7 @@
     const reviewCard=q("#a23LearningReviewCard"), reviewList=q("#a23ReviewList"), reviewStatus=q("#a23ReviewStatus");
     const setStatus=(msg,type="")=>{ ui.set(statusText,msg||""); statusText.className=`a23-learning-status ${type}`; };
     const setReviewStatus=(msg,type="")=>{ ui.set(reviewStatus,msg||""); reviewStatus.className=`a23-learning-status ${type}`; };
-    const clearForm=()=>{ sourceInput.value=""; targetInput.value=""; ui.set(q("#a23LearningSourceName"),"点击选择标准原文"); ui.set(q("#a23LearningTargetName"),"点击选择标准表格"); q("#a23LearningName").value=""; setStatus(""); };
+    const clearForm=()=>{ sourceInput.value=""; targetInput.value=""; ui.set(q("#a23LearningSourceName"),"点击选择标准原文"); ui.set(q("#a23LearningTargetName"),"点击选择标准表格"); q("#a23LearningName").value=""; };
     sourceInput.addEventListener("change",()=>{ const file=sourceInput.files[0]; ui.set(q("#a23LearningSourceName"),file?`${file.name} · ${(file.size/1024/1024).toFixed(2)} MB`:"点击选择标准原文"); if(file&&!q("#a23LearningName").value) q("#a23LearningName").value=file.name.replace(/\.[^.]+$/," ").trim(); });
     targetInput.addEventListener("change",()=>{ const file=targetInput.files[0]; ui.set(q("#a23LearningTargetName"),file?`${file.name} · ${(file.size/1024/1024).toFixed(2)} MB`:"点击选择标准表格"); });
     q("#a23LearningReset").addEventListener("click", clearForm);
@@ -12440,7 +12785,7 @@
         const items=data.items||[];
         if(!items.length){ list.innerHTML='<div class="a23-learning-empty" data-zh="还没有标准样本。先上传一组“标准原文 + 人工确认标准结果”。">No reference samples yet. Upload a reference document and verified results to get started.</div>'; return; }
         list.innerHTML=items.map(x=>{ const st=x.status||"candidate", cols=(x.target&&x.target.columns)||[], rows=(x.target&&x.target.rows)||[], qu=x.quality||{}, pending=Number(qu.pending_review_count||0); return `<div class="a23-learning-sample"><div class="a23-learning-sample-top"><div><div class="a23-learning-sample-name">${esc(x.name||x.sample_id)}</div><div class="a23-learning-sample-meta" data-zh="${rows.length} 行 / ${cols.length} 列 · 对齐 ${Math.round(Number(qu.match_rate||0)*100)}%">${ui.count(rows.length, "row")} / ${ui.count(cols.length, "column")} · ${Math.round(Number(qu.match_rate||0)*100)}% matched</div><div class="a23-learning-sample-meta">${ui.span(`证据：`, `Evidence: `)}<span style="color:#16723e" data-zh="绿 ${qu.high_count||0}">Green ${qu.high_count||0}</span> · <span style="color:#9a6500" data-zh="黄 ${qu.medium_count||0}">Yellow ${qu.medium_count||0}</span> · <span style="color:#b42318" data-zh="红 ${qu.low_count||0}">Red ${qu.low_count||0}</span>${pending?` · <strong style="color:#b42318" data-zh="待复核 ${pending}">Pending ${pending}</strong>`:ui.span(" · 审核完成", " · Review complete")}</div></div><span class="a23-learning-badge ${esc(st)}">${ui.span(st==="verified"?"已确认":st==="rejected"?"已拒绝":"待确认")}</span></div><div class="a23-learning-sample-actions"><button class="a23-learning-mini-btn ${pending?"primary":""}" data-act="review" data-id="${esc(x.sample_id)}">${pending?ui.span(`审核证据 (${pending})`, `Review evidence (${pending})`):ui.span("查看证据", "View evidence")}</button>${st!=="verified"&&!pending?`<button class="a23-learning-mini-btn" data-act="verify" data-id="${esc(x.sample_id)}" data-zh="设为已确认">Mark as verified</button>`:""}<button class="a23-learning-mini-btn" data-act="enabled" data-enabled="${x.enabled?"0":"1"}" data-id="${esc(x.sample_id)}">${x.enabled?ui.span("停用", "Disable"):ui.span("启用", "Enable")}</button><button class="a23-learning-mini-btn danger" data-act="delete" data-id="${esc(x.sample_id)}" data-zh="删除">Delete</button></div></div>`; }).join("");
-      } catch(error){ list.innerHTML=`<div class="a23-learning-empty">${ui.span(`学习接口未连接：${error.message}`, `Learning service unavailable: ${ui.english(error.message)}`)}</div>`; }
+      } catch(error){ list.innerHTML=`<div class="a23-learning-empty">${ui.span(`学习接口未连接：${ui.chinese(error.message)}`, `Learning service unavailable: ${ui.english(error.message)}`)}</div>`; }
       finally { ui.bind(list); }
     }
     list.addEventListener("click",e=>{ const b=e.target.closest("button[data-act]"); if(!b)return; const id=b.dataset.id, act=b.dataset.act; if(act==="review") loadReview(id,"pending"); else if(act==="enabled") mutateSample(id,act,b.dataset.enabled==="1"); else mutateSample(id,act); });

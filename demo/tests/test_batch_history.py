@@ -279,6 +279,9 @@ class BatchHistoryTests(unittest.TestCase):
             self.assertEqual(sorted(f.result() for f in attempts), [200, 409])
         with database.SessionLocal() as db:
             self.assertEqual(db.query(database.ParseTask).filter_by(file_path=self.calls[1][2]).count(), 2)
+            replacement = db.query(database.TaskModelUsage).filter_by(retry_of=ids[1]).one()
+            self.assertEqual(replacement.batch_id, batch)
+            self.assertEqual(replacement.task_id, self.client.get('/batches/' + batch).json()['tasks'][1]['task_id'])
 
     def test_startup_recovers_a_crashed_worker_and_never_claims_a_live_peer(self):
         # Use the same isolated SQLite file in a second interpreter. An immediate

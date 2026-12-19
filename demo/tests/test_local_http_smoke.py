@@ -35,6 +35,7 @@ class LocalHttpSmokeTests(unittest.TestCase):
             "HISTORY_FILE_DIR": str(history), "A23_MAX_CONCURRENT_TASKS": "1",
             "A23_STORAGE_RETENTION_DAYS": "40", "A23_TEMP_RETENTION_HOURS": "8",
             "A23_DAILY_REQUEST_BUDGET": "5", "A23_DAILY_TOKEN_BUDGET": "0",
+            "A23_BUDGET_WARNING_PERCENT": "60",
             "A23_MODEL_MAX_RETRIES": "0", "A23_MODEL_MIN_INTERVAL_MS": "0",
         }))
         self.enterContext(patch.object(local_config, "CONFIG_PATH", root / "models.json"))
@@ -68,7 +69,8 @@ class LocalHttpSmokeTests(unittest.TestCase):
             if name == "format.txt":
                 raise DocumentReadError("Could not read the text file.")
             with model_endpoint.model_http_client() as client, model_endpoint.model_request_errors():
-                reply = client.post("http://127.0.0.1/v1/chat/completions", json={"document": name})
+                reply = client.post("http://127.0.0.1/v1/chat/completions",
+                                    json={"document": name, "model": "offline:smoke"})
                 return reply.raise_for_status().json()["choices"][0]["message"]["content"]
 
         self.enterContext(patch.object(httpx.HTTPTransport, "handle_request", model_response))

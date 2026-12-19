@@ -77,7 +77,7 @@ class RequestGate:
         return max(self._cooldown, self._last_start + policy.interval) - time.monotonic()
 
     @contextmanager
-    def slot(self, policy, *, retry):
+    def slot(self, policy, *, retry, model):
         from backend.file_storage import current_parse
         from backend.model_usage import reserve
         ticket = object()
@@ -96,7 +96,7 @@ class RequestGate:
                 # Only the head reserves quota. Check cancellation and budget in
                 # the same transaction, outside the condition and before pacing.
                 run = current_parse.get()
-                charge = reserve(run.task_id if run else None, retry=retry, check_active=_check_active)
+                charge = reserve(run.task_id if run else None, retry=retry, check_active=_check_active, model=model)
                 try:
                     with self._condition:
                         if self._delay(policy) > 0:  # A sibling received a 429.
@@ -175,7 +175,7 @@ def _wait(delay):
         time.sleep(min(_POLL, remaining))
 
 
-def send_with_limits(send, *, replayable):
+def send_with_limits(send, *, replayable, model=''):
     """Replay only buffered requests. Leave final error sanitization to the caller."""
     from backend.model_usage import Budget, check_available
     policy = ModelLimits.configured()
@@ -188,7 +188,7 @@ def send_with_limits(send, *, replayable):
     retries = policy.retries if replayable else 0
     for attempt in range(retries + 1):
         try:
-            with _gate.slot(policy, retry=attempt > 0) as charge:
+            with _gate.slot(policy, retry=attempt > 0, model=model) as charge:
                 response = send()
                 charge.record(response)
                 if response.status_code != 429:

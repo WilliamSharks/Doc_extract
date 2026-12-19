@@ -356,6 +356,214 @@ function checkCenterRow(p, index, checked = true) {
   list.dispatchEvent(new Event('change'));
 }
 
+function usagePeriod(days) {
+  const empty = {requests:0,retries:0,reported_requests:0,unreported_requests:0,
+    total_tokens:null,input_tokens:null,output_tokens:null};
+  const daily = Array.from({length:days}, (_, i) => ({
+    date:new Date(Date.UTC(2026,11,21 - days + i + 1)).toISOString().slice(0,10),
+    ...(i === days - 1 ? modelUsage : empty)
+  }));
+  return {days,start_date:daily[0].date,end_date:daily.at(-1).date,summary:modelUsage,daily,models:[
+    {model:'Model <local>&', ...modelUsage,requests:2,unreported_requests:0},
+    {...empty,model:null,requests:1,unreported_requests:1}
+  ]};
+}
+
+test('usage history is opt-in, renders recorded daily and model totals, and exports only the reviewed period', async () => {
+  const p = await extractionPage('simple');
+  await p.click('taskCenterToggle');
+  await p.reply('/tasks', taskPage([]));
+  assert.equal(p.requests.length,0);
+  await p.click('taskCenterUsageToggle');
+  await p.click('taskCenterUsageRefresh');
+  assert.equal(p.requests.length,1);
+  assert.equal(p.requests[0].searchParams.get('days'),'7');
+  assert.ok(p.field('taskCenterCsv').disabled);
+  await p.reply('/usage/history',usagePeriod(7));
+  assert.match(p.field('taskCenterUsageSummary').textContent,/2026-12-15 – 2026-12-21.*Requests 3.*Tokens 212/);
+  const trend = p.field('taskCenterTrend');
+  const models = p.field('taskCenterModels');
+  assert.match(trend.innerHTML,/Daily trend.*2026-12-15.*<td>—<\/td>.*2026-12-21.*max="212" value="212"/);
+  assert.match(models.innerHTML,/Usage by model.*Model &lt;local&gt;&amp;.*Unclassified/);
+  assert.doesNotMatch(models.innerHTML,/<local>/);
+  p.select('languageSelect','zh');
+  assert.match(trend.innerHTML,/每日趋势.*未上报总量/);
+  assert.match(models.innerHTML,/模型用量.*未归类/);
+  assert.equal(p.requests.length,0);
+  p.select('taskCenterDays','30');
+  assert.equal(p.requests[0].searchParams.get('days'),'30');
+  assert.equal(trend.innerHTML,'');
+  assert.ok(p.field('taskCenterJson').disabled);
+  await p.reply('/usage/history',usagePeriod(30));
+  assert.equal(trend.innerHTML.match(/scope="row"/g).length,30);
+  let finish;
+  const urls = [];
+  p.evaluate('window').downloadResult = url => new Promise(resolve => {urls.push(new URL(url)); finish = resolve;});
+  for (const format of ['csv','json']) {
+    const id = format === 'csv' ? 'taskCenterCsv' : 'taskCenterJson';
+    await p.click(id);
+    await p.click(id);
+    assert.equal(urls.length,1);
+    assert.equal(urls[0].pathname,'/usage/export');
+    assert.deepEqual(Object.fromEntries(urls.shift().searchParams),{days:'30',format});
+    assert.ok(p.field('taskCenterDays').disabled);
+    finish();
+    await tick();
+    assert.match(p.field('taskCenterUsageStatus').textContent,/已发起用量下载/);
+  }
+  p.evaluate('window').downloadResult = async () => { throw new Error('offline'); };
+  await p.click('taskCenterJson');
+  assert.match(p.field('taskCenterUsageStatus').textContent,/导出失败.*offline/);
+  assert.ok(!p.field('taskCenterCsv').disabled);
+  assert.equal(p.evaluate('currentTaskIds.length'),0);
+  p.checkStorage();
+});
+
+test('closing the center invalidates usage responses and errors never leave stale exports enabled', async () => {
+  const p = await extractionPage();
+  await p.click('taskCenterToggle');
+  await p.reply('/tasks',taskPage([budgetTask]));
+  await p.click('taskCenterUsageToggle');
+  await p.click('taskCenterToggle');
+  await p.reply('/usage/history',usagePeriod(7));
+  assert.equal(p.field('taskCenterTrend').innerHTML,'');
+  assert.ok(p.field('taskCenterJson').disabled);
+  await p.click('taskCenterToggle');
+  await p.reply('/tasks',taskPage([]));
+  await p.click('taskCenterUsageToggle');
+  await p.reply('/usage/history',new Error('offline'));
+  assert.match(p.field('taskCenterUsageStatus').textContent,/Could not load usage.*offline/);
+  await p.click('taskCenterUsageRefresh');
+  await p.reply('/usage/history',usagePeriod(30));
+  assert.match(p.field('taskCenterUsageStatus').textContent,/Invalid usage data/);
+  await p.click('taskCenterCsv');
+  assert.deepEqual(p.downloads,[]);
+  await p.click('taskCenterUsageRefresh');
+  await p.reply('/usage/history',{...usagePeriod(7),models:[]});
+  assert.match(p.field('taskCenterModels').innerHTML,/No usage recorded/);
+});
+
+test('budget warnings are nonblocking, localized, disabled at zero, and superseded by a hard limit', async () => {
+  const p = await extractionPage();
+  const banner = p.field('taskCenterDaily');
+  const warning = {...dailyUsage,request_limit:4,token_limit:250,blocked:false,blocked_by:null,
+    warning_percent:75,warnings:['requests','tokens']};
+  await p.click('taskCenterToggle');
+  await p.reply('/tasks',{...taskPage([budgetTask]),daily_usage:warning});
+  assert.match(banner.textContent,/Budget warning.*requests and Tokens.*75%.*requests are allowed/);
+  assert.ok(banner.classes.has('warning') && !banner.classes.has('blocked'));
+  await p.click('taskCenterSelect');
+  assert.ok(!p.field('taskCenterReview').disabled);
+  p.select('languageSelect','zh');
+  assert.match(banner.textContent,/预算预警.*请求次数、Tokens.*75%.*可继续请求模型/);
+  await p.click('taskCenterRefresh');
+  await p.reply('/tasks',{...taskPage([budgetTask]),daily_usage:{...warning,warning_percent:0}});
+  assert.ok(!banner.classes.has('warning'));
+  assert.doesNotMatch(banner.textContent,/预警/);
+  await p.click('taskCenterRefresh');
+  await p.reply('/tasks',{...taskPage([budgetTask]),daily_usage:{...warning,...dailyUsage}});
+  assert.ok(banner.classes.has('blocked') && !banner.classes.has('warning'));
+  assert.doesNotMatch(banner.textContent,/预警|可继续/);
+  assert.match(banner.textContent,/已达预算上限/);
+});
+
+test('task search sends literal query text, keeps filters through pagination, and follows retry neighbors', async () => {
+  const p = await extractionPage();
+  const old = {...budgetTask,filename:'报价%_&.txt',retry_of:'prior',retried_as:'next',batch_id:null};
+  await p.click('taskCenterToggle');
+  await p.reply('/tasks',taskPage([old]));
+  p.select('taskCenterState','failed');
+  await p.reply('/tasks',taskPage([old]));
+  p.type('taskCenterSearch','  报价%_&  ');
+  const enter = new Event('keydown');
+  Object.assign(enter,{key:'Enter',isComposing:true});
+  p.field('taskCenterSearch').dispatchEvent(enter);
+  assert.equal(p.requests.length,0);
+  enter.isComposing = false;
+  p.field('taskCenterSearch').dispatchEvent(enter);
+  assert.deepEqual(Object.fromEntries(p.requests[0].searchParams),{limit:'20',offset:'0',status:'failed',q:'报价%_&'});
+  await p.reply('/tasks',taskPage([old],21));
+  await p.click('taskCenterNext');
+  assert.equal(p.requests[0].searchParams.get('q'),'报价%_&');
+  await p.reply('/tasks',taskPage([old],21));
+  const list = p.field('taskCenterList');
+  assert.match(list.innerHTML,/Retry of prior.*Retried as next/);
+  assert.doesNotMatch(list.innerHTML,/type="checkbox"/);
+  p.select('languageSelect','zh');
+  assert.match(list.innerHTML,/上次尝试 prior.*重试后的任务 next/);
+  list.dataset.related = 'next';
+  await p.click('taskCenterList');
+  assert.equal(p.field('taskCenterSearch').value,'next');
+  assert.deepEqual(Object.fromEntries(p.requests[0].searchParams),{limit:'20',offset:'0',q:'next'});
+  await p.reply('/tasks',taskPage([{...budgetTask,retry_of:'b',task_id:'next'}]));
+  assert.match(list.innerHTML,/上次尝试 b/);
+  await p.click('taskCenterReset');
+  assert.deepEqual(Object.fromEntries(p.requests[0].searchParams),{limit:'20',offset:'0'});
+  await p.reply('/tasks',taskPage([]));
+  assert.equal(p.field('taskCenterSearch').value,'');
+  p.checkStorage();
+});
+
+test('task refresh follows global activity, never overlaps and ignores results after closing', async () => {
+  const p = await extractionPage();
+  await p.click('taskCenterToggle');
+  await p.reply('/tasks',{...taskPage([]),has_active:false});
+  assert.equal(p.timers.size,0);
+  p.type('taskCenterSearch','report');
+  await p.click('taskCenterFind');
+  await p.reply('/tasks',{...taskPage([]),has_active:true});
+  const first = [...p.timers][0];
+  assert.match(p.field('taskCenterAuto').textContent,/5 seconds/);
+  p.type('taskCenterSearch','draft');
+  first();
+  first();
+  await p.click('taskCenterRefresh');
+  assert.equal(p.requests.length,1);
+  assert.equal(p.requests[0].searchParams.get('q'),'report');
+  await p.reply('/tasks',{...taskPage([otherFailure]),has_active:true});
+  assert.equal(p.field('taskCenterSearch').value,'draft');
+  first();
+  assert.equal(p.requests.length,0);
+  p.poll();
+  await p.reply('/tasks',{...taskPage([]),has_active:false});
+  assert.equal(p.timers.size,0);
+  await p.click('taskCenterRefresh');
+  await p.reply('/tasks',{...taskPage([]),has_active:true});
+  p.poll();
+  await p.click('taskCenterToggle');
+  await p.reply('/tasks',{...taskPage([budgetTask]),has_active:true});
+  assert.equal(p.timers.size,0);
+  assert.equal(p.field('taskCenterList').innerHTML,'');
+});
+
+test('task refresh pauses while selecting or restoring and retains only still-retryable IDs on manual refresh', async () => {
+  const p = await extractionPage();
+  const page = {...taskPage([budgetTask,otherFailure]),has_active:true};
+  await p.click('taskCenterToggle');
+  await p.reply('/tasks',page);
+  const oldTimer = [...p.timers][0];
+  await p.click('taskCenterSelect');
+  assert.equal(p.timers.size,0);
+  assert.match(p.field('taskCenterAuto').textContent,/paused.*selection/);
+  await p.click('taskCenterRefresh');
+  await p.reply('/tasks',{...page,tasks:[page.tasks[0],{...page.tasks[1],retryable:false}]});
+  assert.match(p.field('taskCenterReview').textContent,/\(1\)/);
+  assert.match(p.field('taskCenterStatus').textContent,/no longer retryable/);
+  await p.click('taskCenterClear');
+  assert.equal(p.timers.size,1);
+  checkCenterRow(p,0);
+  await p.click('taskCenterReview');
+  oldTimer();
+  await p.click('taskCenterRefresh');
+  assert.deepEqual(p.requests.map(r => r.path),['/batches/archived']);
+  await p.reply('/batches/archived',{...archivedBatch,tasks:[archivedBatch.tasks[0],budgetTask]});
+  await p.reply('/task/a/result',{status:'parsed'});
+  await p.reply('/task/b/result',budgetTask);
+  assert.equal(p.timers.size,0);
+  assert.equal(p.field('batchStatusFilter').value,'selected');
+  assert.equal(p.requests.length,0);
+});
+
 test('task center is on demand in both modes and refreshes pagination, filters and daily budgets', async () => {
   for (const mode of ['simple','pro']) {
     const p = await extractionPage(mode);
@@ -2049,10 +2257,10 @@ test('local model setup can switch languages after testing without another test 
   assert.equal(page.field('llmGatewayProviderTitle').textContent, 'Local model services');
   page.type('llmGatewayApiKey', page.modelKey);
   await page.click('llmGatewayTestBtn');
-  assert.match(page.field('llmGatewayStatus').textContent, /^Connection successful: local \/ ollama/);
+  assert.match(page.field('llmGatewayStatus').textContent, /^Connection successful: Local \/ ollama/);
   page.select('llmGatewayLanguageSelect', 'zh');
   assert.equal(page.field('llmGatewayProviderTitle').textContent, '本地模型服务');
-  assert.match(page.field('llmGatewayStatus').textContent, /^真实测试通过：local \/ ollama/);
+  assert.match(page.field('llmGatewayStatus').textContent, /^真实测试通过：本地 \/ ollama/);
   await page.click('llmGatewaySaveBtn');
   assert.equal(page.field('llmGatewayStatus').textContent, '模型配置已保存。');
   page.select('llmGatewayLanguageSelect', 'en');
@@ -2411,4 +2619,91 @@ test('refused bootstrap or dropped cookie returns to manual authentication', asy
     assert.equal(p.inGateway(), false);
     p.checkStorage();
   }
+});
+
+test('live API errors switch languages in both directions without replacing model names', async () => {
+  const config = model();
+  config.model = config.provider_configs.kimi.model = 'File not found.';
+  const page = await openPage('http://localhost/', { config });
+  const status = page.field('llmGatewayStatus');
+  const modelSelector = page.field('modelSelect');
+  const cases = [
+    ['Choose a 7-day or 30-day usage report.', /7 天或 30 天/],
+    ['Choose CSV or JSON for the usage export.', /CSV 或 JSON/],
+    ['Search text must be at most 128 characters.', /128 个字符/],
+    ['AI request failed (HTTP 403).', /AI 请求失败（HTTP 403）/],
+    ['Model request timed out for chunk 8.', /第 8 个文档分块/],
+    ['Unsupported reference document format: .rtf', /标准原文格式：\.rtf/],
+    ['The editor submitted 12 of 80 columns. Saving a partial preview is blocked. Download the full results or set EXCEL_SOURCE_PREVIEW_COLS=0 and reload the full table before saving.',
+     /12\/80 列.*EXCEL_SOURCE_PREVIEW_COLS=0/],
+  ];
+  for (const [message, expected] of cases) {
+    page.evaluate(`ui.set(document.getElementById('llmGatewayStatus'), ${JSON.stringify(message)})`);
+    assert.equal(status.textContent, message);
+    page.select('languageSelect', 'zh');
+    assert.match(status.textContent, expected);
+    assert.equal(page.field('llmGatewayTypeBadge').textContent, '云端');
+    assert.equal(modelSelector.title, '云端 / kimi / File not found.');
+    page.select('llmGatewayLanguageSelect', 'en');
+    assert.equal(status.textContent, message);
+    assert.equal(modelSelector.title, 'Cloud / kimi / File not found.');
+  }
+  for (const lang of ['zh', 'en']) {
+    page.select('languageSelect', lang);
+    const archived = page.evaluate('documentErrorText("Primary parser failed: private diagnostics")');
+    assert.equal(archived, lang === 'zh' ? '解析失败，请检查文档和模型设置。' : 'Parsing failed. Check the document and model settings.');
+    const edit = page.evaluate('documentErrorText("AI table edit failed: AI request failed (HTTP 429).")');
+    assert.equal(edit, lang === 'zh' ? 'AI 请求失败（HTTP 429）' : 'AI request failed (HTTP 429).');
+  }
+});
+
+test('upload rollback and validation notices retain both languages and never echo rejected inputs', async () => {
+  const page = await openPage('http://localhost/');
+  const notice = page.field('exportNotice');
+  async function reject(detail) {
+    page.evaluate('window').apiFetch = async () => ({ok: false, status: 422, text: async () => JSON.stringify({detail})});
+    await page.evaluate(`apiJson('/llm/parse/batch', {
+      body: {getAll: () => [{name: '保存 File not found.pdf'}]}
+    }).catch(error => showExportNotice(ui.failure('上传失败', 'Upload failed', error)))`);
+  }
+  page.select('languageSelect', 'zh');
+  await reject({message: 'The file contents do not match the PDF format.', file_index: 1, submitted: 0});
+  assert.match(notice.textContent, /保存 File not found\.pdf.*文件内容与 PDF.*未提交任何文件/);
+  const zh = notice.textContent;
+  page.select('languageSelect', 'en');
+  assert.match(notice.textContent, /保存 File not found\.pdf.*do not match.*No files were submitted/);
+  page.select('languageSelect', 'zh');
+  assert.equal(notice.textContent, zh);
+  await reject([{type: 'string_too_long', input: 'private prompt'}]);
+  assert.match(notice.textContent, /请求参数无效/);
+  assert.doesNotMatch(notice.textContent, /private prompt/);
+  page.select('languageSelect', 'en');
+  assert.match(notice.textContent, /Invalid request/);
+  assert.doesNotMatch(notice.textContent, /private prompt/);
+});
+
+test('only generated workbook notices translate, leaving document and cell contents unchanged', async () => {
+  const page = await openPage('http://localhost/');
+  const note = page.field('docEditor');
+  const original = 'This preview only shows the first 2 rows and 4 columns. It cannot be saved as a complete file.';
+  note.textContent = original;
+  page.evaluate(`
+    const editorFixture = {
+      querySelector(selector) { return selector === ':scope > h1:first-child + p' ? document.getElementById('docEditor') : null; }
+    };
+    const dimensions = {previewLimited:true, previewRows:2, previewCols:4};
+    bindWorkbookNotice(editorFixture, 'user.html', dimensions);
+    currentResultMode = 'rows';
+    currentRowColumns = ['File not found.'];
+    currentRowData = [{'File not found.': 'The table is empty.'}];
+  `);
+  const contents = page.evaluate('buildCurrentResultEditorHtml()');
+  page.select('languageSelect', 'zh');
+  assert.equal(note.textContent, original);
+  page.evaluate("bindWorkbookNotice(editorFixture, 'workbook.xlsx', dimensions)");
+  assert.match(note.textContent, /前 2 行、4 列.*完整文件/);
+  assert.equal(page.evaluate('buildCurrentResultEditorHtml()'), contents);
+  page.select('languageSelect', 'en');
+  assert.equal(note.textContent, original);
+  assert.equal(page.evaluate('buildCurrentResultEditorHtml()'), contents);
 });

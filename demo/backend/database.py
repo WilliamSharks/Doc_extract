@@ -11,7 +11,8 @@ import sqlite3
 import threading
 import time
 
-from sqlalchemy import BigInteger, Column, DateTime, Integer, String, Text, create_engine, delete, event, func, insert, select, update
+from sqlalchemy import (BigInteger, Column, DateTime, Index, Integer, String, Text, create_engine, delete,
+                        event, func, insert, inspect, select, update)
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
@@ -93,12 +94,21 @@ class TaskModelUsage(_ModelCounters, Base):
     # Retry replaces the ID in the recovery index. Keep every attempt attached
     # to the original batch so its aggregate cannot shrink on a manual retry.
     batch_id = Column(String(64), index=True)
+    retry_of = Column(String, nullable=True)
 
 
 class DailyModelUsage(_ModelCounters, Base):
     __tablename__ = "daily_model_usage"
 
     day = Column(String(10), primary_key=True)
+
+
+class DailyModelBreakdown(_ModelCounters, Base):
+    """One row per dispatch day and safe model identifier. Empty means unattributed."""
+    __tablename__ = "daily_model_breakdown"
+
+    day = Column(String(10), primary_key=True)
+    model = Column(String(96), primary_key=True)
 
 
 class ParseBatch(Base):
@@ -137,7 +147,29 @@ class StorageCleanupAudit(Base):
     bytes = Column(BigInteger, nullable=False)
 
 
-Base.metadata.create_all(bind=engine)
+_METRIC_INDEXES = (
+    Index('ix_tasks_status_created', ParseTask.status, ParseTask.created_at, ParseTask.task_id),
+    Index('ix_tasks_created', ParseTask.created_at, ParseTask.task_id),
+    Index('ix_metrics_category', ParseTaskMetrics.error_category, ParseTaskMetrics.task_id),
+    Index('ix_metrics_finished', ParseTaskMetrics.finished_at, ParseTaskMetrics.task_id),
+    Index('ix_usage_retry_of', TaskModelUsage.retry_of, sqlite_where=TaskModelUsage.retry_of.is_not(None)),
+)
+
+
+def initialize_schema(bind):
+    # create_all skips columns and indexes of existing tables. Serialize the
+    # additive SQLite upgrade so two local processes can start together.
+    with bind.begin() as conn:
+        if conn.dialect.name == 'sqlite':
+            conn.exec_driver_sql('BEGIN IMMEDIATE')
+        Base.metadata.create_all(conn)
+        if 'retry_of' not in {c['name'] for c in inspect(conn).get_columns('task_model_usage')}:
+            conn.exec_driver_sql('ALTER TABLE task_model_usage ADD COLUMN retry_of VARCHAR(64)')
+        for index in _METRIC_INDEXES:
+            index.create(conn, checkfirst=True)
+
+
+initialize_schema(engine)
 
 
 # A single companion file carries nonblocking byte-range locks, not task data.
@@ -265,13 +297,13 @@ def write_with_retry(db, write):
             time.sleep(0.05 * (2 ** attempt))
 
 
-def insert_parse_tasks(db, sources, status, result_json=None, *, batch_positions=None, batch_id=None):
+def insert_parse_tasks(db, sources, status, result_json=None, *, batch_positions=None, batch_id=None, retry_of=None):
     """Insert within the caller's transaction so a batch and its jobs commit together."""
     rows = [dict(task_id=task_id, file_name=name, file_path=path, status=status, result_json=result_json)
             for task_id, name, path in sources]
     db.execute(insert(ParseTask), rows)
     db.execute(insert(TaskModelUsage), [
-        dict(task_id=row['task_id'], batch_id=batch_id) for row in rows
+        dict(task_id=row['task_id'], batch_id=batch_id, retry_of=(retry_of or {}).get(row['task_id'])) for row in rows
     ])
     if status in ('queued', 'processing'):
         started = _naive_utc_now() if status == 'processing' else None

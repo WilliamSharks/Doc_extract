@@ -9,6 +9,7 @@ import uuid
 
 from fastapi import HTTPException, UploadFile
 from sqlalchemy import case, delete, func, insert, literal, or_, select, update
+from sqlalchemy.orm import aliased
 
 from backend import model_usage
 from backend.database import (
@@ -196,8 +197,46 @@ def _retryable(record, job, task):
     return bool(record.has_requirement and task and task.status in _RETRYABLE and _source(job, task))
 
 
-def _task_rows(db, limit, offset, status, category):
+def _search_candidates(stmt, keyword):
+    # SQLite's lower() is ASCII-only. For other scripts rely on the full
+    # Unicode casefold below. User-entered LIKE metacharacters are literal.
+    if not keyword.isascii():
+        return stmt
+    matches = [ParseTask.task_id.icontains(keyword, autoescape=True),
+               ParseTask.file_name.icontains(keyword, autoescape=True)]
+    if _ID.fullmatch(keyword):
+        stmt = stmt.outerjoin(TaskModelUsage, TaskModelUsage.task_id == ParseTask.task_id)
+        # Do not walk all pre-ledger jobs for an ordinary filename search.
+        # These uncorrelated probes only inspect IDs, never saved results.
+        current = select(ParseBatch.batch_id).where(
+            ParseBatch.mode != _REMOVED, ParseBatch.batch_id.icontains(keyword, autoescape=True))
+        legacy = select(BatchResult.batch_id).where(BatchResult.batch_id.icontains(keyword, autoescape=True))
+        matches.extend([TaskModelUsage.batch_id.icontains(keyword, autoescape=True),
+                        TaskModelUsage.task_id.is_(None) & or_(current.exists(), legacy.exists())])
+    return stmt.where(or_(*matches))
+
+
+def _matching_rows(db, stmt, keyword, category):
+    """Check visible metadata before pagination, including detached IDs and old batches."""
+    for window in db.execute(stmt.execution_options(yield_per=256)).partitions(256):
+        rows = [row for row in window if not category or _category(row) == category]
+        if not keyword:
+            yield from rows
+            continue
+        matches = {row.task_id for row in rows if keyword in row.task_id.casefold()
+                   or keyword in _public_name(row.file_name, 'Document').casefold()}
+        if _ID.fullmatch(keyword) and len(matches) < len(rows):
+            # A ledger may retain a batch ID solely for accounting. Never let
+            # a removed batch or a replaced slot match a batch ID search.
+            links, _, _ = _memberships(db, [row.task_id for row in rows if row.task_id not in matches])
+            matches.update(key for key, (record, *_) in links.items() if keyword in record.batch_id.casefold())
+        yield from (row for row in rows if row.task_id in matches)
+
+
+def _task_rows(db, limit, offset, status, category, q=''):
     """Paginate submitted tasks, including pre-metrics failures with recognizable errors."""
+    if len(q) > 128:
+        raise HTTPException(422, 'Search text must be at most 128 characters.')
     if status is not None and status not in (*_SUBMITTED, 'failed'):
         raise HTTPException(422, 'Invalid task status.')
     if category is not None and category not in _ERROR_CATEGORIES:
@@ -209,44 +248,78 @@ def _task_rows(db, limit, offset, status, category):
         return [], 0
     stmt = _task_query(observe=True).where(ParseTask.status.in_(statuses))
     order = (case((ParseTask.status.in_(_ACTIVE), 0), else_=1), ParseTask.created_at.desc(), ParseTask.task_id.desc())
+    keyword = q.strip().casefold()
+    if keyword:
+        stmt = _search_candidates(stmt, keyword)
+    classify_legacy = False
     if category and 'error' in statuses:
         code = ParseTaskMetrics.error_category
         match = code.not_in(_ERROR_CATEGORIES - {'unknown'}) if category == 'unknown' else code == category
         stmt = stmt.where(or_(ParseTask.status != 'error', match, code.is_(None)))
-        legacy = stmt.with_only_columns(ParseTask.task_id).where(ParseTask.status == 'error', code.is_(None))
-        if db.scalar(legacy.limit(1)) is not None:
-            # Classify before slicing so old diagnostics cannot create gaps or
-            # inflate totals. Stream just the filtered failure metadata.
-            rows, total = [], 0
-            for task in db.execute(stmt.order_by(*order).execution_options(yield_per=128)):
-                if _category(task) == category:
-                    if offset <= total < offset + limit:
-                        rows.append(task)
-                    total += 1
-            return rows, total
+        if not keyword:
+            legacy = stmt.with_only_columns(ParseTask.task_id).where(ParseTask.status == 'error', code.is_(None))
+            classify_legacy = db.scalar(legacy.limit(1)) is not None
+    if keyword or classify_legacy:
+        rows, total = [], 0
+        for task in _matching_rows(db, stmt.order_by(*order), keyword, category):
+            if offset <= total < offset + limit:
+                rows.append(task)
+            total += 1
+        return rows, total
     total = db.scalar(stmt.with_only_columns(func.count(ParseTask.task_id)))
     return db.execute(stmt.order_by(*order).offset(offset).limit(limit)).all(), total
 
 
+def _attempts(db, ids):
+    """Fetch a page's batch links and its immediate neighbours, even across pages."""
+    previous = aliased(ParseTask)
+    ledger = aliased(TaskModelUsage)
+    usage = TaskModelUsage
+    stmt = (select(usage.task_id, usage.batch_id, previous.task_id.label('retry_of'))
+            .select_from(usage)
+            .join(ParseTask, ParseTask.task_id == usage.task_id)
+            .outerjoin(ledger, ledger.task_id == usage.retry_of)
+            .outerjoin(previous, (previous.task_id == usage.retry_of)
+                       & (previous.task_id != usage.task_id) & previous.status.in_(_RETRYABLE)
+                       & ParseTask.status.in_(_SUBMITTED) & (previous.file_path == ParseTask.file_path)
+                       & (previous.file_name == ParseTask.file_name)
+                       & or_(ledger.task_id.is_(None), ledger.batch_id == usage.batch_id))
+            .where(or_(usage.task_id.in_(ids), usage.retry_of.in_(ids))))
+    linked, edges = {}, {}
+    for key, batch, parent in db.execute(stmt):
+        if key in ids:
+            linked[key] = batch
+        if parent and batch:
+            # An existing task may predate the ledger. Its replacement records
+            # the explicit link, without inventing any historical usage.
+            if parent in ids:
+                linked[parent] = batch
+            edges.setdefault(batch, []).append((parent, key))
+    return linked, edges
+
+
 def _memberships(db, ids):
-    """A usage link survives retries. Only a current, visible job can grant retry access."""
+    """Only a current, visible job can grant retry access or expose a batch ID."""
+    found, parents, children = {}, {}, {}
     if not ids:
-        return {}
-    linked = dict(db.execute(select(TaskModelUsage.task_id, TaskModelUsage.batch_id)
-                             .where(TaskModelUsage.task_id.in_(ids))).all())
+        return found, parents, children
+    linked, edges = _attempts(db, set(ids))
     old = set(ids) - linked.keys()
     batches = {batch_id for batch_id in linked.values() if batch_id}
     if not old and not batches:
-        return {}
+        return found, parents, children
     current, legacy = _records()
     if not old:
         current = current.where(ParseBatch.batch_id.in_(batches))
-    found = {}
     current = current.order_by(ParseBatch.created_at.desc(), ParseBatch.batch_id.desc())
     for record in db.execute(current.execution_options(yield_per=64)):
         if not old and record.batch_id not in batches:
             continue
         jobs = _jobs(record)
+        if jobs:
+            for parent, child in edges.get(record.batch_id, ()):
+                parents[child] = parent
+                children[parent] = child
         for index, job in enumerate(jobs, 1):
             key = job['task_id']
             if key in old or linked.get(key) == record.batch_id:
@@ -254,7 +327,7 @@ def _memberships(db, ids):
                 old.discard(key)
         batches.discard(record.batch_id)
         if not old and not batches:
-            return found
+            return found, parents, children
     if old:
         # Older saved exports may list unrelated or missing IDs. Link only an
         # entry that history itself can display. Its order is not a queue rank.
@@ -267,7 +340,7 @@ def _memberships(db, ids):
                 old.difference_update(matches)
                 if not old:
                     break
-    return found
+    return found, parents, children
 
 
 def _public_name(value, fallback=''):
@@ -277,11 +350,11 @@ def _public_name(value, fallback=''):
         return fallback
 
 
-def task_page(db, limit, offset, status=None, error_category=None):
+def task_page(db, limit, offset, status=None, error_category=None, q=''):
     """Public task metadata only. Source paths, prompts and result bodies stay on the server."""
-    rows, total = _task_rows(db, limit, offset, status, error_category)
+    rows, total = _task_rows(db, limit, offset, status, error_category, q)
     ids = [row.task_id for row in rows]
-    links = _memberships(db, ids)
+    links, parents, children = _memberships(db, ids)
     usage = model_usage.task_totals(db, ids)
     batch_usage = model_usage.batch_totals(db, list({record.batch_id for record, *_ in links.values()}))
     positions = queue_positions(db) if any(row.status == 'queued' for row in rows) else {}
@@ -295,9 +368,15 @@ def task_page(db, limit, offset, status=None, error_category=None):
             task_id=key, filename=_public_name(task.file_name, 'Document'), status=task.status, created_at=created,
             batch_id=batch_id, template_name=_public_name(record.template_name) if record else '', sheet_name=sheet,
             retryable=_retryable(record, job, task) if record else False, usage=usage.get(key),
+            retry_of=parents.get(key), retried_as=children.get(key),
             batch_usage=batch_usage.get(batch_id), **_observations(task, positions, index),
         ))
-    return dict(tasks=tasks, total=total, limit=limit, offset=offset, daily_usage=model_usage.today(db))
+    active = select(ParseTask.task_id).where(ParseTask.status.in_(_ACTIVE)).exists()
+    # A worker may finish while this page is being assembled. Keep polling
+    # until the page itself reflects that transition.
+    has_active = any(row.status in _ACTIVE for row in rows) or db.scalar(select(active))
+    return dict(tasks=tasks, total=total, limit=limit, offset=offset, has_active=has_active,
+                daily_usage=model_usage.today(db))
 
 
 def _summaries(db, records):
@@ -459,6 +538,7 @@ def prepare_retry(db, batch_id, task_ids, mode, template_file):
         raise HTTPException(409, _CHANGED)
     tasks = _tasks(db, ids)
     sources = []
+    retry_of = {}
     for job in selected:
         task = tasks.get(job['task_id'])
         if not task:
@@ -474,6 +554,7 @@ def prepare_retry(db, batch_id, task_ids, mode, template_file):
         except (OSError, HTTPException):
             raise HTTPException(409, _UNAVAILABLE) from None
         job['task_id'] = uuid.uuid4().hex[:8]
+        retry_of[job['task_id']] = task.task_id
         sources.append((job['task_id'], job['filename'], str(path)))
 
     if (safe_filename(template_file.filename) if template_file else '') != record.template_name:
@@ -493,7 +574,8 @@ def prepare_retry(db, batch_id, task_ids, mode, template_file):
             if db.execute(claim).rowcount != 1:
                 raise HTTPException(409, _CHANGED)
             positions = {job['task_id']: i for i, job in enumerate(jobs, 1)}
-            insert_parse_tasks(db, sources, 'queued', result_json='', batch_positions=positions, batch_id=batch_id)
+            insert_parse_tasks(db, sources, 'queued', result_json='', batch_positions=positions,
+                               batch_id=batch_id, retry_of=retry_of)
 
         write_with_retry(db, write)
     except BaseException:

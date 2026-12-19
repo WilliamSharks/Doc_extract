@@ -54,7 +54,7 @@ def docx__analyze_document_with_langchain(file_path: str, engine_name: str, user
         from langchain_core.prompts import ChatPromptTemplate
         from langchain_openai import ChatOpenAI
     except Exception as import_err:
-        raise RuntimeError(f'The primary parser failed and LangChain is unavailable: {import_err}') from import_err
+        raise RuntimeError('The primary parser failed and LangChain is unavailable.') from import_err
     document_text = docx__read_file_for_langchain(file_path)
     model_kwargs = docx__langchain_model_kwargs(engine_name)
     if not model_kwargs.get('api_key'):
@@ -82,7 +82,7 @@ def docx_analyze_document(file_path: str, engine: str='DeepSeek', user_requireme
         except (DocumentReadError, TimeoutError, ModelRequestError):
             raise
         except Exception as fallback_err:
-            raise RuntimeError(f'Primary parser failed: {primary_err}. LangChain fallback failed: {fallback_err}') from fallback_err
+            raise ModelRequestError('Parsing failed. Check the document and model settings.', 'model') from fallback_err
 docx__TEMPLATE_CACHE: docx_Dict[str, docx_Dict[str, docx_Any]] = {}
 docx__TEMPLATE_CACHE_LOCK = docx_Lock()
 docx_JsonType = docx_Union[dict, list]
@@ -2100,7 +2100,7 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
                 return
             try:
                 parsed_data = docx_parse_llm_json(raw)
-            except Exception as first_json_err:
+            except Exception:
                 # New/unseen files are more likely to trigger explanatory, fenced,
                 # or partially malformed model output. Retry once with a stricter
                 # JSON-only instruction. Successful old-file behavior is untouched.
@@ -2117,7 +2117,7 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
                     parsed_data = docx_parse_llm_json(raw_retry)
                     raw = raw_retry
                 except Exception as retry_json_err:
-                    raise ValueError(f'The model returned invalid JSON twice. First error: {first_json_err}. Retry error: {retry_json_err}') from retry_json_err
+                    raise ValueError('The model returned invalid JSON twice. Try a more specific instruction.') from retry_json_err
             if docx_is_task_cancelled(db, task_id):
                 return
             try:

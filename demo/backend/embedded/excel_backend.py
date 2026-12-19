@@ -77,7 +77,7 @@ def excel__analyze_document_with_langchain(file_path: str, engine_name: str, use
         from langchain_core.prompts import ChatPromptTemplate
         from langchain_openai import ChatOpenAI
     except Exception as import_err:
-        raise RuntimeError(f'The primary parser failed and LangChain is unavailable: {import_err}') from import_err
+        raise RuntimeError('The primary parser failed and LangChain is unavailable.') from import_err
     document_text = excel__read_file_for_langchain(file_path)
     model_kwargs = excel__langchain_model_kwargs(engine_name)
     if not model_kwargs.get('api_key'):
@@ -105,7 +105,7 @@ def excel_analyze_document(file_path: str, engine: str='DeepSeek', user_requirem
         except (DocumentReadError, TimeoutError, ModelRequestError):
             raise
         except Exception as fallback_err:
-            raise RuntimeError(f'Primary parser failed: {primary_err}. LangChain fallback failed: {fallback_err}') from fallback_err
+            raise ModelRequestError('Parsing failed. Check the document and model settings.', 'model') from fallback_err
 excel_EXCEL_MAX_ROWS = int(excel_os.getenv('EXCEL_EXTRACT_MAX_ROWS', '0'))
 excel_EXCEL_PREVIEW_ROWS = int(excel_os.getenv('EXCEL_PREVIEW_ROWS', '50'))
 excel_EXCEL_HEADER_SCAN_LIMIT = int(excel_os.getenv('EXCEL_HEADER_SCAN_LIMIT', '200'))

@@ -1,17 +1,54 @@
 """Durable model attempt counts and reported token usage, without request content."""
 from dataclasses import dataclass
 from datetime import date
+import json
 import os
 import re
 
 import httpx
-from sqlalchemy import func, select, update
+from sqlalchemy import func, insert, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from backend import database
-from backend.database import DailyModelUsage, ParseTask, TaskModelUsage
+from backend.database import DailyModelBreakdown, DailyModelUsage, ParseTask, TaskModelUsage
 from backend.model_endpoint import ModelRequestError
+
+
+COUNTERS = ('requests', 'retries', 'reported_requests', 'total_tokens', 'input_tokens', 'output_tokens')
+
+
+def safe_model(value):
+    """Only simple model identifiers and tags may leave the request boundary."""
+    if (not isinstance(value, str) or len(value) > 96 or '..' in value
+            or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*(?::[A-Za-z0-9][A-Za-z0-9_.-]*)?', value)
+            or re.match(r'[a-zA-Z]:', value)
+            or re.search(r'(?i)(?:sk[-_]|hf_|AIza|gh[pousr]_|bearer|api[-_]?key|secret|token)', value)
+            or re.search(r'(?i)\.(?:gguf|ggml|safetensors|bin|pt|onnx|pth|ckpt)$', value)
+            or re.search(r'[A-Za-z0-9]{32,}', value)):
+        return ''
+    return value
+
+
+def request_model(request):
+    """Use the requested model even for HTTP errors. Never read a streaming body."""
+    try:
+        data = json.loads(request.content)
+    except (ValueError, RecursionError, httpx.RequestNotRead):
+        return ''
+    model = safe_model(data.get('model')) if isinstance(data, dict) else ''
+    for header in ('authorization', 'api-key', 'x-api-key'):
+        key = request.headers.get(header, '').split(' ')[-1]
+        if key and key not in ('local', 'lm-studio', 'ollama') and key in model:
+            return ''
+    return model
+
+
+def setting(name, default, minimum, maximum):
+    raw = os.getenv(name, '')
+    if re.fullmatch(r'0|[1-9][0-9]{0,3}', raw) and minimum <= int(raw) <= maximum:
+        return int(raw)
+    return default
 
 
 class BudgetExceeded(ModelRequestError):
@@ -61,7 +98,7 @@ def _day():
     return date.today().isoformat()
 
 
-def _public(row):
+def public_usage(row):
     requests = row.requests if row else 0
     reported = row.reported_requests if row else 0
     return dict(requests=requests, retries=row.retries if row else 0,
@@ -75,18 +112,24 @@ def today(db):
     budget = Budget.configured()
     row = db.get(DailyModelUsage, day, populate_existing=True)
     reason = budget.reason(row)
-    return dict(_public(row), date=day, request_limit=budget.requests, token_limit=budget.tokens,
-                blocked=bool(reason), blocked_by=reason)
+    threshold = setting('A23_BUDGET_WARNING_PERCENT', 80, 0, 99)
+    warnings = []
+    if threshold and row and not reason:
+        for name, used, limit in (('requests', row.requests, budget.requests),
+                                  ('tokens', row.total_tokens, budget.tokens)):
+            if limit and used * 100 >= threshold * limit:
+                warnings.append(name)
+    return dict(public_usage(row), date=day, request_limit=budget.requests, token_limit=budget.tokens,
+                blocked=bool(reason), blocked_by=reason, warning_percent=threshold, warnings=warnings)
 
 
 def _totals(db, ids, key):
     values = list(set(ids))
-    counters = ('requests', 'retries', 'reported_requests', 'total_tokens', 'input_tokens', 'output_tokens')
-    fields = [func.sum(getattr(TaskModelUsage, name)).label(name) for name in counters]
+    fields = [func.sum(getattr(TaskModelUsage, name)).label(name) for name in COUNTERS]
     totals = {}
     for i in range(0, len(values), 500):
         stmt = select(key, *fields).where(key.in_(values[i:i + 500])).group_by(key)
-        totals.update((row[0], _public(row)) for row in db.execute(stmt))
+        totals.update((row[0], public_usage(row)) for row in db.execute(stmt))
     return totals
 
 
@@ -138,11 +181,27 @@ def _open_day(db, day):
                 raise
 
 
-def _change(db, task_id, day, changes):
-    for table, condition in [(DailyModelUsage, DailyModelUsage.day == day),
-                             (TaskModelUsage, TaskModelUsage.task_id == task_id)]:
-        if table is TaskModelUsage and not task_id:
-            continue
+def _open_model(db, row, model):
+    # The daily row is already locked. Carry forward a pre-upgrade balance
+    # once, without attributing it to the first model used after the upgrade.
+    if db.get(DailyModelBreakdown, (row.day, model)) is not None:
+        return
+    if row.requests and db.scalar(select(DailyModelBreakdown.day).where(
+            DailyModelBreakdown.day == row.day).limit(1)) is None:
+        prior = {key: getattr(row, key) for key in COUNTERS}
+        db.execute(insert(DailyModelBreakdown).values(day=row.day, model='', **prior))
+        if not model:
+            return
+    db.execute(insert(DailyModelBreakdown).values(day=row.day, model=model))
+
+
+def _change(db, attempt, changes):
+    tables = [(DailyModelUsage, DailyModelUsage.day == attempt.day),
+              (DailyModelBreakdown, (DailyModelBreakdown.day == attempt.day) &
+                                    (DailyModelBreakdown.model == attempt.model))]
+    if attempt.task_id:
+        tables.append((TaskModelUsage, TaskModelUsage.task_id == attempt.task_id))
+    for table, condition in tables:
         values = {field: func.coalesce(getattr(table, field), 0) + delta for field, delta in changes.items()}
         db.execute(update(table).where(condition).values(**values))
 
@@ -175,10 +234,11 @@ class Attempt:
     day: str
     task_id: str | None
     retry: bool
+    model: str
 
     def discard(self):
         """Undo admission only if a local stop prevented entry into the HTTP client."""
-        _write(lambda db: _change(db, self.task_id, self.day, dict(requests=-1, retries=-int(self.retry))))
+        _write(lambda db: _change(db, self, dict(requests=-1, retries=-int(self.retry))))
 
     def record(self, response):
         # A cancelled task can still receive a billable reply. Charge its original
@@ -187,10 +247,10 @@ class Attempt:
         if 'total_tokens' in values:
             values['reported_requests'] = 1
         if values:
-            _write(lambda db: _change(db, self.task_id, self.day, values))
+            _write(lambda db: _change(db, self, values))
 
 
-def reserve(task_id, *, retry, check_active):
+def reserve(task_id, *, retry, check_active, model=''):
     """Reserve one actual attempt before sending. All writers share the daily row."""
     budget = Budget.configured()
     if budget.invalid:
@@ -209,8 +269,10 @@ def reserve(task_id, *, retry, check_active):
             status = db.scalar(select(ParseTask.status).where(ParseTask.task_id == task_id))
             if status != 'processing':
                 raise TimeoutError('Parsing has stopped.')
-        _change(db, task_id, day, dict(requests=1, retries=int(retry)))
+        attempt = Attempt(day, task_id, retry, safe_model(model))
+        _open_model(db, row, attempt.model)
+        _change(db, attempt, dict(requests=1, retries=int(retry)))
         check_active()
-        return Attempt(day, task_id, retry)
+        return attempt
 
     return _write(claim)
