@@ -75,6 +75,9 @@ async function run() {
   assert.equal(preview.count, 1);
   assert.equal(preview.usage.history.count, 2);
   assert.equal(preview.usage.other.count, 1);
+  assert.ok(preview.usage.database.bytes > 0);
+  assert.equal(preview.retention_days, 40);
+  assert.equal(preview.temporary_hours, 8);
   assert.deepEqual(preview.candidates.map(file => file.name), [process.argv[3]]);
   assert.ok(preview.token);
   const cleanup = (token, status) => api('/storage/cleanup', {
@@ -90,7 +93,35 @@ async function run() {
   assert.equal(result.bytes, preview.bytes);
   assert.equal(result.failed, 0);
   await cleanup(confirmed.token, 409);
-  assert.equal((await api('/storage/preview')).count, 0);
+  const after = await api('/storage/preview');
+  assert.equal(after.count, 0);
+  const {created_at, action, ...stats} = after.recent_cleanups[0];
+  assert.equal(action, 'cleanup');
+  assert.ok(Number.isFinite(Date.parse(created_at)));
+  assert.deepEqual(stats, result);
+
+  // Real HTTP clients can read a queued response while the ASGI background task is still alive.
+  async function submit(name) {
+    const upload = new FormData();
+    upload.append('file', new Blob(['offline'], { type: 'text/plain' }), name);
+    const {task_id} = await api('/upload', { method: 'POST', body: upload });
+    const body = new URLSearchParams({task_id, user_requirement:'city'});
+    const receipt = await api('/llm/parse', { method: 'POST', body });
+    assert.equal(receipt.status, 'queued');
+    return '/task/' + encodeURIComponent(task_id);
+  }
+  const first = await submit('first.txt');
+  const until = Date.now() + 4000;
+  while ((await api(first + '/result')).status === 'queued' && Date.now() < until) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal((await api(first + '/result')).status, 'processing');
+  const second = await submit('second.txt');
+  assert.equal((await api(second + '/result')).status, 'queued');
+  const queuedOnly = path => api(path + '/cancel?queued_only=true', {method: 'POST'});
+  assert.equal((await queuedOnly(first)).status, 'processing');
+  assert.equal((await queuedOnly(second)).status, 'cancelled');
+  assert.equal((await api(first + '/cancel', {method: 'POST'})).status, 'cancelled');
 }
 
 run().catch(error => { console.error(error); process.exitCode = 1; });

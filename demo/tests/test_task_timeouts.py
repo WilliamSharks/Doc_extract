@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -48,7 +49,7 @@ class TaskTimeoutTests(unittest.TestCase):
 
     def test_manual_saves_cannot_overwrite_running_or_stopped_tasks(self):
         allowed = ('uploaded', 'parsed', 'completed')
-        blocked = ('processing', 'timed_out', 'cancelled', 'interrupted', 'error')
+        blocked = ('queued', 'processing', 'timed_out', 'cancelled', 'interrupted', 'error')
         for app in (self.main.app, self.main.excel_app, self.main.docx_app, self.main.pdf_app):
             with api_client(app) as client:
                 for status in (*allowed, *blocked):
@@ -215,7 +216,7 @@ class TaskTimeoutTests(unittest.TestCase):
         from backend.embedded import excel_backend
         resume, finished = threading.Event(), threading.Event()
         calls = []
-        slots = threading.BoundedSemaphore(1)
+        self.enterContext(patch.dict(os.environ, {'A23_MAX_CONCURRENT_TASKS': '1'}))
 
         def slow_chunk(text, *_):
             calls.append(text)
@@ -231,7 +232,7 @@ class TaskTimeoutTests(unittest.TestCase):
         for obj, name, value in [
             (controller, 'PARA_USE_PROCESS_POOL', False), (controller, 'PARA_REQUEST_WORKERS', 1),
             (controller, '_prepare_chunks', lambda text: ['first', 'second']),
-            (controller, '_extract_one_chunk', slow_chunk), (storage, '_parse_slots', slots),
+            (controller, '_extract_one_chunk', slow_chunk),
             (excel_backend, 'excel_analyze_document', analyze),
         ]:
             self.enterContext(patch.object(obj, name, value))
@@ -240,13 +241,17 @@ class TaskTimeoutTests(unittest.TestCase):
             self.client.post('/llm/parse', data={'task_id': task, 'user_requirement': 'city'}).raise_for_status()
             self.assert_released(task, 'timed_out')
             other = self.upload(self.client)
-            self.client.post('/llm/parse', data={'task_id': other, 'user_requirement': 'city'}).raise_for_status()
-            self.assert_released(other, 'error')
-            self.assertIn('Too many active parsing tasks', self.client.get('/task/' + other + '/result').text)
+            pool = self.enterContext(ThreadPoolExecutor(max_workers=1))
+            waiting = pool.submit(self.client.post, '/llm/parse', data={'task_id': other, 'user_requirement': 'city'})
+            deadline = time.monotonic() + 2
+            while not database.task_has_status(other, 'queued') and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(self.client.get('/task/' + other + '/result').json()['status'], 'queued')
+            self.client.post('/task/' + other + '/cancel?queued_only=true').raise_for_status()
+            waiting.result(timeout=3).raise_for_status()
+            self.assert_released(other, 'cancelled')
         finally:
             resume.set()
             self.assertTrue(finished.wait(3))
-        self.assertTrue(slots.acquire(timeout=3))
-        slots.release()
         self.assertEqual(calls, ['first'])
         self.assert_released(task, 'timed_out')

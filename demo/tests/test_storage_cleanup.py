@@ -1,4 +1,5 @@
 """Only confirmed, unchanged, unreferenced application artifacts may expire."""
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -12,12 +13,12 @@ from unittest.mock import patch
 from urllib.parse import quote
 
 from fastapi import HTTPException
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
 from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app, offline_network
-from backend import database, storage_cleanup as cleanup
-from backend.database import BatchResult, ParseBatch, ParseTask, ParseTaskOwner
+from backend import database, file_storage as storage, storage_cleanup as cleanup
+from backend.database import BatchResult, ParseBatch, ParseTask, ParseTaskOwner, StorageCleanupAudit
 
 
 class StorageCleanupTests(unittest.TestCase):
@@ -33,10 +34,14 @@ class StorageCleanupTests(unittest.TestCase):
         self.legacy.mkdir()
         self.enterContext(patch.object(docx_backend, "docx_BATCH_SUMMARY_DIR", self.legacy))
         self.enterContext(patch.dict(os.environ, {"HISTORY_FILE_DIR": str(self.history)}))
-        engine = create_engine(f"sqlite:///{self.root / 'isolated.db'}", connect_args={"check_same_thread": False})
+        os.environ.pop("A23_STORAGE_RETENTION_DAYS", None)
+        os.environ.pop("A23_TEMP_RETENTION_HOURS", None)
+        self.database_path = self.root / "isolated.db"
+        engine = create_engine(f"sqlite:///{self.database_path}", connect_args={"check_same_thread": False})
         self.addCleanup(engine.dispose)
         database.Base.metadata.create_all(engine)
         factory = sessionmaker(bind=engine)
+        self.factory = factory
         self.db = self.enterContext(factory())
         self.enterContext(patch.object(cleanup, "SessionLocal", factory))
         self.enterContext(patch.object(cleanup, "_previews", {}))
@@ -70,6 +75,7 @@ class StorageCleanupTests(unittest.TestCase):
         self.assertEqual(preview["usage"], {
             "uploads": {"count": 2, "bytes": 8}, "history": {"count": 2, "bytes": 8},
             "temporary": {"count": 4, "bytes": 16}, "other": {"count": 4, "bytes": 16},
+            "database": {"count": 1, "bytes": self.database_path.stat().st_size},
         })
         self.assertEqual({entry["name"] for entry in preview["candidates"]}, {path.name for path in old})
         self.assertNotIn("private", str(preview))
@@ -245,6 +251,177 @@ class StorageCleanupTests(unittest.TestCase):
         self.assertEqual(result["deleted"], [path.name])
         with patch.object(cleanup, "SessionLocal", side_effect=AssertionError("Unexpected second DB scan")):
             self.assertEqual(cleanup.release_source("123abcde", str(path))["deleted"], [])
+        self.assertEqual(cleanup.preview(self.db)["recent_cleanups"], [])
+
+    def test_retention_is_bounded_and_invalid_values_are_reported_without_echoing_input(self):
+        defaults = cleanup.preview(self.db)
+        self.assertEqual((defaults["retention_days"], defaults["temporary_hours"], defaults["retention_fallbacks"]),
+                         (30, 24, []))
+        for value in ("", "0", "-1", "+1", " 4", "4 ", "01", "1e3", "1.5", "１", "1_0", "9" * 5000):
+            with self.subTest(value=value[:12]), patch.dict(os.environ, {
+                    "A23_STORAGE_RETENTION_DAYS": value, "A23_TEMP_RETENTION_HOURS": value}):
+                plan = cleanup.preview(self.db)
+                self.assertEqual((plan["retention_days"], plan["temporary_hours"]), (30, 24))
+                self.assertEqual(plan["retention_fallbacks"], ["retention_days", "temporary_hours"])
+        for days, hours, expected in ((3650, 8760, (3650, 8760, [])), (3651, 1, (30, 1, ["retention_days"])),
+                                      (1, 8761, (1, 24, ["temporary_hours"]))):
+            with patch.dict(os.environ, {"A23_STORAGE_RETENTION_DAYS": str(days), "A23_TEMP_RETENTION_HOURS": str(hours)}):
+                plan = cleanup.preview(self.db)
+                self.assertEqual((plan["retention_days"], plan["temporary_hours"], plan["retention_fallbacks"]), expected)
+
+    def test_policy_changes_invalidate_the_token_and_both_expiry_clocks_follow_the_new_policy(self):
+        source = self.task("aa112233", "error", self.file("aa112233_report.txt", 4))
+        self.db.flush()
+        self.db.get(ParseTask, "aa112233").created_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=2)
+        self.db.commit()
+        temporary = self.file("batch_template_1234abcd_sample.xlsx", 0.25)
+        self.assertEqual(cleanup.preview(self.db)["count"], 0)
+        with patch.dict(os.environ, {"A23_STORAGE_RETENTION_DAYS": "1", "A23_TEMP_RETENTION_HOURS": "3"}):
+            first = cleanup.preview(self.db)
+            self.assertEqual(first["count"], 2)
+            os.environ["A23_STORAGE_RETENTION_DAYS"] = "3"
+            with self.assertRaises(HTTPException) as changed:
+                cleanup.cleanup(self.db, first["token"])
+            self.assertEqual(changed.exception.status_code, 409)
+            second = cleanup.preview(self.db)
+            self.assertEqual([item["name"] for item in second["candidates"]], [temporary.name])
+            os.environ["A23_TEMP_RETENTION_HOURS"] = "1"
+            with self.assertRaises(HTTPException):
+                cleanup.cleanup(self.db, second["token"])
+        self.assertTrue(source.exists() and temporary.exists())
+        self.assertEqual(cleanup.preview(self.db)["recent_cleanups"], [])
+
+    def test_queued_job_without_a_worker_protects_shared_templates_after_preview(self):
+        source = self.file("a123abcd_report.txt")
+        template = self.file("batch_template_abcdef00_guidance.docx")
+        plan = cleanup.preview(self.db)
+        self.assertEqual(plan["count"], 2)
+        self.task("a123abcd", "queued", source)
+        self.db.commit()
+        self.assertEqual(cleanup.cleanup(self.db, plan["token"])["skipped"], 2)
+        self.assertEqual(cleanup.preview(self.db)["protected"], 2)
+        self.assertEqual(cleanup.delete_history(self.db)["deleted"], 0)
+        self.assertTrue(source.exists() and template.exists())
+
+    def test_sqlite_and_wal_files_inside_history_are_counted_once_and_never_removed(self):
+        client = self.enterContext(api_client(self.app))
+        path = self.history / "abcdabcd_report.txt"
+        engine = create_engine(f"sqlite:///{path}")
+        self.addCleanup(engine.dispose)
+        with engine.connect() as connection:
+            self.assertEqual(connection.exec_driver_sql("PRAGMA journal_mode=WAL").scalar(), "wal")
+        database.Base.metadata.create_all(engine)
+        with sessionmaker(bind=engine)() as db, patch.object(database, "engine", engine):
+            stamp = time.time() - 45 * 86400
+            os.utime(path, (stamp, stamp))
+            files = [path, Path(str(path) + "-wal"), Path(str(path) + "-shm")]
+            self.assertEqual(cleanup.database_files(), cleanup.database_files(db))
+            self.assertTrue(all(item in cleanup.database_files(db) for item in files))
+            self.assertEqual(list(storage.history_files(include_raw=True)), [])
+            self.assertEqual(client.get("/test_file").json()["count"], 0)
+            for reserved in cleanup.database_files():
+                with self.subTest(suffix=reserved.suffix):
+                    self.assertEqual(client.get("/download/" + reserved.name).status_code, 404)
+                    with self.assertRaises(HTTPException):
+                        storage.history_path(reserved.name)
+                    with self.assertRaises(HTTPException):
+                        storage.stored_history_path("test_files/" + reserved.name)
+            plan = cleanup.preview(db)
+            self.assertEqual(plan["usage"]["database"], {"count": 3, "bytes": sum(p.stat().st_size for p in files)})
+            self.assertEqual(sum(v["count"] for v in plan["usage"].values()), 3)
+            self.assertNotIn(path.name, str(plan))
+            self.assertEqual(plan["candidates"], [])
+            self.assertEqual(cleanup.cleanup(db, plan["token"])["deleted"], 0)
+            with self.assertRaises(HTTPException):
+                cleanup.delete_history(db, path.name)
+            self.assertEqual(cleanup.delete_history(db)["deleted"], 0)
+            self.assertTrue(all(item.exists() for item in files))
+            self.assertEqual(db.connection().exec_driver_sql("PRAGMA integrity_check").scalar(), "ok")
+
+    def test_memory_database_has_no_storage_paths_or_file_usage(self):
+        engine = create_engine("sqlite:///:memory:")
+        self.addCleanup(engine.dispose)
+        database.Base.metadata.create_all(engine)
+        with sessionmaker(bind=engine)() as db, patch.object(database, "engine", engine):
+            self.assertFalse(cleanup.database_files())
+            self.assertFalse(cleanup.database_files(db))
+            self.assertEqual(cleanup.preview(db)["usage"]["database"], {"count": 0, "bytes": 0})
+
+    def test_audit_is_persistent_bounded_and_contains_only_public_summary_fields(self):
+        source = self.task("abcde123", "completed")
+        self.db.commit()
+        single = self.file("private report.txt", 1)
+        cleanup.delete_history(self.db, single.name)
+        cleanup.retain_success(self.db)
+        self.assertFalse(source.exists())
+        failure = self.file("private.xlsx", 1)
+        with patch.object(Path, "unlink", side_effect=PermissionError("private path")):
+            with self.assertRaises(HTTPException):
+                cleanup.delete_history(self.db, failure.name)
+        cleanup.delete_history(self.db)
+        candidate = self.file("Batch_Export_12345678.docx")
+        plan = cleanup.preview(self.db)
+        cleanup.cleanup(self.db, plan["token"])
+        with self.factory() as check:
+            recent = cleanup.preview(check)["recent_cleanups"]
+            self.assertEqual([item["action"] for item in recent], ["cleanup", "clear", "delete", "retain_success", "delete"])
+            self.assertEqual([item["bytes"] for item in recent], [4, 4, 0, 4, 4])
+            self.assertEqual(recent[2]["failed"], 1)
+            for item in recent:
+                self.assertEqual(set(item), {"created_at", "action", "deleted", "bytes", "skipped", "failed"})
+                self.assertEqual(datetime.fromisoformat(item["created_at"]).tzinfo, timezone.utc)
+            for private in ("private", str(self.root), candidate.name, plan["token"]):
+                self.assertNotIn(private, str(recent))
+        self.db.add_all(StorageCleanupAudit(action="clear", deleted=0, failed=0, skipped=0, bytes=0)
+                        for _ in range(50))
+        self.db.commit()
+        cleanup.delete_history(self.db)
+        with self.factory() as check:
+            self.assertEqual(len(check.scalars(select(StorageCleanupAudit.id)).all()), 50)
+
+    def test_concurrent_confirmations_only_consume_a_preview_once_and_audit_one_cleanup(self):
+        self.file("Batch_Export_12345678.docx")
+        token = cleanup.preview(self.db)["token"]
+
+        def confirm(_):
+            with self.factory() as db:
+                try:
+                    return cleanup.cleanup(db, token)["deleted"]
+                except HTTPException as exc:
+                    return exc.status_code
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            self.assertEqual(sorted(pool.map(confirm, range(3))), [1, 409, 409])
+        self.assertEqual(len(cleanup.preview(self.db)["recent_cleanups"]), 1)
+
+    def test_unwritable_audit_blocks_deletion_before_the_first_file_is_touched(self):
+        path = self.file("Batch_Export_12345678.docx")
+        token = cleanup.preview(self.db)["token"]
+        self.db.connection().exec_driver_sql(
+            "CREATE TRIGGER deny_audit BEFORE INSERT ON storage_cleanup_audit "
+            "BEGIN SELECT RAISE(ABORT, 'private diagnostic'); END"
+        )
+        self.db.commit()
+        with self.assertRaises(HTTPException) as failed:
+            cleanup.cleanup(self.db, token)
+        self.assertEqual(failed.exception.status_code, 503)
+        self.assertNotIn("private diagnostic", failed.exception.detail)
+        self.assertTrue(path.exists())
+        self.assertEqual(cleanup.preview(self.db)["recent_cleanups"], [])
+
+    def test_pending_batch_in_an_outer_transaction_is_respected_without_committing_it(self):
+        path = self.file("Batch_Export_12345678.docx")
+        plan = cleanup.preview(self.db)
+        self.db.rollback()
+        with self.db.begin():
+            self.db.add(BatchResult(batch_id="12345678", task_ids_json="[]", result_json="{}"))
+            result = cleanup.cleanup(self.db, plan["token"])
+            self.assertEqual(result["skipped"], 1)
+            self.assertTrue(self.db.in_transaction())
+            self.assertTrue(path.exists())
+        with self.factory() as check:
+            recent = cleanup.preview(check)["recent_cleanups"]
+            self.assertEqual(recent[0]["skipped"], 1)
 
     def test_http_requires_preview_token_and_rejects_paths_or_expired_previews(self):
         def dependency():

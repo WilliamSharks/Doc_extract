@@ -961,7 +961,7 @@ async def batch_parse_documents(
             db, sources, "simple" if mode == "simple" else "pro",
             safe_filename(template_file.filename) if template_file else "", original, sheet_name=sheet_name,
         )
-    tasks = [{"task_id": task_id, "filename": name} for task_id, name, _ in sources]
+    tasks = [{"task_id": task_id, "filename": name, "status": "queued"} for task_id, name, _ in sources]
     background_tasks.add_task(batch_history.release_requirement, batch_id, [job["task_id"] for job in tasks])
     return {"message": f"Files received and queued for processing: {len(tasks)}.",
             "batch_id": batch_id, "tasks": tasks, "recoverable": True, "sheet_name": sheet_name}
@@ -1002,7 +1002,9 @@ async def retry_parse_batch(batch_id: str, background_tasks: BackgroundTasks, ta
         requirement = _batch_requirement(original, [job["filename"] for job in jobs])
         _queue_batch(background_tasks, sources, template_file, template_path, engine, requirement, original_sheet)
     background_tasks.add_task(batch_history.release_requirement, batch_id, [job["task_id"] for job in jobs])
-    return batch_history.detail(db, batch_id)
+    result = batch_history.detail(db, batch_id)
+    db.rollback()  # Release the read connection before the background queue can wait.
+    return result
 
 
 
@@ -1087,8 +1089,8 @@ async def get_task_result(task_id: str, db: Session = Depends(main_excel.get_db)
     return _a23_trace_confidence_metadata_prior(result) if isinstance(result, dict) else result
 
 @app.post("/task/{task_id}/cancel")
-async def cancel_task(task_id: str, db: Session = Depends(main_excel.get_db)):
-    return await main_excel.cancel_task(task_id=task_id, db=db)
+async def cancel_task(task_id: str, db: Session = Depends(main_excel.get_db), queued_only: bool = False):
+    return await main_excel.cancel_task(task_id=task_id, db=db, queued_only=queued_only)
 
 
 

@@ -120,7 +120,7 @@ class BatchHistoryTests(unittest.TestCase):
         result.raise_for_status()
         self.assertEqual(result.json()['mode'], 'pro')
         self.assertEqual(result.json()['batch_id'], batch)
-        self.assertEqual([job['status'] for job in result.json()['tasks']], ['parsed', 'processing'])
+        self.assertEqual([job['status'] for job in result.json()['tasks']], ['parsed', 'queued'])
         current = [job['task_id'] for job in result.json()['tasks']]
         self.assertEqual(current[0], ids[0])
         self.assertNotEqual(current[1], ids[1])
@@ -280,7 +280,7 @@ class BatchHistoryTests(unittest.TestCase):
             import os, sys
             root = Path(os.environ['HISTORY_FILE_DIR'])
             sources = []
-            for name in ('first.txt', 'second.txt'):
+            for name in ('first.txt', 'second.txt', 'third.txt'):
                 task_id = uuid4().hex[:8]
                 path = root / (task_id + '_' + name)
                 path.write_bytes(b'private')
@@ -288,6 +288,7 @@ class BatchHistoryTests(unittest.TestCase):
             with database.SessionLocal() as db:
                 batch = batch_history.register(db, sources, 'pro', '', 'preserve this instruction')
                 database.update_task(db, sources[0][0], 'parsed', '{"mode":"fields","fields":{"City":{"value":"Rome"}}}')
+            assert database.start_queued_task(sources[1][0])
             print(batch, flush=True)
             sys.stdin.read(1)
             os._exit(17)
@@ -302,7 +303,7 @@ class BatchHistoryTests(unittest.TestCase):
                 with api_client(self.main.app) as running:
                     current = running.get(url).json()
                     self.assertFalse(current['can_remove'])
-                    self.assertEqual([t['status'] for t in current['tasks']], ['parsed', 'processing'])
+                    self.assertEqual([t['status'] for t in current['tasks']], ['parsed', 'processing', 'queued'])
                     old_ids = [t['task_id'] for t in current['tasks']]
             finally:
                 child.communicate('x', timeout=20)
@@ -310,7 +311,8 @@ class BatchHistoryTests(unittest.TestCase):
         with api_client(self.main.app) as restarted:
             current = restarted.get(url).json()
             self.assertTrue(current['can_remove'])
-            self.assertEqual([t['status'] for t in current['tasks']], ['parsed', 'interrupted'])
+            self.assertEqual([t['status'] for t in current['tasks']], ['parsed', 'interrupted', 'interrupted'])
+            self.assertTrue(current['tasks'][2]['retryable'])
             self.assertTrue(current['tasks'][1]['retryable'])
             result = restarted.get('/task/' + old_ids[1] + '/result').json()
             self.assertEqual(result['status'], 'interrupted')
@@ -321,8 +323,8 @@ class BatchHistoryTests(unittest.TestCase):
                 download.raise_for_status()
                 summary = json.loads(download.headers['X-A23-Export-Summary'])
                 self.assertEqual(summary['exported'], 1)
-                self.assertEqual(summary['reasons'], {'interrupted': 1})
-                self.assertEqual(summary['items'], [{'index': 2, 'reason': 'interrupted'}])
+                self.assertEqual(summary['reasons'], {'interrupted': 2})
+                self.assertEqual(summary['items'], [{'index': i, 'reason': 'interrupted'} for i in (2, 3)])
             self.assertFalse(self.calls)
             self.fail.clear()
             retry = restarted.post(url + '/retry', data={'task_ids': old_ids[1]})
@@ -330,7 +332,8 @@ class BatchHistoryTests(unittest.TestCase):
             ids = [t['task_id'] for t in retry.json()['tasks']]
             self.assertEqual(ids[0], old_ids[0])
             self.assertNotEqual(ids[1], old_ids[1])
-            self.assertEqual([t['status'] for t in restarted.get(url).json()['tasks']], ['parsed', 'parsed'])
+            self.assertEqual(ids[2], old_ids[2])
+            self.assertEqual([t['status'] for t in restarted.get(url).json()['tasks']], ['parsed', 'parsed', 'interrupted'])
             self.assertEqual(len(self.calls), 1)
             self.assertEqual(self.calls[0][3], 'preserve this instruction')
             self.assertEqual(restarted.post(url + '/retry', data={'task_ids': old_ids[1]}).status_code, 409)
@@ -370,7 +373,7 @@ class BatchHistoryTests(unittest.TestCase):
         source.write_bytes(b'original')
         with Session(isolated) as db, patch.dict(os.environ, {'A23_BATCH_HISTORY_LIMIT': '1'}):
             cases = [('plain', 'completed'), ('aggregate', 'parsed'), ('newest', 'parsed'), ('failed', 'error'),
-                     ('orphan', 'interrupted'), ('running', 'processing'), ('uploaded', 'uploaded')]
+                     ('orphan', 'interrupted'), ('running', 'processing'), ('queued', 'queued'), ('uploaded', 'uploaded')]
             for order, (batch, status) in enumerate(cases):
                 ids = [batch + '_a', batch + '_b']
                 jobs = [dict(task_id=item, source_id=item, filename=item + '.txt') for item in ids]
@@ -398,7 +401,7 @@ class BatchHistoryTests(unittest.TestCase):
                 with self.assertRaises(HTTPException) as caught:
                     batch_history.detail(db, batch)
                 self.assertEqual(caught.exception.status_code, 404)
-            for batch in ('running', 'uploaded'):
+            for batch in ('running', 'queued', 'uploaded'):
                 with self.assertRaises(HTTPException) as caught:
                     batch_history.remove(db, batch)
                 self.assertEqual(caught.exception.status_code, 409)

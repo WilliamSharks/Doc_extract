@@ -17,7 +17,7 @@ from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.tags import compatible_tags, cpython_tags, parse_tag
 from packaging.utils import canonicalize_name
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 
 BASE = Path(__file__).resolve().parent
 SOURCE = BASE.parent / 'demo'
@@ -35,9 +35,12 @@ template_matching excel_template word_template storage_cleanup
 embedded/__init__ embedded/docx_backend embedded/excel_backend embedded/pdf_backend
 learning/__init__ learning/router learning/service unified/__init__ unified/application'''.split()
 PRODUCT_FILES = (*ROOT_FILES, *(f'backend/{m}.py' for m in MODULES), 'learning_data/README.txt')
+REQUIREMENTS_LOCK = BASE / 'requirements-win312.lock'
+WINDOWS_DEPENDENCIES = {'httptools', 'watchfiles', 'websockets', 'pyyaml', 'colorama', 'tzdata'}
 IGNORE_SHA = '9a2c87657f6f430e92f63a2aefd4216cfd8ffd92e54d92ea46e6e3fe2e5a034d'
 FROZEN_ZIP_SHA = '4edfb0b8db151e6ddc3ca9679d36da600b9bdfc1fd9b25221f9f14df8eb2eaf1'
 REQUIRED_RUNTIME = ('python.exe', 'python3.dll', 'python312.dll', 'python312.zip', 'python312._pth',
+                    '_asyncio.pyd', '_overlapped.pyd', '_socket.pyd', 'select.pyd', '_queue.pyd',
                     '_sqlite3.pyd', 'sqlite3.dll', '_ssl.pyd', 'unicodedata.pyd')
 TARGET_TAGS = set(cpython_tags((3, 12), ['cp312'], ['win_amd64'])) | set(compatible_tags((3, 12), 'cp312', ['win_amd64']))
 TARGET_ENV = dict(implementation_name='cpython', implementation_version=VERSION, os_name='nt',
@@ -47,7 +50,7 @@ TARGET_ENV = dict(implementation_name='cpython', implementation_version=VERSION,
 BLOCK_DIRS = {'.git', '.github', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache',
               'test', 'tests', 'tools', 'test_files', 'debug_logs', 'batch_summaries', 'venv', '.venv',
               '.cache', 'cache', 'build', 'dist', 'wheels', 'wheelhouse', 'go-build', 'windows-pack',
-              'qa-a23', '.agents', '.codex', '.aws'}
+              'qa-a23', '.agents', '.codex', '.aws', '.a23-temp'}
 LIBRARY_TOOLS = ('pandas/core/tools', 'langchain_core/tools', 'langchain_openai/tools')
 SECRET = re.compile(rb'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\bsk-[A-Za-z0-9_-]{24,}|\bgh[pousr]_[A-Za-z0-9]{32,}|\bAKIA[A-Z0-9]{16}\b|(?:https?|socks5h?)://[\w.%+-]+:[\w.%+-]+@', re.I)
 
@@ -63,6 +66,42 @@ def need(ok, message):
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def source_text_digest(data):
+    """Match the tracked LF baseline after Git checks out a text file as CRLF."""
+    return digest(data.replace(b'\r\n', b'\n'))
+
+
+def check_requirements_lock(requirements, lock):
+    """Check the shipped Windows lock without resolving dependencies or loading wheels."""
+    lines = lock.splitlines()
+    need(lines and lines[0] == f'# CPython {VERSION} / Windows amd64 / PyPI wheel SHA-256',
+         'Windows 依赖锁目标平台或 Python 版本不符')
+    headers = [line for line in lines if line.startswith('# requirements.txt sha256 ')]
+    need(headers == ['# requirements.txt sha256 ' + source_text_digest(requirements)],
+         'Windows 依赖锁与 requirements.txt 不匹配')
+    pinned = {}
+    for line in lines:
+        if not line or line.startswith('#'):
+            continue
+        match = re.fullmatch(r'([a-z0-9](?:[a-z0-9._-]*[a-z0-9])?)==(\S+) --hash=sha256:[0-9a-f]{64}',
+                             line, re.ASCII)
+        need(match, 'Windows 依赖锁必须固定版本和 wheel 的 SHA-256')
+        name = canonicalize_name(match[1])
+        need(name not in pinned, f'Windows 依赖锁重复 {name}')
+        try:
+            pinned[name] = Version(match[2])
+        except InvalidVersion:
+            raise Invalid(f'Windows 依赖锁版本无效 {name}') from None
+    need(WINDOWS_DEPENDENCIES <= pinned.keys() and 'uvloop' not in pinned, 'Windows 平台依赖不完整')
+    for line in requirements.decode('utf-8').splitlines():
+        if not line.strip() or line.startswith('#'):
+            continue
+        req = Requirement(line)
+        name = canonicalize_name(req.name)
+        need(not req.url and name in pinned and req.specifier.contains(pinned[name], prereleases=True),
+             f'Windows 依赖锁缺少符合要求的版本 {name}')
 
 
 def safe_name(name):
@@ -82,7 +121,8 @@ def check_path(name):
     need(not (leaf.startswith(('.a23_token', '..a23_token.', 'a23_llm_config.local.json', '.a23_llm_config.local.json'))
               or '.local.json' in leaf or '.db' in leaf or re.search(r'\.sqlite(?:3)?(?:$|[-.])', leaf)
               or (leaf.startswith('.env') and name != '.env.example')
-              or leaf.endswith(('-wal', '-shm', '.log', '.pyc', '.pyo', '.whl', '.go', '.bat', '.sh', '.tmp', '.lock'))
+              or leaf.endswith(('-wal', '-shm', '.log', '.pyc', '.pyo', '.whl', '.go', '.bat', '.sh', '.tmp', '.lock',
+                                '_raw_llm.txt'))
               or re.search(r'(?:^|[-_.])qa[-_.].*(?:report|报告)|(?:report|报告)[-_.].*qa(?:[-_.]|$)', leaf)
               or re.search(r'\.so(?:\.|$)', leaf) or leaf in {'pyvenv.cfg', 'go.mod', 'go.sum', 'pip.ini',
                   'pip.conf', 'uv.toml', '.netrc', '.pypirc', 'direct_url.json'}), f'违禁文件 {name}')
@@ -108,7 +148,7 @@ def check_pe(data, name, console=False):
 def product_checks(files):
     template = files['.env.example'].decode().splitlines()
     need(template and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=', s) for s in template), '.env.example 必须只含空变量')
-    need(digest(files['.gitignore']) == IGNORE_SHA, '.gitignore 与初始规则不同')
+    need(source_text_digest(files['.gitignore']) == IGNORE_SHA, '.gitignore 与初始规则不同')
     need(re.findall(r'<title>(.*?)</title>', files['demo.html'].decode(), re.I | re.S) == [TITLE], '页面标题不符')
     need(files['README.md'].decode().splitlines()[0] == '# ' + TITLE, 'README 主标题不符')
     for name in ('README.md', 'ARCHITECTURE.md', 'OPTIMIZATION_NOTES.md', 'learning_data/README.txt'):
@@ -118,8 +158,15 @@ def product_checks(files):
 
 
 def read_product():
+    # Discover omissions, never use discovered files as the release allowlist.
+    need(len({name.casefold() for name in PRODUCT_FILES}) == len(PRODUCT_FILES), '产品清单含重复路径')
+    modules = {path.relative_to(SOURCE).as_posix() for path in (SOURCE/'backend').rglob('*.py')}
+    modules.update(path.name for path in SOURCE.glob('*.py'))
+    mismatch = modules ^ {name for name in PRODUCT_FILES if name.endswith('.py')}
+    need(not mismatch, '产品清单与 Python 源码不一致 ' + ', '.join(sorted(mismatch)))
     files = {}
     for name in PRODUCT_FILES:
+        check_path(name)
         path = SOURCE / name
         need(path.resolve() == path and path.is_file(), f'产品文件缺失或为链接 {name}')
         files[name] = path.read_bytes()
@@ -142,10 +189,15 @@ def check_stdlib(data):
 
 def original_runtime():
     pins = {}
-    for line in (BASE/'runtime-win312.sha256').read_text().splitlines():
-        checksum, name = line.split('  ',1)
+    seen = set()
+    for line in (BASE/'runtime-win312.sha256').read_text(encoding='ascii').splitlines():
+        checksum, _, name = line.partition('  ')
         need(re.fullmatch('[0-9a-f]{64}',checksum) and len(safe_name(name)) == 1, 'CPython 文件摘要清单无效')
+        need(name.casefold() not in seen, 'CPython 文件摘要清单含重复文件')
+        seen.add(name.casefold())
         pins['runtime/'+name] = checksum
+    required = set(REQUIRED_RUNTIME) - {'python312._pth', 'python312.zip'}
+    need(all('runtime/'+name in pins for name in required), 'CPython 文件摘要清单缺少必需文件')
     return pins
 
 
@@ -176,7 +228,7 @@ def verify_dependencies(metadata, wheels, requirements):
             env = dict(TARGET_ENV, extra=extra)
             queue.extend(dep for dep in deps if not dep.marker or dep.marker.evaluate(env))
     need(set(installed) == {name for name, _ in checked}, '含依赖闭包以外的包')
-    need({'httptools','watchfiles','websockets','pyyaml','colorama','tzdata'} <= installed.keys()
+    need(WINDOWS_DEPENDENCIES <= installed.keys()
          and 'uvloop' not in installed, 'Windows 平台依赖不完整')
     return len(installed)
 

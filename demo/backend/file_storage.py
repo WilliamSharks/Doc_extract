@@ -1,4 +1,5 @@
 """Validate uploaded documents and confine history operations to one directory."""
+import asyncio
 from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar, copy_context
 import json
@@ -72,8 +73,10 @@ def anchored_path(directory, filename):
 
 
 def history_path(filename, *, existing=False):
+    from backend.storage_cleanup import is_database_file
+
     path = anchored_path(history_dir(), filename)
-    if is_raw_debug_file(path.name):
+    if is_raw_debug_file(path.name) or is_database_file(path):
         raise HTTPException(404, 'File not found.')
     if existing and not path.is_file():
         raise HTTPException(404, 'File not found.')
@@ -86,7 +89,10 @@ def download_history_file(filename):
 
 
 def history_files(*, include_raw=False):
+    from backend.storage_cleanup import database_files, is_database_file
+
     base = history_dir()
+    reserved = database_files()
     for item in base.iterdir():
         if not include_raw and is_raw_debug_file(item.name):
             continue
@@ -94,7 +100,7 @@ def history_files(*, include_raw=False):
             path = anchored_path(base, item.name)
         except HTTPException:
             continue
-        if path.is_file():
+        if path.is_file() and not is_database_file(path, reserved):
             yield path
 
 
@@ -130,6 +136,8 @@ def write_debug_raw(task_id, data, engine_name):
 
 def stored_history_path(value):
     """Accept current absolute paths and legacy project-relative task records."""
+    from backend.storage_cleanup import is_database_file
+
     path = Path(value or '')
     base = history_dir()
     if path.is_absolute():
@@ -139,7 +147,10 @@ def stored_history_path(value):
                         or (PROJECT_ROOT / path.parent).resolve() == base)
     if not valid_parent or '..' in path.parts:
         raise HTTPException(400, 'Invalid history file path.')
-    return anchored_path(base, path.name)
+    candidate = anchored_path(base, path.name)
+    if is_database_file(candidate):
+        raise HTTPException(400, 'Invalid history file path.')
+    return candidate
 
 
 def validate_upload(upload, allowed=SOURCE_TYPES):
@@ -207,9 +218,61 @@ def save_upload(upload, prefix, allowed=SOURCE_TYPES):
 
 TASK_TIMEOUT_MESSAGE = 'Task timed out. Retry extraction.'
 current_parse = ContextVar('current_parse', default=None)
-# A blocking SDK call cannot safely be killed. Keep its slot until it really
-# exits, even when the request has already moved on to the next document.
-_parse_slots = threading.BoundedSemaphore(16)
+
+
+def max_concurrent_tasks():
+    value = os.getenv('A23_MAX_CONCURRENT_TASKS', '4')
+    return int(value) if re.fullmatch(r'[1-9]|1[0-6]', value) else 4
+
+
+class _ParseQueue:
+    """FIFO for ready readers across requests, including different ASGI loops."""
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._waiting = {}
+        self._running = 0
+
+    def _wake_next(self):
+        while self._waiting and self._running < max_concurrent_tasks():
+            event, loop = next(iter(self._waiting.items()))
+            try:
+                loop.call_soon_threadsafe(event.set)
+                break
+            except RuntimeError:  # A request's loop closed during shutdown.
+                self._waiting.pop(event)
+
+    async def acquire(self, task_id):
+        from backend.database import task_has_status
+        event = asyncio.Event()
+        with self._lock:
+            self._waiting[event] = asyncio.get_running_loop()
+        try:
+            while True:
+                with self._lock:
+                    if next(iter(self._waiting)) is event and self._running < max_concurrent_tasks():
+                        self._running += 1
+                        return True
+                # Cancellation may come from another process. Don't hold a
+                # worker thread or database connection while waiting.
+                if not await run_in_threadpool(task_has_status, task_id, 'queued'):
+                    return False
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=0.75)
+                except asyncio.TimeoutError:
+                    pass
+                event.clear()
+        finally:
+            with self._lock:
+                self._waiting.pop(event, None)
+                self._wake_next()
+
+    def release(self):
+        with self._lock:
+            self._running -= 1
+            self._wake_next()
+
+
+_parse_queue = _ParseQueue()
 
 
 def task_timeout_seconds():
@@ -239,8 +302,8 @@ def ensure_parse_active():
             raise TimeoutError('Parsing has stopped.')
 
 
-def _watch_parse(worker, args, options, late_cleanup):
-    from backend.database import SessionLocal, task_processing, update_task
+async def _watch_parse(worker, args, options, late_cleanup):
+    from backend.database import SessionLocal, start_queued_task, task_processing, update_task
     task_id = args[0]
 
     def fail(status, message):
@@ -248,49 +311,58 @@ def _watch_parse(worker, args, options, late_cleanup):
             payload = json.dumps({'code': status, 'error': message})
             update_task(db, task_id, status, payload, unless_cancelled=True)
 
-    if not task_processing(task_id):
-        return  # Cancelled while another file was running.
-    slots = _parse_slots
-    if not slots.acquire(blocking=False):
-        fail('error', 'Too many active parsing tasks. Retry later.')
+    if not await _parse_queue.acquire(task_id):
         return
-
-    run = _ParseRun(task_id)
-    done = threading.Event()
-
-    def execute():
-        current_parse.set(run)
-        try:
-            if not run.stopped() and task_processing(task_id):
-                worker(*args, **options)
-        except Exception:
-            fail('error', 'The parser stopped unexpectedly. Retry extraction.')
-        finally:
-            try:
-                if run.stopped() and late_cleanup:
-                    late_cleanup()
-            finally:
-                slots.release()
-                done.set()
-
+    launched = False
     try:
-        threading.Thread(target=copy_context().run, args=(execute,), daemon=True, name='a23-parse').start()
-    except RuntimeError:
-        slots.release()
-        fail('error', 'Could not start the parser. Retry later.')
-        return
-    # Keep the ASGI background queue moving on cancellation or timeout. The
-    # worker itself retains the copied model configuration and stop signal.
+        # Claim atomically against cancellation. Start the deadline only now.
+        if not await run_in_threadpool(start_queued_task, task_id):
+            return
+        run = _ParseRun(task_id)
+        loop = asyncio.get_running_loop()
+        done = asyncio.Event()
+
+        def execute():
+            current_parse.set(run)
+            try:
+                if not run.stopped() and task_processing(task_id):
+                    worker(*args, **options)
+            except Exception:
+                fail('error', 'The parser stopped unexpectedly. Retry extraction.')
+            finally:
+                try:
+                    if run.stopped() and late_cleanup:
+                        late_cleanup()
+                finally:
+                    # A blocked SDK call still occupies capacity after timeout.
+                    _parse_queue.release()
+                    try:
+                        loop.call_soon_threadsafe(done.set)
+                    except RuntimeError:
+                        pass  # The request loop may already have closed.
+
+        try:
+            threading.Thread(target=copy_context().run, args=(execute,), daemon=True, name='a23-parse').start()
+            launched = True
+        except RuntimeError:
+            await run_in_threadpool(fail, 'error', 'Could not start the parser. Retry later.')
+            return
+    finally:
+        if not launched:
+            _parse_queue.release()
+
     while not run.stopped():
-        if done.wait(min(0.2, max(0, run.deadline - time.monotonic()))):
+        try:
+            await asyncio.wait_for(done.wait(), min(0.2, max(0, run.deadline - time.monotonic())))
             if not run.stopped():
                 return
             break
-        if not task_processing(task_id):
-            run.stop.set()
-            return
+        except asyncio.TimeoutError:
+            if not await run_in_threadpool(task_processing, task_id):
+                run.stop.set()
+                return
     run.stop.set()
-    fail('timed_out', TASK_TIMEOUT_MESSAGE)
+    await run_in_threadpool(fail, 'timed_out', TASK_TIMEOUT_MESSAGE)
 
 
 def queue_parse(readers, worker, task_id, source, engine, requirement, template_path, sheet_name=""):

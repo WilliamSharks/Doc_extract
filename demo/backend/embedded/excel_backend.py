@@ -1207,14 +1207,16 @@ def excel_is_task_cancelled(db: excel_Session, task_id: str) -> bool:
             db.rollback()
 
 @excel_app.post('/task/{task_id}/cancel')
-async def excel_cancel_task(task_id: str, db: excel_Session=excel_Depends(excel_get_db)):
-    status, changed = cancel_parse_task(db, task_id)
+async def excel_cancel_task(task_id: str, db: excel_Session=excel_Depends(excel_get_db), queued_only: bool=False):
+    status, changed = cancel_parse_task(db, task_id, queued_only=queued_only)
     if changed:
         return {'message': 'Stop request sent.', 'task_id': task_id, 'status': status}
     if status is None:
         raise excel_HTTPException(status_code=404, detail='Task not found.')
     if status.lower() == excel_CANCELLED_STATUS:
         return {'message': 'Task already stopped.', 'task_id': task_id, 'status': excel_CANCELLED_STATUS}
+    if queued_only:
+        return {'message': 'The task is no longer queued.', 'task_id': task_id, 'status': status}
     return {'message': 'The task has finished and cannot be stopped.', 'task_id': task_id, 'status': status}
 
 def excel__model_json_text(raw_text: str) -> str:
@@ -2441,8 +2443,8 @@ async def excel_batch_parse_documents(background_tasks: excel_BackgroundTasks, f
         readers = storage.parse_background_tasks(background_tasks, shared_template_path, excel_safe_remove_file)
         for task_id, name, path in sources:
             storage.queue_parse(readers, excel_background_parse_task, task_id, path, engine_name, user_requirement, shared_template_path, sheet_name)
-            response_tasks.append({'task_id': task_id, 'filename': name})
-        create_parse_tasks(db, sources, 'processing', result_json='')
+            response_tasks.append({'task_id': task_id, 'filename': name, 'status': 'queued'})
+        create_parse_tasks(db, sources, 'queued', result_json='')
     return {'message': f'Files received and queued for processing: {len(files)}.', 'batch_id': batch_id, 'tasks': response_tasks}
 
 def excel_is_time_like_label(label: str) -> bool:
@@ -2691,18 +2693,20 @@ async def excel_parse_document(background_tasks: excel_BackgroundTasks, task_id:
     try:
         readers = storage.parse_background_tasks(background_tasks, template_path, excel_safe_remove_file)
         storage.queue_parse(readers, excel_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path, sheet_name)
-        if not update_task(db, task_id, 'processing', only_uploaded=True):
+        if not update_task(db, task_id, 'queued', only_uploaded=True):
             raise excel_HTTPException(409, 'This task has already been submitted. Upload the file again to retry.')
     except Exception:
         excel_safe_remove_file(template_path)
         raise
-    return {'message': 'Task queued for processing.', 'task_id': task_id, 'status': 'processing'}
+    return {'message': 'Task queued for processing.', 'task_id': task_id, 'status': 'queued'}
 
 @excel_app.get('/task/{task_id}/result')
 async def excel_get_task_result(task_id: str, db: excel_Session=excel_Depends(excel_get_db)):
     task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
     if not task:
         raise excel_HTTPException(status_code=404, detail='Task not found.')
+    if task.status == 'queued':
+        return {'status': 'queued', 'message': 'Waiting for a parsing slot.'}
     if task.status in ['uploaded', 'processing']:
         return {'status': 'processing', 'message': 'The model is processing the document. Please wait...'}
     elif task.status == 'timed_out':

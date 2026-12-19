@@ -500,8 +500,9 @@ test('removing a history entry needs confirmation, protects active batches and k
 function cleanupFixture(files = [{name:'old<&>.xlsx', kind:'history', bytes:2048}]) {
   const bytes = files.reduce((sum, item) => sum + item.bytes, 0);
   return {token:'single-use', candidates:files, count:files.length, bytes, protected:1, retention_days:30, temporary_hours:24,
+    retention_fallbacks:[], recent_cleanups:[],
     usage:{uploads:{count:1,bytes:1024}, history:{count:files.length,bytes},
-           temporary:{count:1,bytes:512}, other:{count:0,bytes:0}}};
+           temporary:{count:1,bytes:512}, other:{count:0,bytes:0}, database:{count:2,bytes:1024}}};
 }
 
 async function showCleanup(p, fixture = cleanupFixture()) {
@@ -514,7 +515,9 @@ async function showCleanup(p, fixture = cleanupFixture()) {
 test('storage cleanup confirms the visible snapshot, submits only its token and refreshes counts', async () => {
   const p = await extractionPage();
   await showCleanup(p);
-  assert.match(p.field('storageUsage').textContent, /Total 3.5 KB[\s\S]*Uploads \(1\)[\s\S]*Temporary files \(1\)/);
+  assert.match(p.field('storageUsage').textContent, /Total 4.5 KB[\s\S]*Uploads \(1\)[\s\S]*Temporary files \(1\)/);
+  assert.match(p.field('storageUsage').textContent, /Database and related files \(usage only\) \(2\).*1.0 KB/);
+  assert.match(p.field('storageAudit').textContent, /No cleanups/);
   assert.equal(p.field('storageCandidates').textContent, 'old<&>.xlsx · 2.0 KB');
   assert.ok(!p.field('storageConfirmBtn').disabled);
   await p.click('storageConfirmBtn');
@@ -531,12 +534,29 @@ test('storage cleanup confirms the visible snapshot, submits only its token and 
   assert.deepEqual(JSON.parse(p.requests[0].body), {token:'single-use'});
   await p.reply('/storage/cleanup', {deleted:0,bytes:0,skipped:1,failed:0});
   await p.reply('/test_file', {files:[]});
-  await p.reply('/storage/preview', cleanupFixture([]));
+  await p.reply('/storage/preview', {...cleanupFixture([]),recent_cleanups:[
+    {created_at:'2026-01-02T10:00:00Z',action:'cleanup',deleted:0,bytes:0,skipped:1,failed:0}]});
+  assert.match(p.field('storageAudit').textContent, /按预览清理.*删除 0 个.*跳过 1 个/);
   assert.match(p.field('storageResult').textContent, /已清理 0 个.*跳过 1 个/);
   assert.equal(p.field('storageCandidates').textContent, '');
   assert.ok(p.field('storageConfirmBtn').disabled);
   await p.click('storageConfirmBtn');
   assert.equal(p.requests.length, 0);
+});
+
+test('storage shows retention defaults and localized audit totals, and refuses database candidates', async () => {
+  const p = await extractionPage();
+  await showCleanup(p, {...cleanupFixture(), retention_fallbacks:['temporary_hours'],recent_cleanups:[
+    {created_at:'2026-01-02T10:00:00Z',action:'clear',deleted:3,skipped:1,failed:2,bytes:4096}]});
+  assert.match(p.field('storageAudit').textContent, /2026.*History cleanup.*3 deleted.*1 skipped.*2 failed.*4.0 KB freed/);
+  assert.match(p.field('storagePolicy').textContent, /defaults.*A23_TEMP_RETENTION_HOURS/);
+  p.select('languageSelect', 'zh');
+  assert.match(p.field('storageAudit').textContent, /清空历史文件.*删除 3 个.*跳过 1 个.*失败 2 个.*释放 4.0 KB/);
+  assert.match(p.field('storagePolicy').textContent, /A23_TEMP_RETENTION_HOURS 配置无效/);
+  assert.match(p.field('storageUsage').textContent, /数据库及附属文件（仅统计）/);
+  await showCleanup(p, cleanupFixture([{name:'main.db',kind:'database',bytes:4096}]));
+  assert.ok(p.field('storageConfirmBtn').disabled);
+  assert.equal(p.field('storageCandidates').textContent, '');
 });
 
 test('cleanup blocks incomplete previews, used tokens and protected single-file deletes without a fallback', async () => {
@@ -557,6 +577,93 @@ test('cleanup blocks incomplete previews, used tokens and protected single-file 
   await p.reply('/test_file/saved.txt', new Error('This file is still in use or referenced by saved results.'));
   await deletion;
   assert.match(p.field('historyStatus').textContent, /引用/);
+  assert.equal(p.requests.length, 0);
+});
+
+test('queued single tasks stay pollable and announce actual start in both modes', async () => {
+  for (const mode of ['simple', 'pro']) {
+    const p = await extractionPage(mode);
+    await p.click('startBtn');
+    await p.reply('/upload', {task_id:'single'});
+    await p.reply('/llm/parse', {status:'queued'});
+    const status = p.field(mode === 'simple' ? 'simpleProgressStatus' : 'progressStatus');
+    assert.equal(status.textContent, 'Queued');
+    p.poll();
+    await p.reply('/task/single/result', {status:'queued'});
+    assert.equal(p.evaluate('activeRun.jobs[0].result'), null);
+    p.select('languageSelect', 'zh');
+    assert.equal(status.textContent, '排队中');
+    p.poll();
+    await p.reply('/task/single/result', {status:'processing'});
+    assert.match(status.textContent, /处理中/);
+    p.poll();
+    await p.reply('/task/single/result', {status:'parsed'});
+    assert.deepEqual(p.rendered, ['single']);
+    assert.equal(p.timers.size, 0);
+  }
+});
+
+test('fresh queued batches can be cancelled before the first poll and retried by new IDs', async () => {
+  const p = await extractionPage('simple');
+  p.evaluate('state.simple.sourceFiles = [{name:"first.txt"},{name:"second.txt"}]');
+  const batch = {...archivedBatch, tasks:archivedBatch.tasks.map(t => ({...t, status:'queued'}))};
+  await p.click('startBtn');
+  await p.reply('/llm/parse/batch', batch);
+  assert.equal(p.field('simpleProgressStatus').textContent, 'Queued');
+  assert.match(p.field('batchSummary').textContent, /2 queued, 0 processing/);
+  p.evaluate('window').confirm = () => true;
+  await p.click('cancelQueuedBtn');
+  assert.equal(p.requests.length, 2);
+  for (const id of ['a', 'b']) {
+    assert.equal(p.requests[0].searchParams.get('queued_only'), 'true');
+    await p.reply('/task/' + id + '/cancel', {status:'cancelled'});
+  }
+  for (const id of ['a', 'b']) await p.reply('/task/' + id + '/result', {status:'cancelled'});
+  assert.equal(p.requests.length, 0);
+  assert.equal(p.timers.size, 0);
+  assert.match(p.field('batchSummary').textContent, /2 cancelled/);
+  await p.click('retryFailedBtn');
+  assert.equal(p.requests[0].body.get('task_ids'), 'a,b');
+  await p.reply('/batches/archived/retry', {...batch,tasks:batch.tasks.map(t => ({...t,task_id:t.task_id + '2'}))});
+  assert.match(p.field('batchSummary').textContent, /2 queued, 0 processing/);
+  p.poll();
+  assert.deepEqual(p.requests.map(r => r.path), ['/task/a2/result', '/task/b2/result']);
+  await p.reply('/task/a2/result', {status:'parsed'});
+  await p.reply('/task/b2/result', {status:'parsed'});
+  assert.deepEqual(p.rendered, ['a2,b2']);
+});
+
+test('restored queue can be filtered and cancelled without stopping jobs that have started', async () => {
+  const p = await extractionPage();
+  const batch = {...archivedBatch, tasks:archivedBatch.tasks.map((task, i) => ({
+    ...task, status:i ? 'queued' : 'processing',retryable:false
+  }))};
+  await openArchivedBatch(p, batch);
+  assert.match(p.field('batchHistorySelect').innerHTML, /1 queued, 1 processing/);
+  await p.reply('/task/a/result', {status:'processing'});
+  await p.reply('/task/b/result', {status:'queued'});
+  assert.match(p.field('batchSummary').textContent, /2 pending.*1 queued, 1 processing/);
+  p.select('batchStatusFilter','queued');
+  assert.match(p.field('batchFailures').textContent, /second.txt.*Queued/);
+  assert.doesNotMatch(p.field('batchFailures').textContent, /first&co\.txt/);
+  p.select('batchStatusFilter','processing');
+  assert.match(p.field('batchFailures').textContent, /first&co\.txt.*Processing/);
+  p.select('languageSelect','zh');
+  assert.match(p.field('batchSummary').textContent, /排队中 1 个，处理中 1 个/);
+  await p.click('cancelQueuedBtn');
+  assert.match(p.dialogs.pop(), /仅取消排队中的 1 个任务/);
+  p.evaluate('window').confirm = () => true;
+  await p.click('cancelQueuedBtn');
+  assert.equal(p.requests.length, 1);
+  assert.equal(p.requests[0].searchParams.get('queued_only'), 'true');
+  await p.reply('/task/b/cancel', {status:'processing'});
+  await p.reply('/task/a/result', {status:'parsed'});
+  await p.reply('/task/b/result', {status:'processing'});
+  assert.ok(p.field('cancelQueuedBtn').classes.has('hidden'));
+  assert.match(p.field('batchFailures').textContent, /second.txt.*处理中/);
+  p.poll();
+  await p.reply('/task/b/result', {status:'parsed'});
+  assert.deepEqual(p.rendered, ['a,b']);
   assert.equal(p.requests.length, 0);
 });
 
@@ -943,7 +1050,7 @@ test('polling cannot overlap or apply stale responses after pause, stop and rest
   assert.equal(p.field('pauseResumeBtn').textContent, 'Resume');
   await p.click('pauseResumeBtn');
   await p.reply('/task/a/result', { status: 'completed' });
-  assert.equal(p.field('progressStatus').textContent, 'In progress 5%');
+  assert.equal(p.field('progressStatus').textContent, 'Processing 5%');
   p.poll();
   const late = p.requests.shift();
   await p.click('stopBtn');

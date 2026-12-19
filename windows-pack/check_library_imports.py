@@ -3,12 +3,13 @@ import importlib
 import sys
 from pathlib import Path
 
-from verify import BASE, SITE, TITLE
+from verify import BASE, LIBRARY_TOOLS, SITE, TITLE
 
 
 def main():
     site = BASE/'dist'/TITLE/SITE
-    for name in ('pandas.core.tools', 'langchain_core.tools', 'langchain_openai.tools'):
+    for package in LIBRARY_TOOLS:
+        name = package.replace('/', '.')
         parent_name = name.rsplit('.', 1)[0]
         parent = importlib.import_module(parent_name)
         # Some parent packages eagerly import tools. Reimport that subtree from
@@ -27,8 +28,10 @@ def main():
             assert value.day == 3
         elif name == 'langchain_core.tools':
             assert module.BaseTool.__name__ == 'BaseTool'
-        else:
+        elif name == 'langchain_openai.tools':
             assert callable(module.custom_tool)
+        else:
+            raise RuntimeError(f'缺少依赖子包的导入检查 {name}')
         print(f'{name} 发行源码导入通过')
 
 

@@ -1943,12 +1943,12 @@ async def pdf_parse_document(background_tasks: pdf_BackgroundTasks, task_id: str
     try:
         readers = storage.parse_background_tasks(background_tasks, template_path, pdf_safe_remove_file)
         storage.queue_parse(readers, pdf_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path, sheet_name)
-        if not update_task(db, task_id, 'processing', only_uploaded=True):
+        if not update_task(db, task_id, 'queued', only_uploaded=True):
             raise pdf_HTTPException(409, 'This task has already been submitted. Upload the file again to retry.')
     except Exception:
         pdf_safe_remove_file(template_path)
         raise
-    return {'message': 'Task queued for processing.', 'task_id': task_id, 'status': 'processing'}
+    return {'message': 'Task queued for processing.', 'task_id': task_id, 'status': 'queued'}
 
 @pdf_app.post('/llm/parse/batch')
 async def pdf_batch_parse_documents(background_tasks: pdf_BackgroundTasks, files: pdf_List[pdf_UploadFile]=pdf_File(...), model: str=pdf_Form('DeepSeek'), user_requirement: str=pdf_Form('请智能提取文档中的核心实体要素'), template_file: pdf_UploadFile=pdf_File(None), db: pdf_Session=pdf_Depends(pdf_get_db), *, sheet_name: str=''):
@@ -1959,8 +1959,8 @@ async def pdf_batch_parse_documents(background_tasks: pdf_BackgroundTasks, files
         readers = storage.parse_background_tasks(background_tasks, shared_template_path, pdf_safe_remove_file)
         for task_id, name, path in sources:
             storage.queue_parse(readers, pdf_background_parse_task, task_id, path, engine_name, user_requirement, shared_template_path, sheet_name)
-            response_tasks.append({'task_id': task_id, 'filename': name})
-        create_parse_tasks(db, sources, 'processing', result_json='')
+            response_tasks.append({'task_id': task_id, 'filename': name, 'status': 'queued'})
+        create_parse_tasks(db, sources, 'queued', result_json='')
     return {'message': f'PDF files received and queued for processing: {len(files)}.', 'batch_id': batch_id, 'tasks': response_tasks}
 
 @pdf_app.get('/task/{task_id}/result')
@@ -1968,6 +1968,8 @@ async def pdf_get_task_result(task_id: str, db: pdf_Session=pdf_Depends(pdf_get_
     task = db.query(pdf_ParseTask).filter(pdf_ParseTask.task_id == task_id).first()
     if not task:
         raise pdf_HTTPException(status_code=404, detail='Task not found.')
+    if task.status == 'queued':
+        return {'status': 'queued', 'message': 'Waiting for a parsing slot.'}
     if task.status in ['uploaded', 'processing']:
         return {'status': 'processing', 'message': 'The model is processing the document. Please wait...'}
     elif task.status == 'timed_out':
@@ -1982,8 +1984,9 @@ async def pdf_get_task_result(task_id: str, db: pdf_Session=pdf_Depends(pdf_get_
         return result_data
 
 @pdf_app.post('/task/{task_id}/cancel')
-async def pdf_cancel_task(task_id: str, db: pdf_Session=pdf_Depends(pdf_get_db)):
-    return await excel_cancel_task(task_id=task_id, db=db)
+async def pdf_cancel_task(task_id: str, db: pdf_Session=pdf_Depends(pdf_get_db), queued_only: bool=False):
+    from backend.embedded.excel_backend import excel_cancel_task
+    return await excel_cancel_task(task_id=task_id, db=db, queued_only=queued_only)
 
 @pdf_app.post('/save')
 async def pdf_save_result(data: dict, db: pdf_Session=pdf_Depends(pdf_get_db)):

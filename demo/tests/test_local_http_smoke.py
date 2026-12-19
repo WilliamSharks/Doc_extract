@@ -24,9 +24,18 @@ class LocalHttpSmokeTests(unittest.TestCase):
         # Node helper may send HTTP, and only to the socket bound below.
         self.enterContext(offline_network())
         app = load_test_app().app
+        from backend.embedded import excel_backend
+        started = []
+
+        def hold_first(task_id, path, *_):
+            started.append(Path(path).name)
+            file_storage.current_parse.get().stop.wait(6)
+
+        self.enterContext(patch.object(excel_backend, "excel_background_parse_task", hold_first))
         root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=TEST_ROOT)))
         history = root / "history"
-        self.enterContext(patch.dict(os.environ, {"HISTORY_FILE_DIR": str(history)}))
+        self.enterContext(patch.dict(os.environ, {"HISTORY_FILE_DIR": str(history), "A23_MAX_CONCURRENT_TASKS": "1",
+                                                "A23_STORAGE_RETENTION_DAYS": "40", "A23_TEMP_RETENTION_HOURS": "8"}))
         self.enterContext(patch.object(local_config, "CONFIG_PATH", root / "models.json"))
         self.assertEqual(file_storage.history_dir(), history)
         expired = history / "Smart_Extraction_Results_4ab836ff.xlsx"
@@ -61,6 +70,8 @@ class LocalHttpSmokeTests(unittest.TestCase):
                 server.should_exit = True
                 serving.result(timeout=10)
         self.assertTrue(server.started)
+        self.assertEqual(len(started), 1)
+        self.assertTrue(started[0].endswith("_first.txt"))
         self.assertFalse(expired.exists())
         self.assertEqual(kept.read_bytes(), b"keep")
         self.assertEqual(recent.read_bytes(), b"recent")

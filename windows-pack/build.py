@@ -2,7 +2,6 @@
 import argparse
 import base64
 import csv
-import fcntl
 import hashlib
 import io
 import os
@@ -20,8 +19,9 @@ from pathlib import Path
 from packaging.requirements import Requirement
 from packaging.utils import parse_wheel_filename
 
-from verify import (BASE, EXE, LIBRARY_TOOLS, PTH, SOURCE, TARGET_TAGS, TITLE, VERSION, ZIP_NAME, Invalid, audit,
-                    check_pe, check_stdlib, digest, need, read_product, safe_name)
+from verify import (BASE, EXE, LIBRARY_TOOLS, PTH, REQUIREMENTS_LOCK, SOURCE, TARGET_TAGS, TITLE, VERSION,
+                    ZIP_NAME, Invalid, audit, check_pe, check_requirements_lock, check_stdlib, need,
+                    read_product, safe_name, source_text_digest)
 
 CACHE = BASE / 'cache'
 WORK = BASE / 'build'
@@ -118,16 +118,17 @@ def python_archive(name, offline):
 
 def wheel_cache(offline):
     requirements = SOURCE/'requirements.txt'
-    for line in requirements.read_text().splitlines():
+    data = requirements.read_bytes()
+    for line in data.decode('utf-8').splitlines():
         if line.strip() and not line.startswith('#'):
             need(not Requirement(line).url, '依赖必须来自 PyPI')
-    key = digest(requirements.read_bytes())[:16]
+    key = source_text_digest(data)[:16]
     directory = CACHE/f'cp312-win_amd64-{key}'
     directory.mkdir(exist_ok=True)
     lock = directory/'requirements.lock'
-    shipped_lock = BASE/'requirements-win312.lock'
-    if shipped_lock.exists() and ('# requirements.txt sha256 '+sha_file(requirements)) in shipped_lock.read_text().splitlines():
-        lock = shipped_lock
+    if REQUIREMENTS_LOCK.exists():
+        check_requirements_lock(data, REQUIREMENTS_LOCK.read_text(encoding='utf-8'))
+        lock = REQUIREMENTS_LOCK
     wheelhouse = directory/'wheels'
     pip = [sys.executable,'-m','pip','--isolated','--disable-pip-version-check','--no-cache-dir']
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
@@ -338,6 +339,9 @@ def assemble(binary, files, inputs):
 
 
 def main():
+    # Only the Linux build takes a file lock. Source checks also run on Windows.
+    import fcntl
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('build','fetch','launcher'), nargs='?', default='build')
     parser.add_argument('--offline', action='store_true', help='只使用已准备的官方归档、依赖锁及 wheel')

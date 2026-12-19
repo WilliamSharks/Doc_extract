@@ -22,7 +22,7 @@ _ID = re.compile(r'[a-zA-Z0-9_-]{1,64}')
 _CHANGED = 'The batch has changed. Refresh the batch history.'
 _UNAVAILABLE = 'The source file is unavailable. Select the failed file again.'
 _FINISHED = ('parsed', 'completed')
-_RUNNING = ('processing', 'uploaded')
+_RUNNING = ('queued', 'processing', 'uploaded')
 _RETRYABLE = ('error', 'interrupted', 'timed_out', 'cancelled')
 _REMOVED = 'removed'
 
@@ -37,7 +37,7 @@ def register(db, sources, mode, template_name, requirement, sheet_name=''):
 
     def write():
         db.execute(stmt)
-        insert_parse_tasks(db, sources, 'processing', result_json='')
+        insert_parse_tasks(db, sources, 'queued', result_json='')
 
     write_with_retry(db, write)
     return batch_id
@@ -304,7 +304,7 @@ def prepare_retry(db, batch_id, task_ids, mode, template_file):
         def write():
             if db.execute(claim).rowcount != 1:
                 raise HTTPException(409, _CHANGED)
-            insert_parse_tasks(db, sources, 'processing', result_json='')
+            insert_parse_tasks(db, sources, 'queued', result_json='')
 
         write_with_retry(db, write)
     except BaseException:

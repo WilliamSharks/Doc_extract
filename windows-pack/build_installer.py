@@ -1,6 +1,5 @@
 """Wrap the audited Windows directory with NSIS. Both actions work offline."""
 import argparse
-import fcntl
 import mmap
 import os
 import re
@@ -123,6 +122,9 @@ def check_archive(path, expected, extracted):
 
 
 def main():
+    # Keep documentation and manifest checks importable on Windows.
+    import fcntl
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--verify-only', action='store_true', help='只核验已有安装程序')
     args = parser.parse_args()

@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 
-from sqlalchemy import Column, DateTime, Integer, String, Text, create_engine, delete, event, func, insert, select, update
+from sqlalchemy import BigInteger, Column, DateTime, Integer, String, Text, create_engine, delete, event, func, insert, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
@@ -85,6 +85,20 @@ class BatchResult(Base):
     result_json = Column(Text, nullable=False, server_default="{}")
     created_at = Column(DateTime, server_default=func.current_timestamp())
     updated_at = Column(DateTime, server_default=func.current_timestamp(), onupdate=func.current_timestamp())
+
+
+class StorageCleanupAudit(Base):
+    """Aggregate counts only. No filenames, paths, credentials or preview tokens."""
+
+    __tablename__ = "storage_cleanup_audit"
+
+    id = Column(Integer, primary_key=True)
+    created_at = Column(DateTime, nullable=False, default=_naive_utc_now)
+    action = Column(String(16), nullable=False)
+    deleted = Column(Integer, nullable=False)
+    skipped = Column(Integer, nullable=False)
+    failed = Column(Integer, nullable=False)
+    bytes = Column(BigInteger, nullable=False)
 
 
 Base.metadata.create_all(bind=engine)
@@ -181,7 +195,7 @@ def _mark_interrupted(db, inactive):
         ParseTaskOwner.task_id == ParseTask.task_id).exists()
     orphan = ParseTask.task_id.in_(
         select(ParseTaskOwner.task_id).where(ParseTaskOwner.worker_slot.in_(inactive)))
-    pending = (ParseTask.status == 'processing') & (orphan | legacy)
+    pending = ParseTask.status.in_(('queued', 'processing')) & (orphan | legacy)
     if not inactive and db.scalar(select(ParseTask.task_id).where(pending).limit(1)) is None:
         return 0
     message = json.dumps({'code': 'interrupted', 'error': 'The service stopped before processing finished. Retry extraction.'})
@@ -220,7 +234,7 @@ def insert_parse_tasks(db, sources, status, result_json=None):
     rows = [dict(task_id=task_id, file_name=name, file_path=path, status=status, result_json=result_json)
             for task_id, name, path in sources]
     db.execute(insert(ParseTask), rows)
-    if status == 'processing':
+    if status in ('queued', 'processing'):
         owners = _owner_rows([row['task_id'] for row in rows])
         if owners:
             db.execute(insert(ParseTaskOwner), owners)
@@ -230,9 +244,22 @@ def create_parse_tasks(db, sources, status, result_json=None):
     write_with_retry(db, lambda: insert_parse_tasks(db, sources, status, result_json))
 
 
-def task_processing(task_id):
+def task_has_status(task_id, status):
     with SessionLocal() as db:
-        return db.scalar(select(ParseTask.status).where(ParseTask.task_id == task_id)) == 'processing'
+        return db.scalar(select(ParseTask.status).where(ParseTask.task_id == task_id)) == status
+
+
+def task_processing(task_id):
+    return task_has_status(task_id, 'processing')
+
+
+def start_queued_task(task_id):
+    """Claim a slot once, retaining the process owner registered at submission."""
+    with SessionLocal() as db:
+        stmt = update(ParseTask).where(
+            ParseTask.task_id == task_id, ParseTask.status == 'queued',
+        ).values(status='processing')
+        return write_with_retry(db, lambda: db.execute(stmt).rowcount == 1)
 
 
 def update_task(db, task_id, status, result_json=None, *, unless_cancelled=False, only_uploaded=False):
@@ -261,7 +288,7 @@ def update_task(db, task_id, status, result_json=None, *, unless_cancelled=False
             return 0
         if changed:
             db.execute(delete(ParseTaskOwner).where(ParseTaskOwner.task_id == task_id))
-            if status == 'processing':
+            if status in ('queued', 'processing'):
                 owners = _owner_rows([task_id])
                 if owners:
                     db.execute(insert(ParseTaskOwner), owners)
@@ -270,13 +297,14 @@ def update_task(db, task_id, status, result_json=None, *, unless_cancelled=False
     return write_with_retry(db, write)
 
 
-def cancel_parse_task(db, task_id) -> tuple[str | None, bool]:
+def cancel_parse_task(db, task_id, *, queued_only=False) -> tuple[str | None, bool]:
     """Check the current status on every write attempt, including after a rollback."""
     status = func.lower(func.coalesce(ParseTask.status, ""))
+    allowed = ("queued",) if queued_only else ("uploaded", "queued", "processing")
     result = json.dumps({"cancelled": True, "message": "Task stopped by the user."}, ensure_ascii=False)
     stmt = (
         update(ParseTask)
-        .where(ParseTask.task_id == task_id, status.in_(("uploaded", "processing")))
+        .where(ParseTask.task_id == task_id, status.in_(allowed))
         .values(status="cancelled", result_json=result)
     )
 

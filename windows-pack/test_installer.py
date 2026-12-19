@@ -77,7 +77,8 @@ class DocumentationChecks(unittest.TestCase):
     def test_repository_ignore_rules(self):
         ignored = {'.env', 'demo/.env.local', '.a23_token', 'demo/..a23_token.tmp', 'A23_llm_config.local.json',
                    'demo/.A23_llm_config.local.json.tmp', 'A23_data.db', 'A23_data.db-wal', 'demo/A23_data.db-shm',
-                   'test_files/input', 'demo/learning_data/targets/a', 'runtime/python.exe', b.INSTALLER.name,
+                   'demo/A23_data.db-workers.lock', 'test_files/input', 'demo/test_files/.a23-temp/user.docx',
+                   'demo/learning_data/targets/a', 'runtime/python.exe', b.INSTALLER.name,
                    v.ZIP_NAME, v.EXE, 'windows-pack/dist/' + b.INSTALLER.name, 'exports/runtime/python.exe',
                    'exports/' + b.INSTALLER.name,
                    'windows-pack/build/layout', 'windows-pack/cache/wheels/a', 'backend/__pycache__/module.pyc'}
@@ -264,7 +265,8 @@ class InstallerChecks(unittest.TestCase):
 
         fixtures = ['.a23_token', '..a23_token.swap', '.a23_token.lock', 'A23_llm_config.local.json',
                     '.A23_llm_config.local.json.tmp', 'A23_llm_config.local.json.lock', 'A23_data.db',
-                    'A23_data.db-wal', 'A23_data.db-shm', 'test_files/历史 文件.txt', 'learning_data/originals/a',
+                    'A23_data.db-wal', 'A23_data.db-shm', 'A23_data.db-workers.lock', 'test_files/历史 文件.txt',
+                    'test_files/.a23-temp/user.docx', 'learning_data/originals/a',
                     'learning_data/samples/b', 'learning_data/targets/c', 'backend/我的笔记.txt',
                     'runtime/Lib/site-packages/用户文件.txt']
         for name in fixtures:

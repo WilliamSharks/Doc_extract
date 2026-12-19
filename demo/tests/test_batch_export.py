@@ -460,14 +460,14 @@ class BatchExportTests(unittest.TestCase):
     def test_partial_download_counts_only_usable_tasks_in_both_formats(self):
         fields = {"fields": {"City": {"value": "北京"}, "Value": {"value": 0}}}
         good = self.create_task("completed", fields)
-        ids = [good, "missing-id", self.create_task("processing", fields),
+        ids = [good, "missing-id", self.create_task("queued", fields), self.create_task("processing", fields),
                self.create_task("parsed", "sensitive, broken JSON"),
                self.create_task("error", {"error": "internal diagnostics"}),
                self.create_task("cancelled", fields), self.create_task("uploaded", None),
                self.create_task("parsed", {"mode": "rows", "rows": []}),
                self.create_task("parsed", {"mode": "rows", "rows": [{"City": "武汉", "Value": 5}]}),
                good]
-        expected = ["missing", "not_ready", "invalid_result", "failed", "cancelled", "not_ready", "empty_result"]
+        expected = ["missing", "not_ready", "not_ready", "invalid_result", "failed", "cancelled", "not_ready", "empty_result"]
         for ext in ("excel", "word"):
             with self.subTest(ext=ext):
                 response = self.client.get(f"/export/{ext}/batch", params={"task_ids": ",".join(ids)},
@@ -476,8 +476,8 @@ class BatchExportTests(unittest.TestCase):
                 self.assertIn("X-A23-Export-Summary", response.headers["access-control-expose-headers"])
                 summary = json.loads(response.headers["X-A23-Export-Summary"])
                 self.assertEqual(summary, {
-                    "requested": 9, "exported": 2, "skipped": 7,
-                    "reasons": {"missing": 1, "not_ready": 2, "invalid_result": 1, "failed": 1,
+                    "requested": 10, "exported": 2, "skipped": 8,
+                    "reasons": {"missing": 1, "not_ready": 3, "invalid_result": 1, "failed": 1,
                                 "cancelled": 1, "empty_result": 1},
                     "items": [{"index": i, "reason": reason} for i, reason in enumerate(expected, 2)],
                 })

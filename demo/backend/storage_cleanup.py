@@ -17,14 +17,15 @@ import time
 from urllib.parse import unquote
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import delete, insert, select, update
+from sqlalchemy.exc import SQLAlchemyError
 
-from backend import file_storage as storage
-from backend.database import BatchResult, ParseBatch, ParseTask, ParseTaskOwner, SessionLocal
+from backend import database, file_storage as storage
+from backend.database import BatchResult, ParseBatch, ParseTask, ParseTaskOwner, SessionLocal, StorageCleanupAudit
 
 
-_DAYS = 30
-_HOURS = 24
+_AUDIT_LIMIT = 50
+_AUDIT_ERROR = "Could not record the cleanup. Refresh storage usage before trying again."
 _TTL = 300
 _PREVIEW_LIMIT = 32
 _BUSY = "This file is still in use or referenced by saved results."
@@ -46,6 +47,91 @@ _RESULT = re.compile(
     rf"|(?:combined_results|多源融合汇总)_{_ID}_.+|(?:batch_)?{_ID}_(?:(?:filled|已填充)_.+|台账)"
     rf"|(?:edited|编辑处理)_.+_[0-9a-f]{{8}})\.(?:xlsx|docx|doc)"
 )
+
+
+@dataclass(frozen=True)
+class _Retention:
+    days: int
+    hours: int
+    fallbacks: tuple[str, ...]
+
+
+def _retention():
+    fallbacks = []
+
+    def read(key, field, default, maximum):
+        raw = os.getenv(key)
+        if raw is None:
+            return default
+        # Bound digit count before conversion and reject signs, whitespace and non-ASCII digits.
+        if re.fullmatch(r"[1-9][0-9]{0,3}", raw) and int(raw) <= maximum:
+            return int(raw)
+        fallbacks.append(field)
+        return default
+
+    days = read("A23_STORAGE_RETENTION_DAYS", "retention_days", 30, 3650)
+    hours = read("A23_TEMP_RETENTION_HOURS", "temporary_hours", 24, 8760)
+    return _Retention(days, hours, tuple(fallbacks))
+
+
+def database_files(db=None):
+    """Reserve local SQLite files even when the history folder also contains the database."""
+    bind = database.engine if db is None else db.get_bind()
+    if bind.dialect.name != "sqlite":
+        return set()
+    if db is None:
+        url = bind.url
+        raw = url.database
+        if not raw or raw == ":memory:" or raw.startswith("file::memory:") or url.query.get("mode") == "memory":
+            return set()
+        if raw.startswith("file:") and url.query.get("uri") == "true":
+            raw = unquote(raw[5:])
+        paths = [Path(raw)]
+    else:
+        # SQLite reports the actual absolute location, including for URI and relative connections.
+        paths = [Path(path) for _, kind, path in db.connection().exec_driver_sql("PRAGMA database_list")
+                 if kind != "temp" and path]
+    return {Path(str(base) + suffix) for path in paths for base in (path.absolute(), path.resolve())
+            for suffix in ("", "-wal", "-shm", "-journal", "-workers.lock")}
+
+
+def is_database_file(path, reserved=None):
+    """Block reserved names before creation, plus existing aliases of an SQLite file."""
+    if reserved is None:
+        reserved = database_files()
+    if not reserved:
+        return False
+    try:
+        if path in reserved or path.resolve() in reserved:
+            return True
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if info.st_nlink > 1:
+        for target in reserved:
+            try:
+                if os.path.samestat(info, target.stat()):
+                    return True
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+    return False
+
+
+def _database_usage(paths):
+    sizes = {}
+    for path in paths:
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode) and not _link(info):
+            identity = (info.st_dev, info.st_ino) if info.st_ino else path
+            sizes[identity] = info.st_size
+    return {"count": len(sizes), "bytes": sum(sizes.values())}
 
 
 def _link(info):
@@ -248,7 +334,7 @@ def _legacy_summaries(known, protected):
         protected.update(known)
 
 
-def _protected(db, files, *, explicit=None, success_id=None, expiry=False):
+def _protected(db, files, *, explicit=None, success_id=None, expiry=False, policy=None):
     """Link retries back to original uploads before evaluating all saved references."""
     if not files:
         return set()
@@ -259,7 +345,8 @@ def _protected(db, files, *, explicit=None, success_id=None, expiry=False):
     marked = set(owners)
     links = defaultdict(set)
     registered = set()
-    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=_DAYS)
+    policy = policy or _retention()
+    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=policy.days)
     tasks = select(ParseTask.task_id, ParseTask.file_path, ParseTask.file_name, ParseTask.status,
                    (ParseTask.created_at < cutoff).label("expired"))
     for task in db.execute(tasks):
@@ -267,7 +354,7 @@ def _protected(db, files, *, explicit=None, success_id=None, expiry=False):
         source = ntpath.basename(task.file_path or "").casefold()
         expected = f"{identity}_{task.file_name or ''}".casefold()
         status = (task.status or "").casefold()
-        running |= status == "processing"
+        running |= status in {"queued", "processing"}
         registered.add(source)
         # A retry has a fresh task ID but shares the source_id and the old file.
         related = {identity, source, expected}
@@ -307,21 +394,21 @@ def _protected(db, files, *, explicit=None, success_id=None, expiry=False):
             if related not in marked:
                 marked.add(related)
                 pending.append(related)
-    blocked = set()
+    blocked = database_files(db).intersection(keys)
     now = time.time_ns()
     for item in files:
         name = item.name.casefold()
         # store_sources writes before its transaction is registered. A concurrent
         # clear must not unlink a just-written upload in that interval.
-        new_upload = _UPLOAD.fullmatch(name) and name not in registered and not _old_enough(item, now)
+        new_upload = _UPLOAD.fullmatch(name) and name not in registered and not _old_enough(item, now, policy)
         if (keys[item.path] & marked or item.path in _active or new_upload
                 or (running and _TEMPLATE.fullmatch(name))):
             blocked.add(item.path)
     return blocked
 
 
-def _old_enough(item, now):
-    seconds = _HOURS * 3600 if item.kind == "temporary" else _DAYS * 86400
+def _old_enough(item, now, policy):
+    seconds = policy.hours * 3600 if item.kind == "temporary" else policy.days * 86400
     return item.modified <= now - seconds * 1_000_000_000
 
 
@@ -340,32 +427,88 @@ def _remove(item, root):
         return "failed"
 
 
+def _count(stats, outcome, item):
+    stats[outcome] += 1
+    if outcome == "deleted":
+        stats["bytes"] += item.size
+
+
 @contextmanager
-def _deleting(db):
-    """Serialize the final reference check and removal against task registration on SQLite."""
+def _deleting(db, action=None):
+    """Reserve the SQLite writer before rechecking references and preparing a manual audit."""
+    outer = db.get_transaction()
+    connection = db.connection()
     with _LOCK:
-        connection = db.connection()
-        reserve = connection.dialect.name == "sqlite" and not connection.connection.driver_connection.in_transaction
-        if reserve:
-            connection.exec_driver_sql("BEGIN IMMEDIATE")
+        sqlite = connection.dialect.name == "sqlite"
+        reserved = sqlite and not connection.connection.driver_connection.in_transaction
+        # Do not commit or roll back an explicit caller transaction or unrelated writes.
+        own = ((reserved or not sqlite) and (not outer or outer.origin.name == "AUTOBEGIN")
+               and not (db.new or db.dirty or db.deleted))
+        stats = {"deleted": 0, "bytes": 0, "skipped": 0, "failed": 0}
         try:
-            yield
-        finally:
-            if reserve:
+            if reserved:
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+            # Pending task references in an outer session must also protect their files.
+            if not own:
+                db.flush()
+            if action:
+                # Check the audit table is writable before removing anything. Only the
+                # completed statistics become visible to readers at transaction commit.
+                table = StorageCleanupAudit.__table__
+                row = connection.execute(insert(table).values(action=action, **stats))
+                audit_id = row.inserted_primary_key[0]
+            yield stats
+            if action:
+                connection.execute(update(table).where(table.c.id == audit_id).values(**stats))
+                expired = select(table.c.id).order_by(table.c.id.desc()).offset(_AUDIT_LIMIT).limit(1)
+                connection.execute(delete(table).where(table.c.id <= expired.scalar_subquery()))
+            if own:
+                db.commit()
+        except BaseException as exc:
+            if own:
                 db.rollback()
+            if action and isinstance(exc, SQLAlchemyError):
+                raise HTTPException(503, _AUDIT_ERROR) from exc
+            raise
+
+
+def _recent_cleanups(db):
+    rows = db.scalars(select(StorageCleanupAudit).where(
+        StorageCleanupAudit.action.in_(("cleanup", "clear", "delete", "retain_success"))
+    ).order_by(StorageCleanupAudit.id.desc()).limit(5))
+    recent = []
+    for item in rows:
+        counts = {"deleted": item.deleted, "bytes": item.bytes, "skipped": item.skipped, "failed": item.failed}
+        if all(isinstance(value, int) and value >= 0 for value in counts.values()):
+            recent.append({"created_at": item.created_at.replace(tzinfo=timezone.utc).isoformat(),
+                           "action": item.action, **counts})
+    return recent
+
+
+@dataclass(frozen=True)
+class _Preview:
+    expires: float
+    root: Path
+    database: set[Path]
+    policy: _Retention
+    candidates: list[_File]
 
 
 def preview(db):
     root = _root()
-    files = list(_files(root))
-    protected = _protected(db, files, expiry=True)
+    policy = _retention()
+    reserved = database_files(db)
+    files = [item for item in _files(root) if item.path not in reserved]
+    protected = _protected(db, files, expiry=True, policy=policy)
     usage = {kind: {"count": 0, "bytes": 0} for kind in ("uploads", "temporary", "history", "other")}
+    usage["database"] = _database_usage(reserved)
+    recent = _recent_cleanups(db)
     now = time.time_ns()
     candidates = []
     for item in files:
         usage[item.kind]["count"] += 1
         usage[item.kind]["bytes"] += item.size
-        if item.kind != "other" and item.path not in protected and _old_enough(item, now):
+        if item.kind != "other" and item.path not in protected and _old_enough(item, now, policy):
             candidates.append(item)
     candidates.sort(key=lambda item: (item.kind, item.name.casefold()))
     token = secrets.token_urlsafe(32)
@@ -373,71 +516,71 @@ def preview(db):
         clock = time.monotonic()
         while _previews:
             first = next(iter(_previews))
-            if len(_previews) < _PREVIEW_LIMIT and _previews[first][0] > clock:
+            if len(_previews) < _PREVIEW_LIMIT and _previews[first].expires > clock:
                 break
             del _previews[first]
-        _previews[token] = (clock + _TTL, root, candidates)
+        _previews[token] = _Preview(clock + _TTL, root, reserved, policy, candidates)
     return {"usage": usage, "candidates": [item.public() for item in candidates], "token": token,
             "count": len(candidates), "bytes": sum(item.size for item in candidates), "protected": len(protected),
-            "retention_days": _DAYS, "temporary_hours": _HOURS}
+            "retention_days": policy.days, "temporary_hours": policy.hours,
+            "retention_fallbacks": list(policy.fallbacks), "recent_cleanups": recent}
 
 
 def cleanup(db, token):
     with _LOCK:
         plan = _previews.pop(token, None) if isinstance(token, str) else None
-    if not plan or plan[0] <= time.monotonic() or plan[1] != _root():
+    if (not plan or plan.expires <= time.monotonic() or plan.root != _root()
+            or plan.policy != _retention() or plan.database != database_files(db)):
         raise HTTPException(409, _EXPIRED)
-    _, root, candidates = plan
-    result = {"deleted": 0, "bytes": 0, "skipped": 0, "failed": 0}
-    with _deleting(db):
-        protected = _protected(db, candidates, expiry=True)
+    with _deleting(db, "cleanup") as result:
+        protected = _protected(db, plan.candidates, expiry=True, policy=plan.policy)
+        if plan.expires <= time.monotonic() or plan.policy != _retention():
+            raise HTTPException(409, _EXPIRED)
         now = time.time_ns()
-        for item in candidates:
+        for item in plan.candidates:
             outcome = "skipped"
-            if item.path not in protected and _old_enough(item, now):
-                outcome = _remove(item, root)
-            result[outcome] += 1
-            if outcome == "deleted":
-                result["bytes"] += item.size
+            if item.path not in protected and _old_enough(item, now, plan.policy):
+                outcome = _remove(item, plan.root)
+            _count(result, outcome, item)
     return result
 
 
 def delete_history(db, filename=None):
     """Legacy explicit actions share protection rules. A single unused upload may be discarded."""
     root = _root()
+    reserved = database_files(db)
     single = filename is not None
     if single:
         path = storage.history_path(filename, existing=True)
+        if path in reserved:
+            raise HTTPException(404, "File not found.")
         item = _inspect(path)
         if item is None:
             raise HTTPException(400, "Invalid file path.")
         files = [item]
     else:
-        files = list(_files(root, include_private=False))
+        files = [item for item in _files(root, include_private=False) if item.path not in reserved]
     deleted = []
-    failed = skipped = 0
-    with _deleting(db):
-        protected = _protected(db, files, explicit=filename)
+    with _deleting(db, "delete" if single else "clear") as stats:
+        policy = _retention()
+        protected = _protected(db, files, explicit=filename, policy=policy)
         now = time.time_ns()
         for item in files:
             # Explicit history management also covers old, unprefixed documents.
             blocked = (item.path in protected or item.path.suffix.casefold() not in storage.SOURCE_TYPES | {".doc"}
-                       or (item.kind == "temporary" and not _old_enough(item, now)))
+                       or (item.kind == "temporary" and not _old_enough(item, now, policy)))
             state = "skipped" if blocked else _remove(item, root)
-            if state == "skipped":
-                skipped += 1
-            elif state == "failed":
-                failed += 1
-            elif not storage.is_raw_debug_file(item.name):
+            _count(stats, state, item)
+            if state == "deleted" and not storage.is_raw_debug_file(item.name):
                 deleted.append(item.name)
     if single:
-        if skipped:
+        if stats["skipped"]:
             raise HTTPException(409, _BUSY)
-        if failed:
+        if stats["failed"]:
             raise HTTPException(500, "The history file could not be deleted.")
         return {"message": "File deleted from history.", "filename": filename, "deleted": 1}
     return {"message": "History cleanup completed.", "deleted": len(deleted), "files": deleted,
-            "skipped": skipped, "failed": failed}
+            "skipped": stats["skipped"], "failed": stats["failed"]}
 
 
 def _successful_source(root, task_id, name, path):
@@ -459,14 +602,15 @@ def retain_success(db):
     if db is None:
         return result
     root = _root()
-    with _deleting(db):
+    with _deleting(db, "retain_success") as stats:
         tasks = select(ParseTask.task_id, ParseTask.file_name, ParseTask.file_path).where(
             ParseTask.status.in_(("parsed", "completed")))
         files = [item for task in db.execute(tasks) if (item := _successful_source(root, *task))]
         protected = _protected(db, files)
         for item in files:
-            removed = item.path not in protected and _remove(item, root) == "deleted"
-            result["deleted" if removed else "skipped"].append(item.name)
+            outcome = "skipped" if item.path in protected else _remove(item, root)
+            _count(stats, outcome, item)
+            result["deleted" if outcome == "deleted" else "skipped"].append(item.name)
     return result
 
 

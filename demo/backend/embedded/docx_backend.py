@@ -91,8 +91,9 @@ docx_CANCELLED_STATUS = 'cancelled'
 docx_is_task_cancelled = excel_is_task_cancelled  # shared identical helper
 
 @docx_app.post('/task/{task_id}/cancel')
-async def docx_cancel_task(task_id: str, db: docx_Session=docx_Depends(docx_get_db)):
-    return await excel_cancel_task(task_id=task_id, db=db)
+async def docx_cancel_task(task_id: str, db: docx_Session=docx_Depends(docx_get_db), queued_only: bool=False):
+    from backend.embedded.excel_backend import excel_cancel_task
+    return await excel_cancel_task(task_id=task_id, db=db, queued_only=queued_only)
 
 
 docx_BATCH_SUMMARY_DIR = storage.PROJECT_ROOT / 'batch_summaries'
@@ -2010,8 +2011,8 @@ async def docx_batch_parse_documents(background_tasks: docx_BackgroundTasks, fil
         readers = docx_parse_background_tasks(background_tasks, shared_template_path, sheet_name)
         for task_id, name, path in sources:
             storage.queue_parse(readers, docx_background_parse_task, task_id, path, engine_name, user_requirement, shared_template_path, sheet_name)
-            response_tasks.append({'task_id': task_id, 'filename': name})
-        create_parse_tasks(db, sources, 'processing', result_json='')
+            response_tasks.append({'task_id': task_id, 'filename': name, 'status': 'queued'})
+        create_parse_tasks(db, sources, 'queued', result_json='')
     return {'message': f'Files received and queued for processing: {len(files)}.', 'tasks': response_tasks}
 
 def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, user_requirement: str, template_path: str='', *, sheet_name: str=''):
@@ -2182,18 +2183,20 @@ async def docx_parse_document(background_tasks: docx_BackgroundTasks, task_id: s
     try:
         readers = docx_parse_background_tasks(background_tasks, template_path, sheet_name)
         storage.queue_parse(readers, docx_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path, sheet_name)
-        if not update_task(db, task_id, 'processing', only_uploaded=True):
+        if not update_task(db, task_id, 'queued', only_uploaded=True):
             raise docx_HTTPException(409, 'This task has already been submitted. Upload the file again to retry.')
     except Exception:
         docx_safe_remove_file(template_path)
         raise
-    return {'message': 'Task queued for processing.', 'task_id': task_id, 'status': 'processing'}
+    return {'message': 'Task queued for processing.', 'task_id': task_id, 'status': 'queued'}
 
 @docx_app.get('/task/{task_id}/result')
 async def docx_get_task_result(task_id: str, db: docx_Session=docx_Depends(docx_get_db)):
     task = db.query(docx_ParseTask).filter(docx_ParseTask.task_id == task_id).first()
     if not task:
         raise docx_HTTPException(status_code=404, detail='Task not found.')
+    if task.status == 'queued':
+        return {'status': 'queued', 'message': 'Waiting for a parsing slot.'}
     if task.status in ['uploaded', 'processing']:
         return {'status': 'processing', 'message': 'The model is processing the document. Please wait...'}
     elif task.status == 'timed_out':
@@ -2247,7 +2250,7 @@ async def docx_save_batch_result(data: dict, db: docx_Session=docx_Depends(docx_
     summary_payload = {'batch_id': batch_id, 'task_ids': task_ids, 'result': final_data, 'updated_at': int(docx_time.time())}
     docx_save_batch_summary(batch_id, summary_payload)
     stmt = update(docx_ParseTask).where(docx_ParseTask.task_id.in_(task_ids),
-                                       docx_ParseTask.status.in_(['uploaded', 'processing'])).values(status='completed')
+                                       docx_ParseTask.status == 'uploaded').values(status='completed')
     write_with_retry(db, lambda: db.execute(stmt))
     return {'message': f'Batch results saved for {len(tasks)} tasks.', 'saved_task_ids': [task.task_id for task in tasks], 'batch_id': batch_id}
 

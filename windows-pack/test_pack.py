@@ -44,6 +44,7 @@ class ReleaseChecks(unittest.TestCase):
                      '.A23_llm_config.local.json.1', 'A23_llm_config.local.json.lock', 'a.sqlite3',
                      'runtime/__pycache__/a.pyc', 'runtime/data.pyo', 'debug_logs/info.log', 'test_files/input',
                      'tests/test_app.py', 'tools/run.py', 'batch_summaries/x', 'learning_data/targets/a',
+                     'runtime/Lib/site-packages/tmp_raw_llm.txt', 'runtime/Lib/site-packages/.a23-temp/input',
                      '.venv/bin/python', 'runtime/.git/config', 'runtime/a.so.1', 'qa-a23/result.md',
                      'windows-pack/launcher/main.go', 'runtime/pip.ini', 'runtime/private.ini', 'backend/extra.py',
                      'runtime/Lib/site-packages/tools/dev.py'):
@@ -87,7 +88,7 @@ class ReleaseChecks(unittest.TestCase):
             qa = sys.executable
         env = dict(PATH=os.defpath, TMPDIR=self.tmp.name, PYTHON_DOTENV_DISABLED='1', LC_ALL='C.UTF-8')
         code = '''
-            import os, secrets, sys
+            import importlib.util, os, secrets, sys
             from pathlib import Path
             from unittest.mock import patch
             from fastapi.testclient import TestClient
@@ -99,7 +100,7 @@ class ReleaseChecks(unittest.TestCase):
                 from backend.local_config import PROJECT_ROOT
                 assert PROJECT_ROOT == root
                 options = dict(base_url='http://127.0.0.1:8000', client=('127.0.0.1', 50101),
-                               backend_options={'use_uvloop': True})
+                               backend_options={'use_uvloop': bool(importlib.util.find_spec('uvloop'))})
                 with TestClient(main.app, **options) as browser:
                     health = browser.get('/health').json()
                     assert (health['module'], health['status']) == ('unified', 'healthy')
