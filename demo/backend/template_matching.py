@@ -1,8 +1,11 @@
 """Deterministic, one-to-one matching for spreadsheet and Word templates."""
 
 from collections import defaultdict
+import json
 import re
 import unicodedata
+
+from fastapi import HTTPException
 
 
 def is_blank(value):
@@ -104,13 +107,13 @@ def _meaning(label):
     return (key,) if key else ()
 
 
-def match_headers(targets, sources):
+def match_headers(targets, sources, *, details=None):
     """Return original keys only for unambiguous pairs, strongest matches first."""
     targets = tuple(dict.fromkeys(t for t in targets if normalize_header(t)))
     sources = tuple(dict.fromkeys(s for s in sources if normalize_header(s)))
     result = {}
     used = set()
-    for key in (str, normalize_header, _meaning):
+    for stage, key in (("exact", str), ("normalized", normalize_header), ("synonym", _meaning)):
         remaining = defaultdict(list)
         candidates = defaultdict(list)
         for target in targets:
@@ -124,8 +127,109 @@ def match_headers(targets, sources):
             if len(fields) == len(matches) == 1:
                 result[fields[0]] = matches[0]
                 used.add(matches[0])
+                if details is not None:
+                    details[fields[0]] = (stage, [])
+            elif details is not None and matches:
+                for field in fields:
+                    details.setdefault(field, ("ambiguous", matches[:20]))
         if len(result) == min(len(targets), len(sources)):
             break
+    return result
+
+
+INVALID_MAPPING = "Invalid field mapping. Refresh the preview and choose each source field at most once."
+
+
+def parse_mapping(raw):
+    """An absent field retains the automatic behaviour of older clients."""
+    if raw is None or raw == "":
+        return None
+
+    def unique_keys(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError
+        return result
+
+    try:
+        mapping = json.loads(raw, object_pairs_hook=unique_keys)
+    except (ValueError, TypeError, RecursionError):
+        raise HTTPException(400, INVALID_MAPPING) from None
+    if not isinstance(mapping, dict) or not all(isinstance(v, str) for v in mapping.values()):
+        raise HTTPException(400, INVALID_MAPPING)
+    return mapping
+
+
+def mapping_preview(sources, targets, *, placeholders=(), rows=None):
+    """Only field labels leave the server. Never include cell values or excerpts."""
+    sources = list(dict.fromkeys(s for s in sources if isinstance(s, str) and s.strip()))
+    targets = list(dict.fromkeys(t for t in targets if isinstance(t, str) and t.strip()))
+    # Excel aligns records independently. A union alone can hide bilingual
+    # sources or make two files with different headings look ambiguous.
+    ordinary = [t for t in targets if t not in placeholders]
+    variants = defaultdict(dict)
+    ambiguous = defaultdict(dict)
+    previous = None
+    schemas = (row.keys() for row in rows) if rows is not None else (sources,)
+    for schema in schemas:
+        if not schema or schema == previous:
+            continue
+        previous = schema
+        labels = {}
+        pairs = match_headers(ordinary, schema, details=labels)
+        for name in placeholders:
+            pairs.update(match_headers([name], schema, details=labels))
+        for name, source in pairs.items():
+            variants[name][source] = labels[name][0]
+        for name, (status, candidates) in labels.items():
+            if status == "ambiguous":
+                ambiguous[name].update(dict.fromkeys(candidates))
+
+    choices = []
+    for target in targets:
+        found = variants[target]
+        pending = ambiguous[target]
+        source, status, candidates = "", "unmatched", []
+        if pending or len(found) > 1:
+            status = "ambiguous" if pending else "mixed"
+            candidates = list({**found, **pending})[:20]
+        elif found:
+            source, status = next(iter(found.items()))
+        choices.append({"target": target, "source": source, "status": status, "candidates": candidates})
+    return {"sources": sources, "targets": choices}
+
+
+def apply_mapping(rows, targets, mapping, *, sources=None, placeholders=()):
+    """Apply only explicit overrides. Preserve row order, values and untouched source data."""
+    if not mapping:
+        return rows
+    targets = tuple(dict.fromkeys(targets))
+    known = set(sources) if sources is not None else {key for row in rows for key in row}
+    bound = [s for s in mapping.values() if s]
+    reserved = set(bound)
+    if (not mapping.keys() <= set(targets) or len(reserved) != len(bound) or not reserved <= known):
+        raise HTTPException(400, INVALID_MAPPING)
+    automatic = [t for t in targets if t not in mapping and t not in placeholders]
+    edited = {_meaning(t) for t in mapping}
+    result = []
+    previous = None
+    for row in rows:
+        if row.keys() != previous:
+            remaining = [s for s in row if s not in reserved]
+            chosen = {**match_headers(automatic, remaining), **mapping}
+            for name in placeholders:
+                if name not in mapping:
+                    chosen.update(match_headers([name], remaining))
+            # Keep unrelated labels (e.g. grouping fields) but remove aliases
+            # of edited targets so downstream matching cannot undo a skip.
+            consumed = set(chosen.values())
+            extras = [s for s in remaining if s not in consumed and _meaning(s) not in edited]
+            previous = row.keys()
+        projected = {s: row[s] for s in extras}
+        for target, source in chosen.items():
+            if source and source in row:
+                projected[target] = row[source]
+        result.append(projected)
     return result
 
 

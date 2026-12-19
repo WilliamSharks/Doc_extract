@@ -66,6 +66,14 @@ The public `/autofill` endpoint accepts Excel and Word templates. `/autofill/bat
 
 Excel uses the first worksheet and searches its first 30 rows for headers. Formula and style extension starts with the first detail row. Moving totals or notes requires supported A1 references and a layout that can be shifted safely. For other layouts, reserve blank detail rows in advance. Word detects table headers within the first 60 rows and preserves run formatting and field codes. It limits input to 10,000 records and 200,000 cells, and applies separate 64 MiB limits to expanded template contents and new content.
 
+### Mapping preview and batch recovery
+
+`POST /autofill/preview` accepts a multipart `template_file` and either `task_id` or comma-separated `task_ids`. It uses the fill layout and returns field labels, match status, ambiguity candidates and the number of skipped tasks. It creates no download. The page waits for confirmation before filling. Both fill routes accept an optional `mapping` form field containing a JSON object such as `{"Recipient":"Customer","Notes":""}`. Each key is a template target. An empty source skips that target and omitted keys keep automatic matching.
+
+Users can save one set of overrides per template format and target field set in browser local storage. Applying a rule checks that the selected sources still exist. No record values are saved in rules.
+
+After all batch IDs are assigned, the page keeps recovery metadata in tab session storage. After authentication it requests results by ID without resubmitting files or starting a download. Original files, instructions, credentials and result data are excluded from this record. A restored template must be selected again. The results table renders a page at a time, while exports still use all selected tasks.
+
 ### Resource lifetime
 
 The request owns its temporary parse template until the last background reader returns. Cleanup also runs on exceptions. Failed and cancelled source uploads remain available for retry. Workbook filling reads the upload stream directly. Individual-task Excel aggregation writes one worksheet row at a time and releases temporary XML on failure. Saved Excel batches retain their existing formatting path.

@@ -526,6 +526,17 @@
       font-weight: 600;
     }
 
+    #batchResumePanel {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      margin: 12px 0;
+      font-size: 14px;
+      color: var(--sub);
+    }
+    #batchResumeStatus { flex: 1 1 320px; overflow-wrap: anywhere; }
+
     .bar {
       width: 100%;
       height: 10px;
@@ -548,6 +559,38 @@
       margin-top: 14px;
     }
 
+    #mappingPanel {
+      margin: 16px auto;
+      padding: 20px;
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      text-align: left;
+      min-width: 0;
+      max-width: 100%;
+    }
+    #mappingPanel h2 { font-size: 18px; margin: 0; }
+    #mappingPanel .mapping-line { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    #mappingPanel .mapping-line + .mapping-line { margin-top: 12px; }
+    #mappingPanel .mapping-end { margin-inline-start: auto; }
+    #mappingPanel .mapping-meta { font-size: 13px; color: var(--sub); overflow-wrap: anywhere; }
+    #mappingPanel .mapping-grid { overflow: auto; margin: 12px 0; max-height: 365px; }
+    #mappingPanel table { min-width: 460px; width: 100%; table-layout: fixed; font-size: 14px; }
+    #mappingPanel th, #mappingPanel td { text-align: left; padding: 9px; overflow-wrap: anywhere; }
+    #mappingPanel th { position: sticky; top: 0; background: #f6f8f8; z-index: 1; }
+    #mappingPanel select, #mappingSearch {
+      width: 100%; min-width: 0; border: 1px solid #cdd6d5; border-radius: 8px;
+      padding: 8px; font: inherit; background: #fff; color: var(--text);
+    }
+    #mappingSearch { max-width: 240px; font-size: 14px; }
+    #mappingPanel .mapping-tag { color: #10614d; font-size: 13px; font-weight: 600; }
+    #mappingPanel .mapping-review { background: #fff9ec; }
+    #mappingPanel .mapping-review .mapping-tag, #mappingMessage { color: #864905; }
+    #mappingPanel .btn { font-size: 13px; padding: 8px 12px; }
+    #mappingMessage { font-size: 14px; overflow-wrap: anywhere; }
+    #mappingPanel .mapping-meta, #mappingMessage:not(:empty) { margin-block: 9px; }
+    #mappingPanel .mapping-actions { border-top: 1px solid var(--line); padding-top: 14px; margin-top: 14px; }
     #exportNotice {
       margin-block: 12px;
       padding: 12px 16px;
@@ -563,15 +606,46 @@
       font-size: 14px;
     }
 
+    #batchProgress {
+      display: block;
+      width: 100%;
+      height: 8px;
+      margin: 10px 0 14px;
+      accent-color: var(--primary, #2265c8);
+    }
+
+    .batch-filters {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .batch-filters input, .batch-filters select {
+      font: inherit;
+      font-size: 14px;
+      background: white;
+      color: var(--text);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      min-width: 0;
+      padding: 8px 10px;
+    }
+
+    .batch-filters input { flex: 1 1 180px; }
+    #batchMatchCount { font-size: 13px; color: var(--sub); }
+
     #batchFailures {
       white-space: pre-wrap;
       overflow-wrap: anywhere;
       max-height: 12rem;
       overflow-y: auto;
-      color: #a33c21;
+      color: var(--text);
       font-size: 14px;
-      line-height: 1.65;
+      line-height: 1.85;
     }
+    #batchFailures.failed { color: #a33c21; }
 
     .steps {
       display: grid;
@@ -2631,10 +2705,56 @@
 
       <div class="center">
         <div id="exportNotice" role="alert" class="hidden"></div>
+        <section id="mappingPanel" class="hidden" aria-labelledby="mappingTitle">
+          <div class="mapping-line">
+            <h2 id="mappingTitle" data-zh="核对模板映射">Review template mapping</h2>
+            <span class="mapping-meta" id="mappingFile"></span>
+            <button class="btn mapping-end hidden" type="button" id="mappingRetry" data-zh="重新预览">Retry preview</button>
+          </div>
+          <div id="mappingMessage" role="status"></div>
+          <div id="mappingEditor" class="hidden">
+            <div class="mapping-meta" id="mappingSummary" role="status"></div>
+            <div class="mapping-line">
+              <input type="search" id="mappingSearch" placeholder="Search field names" data-zh-placeholder="搜索字段名">
+              <label><input type="checkbox" id="mappingReviewOnly"> <span data-zh="只看待确认项">Needs review only</span></label>
+              <button type="button" class="btn mapping-end" id="mappingReset" data-zh="恢复自动匹配">Reset to automatic</button>
+            </div>
+            <div class="mapping-grid" id="mappingGrid">
+              <table>
+                <thead><tr>
+                  <th style="width:42%" data-zh="抽取来源字段">Extracted source field</th>
+                  <th style="width:34%" data-zh="→ 模板字段或占位符">→ Target field or placeholder</th>
+                  <th data-zh="匹配状态">Match status</th>
+                </tr></thead>
+                <tbody id="mappingRows"></tbody>
+              </table>
+            </div>
+            <div class="mapping-line" id="mappingPager">
+              <button type="button" class="btn" id="mappingPrev" data-zh="上一页">Previous</button>
+              <span id="mappingPage" class="mapping-meta"></span>
+              <button type="button" class="btn" id="mappingNext" data-zh="下一页">Next</button>
+            </div>
+            <p class="mapping-meta" data-zh="未匹配或有歧义的字段会留空。保存规则只会在本浏览器记录模板字段名和手动选择。">Unmatched or ambiguous fields stay blank. Saved rules keep only template labels and your choices in this browser.</p>
+            <div class="mapping-line mapping-actions">
+              <button type="button" class="btn" id="mappingSave" data-zh="保存本地规则">Save local rule</button>
+              <button type="button" class="btn" id="mappingReuse" data-zh="应用本地规则">Apply local rule</button>
+              <button type="button" class="btn" id="mappingForget" data-zh="删除本地规则">Delete local rule</button>
+              <button type="button" class="btn mapping-end" id="mappingPreviewFilled" data-zh="填充并预览">Fill and preview</button>
+              <button type="button" class="btn primary" id="mappingDownload" data-zh="填充并下载">Fill and download</button>
+            </div>
+          </div>
+        </section>
         <section class="hero">
           <h1 data-zh="文档智能提取平台">Smart Document Extraction</h1>
           <p id="heroText"></p>
         </section>
+
+        <div class="hidden" id="batchResumePanel">
+          <span id="batchResumeStatus" role="status"></span>
+          <input type="file" id="resumeTemplateInput" accept=".xlsx" hidden>
+          <button class="btn hidden" id="resumeTemplateBtn" type="button" data-zh="重新选择模板">Reselect template</button>
+          <button class="btn" id="clearBatchResumeBtn" type="button" data-zh="清除恢复记录">Clear recovery record</button>
+        </div>
 
         <div id="simpleHome" class="simple-only">
           <section class="prompt-card">
@@ -2975,6 +3095,18 @@
 
         <section class="hidden" id="batchFeedback">
           <div id="batchSummary" role="status"></div>
+          <progress id="batchProgress" aria-label="Files finished" data-zh-aria-label="已处理文件" max="1" value="0"></progress>
+          <div class="batch-filters">
+            <select id="batchStatusFilter" aria-label="Filter files by status" data-zh-aria-label="按文件状态筛选">
+              <option value="all" data-zh="全部文件">All files</option>
+              <option value="failed" data-zh="仅失败">Failed only</option>
+              <option value="pending" data-zh="待完成">Pending</option>
+              <option value="succeeded" data-zh="已成功">Succeeded</option>
+            </select>
+            <input id="batchFileSearch" type="search" aria-label="Filter batch files" data-zh-aria-label="筛选批次文件"
+              placeholder="Search filenames or errors" data-zh-placeholder="搜索文件名或失败原因">
+            <span id="batchMatchCount" role="status"></span>
+          </div>
           <div id="batchFailures"></div>
           <div class="control-row hidden" id="batchActions">
             <button class="btn primary" type="button" id="retryFailedBtn" data-zh="仅重试失败文件">Retry failed files only</button>
@@ -3088,6 +3220,7 @@
         "批量汇总结果不存在": "Batch results not found.",
         "暂无可导出数据": "No data available for export.",
         "模板未命中占位符，也没有成功匹配可填充表头": "No placeholders or matching column headers found in the template.",
+        "映射无效，请刷新预览并确保每个来源字段最多手动指定一次。": "Invalid field mapping. Refresh the preview and choose each source field at most once.",
         "当前 DOCX 模板仅支持字段模式，不支持行表格模式": "This DOCX template requires field data. Row data is unsupported.",
         "DOCX 模板中未找到任何 {字段名} 占位符": "No {field} placeholders found in the DOCX template.",
         "模板仅支持 .xlsx 或 .docx 格式": "Select an .xlsx or .docx template.",
@@ -3641,6 +3774,10 @@
     const proExportBtn = document.getElementById("proExportBtn");
     const batchFeedback = document.getElementById("batchFeedback");
     const batchSummary = document.getElementById("batchSummary");
+    const batchProgress = document.getElementById("batchProgress");
+    const batchFileSearch = document.getElementById("batchFileSearch");
+    const batchStatusFilter = document.getElementById("batchStatusFilter");
+    const batchMatchCount = document.getElementById("batchMatchCount");
     const batchFailures = document.getElementById("batchFailures");
     const batchActions = document.getElementById("batchActions");
     const retryFailedBtn = document.getElementById("retryFailedBtn");
@@ -3662,6 +3799,12 @@
     let currentResults = [];
     let currentDownloadUrl = "";
     let activeRun = null;
+    const batchResumeKey = "a23.batch.resume.v1";
+    const batchResumePanel = document.getElementById("batchResumePanel");
+    const batchResumeStatus = document.getElementById("batchResumeStatus");
+    const resumeTemplateInput = document.getElementById("resumeTemplateInput");
+    const resumeTemplateBtn = document.getElementById("resumeTemplateBtn");
+    const clearBatchResumeBtn = document.getElementById("clearBatchResumeBtn");
     let currentResultMode = "fields";
     let currentRowColumns = [];
     let currentRowData = [];
@@ -3675,6 +3818,9 @@
     let currentTraceSearchVisibleMatches = [];
     let traceDocxTablePageIndex = 0;
     let traceDataPageIndex = 0;
+    const TRACE_PAGE_ROWS = 50;
+    let traceTableView = null;
+    let pendingResultPreview = null;
     const TRACE_DATA_PAGE_SIZE = 20;
     let lastSelectedTableRow = null;
     let lastSelectedTableColumnIndex = null;
@@ -4061,6 +4207,10 @@
         }
       }
       updateMenuAvailability();
+      if (activeRun) {
+        updateBatchRecord();
+        renderTemplateMapping();
+      }
     }
 
     function updateMenuAvailability() {
@@ -4145,6 +4295,8 @@
         loadHistoryFiles();
       }
       if (panelId === "previewPanel") {
+        if (pendingResultPreview && !currentDocumentEdit.loaded) pendingResultPreview();
+        pendingResultPreview = null;
         refreshDocumentEditState();
         if (docEditor && currentDocumentEdit.loaded) {
           setTimeout(() => docEditor.focus(), 0);
@@ -4304,7 +4456,7 @@
         const rowsHtml = rows.map(row => `
           <tr>
             <td>${escapeHtml(row.field)}</td>
-            <td>${escapeHtml(row.value || "")}</td>
+            <td>${escapeHtml(row.value ?? "")}</td>
             <td>${escapeHtml(row.source || "")}</td>
             <td>${escapeHtml(row.location || "")}</td>
           </tr>
@@ -4404,6 +4556,7 @@
     }
 
     function resetDocEditorForNewResult(message = "等待主程序生成结果表格。") {
+      pendingResultPreview = null;
       currentDocumentEdit = {
         sourceFilename: "",
         sourceDownloadUrl: "",
@@ -5543,6 +5696,139 @@
     }
 
 
+    function jobFilename(job) {
+      return job.file?.name || job.name || "";
+    }
+
+    function validBatchRecord(record) {
+      const validId = id => typeof id === "string" && /^[a-z0-9_-]{1,64}$/i.test(id);
+      const validName = name => typeof name === "string" && name.length > 0 && name.length <= 255 && !/[\/\\\x00-\x1f]/.test(name);
+      if (!record || !["pro", "simple"].includes(record.mode) || typeof record.paused !== "boolean" ||
+          !Number.isInteger(record.progress) || record.progress < 0 || record.progress > 100 ||
+          (record.batchId !== "" && !validId(record.batchId)) ||
+          (record.templateName !== "" && !(validName(record.templateName) && /\.xlsx$/i.test(record.templateName))) ||
+          !Array.isArray(record.jobs) || record.jobs.length < 2 ||
+          !record.jobs.every(job => validId(job?.task_id) && validName(job.name))) return false;
+      const ids = new Set(record.jobs.map(job => job.task_id));
+      return ids.size === record.jobs.length && (!record.approved || (
+        Array.isArray(record.approved) && record.approved.length > 0 &&
+        record.approved.length < ids.size && record.approved.every(id => ids.has(id))));
+    }
+
+    function forgetBatchRecord() {
+      try {
+        sessionStorage.removeItem(batchResumeKey);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function updateBatchRecord() {
+      const run = activeRun;
+      const ready = run?.mode && run.jobs.length > 1 && run.jobs.every(job => job.task_id);
+      batchResumePanel.classList.toggle("hidden", !ready);
+      if (!ready) return;
+      if (!run.skipResume) {
+        // Explicit allowlist. File objects, instructions, results and credentials stay out.
+        const record = {
+          mode: runState === "paused" ? "pro" : currentMode(),
+          paused: runState === "paused", progress, batchId: currentBatchId,
+          templateName: run.templateName || "",
+          jobs: run.jobs.map(job => ({ task_id: job.task_id, name: jobFilename(job) })),
+          approved: run.approved || null
+        };
+        const encoded = JSON.stringify(record);
+        if (encoded !== run.lastRecord) {
+          try {
+            if (encoded.length > 65536 || !validBatchRecord(record)) throw new Error();
+            sessionStorage.setItem(batchResumeKey, encoded);
+            run.lastRecord = encoded;
+          } catch (_) {
+            forgetBatchRecord();
+            run.skipResume = "unavailable";
+          }
+        }
+      }
+      const messages = [];
+      if (run.restored) {
+        messages.push(ui.msg("已在本标签页恢复批次。", "Batch restored in this tab."));
+        if (run.jobs.some(job => taskFailed(job) && !job.result.readError)) {
+          messages.push(ui.msg("未保存原文件和指令。如需重新提取，请重新选择失败文件并填写要求。", "To retry extraction, select the failed files and enter your instructions again."));
+        }
+      }
+      if (run.skipResume === "cleared") {
+        messages.push(ui.msg("恢复记录已清除，当前任务不受影响。", "Recovery record cleared. Current tasks are unchanged."));
+      } else if (run.skipResume) {
+        messages.push(ui.msg("无法访问本标签页的恢复记录。", "Recovery storage is unavailable in this tab."));
+      } else if (!run.restored) {
+        messages.push(ui.msg("刷新本标签页后可恢复批次。仅记录任务编号、文件名和进度等信息。", "You can refresh this tab to recover the batch. Only task IDs, file names and progress details are saved."));
+      }
+      const needsTemplate = run.restored && run.templateName && !activeOutputTemplateFile;
+      if (needsTemplate) {
+        messages.push(ui.msg(`导出前请重新选择原模板“${run.templateName}”。`, `Reselect the original template “${run.templateName}” before export.`));
+      }
+      ui.set(batchResumeStatus, ui.msg(messages.map(m => m.zh).join(""), messages.map(m => m.en).join(" ")));
+      clearBatchResumeBtn.classList.toggle("hidden", Boolean(run.skipResume));
+      resumeTemplateBtn.classList.toggle("hidden", !needsTemplate);
+      resumeTemplateBtn.disabled = runState !== "done" && runState !== "error";
+    }
+
+    clearBatchResumeBtn.addEventListener("click", () => {
+      if (!activeRun) return;
+      activeRun.skipResume = forgetBatchRecord() ? "cleared" : "unavailable";
+      updateBatchRecord();
+    });
+
+    resumeTemplateBtn.addEventListener("click", () => resumeTemplateInput.click());
+    resumeTemplateInput.addEventListener("change", async () => {
+      const run = activeRun;
+      const file = resumeTemplateInput.files[0];
+      resumeTemplateInput.value = "";
+      if (!file || !run?.restored || !run.templateName || resumeTemplateBtn.disabled) return;
+      if (!(file instanceof Blob) || !file.size || file.name !== run.templateName) {
+        alert(ui.choose(`请选择非空的原模板“${run.templateName}”。`, `Choose the nonempty original template “${run.templateName}”.`));
+        return;
+      }
+      activeOutputTemplateFile = file;
+      activeOutputTemplateKind = assertSupportedOutputTemplate(file);
+      refreshProgress();
+      if (hasExportableResults()) await previewTemplateMapping();
+    });
+
+    function restoreBatchAfterLogin() {
+      if (activeRun || body.classList.contains("llm-gateway-active")) return;
+      let encoded;
+      try { encoded = sessionStorage.getItem(batchResumeKey); } catch (_) { return; }
+      if (!encoded) return;
+      let record;
+      try { if (encoded.length <= 65536) record = JSON.parse(encoded); } catch (_) {}
+      if (!validBatchRecord(record)) {
+        forgetBatchRecord();
+        batchResumePanel.classList.remove("hidden");
+        clearBatchResumeBtn.classList.add("hidden");
+        ui.set(batchResumeStatus, ui.msg("批次恢复记录无效，请重新提交文件。", "The batch recovery record is invalid. Submit the files again."));
+        return;
+      }
+      const run = {
+        mode: record.mode, restored: true, pauseVersion: 0,
+        jobs: record.jobs.map(({ task_id, name }) => ({ task_id, name, file: null, result: null })),
+        templateName: record.templateName, approved: record.approved
+      };
+      activeRun = run;
+      extractionStarted = true;
+      runState = record.paused ? "paused" : "running";
+      progress = Math.min(99, record.progress);
+      currentBatchId = record.batchId;
+      currentTaskIds = run.jobs.map(job => job.task_id);
+      activeOutputMode = run.mode;
+      activeOutputTemplateKind = run.templateName ? "xlsx" :
+        run.jobs.some(job => /\.docx$/i.test(job.name)) ? "docx_default" : "auto_xlsx";
+      updateExportButtonByTemplate(null, activeOutputTemplateKind);
+      setMode(run.mode);
+      pollTasks(run.mode, run);
+    }
+
     function resetProgressView() {
       showExportNotice(null);
       progress = 0;
@@ -5553,6 +5839,7 @@
 
     function refreshProgress() {
       refreshBatchFeedback();
+      updateBatchRecord();
       const statusText =
         runState === "running" ? ui.msg(`进行中 ${progress}%`, `In progress ${progress}%`) :
         runState === "paused" ? ui.msg(`已暂停 ${progress}%`, `Paused ${progress}%`) :
@@ -5615,7 +5902,7 @@
     }
 
     function currentTaskFilenames() {
-      const names = new Map(activeRun?.jobs?.map(job => [job.task_id, job.file.name]));
+      const names = new Map(activeRun?.jobs?.map(job => [job.task_id, jobFilename(job)]));
       return currentTaskIds.map(id => names.get(id) || "");
     }
 
@@ -5646,6 +5933,7 @@
 
     async function startBackendFlow(mode, run) {
       const styleFile = freezeActiveOutputTemplate(mode);
+      run.templateName = styleFile?.name || "";
       explainDocxSourceWithoutTemplate(mode);
       const prompt = getCurrentPrompt(mode) || "请根据用户要求从目标文件中提取信息并输出 JSON";
       currentBatchId = "";
@@ -5902,9 +6190,9 @@
 
       thead.innerHTML = `<tr>${fieldHeadings()}</tr>`;
       tbody.innerHTML = rows.map(row => `
-        <tr>
+        <tr data-result-task="${escapeHtml(row.task_id ?? "")}">
           <td contenteditable="true">${escapeHtml(row.field)}</td>
-          <td contenteditable="true">${escapeHtml(row.value || "")}</td>
+          <td contenteditable="true">${escapeHtml(row.value ?? "")}</td>
           <td contenteditable="true">${escapeHtml(row.source || "")}</td>
           <td contenteditable="true">${escapeHtml(row.location || "")}</td>
         </tr>
@@ -5926,6 +6214,7 @@
       const items = [];
       const sourceParts = [];
       const sourceNames = [];
+      let rowOffset = 0;
       currentResults.forEach(resultItem => {
         const result = resultItem && resultItem.result ? resultItem.result : {};
         const sourceDoc = getTraceSourceDocumentFromResult(result);
@@ -5933,16 +6222,31 @@
           sourceParts.push(`<section class="trace-source-file-block" data-source-file="${escapeHtml(sourceDoc.fileName)}">${sourceDoc.html}</section>`);
           sourceNames.push(sourceDoc.fileName);
         }
-        if (Array.isArray(result.trace_items)) {
+        if (Array.isArray(result.trace_items) && result.trace_items.length) {
           result.trace_items.forEach(item => {
             if (!item || typeof item !== "object") return;
             items.push({
               ...item,
-              task_id: item.task_id || resultItem.task_id || "",
+              // Backend row numbers restart at zero for every task. The combined
+              // preview uses global indices, while writes still need the local index.
+              ...(traceItemHasRowIndex(item) && result.mode === "rows"
+                ? { row_index: rowOffset + Number(item.row_index), localRowIndex: Number(item.row_index) }
+                : {}),
+              task_id: resultItem.task_id || item.task_id || "",
               source_file: item.source_file || result.source_file || sourceDoc?.fileName || ""
             });
           });
+        } else if (result.mode === "rows" && Array.isArray(result.rows)) {
+          // Legacy results may have rows but no trace metadata. Keep them searchable
+          // without fabricating a physical selector or loading the entire editor.
+          result.rows.forEach((row, localRowIndex) => {
+            for (const [field, value] of Object.entries(row || {})) {
+              items.push({ field, value, row_index: rowOffset + localRowIndex, localRowIndex,
+                task_id: resultItem.task_id, source_file: result.source_file || sourceDoc?.fileName || "" });
+            }
+          });
         }
+        if (result.mode === "rows" && Array.isArray(result.rows)) rowOffset += result.rows.length;
       });
       return {
         items,
@@ -5954,13 +6258,14 @@
     function buildFallbackTraceItemsFromRows(rows) {
       return (rows || []).map((row, idx) => ({
         id: `fallback-${idx}`,
+        task_id: row.task_id,
         field: row.field || row.source || ui.choose(`数据 ${idx + 1}`, `Data ${idx + 1}`),
-        value: row.value || row.location || "",
+        value: row.value ?? row.location ?? "",
         quote: row.evidence || row.location || "",
         search_text: row.search_text || row.evidence || row.location || row.value || "",
         source_file: row.source || "",
         source_selector: row.source_selector || ""
-      })).filter(item => String(item.value || item.search_text || "").trim());
+      })).filter(item => String(item.value ?? "").trim() || String(item.search_text ?? "").trim());
     }
 
     function getTraceFieldOrder(items) {
@@ -5985,7 +6290,7 @@
     }
 
     function traceItemHasRowIndex(item) {
-      if (!item) return false;
+      if (!item || item.row_index == null || String(item.row_index).trim() === "") return false;
       const value = Number(item.row_index);
       return Number.isInteger(value) && value >= 0;
     }
@@ -5996,8 +6301,10 @@
 
       const fields = getTraceFieldOrder(items);
       const rowMap = new Map();
+      let nextFieldRow = items.reduce((max, item) => traceItemHasRowIndex(item)
+        ? Math.max(max, Number(item.row_index) + 1) : max, 0);
       (items || []).forEach((item, idx) => {
-        const rowIndex = traceItemHasRowIndex(item) ? Number(item.row_index) : idx;
+        const rowIndex = traceItemHasRowIndex(item) ? Number(item.row_index) : nextFieldRow++;
         const field = String(item?.field || item?.label || ui.choose(`字段${idx + 1}`, `Field ${idx + 1}`)).trim();
         if (!field) return;
         if (!rowMap.has(rowIndex)) {
@@ -6032,7 +6339,9 @@
     }
 
     function getTraceFileKindByName(name) {
-      const clean = decodeURIComponent(String(name || "")).split(/[?#]/)[0].trim().toLowerCase();
+      let decoded = String(name || "");
+      try { decoded = decodeURIComponent(decoded); } catch (_) { /* A filename may contain a literal %. */ }
+      const clean = decoded.split(/[?#]/)[0].trim().toLowerCase();
       if (/\.docx(?:$|[\s\)）】》>]|（)/.test(clean)) return "docx";
       if (/\.pdf(?:$|[\s\)）】》>]|（)/.test(clean)) return "pdf";
       if (/\.(xlsx|xls|xlsm|csv|tsv|ods)(?:$|[\s\)）】》>]|（)/.test(clean)) return "table";
@@ -6386,11 +6695,14 @@
 
     function refreshTraceConfidenceAssessments() {
       traceConfidenceAssessmentVersion += 1;
-      (currentTraceItems || []).forEach(item => {
-        if (!item || typeof item !== "object") return;
+    }
+
+    function getTraceConfidenceMeta(item) {
+      // Evidence scoring scans the source. Score only visible cells once per result.
+      if (item && item.__trace_confidence_version !== traceConfidenceAssessmentVersion) {
+        item.__trace_confidence_version = traceConfidenceAssessmentVersion;
         try {
           item.__trace_confidence_runtime = assessTraceConfidence(item);
-          item.__trace_confidence_version = traceConfidenceAssessmentVersion;
         } catch (error) {
           const backend = getTraceBackendConfidenceMeta(item);
           item.__trace_confidence_runtime = {
@@ -6403,10 +6715,7 @@
             ambiguous: true
           };
         }
-      });
-    }
-
-    function getTraceConfidenceMeta(item) {
+      }
       const runtime = item?.__trace_confidence_runtime;
       if (runtime && typeof runtime === "object") return runtime;
       const backend = getTraceBackendConfidenceMeta(item);
@@ -6740,6 +7049,7 @@
 
     function inferTraceRowSourceSheetIndex(row, descriptors) {
       if (!descriptors || !descriptors.length) return -1;
+      if (descriptors.length === 1) return descriptors[0].index;
 
       for (const cell of row?.cells?.values?.() || []) {
         const index = getTraceItemSourceSheetIndex(cell.item, descriptors);
@@ -6761,6 +7071,7 @@
     }
 
     function inferTraceItemSourceSheetIndex(item, descriptors) {
+      if (descriptors.length === 1) return descriptors[0].index;
       const directIndex = getTraceItemSourceSheetIndex(item, descriptors);
       if (directIndex >= 0) return directIndex;
       const values = [item?.row_label, item?.row_context, item?.value, item?.search_text, item?.quote]
@@ -6864,8 +7175,35 @@
       return { descriptors, groups, basis: grouping.basis, label: grouping.label };
     }
 
-    function getTraceDataPageCount(totalCount) {
-      return Math.max(1, Number(totalCount) || 1);
+    function getTraceTableView(items = currentTraceItems) {
+      if (traceTableView?.items === items && traceTableView.size === items.length) return traceTableView;
+      const model = buildTraceTableModel(items);
+      const sourceGroups = buildTraceDataPageGroups(model, items).groups;
+      const pageSize = Math.min(TRACE_PAGE_ROWS, Math.max(1, Math.floor(1000 / (model?.fields.length || 1))));
+      const groups = [];
+      const pageByItem = new Map();
+      const rowPeers = new Map();
+      for (const group of sourceGroups) {
+        const entries = model ? group.rows : group.items;
+        for (let start = 0; start < Math.max(1, entries.length); start += pageSize) {
+          const page = entries.slice(start, start + pageSize);
+          const range = entries.length > pageSize ? `${start + 1}–${start + page.length} / ${entries.length}` : "";
+          const pageIndex = groups.length;
+          groups.push({ ...group, rows: model ? page : [], items: model ? [] : page,
+            totalCount: page.length, range });
+          for (const entry of page) {
+            if (model) {
+              const peers = Array.from(entry.cells.values(), cell => cell.item);
+              rowPeers.set(entry.rowIndex, peers);
+              for (const cell of entry.cells.values()) pageByItem.set(cell.traceIndex, pageIndex);
+            } else {
+              pageByItem.set(entry.traceIndex, pageIndex);
+            }
+          }
+        }
+      }
+      traceTableView = { items, size: items.length, model, groups, pageByItem, rowPeers };
+      return traceTableView;
     }
 
     function englishTraceTitle(title) {
@@ -6881,11 +7219,21 @@
       const safeIndex = Math.max(0, Math.min(Number(pageIndex) || 0, totalPages - 1));
       const current = groups[safeIndex] || groups[0] || { title: "全部提取数据", totalCount: 0 };
       const unit = modeLabel === "行" ? "row" : "item";
+      const paged = groups.some(group => group.range);
       const groupTitle = group => group.englishTitle || ui.english(group.title);
       const options = groups.map((group, idx) => {
         const countText = group.totalCount || 0;
-        return `<option value="${idx}"${idx === safeIndex ? " selected" : ""} data-zh="${escapeHtml(group.title)}（${countText} ${modeLabel}）">${escapeHtml(groupTitle(group))} (${ui.count(countText, unit)})</option>`;
+        return `<option value="${idx}"${idx === safeIndex ? " selected" : ""} data-zh="${escapeHtml(group.title)}（${group.range || countText} ${modeLabel}）">${escapeHtml(groupTitle(group))} (${group.range || ui.count(countText, unit)})</option>`;
       }).join("");
+      if (paged) {
+        const range = current.range || current.totalCount;
+        return `<div class="trace-data-pager" aria-label="Browse pages" data-zh-aria-label="按页浏览提取数据">
+          <button class="btn" type="button" data-trace-data-page="prev"${safeIndex <= 0 ? " disabled" : ""} data-zh="上一页">Previous page</button>
+          <select class="trace-data-page-select" aria-label="Go to page" data-zh-aria-label="跳转到指定页">${options}</select>
+          <button class="btn" type="button" data-trace-data-page="next"${safeIndex >= totalPages - 1 ? " disabled" : ""} data-zh="下一页">Next page</button>
+          <span class="trace-data-pager-status" role="status">${ui.span(`第 ${safeIndex + 1} / ${totalPages} 页 · ${range} ${modeLabel}`, `Page ${safeIndex + 1} of ${totalPages} · ${range} ${unit}s`)}</span>
+        </div>`;
+      }
       const sourceText = current.kind === "unmatched" ? "未匹配数据页" : (current.basisLabel || "按表格/工作表分页");
       return `
         <div class="trace-data-pager" aria-label="Browse extracted tables" data-zh-aria-label="提取数据表按表格分页">
@@ -6899,27 +7247,12 @@
     }
 
     function getTraceDataPageForTraceIndex(traceIndex) {
-      const index = Number(traceIndex);
-      if (!Number.isFinite(index) || index < 0) return traceDataPageIndex;
-      const model = buildTraceTableModel(currentTraceItems);
-      const { groups } = buildTraceDataPageGroups(model, currentTraceItems);
-      const groupIndex = groups.findIndex(group => {
-        if (model && group.rows) {
-          return group.rows.some(row => {
-            for (const cell of row.cells.values()) {
-              if (Number(cell.traceIndex) === index) return true;
-            }
-            return false;
-          });
-        }
-        return (group.items || []).some(entry => Number(entry.traceIndex) === index);
-      });
-      return groupIndex >= 0 ? groupIndex : traceDataPageIndex;
+      return getTraceTableView().pageByItem.get(Number(traceIndex)) ?? traceDataPageIndex;
     }
 
     function setTraceDataPage(pageIndex) {
-      const model = buildTraceTableModel(currentTraceItems);
-      const { groups } = buildTraceDataPageGroups(model, currentTraceItems);
+      const { groups } = currentTraceItems.length
+        ? getTraceTableView() : buildTraceDataPageGroups(null, []);
       const totalPages = Math.max(1, groups.length);
       traceDataPageIndex = Math.max(0, Math.min(Number(pageIndex) || 0, totalPages - 1));
       renderTraceDataTable({ preserveSearch: true, syncSourcePage: true });
@@ -7176,10 +7509,8 @@
     }
 
     function renderTraceMatrixTable(items) {
-      const model = buildTraceTableModel(items);
+      const { model, groups } = getTraceTableView(items);
       if (!model || !model.rows.length || !model.fields.length) return "";
-
-      const { groups } = buildTraceDataPageGroups(model, items);
       const totalPages = Math.max(1, groups.length);
       const safePageIndex = Math.max(0, Math.min(traceDataPageIndex, totalPages - 1));
       traceDataPageIndex = safePageIndex;
@@ -7226,7 +7557,7 @@
     }
 
     function renderTraceFlatTable(items) {
-      const { groups } = buildTraceDataPageGroups(null, items);
+      const { groups } = getTraceTableView(items);
       const totalPages = Math.max(1, groups.length);
       const safePageIndex = Math.max(0, Math.min(traceDataPageIndex, totalPages - 1));
       traceDataPageIndex = safePageIndex;
@@ -7237,7 +7568,7 @@
       const rows = pageItems.length ? pageItems.map(({ item, traceIndex }) => {
         const rowHint = traceItemHasRowIndex(item) ? `第 ${Number(item.row_index) + 1} 行` : `第 ${Number(traceIndex) + 1} 项`;
         const fieldText = item.field || item.source_file || `数据 ${Number(traceIndex) + 1}`;
-        const valueText = item.value || item.search_text || item.quote || "";
+        const valueText = getTraceDisplayValue(item);
         const rowTraceIndices = [Number(traceIndex)];
         const rowPayload = buildTraceVisibleRowPayload([fieldText], [valueText], traceItemHasRowIndex(item) ? Number(item.row_index) : null);
         const rowUid = `flat:${group?.kind || "all"}:${group?.sourceIndex ?? -1}:${traceIndex}`;
@@ -7249,7 +7580,7 @@
           <tr${trAttrs}>
             <td class="trace-row-head">${renderTraceRowLocateButton(rowHint, rowTraceIndices, rowPayload, rowUid)}</td>
             <td>${item.field || item.source_file ? escapeHtml(fieldText) : ui.span(fieldText, `Data ${Number(traceIndex) + 1}`)}</td>
-            <td>${renderTraceValueButton(traceIndex, { ...item, value: valueText }, "trace-data-btn")}</td>
+            <td>${renderTraceValueButton(traceIndex, item, "trace-data-btn")}</td>
             <td>${actionHtml}</td>
           </tr>
         `;
@@ -7328,6 +7659,7 @@
 
       const bodyRows = previewTable ? Array.from(previewTable.querySelectorAll("tbody tr")) : [];
       const targetRow = bodyRows.find(row => {
+        if (row.dataset.resultTask && item.task_id && row.dataset.resultTask !== item.task_id) return false;
         const cells = row.querySelectorAll("td");
         if (cells.length < 2) return false;
         const fieldText = String(cells[0].textContent || "").trim();
@@ -7342,9 +7674,10 @@
     function syncTraceEditToCurrentResults(item, newValue) {
       if (!item) return;
       const field = String(item.field || item.label || "").trim();
-      const rowIndex = traceItemHasRowIndex(item) ? Number(item.row_index) : -1;
+      const rowIndex = traceItemHasRowIndex(item) ? Number(item.localRowIndex ?? item.row_index) : -1;
 
       currentResults.forEach(resultItem => {
+        if (item.task_id && item.task_id !== resultItem.task_id) return;
         const result = resultItem && resultItem.result ? resultItem.result : null;
         if (!result) return;
 
@@ -7354,8 +7687,8 @@
           }
         }
 
-        if (result.fields && field && result.fields[field]) {
-          if (typeof result.fields[field] === "object") {
+        if (result.fields && field && Object.hasOwn(result.fields, field)) {
+          if (result.fields[field] && typeof result.fields[field] === "object") {
             result.fields[field].value = newValue;
           } else {
             result.fields[field] = newValue;
@@ -7391,6 +7724,7 @@
       item.value = newValue;
       item.display_value = newValue;
       item.__edited = true;
+      if (traceTableView) traceTableView.search = null;
 
       syncTraceEditToPreviewTable(item, newValue);
       syncTraceEditToCurrentResults(item, newValue);
@@ -7520,6 +7854,7 @@
     }
 
     function renderTraceLocator(fallbackRows = []) {
+      traceTableView = null;
       const bundle = collectTraceBundleFromCurrentResults();
       currentTraceItems = bundle.items.length ? bundle.items : buildFallbackTraceItemsFromRows(fallbackRows);
 
@@ -7803,6 +8138,8 @@
     function findTraceSearchMatches(query) {
       const tokens = getTraceSearchTokens(query);
       if (!tokens.length) return [];
+      const view = currentTraceItems.length ? getTraceTableView() : null;
+      if (view?.search?.query === query) return view.search.matches;
 
       const metadataMatches = (currentTraceItems || []).map((item, traceIndex) => {
         const score = scoreTraceSearchMatch(item, traceIndex, tokens, query);
@@ -7820,12 +8157,15 @@
         };
       }).filter(Boolean).sort((a, b) => b.score - a.score || a.rowIndex - b.rowIndex || a.cellIndex - b.cellIndex);
 
+      if (metadataMatches.length && view) view.search = { query, matches: metadataMatches };
       return metadataMatches.length ? metadataMatches : findVisibleTraceTableMatches(query);
     }
 
     function markTraceSearchMatches(matches) {
       if (!traceDataList) return;
       traceDataList.querySelectorAll(".trace-search-match").forEach(el => el.classList.remove("trace-search-match"));
+      const visible = new Map(Array.from(traceDataList.querySelectorAll("[data-trace-index]"),
+        node => [Number(node.dataset.traceIndex), node]));
       (matches || []).forEach(match => {
         if (match?.kind === "visible") {
           if (match.rowElement) match.rowElement.classList.add("trace-search-match");
@@ -7833,7 +8173,7 @@
           return;
         }
         if (match?.kind === "trace" && Number.isInteger(Number(match.traceIndex))) {
-          const btn = traceDataList.querySelector(`[data-trace-index="${Number(match.traceIndex)}"]`);
+          const btn = visible.get(Number(match.traceIndex));
           if (btn) {
             btn.classList.add("trace-search-match");
             const row = btn.closest("tr");
@@ -7954,7 +8294,7 @@
     function getTraceItemRowPeers(item) {
       if (!item || !traceItemHasRowIndex(item)) return [];
       const rowIndex = Number(item.row_index);
-      return (currentTraceItems || []).filter(peer => peer && Number(peer.row_index) === rowIndex);
+      return getTraceTableView().rowPeers.get(rowIndex) || [];
     }
 
     function getTraceItemContextTokens(item) {
@@ -8961,37 +9301,48 @@
       }
     }
 
+    function renderResultPreview(rowCount, columnCount, render) {
+      // Save and edit always use the full table. Delay its DOM allocation while
+      // users are browsing source pages or exporting in simple mode.
+      if (!previewPanel.classList.contains("show") && !currentDocumentEdit.loaded &&
+          (rowCount > 200 || rowCount * columnCount > 4000)) {
+        pendingResultPreview = render;
+      } else {
+        render();
+      }
+    }
+
     function renderResults() {
-      const traceListEl = document.querySelector("#tracePanel .trace-list");
+      pendingResultPreview = null;
 
       const rowModeItems = currentResults.filter(item => item.result && item.result.mode === "rows");
       if (rowModeItems.length > 0) {
         currentResultMode = "rows";
         currentRowData = rowModeItems.flatMap(item => item.result.rows || []);
-        const mergedColumns = [];
+        const mergedColumns = new Set();
         rowModeItems.forEach(item => {
-          (item.result.columns || []).forEach(col => { if (col && !mergedColumns.includes(col)) mergedColumns.push(col); });
+          (item.result.columns || []).forEach(col => { if (col) mergedColumns.add(col); });
           (item.result.rows || []).forEach(row => {
-            Object.keys(row || {}).forEach(col => { if (col && !mergedColumns.includes(col)) mergedColumns.push(col); });
+            Object.keys(row || {}).forEach(col => { if (col) mergedColumns.add(col); });
           });
         });
-        currentRowColumns = mergedColumns;
+        currentRowColumns = Array.from(mergedColumns);
         currentSourceFile = rowModeItems[0].result.source_file || "";
         currentSourceColumns = rowModeItems[0].result.source_columns || [];
         currentSourceHeaderMap = rowModeItems[0].result.source_header_map || {};
 
-        renderRowsTable(currentRowColumns, currentRowData);
-        activatePreviewEditTable(ui.msg(`已生成 ${currentRowData.length} 行、${currentRowColumns.length} 列结果，可直接预览和编辑。`, `${ui.count(currentRowData.length, "row")} and ${ui.count(currentRowColumns.length, "column")} ready to preview and edit.`));
+        renderResultPreview(currentRowData.length, currentRowColumns.length, () => {
+          renderRowsTable(currentRowColumns, currentRowData);
+          activatePreviewEditTable(ui.msg(`已生成 ${currentRowData.length} 行、${currentRowColumns.length} 列结果，可直接预览和编辑。`, `${ui.count(currentRowData.length, "row")} and ${ui.count(currentRowColumns.length, "column")} ready to preview and edit.`));
+        });
 
         renderTraceLocator();
         return;
       }
 
       currentResultMode = "fields";
-      const rows = [];
-      currentResults.forEach(item => {
-        rows.push(...normalizeTaskResult(item.task_id, item.result));
-      });
+      const fieldRows = () => currentResults.flatMap(item => normalizeTaskResult(item.task_id, item.result));
+      const rows = fieldRows();
 
       if (!rows.length) {
         renderTraceLocator([]);
@@ -9005,8 +9356,10 @@
 
       renderTraceLocator(rows);
 
-      renderFieldsTable(rows);
-      activatePreviewEditTable(ui.msg(`已生成 ${rows.length} 条字段结果，可直接预览和编辑。`, `${ui.count(rows.length, "field")} ready to preview and edit.`));
+      renderResultPreview(rows.length, 4, () => {
+        renderFieldsTable(pendingResultPreview ? fieldRows() : rows);
+        activatePreviewEditTable(ui.msg(`已生成 ${rows.length} 条字段结果，可直接预览和编辑。`, `${ui.count(rows.length, "field")} ready to preview and edit.`));
+      });
     }
 
     function getPreviewTableData() {
@@ -9044,6 +9397,254 @@
       });
       return { headers, rows };
     }
+
+    // The preview belongs to a specific file and task selection. A newer run
+    // invalidates it even if the user reselects a template with the same name.
+    const mappingRuleKey = "a23.template-rules.v1";
+    const mappingUI = id => document.getElementById("mapping" + id);
+    let mappingReview = null;
+
+    function resetTemplateMapping() {
+      mappingReview = null;
+      mappingUI("Panel").classList.add("hidden");
+      mappingUI("Editor").classList.add("hidden");
+      mappingUI("Retry").classList.add("hidden");
+      mappingUI("Rows").innerHTML = "";
+      mappingUI("Search").value = "";
+      mappingUI("ReviewOnly").checked = false;
+      ui.set(mappingUI("Message"), "");
+    }
+
+    function mappingIsCurrent(review = mappingReview) {
+      return review && review.run === activeRun && review.file === activeOutputTemplateFile &&
+        review.ids === currentTaskIds.join(",") && hasExportableResults();
+    }
+
+    function localMappingRules() {
+      const rules = JSON.parse(localStorage.getItem(mappingRuleKey) || "[]");
+      if (!Array.isArray(rules)) throw new Error();
+      return rules.filter(rule => typeof rule?.schema === "string" && Array.isArray(rule.choices) &&
+        rule.choices.every(pair => Array.isArray(pair) && pair.length === 2 && pair.every(v => typeof v === "string")));
+    }
+
+    function manageMappingRule(action) {
+      const view = mappingReview;
+      if (!mappingIsCurrent(view) || !view.targets || view.run.exporting) return;
+      const message = mappingUI("Message");
+      try {
+        const rules = localMappingRules();
+        const saved = rules.find(rule => rule.schema === view.schema);
+        const others = rules.filter(rule => rule.schema !== view.schema);
+        if (action === "reuse") {
+          if (!saved || saved.choices.some(([target, source]) =>
+            !view.targetSet.has(target) || (source && !view.sourceSet.has(source)))) {
+            ui.set(message, ui.msg("规则中的字段与本次结果不一致，未应用。", "The saved rule no longer matches these fields. No changes were made."));
+            return;
+          }
+          view.overrides = new Map(saved.choices);
+          invalidateMappedDownload(view);
+          ui.set(message, ui.msg("已应用本地规则，请核对后填充。", "Local rule applied. Review before filling."));
+        } else if (action === "save") {
+          if (!view.overrides.size || view.conflicts) return;
+          localStorage.setItem(mappingRuleKey, JSON.stringify([...others, { schema: view.schema, choices: [...view.overrides] }]));
+          view.saved = true;
+          ui.set(message, ui.msg("规则已保存。相同类型和目标字段的模板可复用。", "Rule saved for templates with the same format and target fields."));
+        } else {
+          if (others.length) localStorage.setItem(mappingRuleKey, JSON.stringify(others));
+          else localStorage.removeItem(mappingRuleKey);
+          view.saved = false;
+          ui.set(message, ui.msg("已删除本地规则，本次选择仍保留。", "Local rule deleted. Current choices are unchanged."));
+        }
+        view.page = 0;
+        renderTemplateMapping();
+      } catch (_) {
+        ui.set(message, ui.msg("无法访问本地规则。仍可手动调整并下载。", "Local rules are unavailable. You can still adjust and download."));
+      }
+    }
+
+    function mappingStatusText(status) {
+      const labels = {
+        exact: ["精确匹配", "Exact"], normalized: ["格式归一匹配", "Normalized"],
+        mixed: ["按行匹配不同来源", "Sources vary by row"],
+        synonym: ["同义匹配", "Synonym"], ambiguous: ["歧义待确认", "Ambiguous"],
+        unmatched: ["未匹配", "Unmatched"], manual: ["手动指定", "Manual"],
+        skipped: ["已跳过", "Skipped"], conflict: ["来源重复", "Source conflict"]
+      };
+      return ui.choose(...(labels[status] || labels.unmatched));
+    }
+
+    function renderTemplateMapping() {
+      const view = mappingReview;
+      if (!mappingIsCurrent(view) || !view.targets) return;
+      const query = mappingUI("Search").value.trim().toLowerCase();
+      const reviewOnly = mappingUI("ReviewOnly").checked;
+      const selected = view.targets.map(item => view.overrides.get(item.target) ?? item.source);
+      const used = new Map();
+      const conflicts = new Set();
+      selected.forEach((source, index) => {
+        if (!source) return;
+        if (used.has(source)) {
+          const previous = used.get(source);
+          // Repeated automatic placeholders can share a source in Word.
+          if (view.overrides.has(view.targets[previous].target) || view.overrides.has(view.targets[index].target)) {
+            conflicts.add(index);
+            conflicts.add(previous);
+          }
+        } else used.set(source, index);
+      });
+      let pending = 0;
+      const filtered = [];
+      view.targets.forEach(({ target, status }, index) => {
+        const source = selected[index];
+        if (view.overrides.has(target)) status = source ? "manual" : "skipped";
+        if (conflicts.has(index)) status = "conflict";
+        const unresolved = ["unmatched", "ambiguous", "conflict"].includes(status);
+        if (unresolved) pending++;
+        if ((!reviewOnly || unresolved) && (!query || [target, source].some(v => v.toLowerCase().includes(query)))) {
+          filtered.push({ index, source, target, status, unresolved });
+        }
+      });
+      view.conflicts = conflicts.size;
+      const total = view.targets.length, skipped = view.skippedTasks;
+      ui.set(mappingUI("Summary"), ui.msg(
+        `共 ${total} 个目标字段，${pending} 个待确认，手动调整 ${view.overrides.size} 个。` +
+          (skipped ? `另有 ${skipped} 个任务无可用结果。` : "") +
+          (conflicts.size ? "请为重复的来源选择其他字段或跳过。" : ""),
+        `${total} target fields · ${pending} need review · ${view.overrides.size} manual changes.` +
+          (skipped ? ` Tasks without usable results: ${skipped}.` : "") +
+          (conflicts.size ? " Resolve repeated sources by selecting another field or skipping one." : "")));
+      const size = 10, pages = Math.max(1, Math.ceil(filtered.length / size));
+      view.page = Math.max(0, Math.min(pages - 1, view.page));
+      const options = view.sources.map((source, i) => `<option value="${i}">${escapeHtml(source)}</option>`).join("");
+      const busy = Boolean(view.run.exporting);
+      view.busy = busy;
+      const rows = filtered.slice(view.page * size, (view.page + 1) * size);
+      mappingUI("Rows").innerHTML = rows.map(({ index, target, status, unresolved }) => {
+        const item = view.targets[index];
+        const candidates = item.candidates || [];
+        const suggestion = item.source || (candidates.length ? candidates.join(" / ") : ui.choose("暂无匹配", "No match"));
+        const label = ui.choose("自动", "Auto") + " · " + suggestion;
+        return `<tr class="${unresolved ? "mapping-review" : ""}"><td><select data-map-index="${index}"
+          aria-label="${escapeHtml(ui.choose("选择来源", "Choose source") + " → " + target)}" ${busy ? "disabled" : ""}>
+          <option value="auto">${escapeHtml(label)}</option>
+          <option value="skip">${ui.choose("不填此字段", "Skip this field")}</option>${options}</select></td>
+          <td>${escapeHtml(target)}</td><td class="mapping-tag">${mappingStatusText(status)}</td></tr>`;
+      }).join("") || `<tr><td colspan="3">${ui.choose("没有符合条件的字段。", "No matching fields.")}</td></tr>`;
+      for (const select of mappingUI("Rows").querySelectorAll("select")) {
+        const item = view.targets[Number(select.dataset.mapIndex)];
+        const choice = view.overrides.get(item.target);
+        select.value = choice === undefined ? "auto" : choice === "" ? "skip" : String(view.sources.indexOf(choice));
+      }
+      mappingUI("Pager").classList.toggle("hidden", pages === 1);
+      mappingUI("Prev").disabled = view.page === 0;
+      mappingUI("Next").disabled = view.page + 1 >= pages;
+      ui.set(mappingUI("Page"), ui.msg(`第 ${view.page + 1} / ${pages} 页`, `Page ${view.page + 1} of ${pages}`));
+      mappingUI("Reuse").disabled = mappingUI("Forget").disabled = busy || !view.saved;
+      mappingUI("Reset").disabled = busy || !view.overrides.size;
+      mappingUI("Save").disabled = busy || !view.overrides.size || Boolean(view.conflicts);
+      mappingUI("Download").disabled = mappingUI("PreviewFilled").disabled = busy || Boolean(view.conflicts);
+      mappingUI("PreviewFilled").classList.toggle("hidden", currentMode() !== "pro");
+    }
+
+    function invalidateMappedDownload(view) {
+      // A previous fill no longer represents the choices on screen. Leave
+      // separately edited documents and other output formats alone.
+      if (view.filledUrl && currentDownloadUrl === view.filledUrl) {
+        currentDownloadUrl = "";
+        showExportNotice(null);
+        updateMenuAvailability();
+      }
+    }
+
+    function changeMappingSelection(index, value) {
+      const view = mappingReview;
+      if (!mappingIsCurrent(view) || view.run.exporting || !view.targets?.[index]) return;
+      const name = view.targets[index].target;
+      if (value === "auto") view.overrides.delete(name);
+      else if (value === "skip") view.overrides.set(name, "");
+      else if (view.sources[value] !== undefined) view.overrides.set(name, view.sources[value]);
+      invalidateMappedDownload(view);
+      ui.set(mappingUI("Message"), "");
+      renderTemplateMapping();
+    }
+
+    async function previewTemplateMapping() {
+      const file = activeOutputTemplateFile;
+      if (!hasExportableResults() || !file || !activeRun) return false;
+      resetTemplateMapping();
+      const view = { run: activeRun, file, ids: currentTaskIds.join(","), page: 0, overrides: new Map(), loading: true };
+      mappingReview = view;
+      mappingUI("Panel").classList.remove("hidden");
+      ui.set(mappingUI("File"), ui.msg(file.name, file.name));
+      ui.set(mappingUI("Message"), ui.msg("正在读取模板字段…", "Reading template fields…"));
+      const form = new FormData();
+      form.append("task_ids", view.ids);
+      form.append("template_file", file);
+      try {
+        const data = await apiJson(API_BASE + "/autofill/preview", { method: "POST", body: form });
+        if (mappingReview !== view || !mappingIsCurrent(view)) return false;
+        if (!Array.isArray(data?.sources) || !Array.isArray(data.targets) || !data.targets.length) {
+          throw ui.error("模板中没有可填字段。", "The template has no writable fields.");
+        }
+        view.loading = false;
+        view.sources = data.sources;
+        view.sourceSet = new Set(data.sources);
+        view.targets = data.targets;
+        view.skippedTasks = data.skipped_tasks || 0;
+        view.targetSet = new Set(data.targets.map(item => item.target));
+        view.schema = JSON.stringify([getOutputTemplateKind(file), [...view.targetSet].sort()]);
+        try { view.saved = localMappingRules().some(rule => rule.schema === view.schema); } catch (_) { view.saved = false; }
+        ui.set(mappingUI("Message"), view.saved
+          ? ui.msg("找到同类模板的本地规则，可点击“应用本地规则”后核对。", "A saved rule is available. Apply it to review your choices.")
+          : ui.msg("请先核对映射，再填充模板。", "Review the mappings before filling the template."));
+        mappingUI("Editor").classList.remove("hidden");
+        renderTemplateMapping();
+        mappingUI("Panel").scrollIntoView?.({ block: "nearest" });
+        return true;
+      } catch (error) {
+        if (mappingReview !== view || !mappingIsCurrent(view)) return false;
+        view.loading = false;
+        ui.set(mappingUI("Message"), ui.failure("映射预览失败", "Mapping preview failed", error));
+        mappingUI("Retry").classList.remove("hidden");
+        mappingUI("Panel").scrollIntoView?.({ block: "nearest" });
+        return false;
+      }
+    }
+
+    mappingUI("Rows").addEventListener("change", event => {
+      if (event.target.dataset.mapIndex !== undefined) changeMappingSelection(Number(event.target.dataset.mapIndex), event.target.value);
+    });
+    for (const action of ["Save", "Reuse", "Forget"]) {
+      mappingUI(action).addEventListener("click", () => manageMappingRule(action.toLowerCase()));
+    }
+    for (const [name, event] of [["Search", "input"], ["ReviewOnly", "change"]]) {
+      mappingUI(name).addEventListener(event, () => {
+        if (!mappingReview) return;
+        mappingReview.page = 0;
+        renderTemplateMapping();
+      });
+    }
+    for (const [name, step] of [["Prev", -1], ["Next", 1]]) {
+      mappingUI(name).addEventListener("click", () => {
+        if (!mappingReview) return;
+        mappingReview.page += step;
+        renderTemplateMapping();
+        mappingUI("Grid").scrollTop = 0;
+      });
+    }
+    for (const id of ["languageSelect", "llmGatewayLanguageSelect"]) {
+      document.getElementById(id).addEventListener("change", renderTemplateMapping);
+    }
+    mappingUI("Reset").addEventListener("click", () => {
+      if (!mappingReview || mappingReview.run.exporting) return;
+      mappingReview.overrides.clear();
+      invalidateMappedDownload(mappingReview);
+      ui.set(mappingUI("Message"), "");
+      renderTemplateMapping();
+    });
+    mappingUI("Retry").addEventListener("click", previewTemplateMapping);
+    mappingUI("Download").addEventListener("click", () => handleOutputDownload("auto"));
+    mappingUI("PreviewFilled").addEventListener("click", () => handleOutputDownload("auto", true));
 
     const OUTPUT_FORMAT_META = {
       auto: { label: "自动匹配模板", ext: "", endpoint: "" },
@@ -9138,6 +9739,9 @@
       }
 
       simpleExportBtn.disabled = !hasTask || Boolean(activeRun?.exporting);
+      if (hasTask && mappingReview?.targets && mappingReview.busy !== Boolean(activeRun?.exporting)) {
+        renderTemplateMapping();
+      }
       proExportBtn.disabled = simpleExportBtn.disabled;
       if (outputDownloadBtn) outputDownloadBtn.disabled = simpleExportBtn.disabled;
       if (outputOpenBtn) outputOpenBtn.disabled = !hasTask || !currentDownloadUrl;
@@ -9148,9 +9752,26 @@
       });
     }
 
-    async function handleOutputDownload(format = currentOutputFormat) {
+    async function handleOutputDownload(format = currentOutputFormat, previewOnly = false) {
       const run = activeRun;
       if (!hasExportableResults() || !run || run.exporting) return;
+      if (run.restored && run.templateName && !activeOutputTemplateFile) {
+        alert(ui.choose(`请先重新选择原模板“${run.templateName}”。`, `Reselect the original template “${run.templateName}” first.`));
+        resumeTemplateBtn.scrollIntoView?.({ block: "nearest" });
+        return;
+      }
+      const useTemplate = activeOutputTemplateFile && isTemplateCompatibleWithFormat(activeOutputTemplateFile, format);
+      if (useTemplate) {
+        if (!mappingIsCurrent() || !mappingReview.targets) {
+          if (!mappingIsCurrent() || !mappingReview.loading) await previewTemplateMapping();
+          return;
+        }
+        if (mappingReview.conflicts) {
+          mappingUI("Panel").scrollIntoView?.({ block: "nearest" });
+          alert(ui.choose("请先解决重复的来源字段。", "Resolve source conflicts before filling."));
+          return;
+        }
+      }
       run.exporting = true;
       try {
         updateOutputPanelState("正在生成下载链接...");
@@ -9161,12 +9782,20 @@
           updateOutputPanelState();
           return;
         }
+        if (previewOnly) {
+          await loadCurrentResultIntoDocEditor({ silent: true });
+          if (run === activeRun) showPanel("previewPanel");
+          return;
+        }
         updateOutputPanelState("已生成下载链接，正在打开文件。");
         await downloadResult(currentDownloadUrl, run);
       } catch (error) {
         if (run !== activeRun) return;
         updateOutputPanelState(ui.failure("导出失败", "Export failed", error));
-        alert(ui.text(ui.failure("导出失败", "Export failed", error)));
+        const message = useTemplate
+          ? ui.failure("提取已完成，但导出失败", "Extraction complete. Export failed", error)
+          : ui.failure("导出失败", "Export failed", error);
+        alert(ui.text(message));
       } finally {
         run.exporting = false;
         if (run === activeRun) updateOutputPanelState();
@@ -9210,10 +9839,19 @@
       const shouldUseTemplate = Boolean(styleFile && (requested === "auto" || isTemplateCompatibleWithFormat(styleFile, requested)));
 
       if (shouldUseTemplate) {
+        // Initial completion shows a read-only mapping. A separate user
+        // action is required before generating the first filled document.
+        if (loadPreview) {
+          await previewTemplateMapping();
+          return;
+        }
         const form = new FormData();
         const batch = currentTaskIds.length > 1;
         form.append(batch ? "task_ids" : "task_id", currentTaskIds.join(","));
         form.append("template_file", styleFile);
+        if (mappingReview?.overrides.size) {
+          form.append("mapping", JSON.stringify(Object.fromEntries(mappingReview.overrides)));
+        }
         const res = await apiJson(`${API_BASE}/autofill${batch ? "/batch" : ""}`, {
           method: "POST",
           body: form
@@ -9222,6 +9860,7 @@
         const downloadUrl = res?.download_url ? `${API_BASE}${res.download_url}` : "";
         assertDownloadUrlMatchesTemplate(downloadUrl, outputTemplateKind, styleFile);
         currentDownloadUrl = downloadUrl;
+        if (mappingIsCurrent()) mappingReview.filledUrl = downloadUrl;
         showExportNotice(templateSummaryMessage(res));
       } else if (requested === "auto" && !styleFile && outputTemplateKind === "docx_default") {
         currentDownloadUrl = buildDirectExportUrl("docx");
@@ -9257,12 +9896,42 @@
       return documentErrorText(reason || result.message || "Unknown error");
     }
 
+    function filterBatchFiles() {
+      const jobs = activeRun?.jobs || [];
+      const selected = batchStatusFilter.value || "all";
+      const query = batchFileSearch.value.trim().toLowerCase();
+      const lines = [];
+      for (const job of jobs) {
+        const status = taskFailed(job) ? "failed" : taskSucceeded(job) ? "succeeded" : "pending";
+        if (selected !== "all" && selected !== status) continue;
+        const name = jobFilename(job);
+        const reason = status === "failed" ? taskFailureReason(job.result) : "";
+        if (query && !(name + " " + reason).toLowerCase().includes(query)) continue;
+        const label = status === "failed" ? ui.choose("失败", "Failed")
+          : status === "succeeded" ? ui.choose("成功", "Succeeded")
+          : job.task_id ? ui.choose("待完成", "Pending") : ui.choose("等待提交", "Queued");
+        lines.push(`${name} — ${label}${reason ? " · " + reason : ""}`);
+      }
+      ui.set(batchMatchCount, ui.msg(`显示 ${lines.length} / ${jobs.length} 个文件`, `Showing ${lines.length} of ${jobs.length} files`));
+      batchFailures.classList.toggle("failed", selected === "failed" && lines.length > 0);
+      const text = lines.join("\n") || ui.choose("没有符合条件的文件。", "No files match these filters.");
+      if (batchFailures.textContent !== text) batchFailures.textContent = text;
+    }
+
+    batchFileSearch.addEventListener("input", filterBatchFiles);
+    batchStatusFilter.addEventListener("change", filterBatchFiles);
+
     function refreshBatchFeedback() {
       const jobs = activeRun?.jobs || [];
-      const show = jobs.length > 1 && jobs.every(job => job.task_id) && runState !== "idle";
+      const show = jobs.length > 1 && runState !== "idle" && runState !== "stopped"
+        && (runState !== "error" || jobs.some(job => job.task_id));
       batchFeedback.classList.toggle("hidden", !show);
       if (!show) {
         ui.set(batchSummary, "");
+        batchStatusFilter.value = "all";
+        batchFileSearch.value = "";
+        batchProgress.value = 0;
+        ui.set(batchMatchCount, "");
         batchFailures.textContent = "";
         batchActions.classList.add("hidden");
         retryFailedBtn.disabled = exportSuccessfulBtn.disabled = true;
@@ -9276,10 +9945,12 @@
       ui.set(batchSummary, scope
         ? ui.msg(`仅导出成功的 ${count} 个文件，已排除 ${failed.length} 个失败文件。`, `Export includes only ${ui.count(count, "successful file")}. Failed files excluded: ${failed.length}.`)
         : ui.msg(`共 ${jobs.length} 个文件，成功 ${count} 个，失败 ${failed.length} 个，待完成 ${pending} 个。`, `${ui.count(jobs.length, "file")} · ${count} succeeded · ${failed.length} failed · ${pending} pending`));
-      batchFailures.textContent = failed.map(job => `${job.file.name} — ${taskFailureReason(job.result)}`).join("\n");
+      batchProgress.max = jobs.length;
+      batchProgress.value = count + failed.length;
+      filterBatchFiles();
       batchActions.classList.toggle("hidden", !review);
-      retryFailedBtn.disabled = !review;
-      exportSuccessfulBtn.disabled = !review || !count;
+      retryFailedBtn.disabled = !review || Boolean(activeRun.restored && failed.some(job => !job.result.readError));
+      exportSuccessfulBtn.disabled = !review || !count || Boolean(activeRun.restored && activeRun.templateName && !activeOutputTemplateFile);
       exportSuccessfulBtn.classList.toggle("hidden", !count);
       ui.set(exportSuccessfulBtn, ui.msg(`仅导出成功的 ${count} 个文件`, `Export only ${ui.count(count, "successful file")}`));
     }
@@ -9289,7 +9960,9 @@
     }
 
     retryFailedBtn.addEventListener("click", async () => {
-      if (runState !== "error" || retryFailedBtn.disabled || !activeRun?.batchOptions) return;
+      if (runState !== "error" || retryFailedBtn.disabled || !activeRun) return;
+      const failed = activeRun.jobs.filter(job => taskFailed(job) && !job.result.readError);
+      if (failed.length && (!activeRun.batchOptions || failed.some(job => !job.file))) return;
       const run = { ...activeRun, timer: null, pauseVersion: 0 };
       activeRun = run;
       runState = "running";
@@ -9297,7 +9970,6 @@
       refreshProgress();
       try {
         // A failed GET does not mean parsing failed. Recheck its existing ID.
-        const failed = run.jobs.filter(job => taskFailed(job) && !job.result.readError);
         if (failed.length) await submitBatch(run, failed);
         if (run !== activeRun) return;
         for (const job of run.jobs) {
@@ -9316,6 +9988,7 @@
       currentTaskIds = jobs.map(job => job.task_id);
       currentResults = jobs.map(({ task_id, result }) => ({ task_id, result }));
       renderResults();
+      run.approved = jobs.length < run.jobs.length ? currentTaskIds.slice() : null;
       progress = 100;
       runState = "done";
       refreshProgress();
@@ -9323,7 +9996,7 @@
     }
 
     exportSuccessfulBtn.addEventListener("click", async () => {
-      if (runState !== "error" || exportSuccessfulBtn.disabled || !activeRun?.batchOptions) return;
+      if (runState !== "error" || exportSuccessfulBtn.disabled || !activeRun) return;
       const run = activeRun;
       try {
         currentBatchId = "";
@@ -9337,6 +10010,7 @@
     function stopTracking() {
       if (runState !== "running" && runState !== "paused") return;
       clearInterval(activeRun.timer);
+      forgetBatchRecord();
       activeRun = null;
       runState = "stopped";
       progress = 0;
@@ -9345,11 +10019,11 @@
     }
 
     function pollTasks(mode, run) {
-      progress = Math.max(5, Math.round(run.jobs.filter(taskSucceeded).length / run.jobs.length * 100));
+      progress = Math.max(5, run.restored ? progress : 0, Math.round(run.jobs.filter(taskSucceeded).length / run.jobs.length * 100));
       refreshProgress();
 
       let pending = false;
-      run.timer = setInterval(async () => {
+      async function checkResults() {
         if (run !== activeRun || runState !== "running" || pending) return;
         pending = true;
         // Even a quick pause and resume invalidates the outstanding response.
@@ -9366,7 +10040,7 @@
               }
               return result;
             } catch (error) {
-              if (!run.batchOptions) throw error;
+              if (run.jobs.length === 1) throw error;
               if (error.status === 404) return { status: "error", message: "Task not found." };
               return { status: "error", readError: ui.failure("读取任务结果失败", "Could not read result", error) };
             }
@@ -9388,6 +10062,15 @@
           progress = Math.max(10, Math.min(99, Math.round((doneCount / total) * 100)));
           if (failed.length && doneCount + failed.length === total) {
             clearInterval(run.timer);
+            // Reuse an explicitly approved subset only if every selected ID still matches.
+            if (run.approved) {
+              const accepted = run.jobs.filter(taskSucceeded);
+              if (accepted.length === run.approved.length && accepted.every((job, i) => job.task_id === run.approved[i])) {
+                publishResults(run, accepted);
+                return;
+              }
+              run.approved = null;
+            }
             runState = "error";
             refreshProgress();
             if (total === 1) alert(ui.text(ui.failure("解析失败", "Parsing failed", taskFailureReason(failed[0].result))));
@@ -9399,8 +10082,9 @@
 
           if (doneCount === total) {
             clearInterval(run.timer);
-            run.exporting = true;
+            run.exporting = !run.restored;
             publishResults(run, run.jobs);
+            if (run.restored) return;
             try {
               await buildDownloadUrl(mode);
               if (!stale() && mode === "pro") await retainSuccessfulHistoryFiles();
@@ -9423,7 +10107,9 @@
         } finally {
           pending = false;
         }
-      }, 1500);
+      }
+      run.timer = setInterval(checkResults, 1500);
+      if (run.restored) void checkResults();
     }
 
     document.querySelectorAll("[data-doc-cmd]").forEach(btn => {
@@ -9567,8 +10253,10 @@
       }
 
       const run = { pauseVersion: 0, mode, jobs: files.map(file => ({ file, task_id: "", result: null })) };
+      forgetBatchRecord();
       activeRun = run;
       try {
+        resetTemplateMapping();
         extractionStarted = true;
         updateMenuAvailability();
         resetProgressView();
@@ -9947,6 +10635,7 @@
     const cfg = await saveConfig();
     if (!cfg) return;
     document.body.classList.remove("llm-gateway-active");
+    restoreBatchAfterLogin();
     updateCurrentModelChip();
     const model = `${cfg.provider_type} / ${cfg.provider} / ${cfg.model}`;
     setStatus(ui.msg(`已进入网站：${model}`, `Using ${model}`), "ok");
@@ -10114,6 +10803,7 @@
     state.testedRevision = state.revision;
     state.savedRevision = state.revision;
     document.body.classList.remove("llm-gateway-active");
+    restoreBatchAfterLogin();
     const model = `${cfg.provider_type} / ${cfg.provider} / ${cfg.model}`;
     setStatus(ui.msg(`已读取本地模型配置，跳过配置：${model}`, `Using saved model settings: ${model}`), "ok");
     return true;

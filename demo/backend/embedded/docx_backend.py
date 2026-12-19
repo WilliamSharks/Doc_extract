@@ -16,7 +16,7 @@ del _shared_name
 
 from fastapi import UploadFile as docx_UploadFile, File as docx_File, Form as docx_Form, Depends as docx_Depends, HTTPException as docx_HTTPException, BackgroundTasks as docx_BackgroundTasks
 from backend.api_security import create_app
-from backend import file_storage as storage, word_template
+from backend import file_storage as storage, template_matching, word_template
 from backend.template_matching import match_headers, normalize_header
 from backend.parser import DocumentReadError, word_row_values
 from backend.llm_gateway import public_task_result, redact_model_text, task_result_json
@@ -1608,23 +1608,38 @@ def docx_build_docx_table_group_routes(rows_data, doc):
             'unmatched_groups': [bucket[0][field] for key, bucket in grouped.items() if labels.count(key) != 1]}
 
 
-def docx__fill_template_rows(doc, rows, stats, *, grouped=None):
-    # Evaluate each labelled table against its own columns, including reordered
-    # headers. Once groups are identified, never pour unmatched groups into it.
+def docx__table_layout(doc, rows, *, grouped=None, allow_unmatched=False):
+    """Select destinations and original row indices before applying manual bindings."""
     routing = docx_build_docx_table_group_routes(rows, doc) if grouped is not False else {}
     field = routing.get('group_field')
+    tables = []
     if grouped or field:
+        buckets = {}
+        for index, row in enumerate(rows):
+            buckets.setdefault(normalize_header(row.get(field)), []).append(index)
         for route in routing['routes']:
-            bucket = [row for row in rows if normalize_header(row.get(field)) == normalize_header(route['label'])]
+            indices = buckets[normalize_header(route['label'])]
             table = doc.tables[route['table_index']]
-            target = word_template.detect_table(table, docx_union_row_columns(bucket))
+            fields = dict.fromkeys(k for i in indices for k in rows[i])
+            target = word_template.detect_table(table, fields, allow_unmatched=allow_unmatched)
             if target:
-                word_template.write_rows(table, target, bucket, stats)
-        return {**routing, 'mode': 'grouped_tables'}
-    target = docx_detect_best_docx_write_target(doc, rows)
+                tables.append((table, target, indices))
+        return {**routing, 'mode': 'grouped_tables'}, tables
+    target = docx_detect_best_docx_write_target(doc, rows, allow_unmatched=allow_unmatched)
     if target['table_index'] is not None:
-        word_template.write_rows(doc.tables[target['table_index']], target, rows, stats)
-    return target
+        tables.append((doc.tables[target['table_index']], target, range(len(rows))))
+    return target, tables
+
+
+def docx__write_tables(tables, rows, stats):
+    for table, target, indices in tables:
+        word_template.write_rows(table, target, [rows[i] for i in indices], stats)
+
+
+def docx__fill_template_rows(doc, rows, stats, *, grouped=None):
+    details, tables = docx__table_layout(doc, rows, grouped=grouped)
+    docx__write_tables(tables, rows, stats)
+    return details
 
 
 def docx__fill_table_file(template_path, output_path, rows_data, grouped):
@@ -2101,12 +2116,11 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
                     return
                 final_result['rows'] = filtered_rows
                 if template_headers and filtered_rows:
-                    aligned_rows, text_header_map = docx__align_text_rows_to_template_headers(filtered_rows, template_headers)
-                    if aligned_rows:
-                        final_result['rows'] = aligned_rows
-                        final_result['columns'] = docx_union_row_columns(aligned_rows)
-                        final_result['template_headers'] = template_headers
-                        final_result['template_header_map'] = text_header_map
+                    # Keep the original labels so preview can distinguish an
+                    # actual exact match from a synonym or an unfilled column.
+                    final_result['columns'] = docx_union_row_columns(filtered_rows)
+                    final_result['template_headers'] = template_headers
+                    final_result['template_header_map'] = match_headers(template_headers, final_result['columns'])
                 final_result['source_file_type'] = 'text_document'
                 final_result['preprocess'] = {'requirement_filtering': filter_diag}
                 final_result['user_requirement'] = user_requirement
@@ -2271,11 +2285,7 @@ async def docx_batch_export_excel(task_ids: str, db: docx_Session=docx_Depends(d
     docx_save_dataframe_to_excel_with_format(combined_df, output_path, user_requirement=combined_requirement, format_config=docx_parse_table_format_instructions(combined_requirement))
     return docx_FileResponse(output_path, filename=docx_os.path.basename(output_path))
 
-@docx_app.post('/autofill')
-async def docx_auto_fill_template(task_id: str=docx_Form(...), template_file: docx_UploadFile=docx_File(...), db: docx_Session=docx_Depends(docx_get_db)):
-    name = storage.safe_filename(template_file.filename)
-    if name.lower().endswith('.xlsx'):
-        return await _excel_shared.excel_auto_fill_template(task_id=task_id, template_file=template_file, db=db)
+def docx__prepare_word_template(task_id, template_file, db, *, allow_unmatched):
     storage.validate_upload(template_file, {'.docx'})
     task = db.get(docx_ParseTask, task_id)
     if not task or not task.result_json:
@@ -2284,20 +2294,56 @@ async def docx_auto_fill_template(task_id: str=docx_Form(...), template_file: do
         raise docx_HTTPException(409, word_template.INVALID_DATA)
     rows_mode, rows, count = word_template.read_data(
         task.result_json, docx_get_full_rows_or_error, docx_apply_requirement_filters)
-    # Reading the upload stream directly avoids staging a second template file.
     doc = word_template.load_template(template_file.file)
-    stats = word_template.FillStats()
     try:
-        if rows_mode:
-            docx__fill_template_rows(doc, rows, stats)
-            if not stats.hits and len(rows) == 1 and not doc.tables:
-                word_template.fill_fields(doc, rows[0], stats)
-        else:
+        if not rows_mode or (len(rows) == 1 and not doc.tables):
+            targets = word_template.field_targets(doc)
+            if targets:
+                return doc, rows, count, None, targets
+        _, tables = docx__table_layout(doc, rows, allow_unmatched=allow_unmatched)
+        targets = list(dict.fromkeys(name for table, target, _ in tables
+                                    for name in word_template.table_targets(table, target)))
+        return doc, rows, count, tables, targets
+    except (ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError, RecursionError):
+        raise docx_HTTPException(422, word_template.UNREADABLE) from None
+
+
+def docx__placeholder_names(tables, targets):
+    placeholders = set(targets) if tables is None else {
+        name for _, target, _ in tables for names in target['tokens_by_column'].values() for name in names}
+    return placeholders.intersection(targets)
+
+
+def docx_preview_template(task_id, template_file, db):
+    _, rows, _, tables, targets = docx__prepare_word_template(task_id, template_file, db, allow_unmatched=True)
+    if not targets:
+        raise docx_HTTPException(400, word_template.NO_MATCH)
+    sources = list(dict.fromkeys(key for row in rows for key in row))
+    return template_matching.mapping_preview(sources, targets, placeholders=docx__placeholder_names(tables, targets))
+
+
+@docx_app.post('/autofill')
+async def docx__auto_fill_route(task_id: str=docx_Form(...), template_file: docx_UploadFile=docx_File(...),
+                                mapping: str=docx_Form(""), db: docx_Session=docx_Depends(docx_get_db)):
+    return await docx_auto_fill_template(task_id, template_file, db, mapping=template_matching.parse_mapping(mapping))
+
+
+async def docx_auto_fill_template(task_id, template_file, db, *, mapping: dict[str, str] | None = None):
+    name = storage.safe_filename(template_file.filename)
+    if name.lower().endswith('.xlsx'):
+        storage.validate_upload(template_file, {'.xlsx'})
+        return _excel_shared.excel_fill_single_template(task_id, template_file, db, mapping=mapping)
+    doc, rows, count, tables, targets = docx__prepare_word_template(
+        task_id, template_file, db, allow_unmatched=bool(mapping))
+    stats = word_template.FillStats(overrides=mapping or {})
+    if mapping:
+        rows = template_matching.apply_mapping(rows, targets, mapping,
+                                               placeholders=docx__placeholder_names(tables, targets))
+    try:
+        if tables is None:
             word_template.fill_fields(doc, rows[0], stats)
-            if not stats.hits and not stats.expected and doc.tables:
-                docx__fill_template_rows(doc, rows, stats)
-    except docx_HTTPException:
-        raise
+        else:
+            docx__write_tables(tables, rows, stats)
     except (ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError, RecursionError):
         raise docx_HTTPException(422, word_template.UNREADABLE) from None
     if not stats.hits:

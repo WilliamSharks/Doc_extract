@@ -96,15 +96,164 @@ class BatchExportTests(unittest.TestCase):
         response = self.client.get("/export/excel/batch", params={"batch_id": "unknown"})
         self.assertEqual(response.status_code, 404)
 
-    def fill_excel(self, ids, book):
+    def fill_excel(self, ids, book, *, mapping=None, preview=False):
         if isinstance(book, Workbook):
             buffer = BytesIO()
             book.save(buffer)
             book.close()
             book = buffer.getvalue()
-        path = "/autofill" if len(ids) == 1 else "/autofill/batch"
+        path = "/autofill/preview" if preview else "/autofill" if len(ids) == 1 else "/autofill/batch"
         data = {"task_id" if len(ids) == 1 else "task_ids": ",".join(ids)}
+        if mapping is not None:
+            data["mapping"] = mapping if isinstance(mapping, str) else json.dumps(mapping)
         return self.client.post(path, data=data, files={"template_file": ("form.xlsx", book)})
+
+    def test_template_preview_explains_matches_and_does_not_write_or_leak_values(self):
+        fields = {"城市": "private city", "Amount": 12, "Order No.": "private order",
+                  "Customer name": "Alice", "Client name": "Bob", "Extra": 42}
+        task = self.create_task("parsed", {"fields": fields})
+        form = Workbook()
+        form.active.append(["City", "Amount", "ORDER_NO", "客户", "项目", "Computed"])
+        form.active["F2"] = "=B2*2"
+        file = BytesIO()
+        form.save(file)
+        form.close()
+        response = self.fill_excel([task], file.getvalue(), preview=True)
+        response.raise_for_status()
+        info = response.json()
+        self.assertEqual(info["sources"], list(fields))
+        self.assertEqual(info["format"], "xlsx")
+        self.assertEqual([(t["target"], t["source"], t["status"]) for t in info["targets"]], [
+            ("City", "城市", "synonym"), ("Amount", "Amount", "exact"), ("ORDER_NO", "Order No.", "normalized"),
+            ("客户", "", "ambiguous"), ("项目", "", "unmatched")])
+        self.assertEqual(info["targets"][3]["candidates"], ["Customer name", "Client name"])
+        self.assertNotIn("Alice", response.text)
+        self.assertNotIn("private", response.text)
+        self.assertEqual(os.listdir(os.environ["HISTORY_FILE_DIR"]), [])
+        result = self.fill_excel([task], file.getvalue(), mapping={"客户": "Client name", "项目": "Extra", "Amount": ""})
+        sheet = self.read_filled(result)
+        self.assertEqual(list(sheet.values)[1], ("private city", None, "private order", "Bob", "42", "=B2*2"))
+        self.assertEqual(result.json()["fill_summary"]["missing_fields"], [])
+        self.assertEqual(self.fill_excel([task], file.getvalue(), preview=True).json(), info)
+
+    def test_custom_placeholder_mapping_handles_false_zero_and_explicit_skip(self):
+        task = self.create_task("parsed", {"fields": {"X": 0, "Y": {"value": False}, "City": "old"}})
+        template = Workbook()
+        template.active["B1"] = "{City} · {{自定义}} · ｛开票｝"
+        template.active.merge_cells("B1:D1")
+        file = BytesIO()
+        template.save(file)
+        template.close()
+        info = self.fill_excel([task], file.getvalue(), preview=True).json()
+        self.assertEqual([t["target"] for t in info["targets"]], ["City", "自定义", "开票"])
+        sheet = self.read_filled(self.fill_excel([task], file.getvalue(), mapping={"City": "", "自定义": "X", "开票": "Y"}))
+        self.assertEqual(sheet["B1"].value, "{City} · 0 · False")
+        self.assertIn("B1:D1", sheet.merged_cells)
+
+    def test_invalid_or_stale_mapping_cannot_write_an_export(self):
+        task = self.create_task("parsed", {"fields": {"City": "Wuhan", "Name": "private"}})
+        for bad in ["{", "[]", '{"City": "Name", "City": "City"}', {"Absent": "Name"},
+                    {"City": "Not in source"}, {"City": False}, {"City": "Name", "Total": "Name"}]:
+            with self.subTest(mapping=bad):
+                template = Workbook()
+                template.active.append(["City", "Total"])
+                response = self.fill_excel([task], template, mapping=bad)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("Invalid field mapping", response.json()["detail"])
+                self.assertNotIn("private", response.text)
+        self.assertEqual(os.listdir(os.environ["HISTORY_FILE_DIR"]), [])
+
+    def test_preview_distinguishes_per_row_sources_from_ambiguous_choices(self):
+        ids = [self.create_task("parsed", {"fields": fields}) for fields in [
+            {"City": "A", "Customer name": "One"}, {"城市": "B", "Client name": "Two"},
+            {"城市": "C", "Customer name": "Three", "Client name": "Four"}]]
+        form = Workbook()
+        form.active.append(["City", "客户"])
+        file = BytesIO()
+        form.save(file)
+        form.close()
+        info = self.fill_excel(ids, file.getvalue(), preview=True).json()
+        self.assertEqual(info["targets"], [
+            {"target": "City", "source": "", "status": "mixed", "candidates": ["City", "城市"]},
+            {"target": "客户", "source": "", "status": "ambiguous", "candidates": ["Customer name", "Client name"]}])
+        sheet = self.read_filled(self.fill_excel(ids, file.getvalue()))
+        self.assertEqual(list(sheet.values)[1:], [("A", "One"), ("B", "Two"), ("C", None)])
+
+    def test_batch_override_matches_only_chosen_source_in_original_order(self):
+        first = self.create_task("parsed", {"fields": {"Name": "not selected", "Owner": "A"}})
+        second = self.create_task("parsed", {"fields": {"Name": "not selected"}})
+        third = self.create_task("parsed", {"mode": "rows", "rows": [{"Owner": "B"}, {"Owner": "C"}]})
+        ids = [first, "missing", second, third]
+        template = Workbook()
+        template.active.append(["Name", "Notes"])
+        file = BytesIO()
+        template.save(file)
+        template.close()
+        preview = self.fill_excel(ids, file.getvalue(), preview=True).json()
+        self.assertEqual(preview["sources"], ["Name", "Owner"])
+        self.assertEqual(preview["skipped_tasks"], 1)
+        result = self.fill_excel(ids, file.getvalue(), mapping={"Name": "Owner"})
+        sheet = self.read_filled(result)
+        self.assertEqual([cell.value for cell in sheet["A"]], ["Name", "A", "B", "C"])
+        self.assertEqual(result.json()["export_summary"]["items"],
+                         [{"index": 2, "reason": "missing"}, {"index": 3, "reason": "template_mismatch"}])
+
+    def test_model_rows_retain_original_labels_and_single_values_for_correction(self):
+        from backend.embedded.excel_backend import excel_coerce_parsed_template_result_to_rows
+        from backend.embedded.pdf_backend import pdf_coerce_parsed_template_result_to_rows
+
+        rows = [{"城市": "Wuhan", "Raw": {"value": 0, "quote": "private quote"}},
+                None, {"Raw": False}, {"Raw": None}]
+        ids = []
+        for convert, data in [(excel_coerce_parsed_template_result_to_rows, rows),
+                              (pdf_coerce_parsed_template_result_to_rows, {"records": rows})]:
+            record = convert(data, ["City", "Total"], "test")
+            self.assertEqual(record["columns"], ["城市", "Raw"])
+            self.assertEqual(record["rows"], [{"城市": "Wuhan", "Raw": "0"}, {"Raw": "False"}])
+            self.assertEqual(record["template_skipped_rows"], 2)
+            ids.append(self.create_task("parsed", record))
+        template = Workbook()
+        template.active.append(["City", "Total"])
+        response = self.fill_excel(ids, template, mapping={"Total": "Raw"})
+        sheet = self.read_filled(response)
+        self.assertEqual(list(sheet.values)[1:], [("Wuhan", "0"), (None, "False")] * 2)
+        self.assertEqual(response.json()["fill_summary"]["skipped_rows"], 4)
+
+    def test_pdf_supplement_keeps_correctable_columns_and_compares_aliases(self):
+        from backend.embedded import pdf_backend
+
+        pages = [{"page": 3, "text": "城市 武汉 收入 1234 城市 上海 收入 5678"}]
+        base = [{"城市": "武汉", "收入": "1234", "原始列": "retain"}, {"原始列": "A"}, {"原始列": "B"}]
+        extra = [{"城市": "武汉", "收入": "1234"}, {"城市": "上海", "收入": "5678"}]
+        with patch.dict(os.environ, {"PDF_COMPLETENESS_ALWAYS": "1"}), \
+             patch.object(pdf_backend, "pdf__extract_pdf_pages_for_completeness", return_value=pages), \
+             patch.object(pdf_backend, "pdf__extract_aligned_pdf_table_rows", return_value=([], {})), \
+             patch.object(pdf_backend, "pdf__analyze_pdf_text_chunk_with_openai_sdk", return_value=json.dumps(extra)):
+            result = pdf_backend.pdf_maybe_improve_pdf_completeness(
+                "source.pdf", "source.pdf", "offline", "", ["City", "Revenue"], {}, {"mode": "rows", "rows": base})
+        self.assertEqual(result["rows"], [*base, {"City": "上海", "Revenue": "5678"}])
+        self.assertIn("原始列", result["columns"])
+
+    def test_extraction_with_template_preserves_unmatched_columns_for_mapping(self):
+        source, form = Workbook(), Workbook()
+        source.active.append(["城市", "原始值", "另一个值"])
+        source.active.append(["北京", 20, 30])
+        form.active.append(["City", "Value"])
+        files = []
+        for key, book in [("files", source), ("template_file", form)]:
+            buffer = BytesIO()
+            book.save(buffer)
+            book.close()
+            files.append((key, (key + ".xlsx", buffer.getvalue())))
+        batch = self.client.post("/llm/parse/batch", files=files)
+        batch.raise_for_status()
+        task = batch.json()["tasks"][0]["task_id"]
+        template = files[1][1][1]
+        preview = self.fill_excel([task], template, preview=True)
+        preview.raise_for_status()
+        self.assertEqual(preview.json()["sources"], ["城市", "原始值", "另一个值"])
+        sheet = self.read_filled(self.fill_excel([task], template, mapping={"Value": "另一个值"}))
+        self.assertEqual(list(sheet.values)[1], ("北京", "30"))
 
     def read_filled(self, response):
         response.raise_for_status()

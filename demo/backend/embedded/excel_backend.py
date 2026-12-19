@@ -5,7 +5,7 @@ from backend.llm_gateway import resolve_backend_engine as _a23_resolve_backend_e
 from fastapi import UploadFile as excel_UploadFile, File as excel_File, Form as excel_Form, Depends as excel_Depends, HTTPException as excel_HTTPException, BackgroundTasks as excel_BackgroundTasks
 from backend.api_security import create_app
 from backend import file_storage as storage
-from backend.template_matching import align_rows, detail_rows, is_blank, match_headers, restore_measures
+from backend.template_matching import apply_mapping, align_rows, detail_rows, is_blank, mapping_preview, match_headers, restore_measures
 from backend.parser import (
     DocumentReadError, TEXT_EXTENSIONS, read_docx_file, read_text_file, require_document_text, word_row_values,
 )
@@ -2167,19 +2167,38 @@ def excel_coerce_rows_to_template(rows_data, template_headers):
     return [{header: row.get(header, '') for header in template_headers}
             for row in align_rows(rows_data, template_headers) if row]
 
-def excel_coerce_parsed_template_result_to_rows(parsed_data: excel_JsonType, template_headers: excel_List[str], filename: str, engine_name: str='DeepSeek') -> excel_Dict[str, excel_Any]:
-    if isinstance(parsed_data, list):
-        rows = excel_coerce_rows_to_template(parsed_data, template_headers)
-        return {'mode': 'rows', 'columns': template_headers, 'rows': rows, 'source_file': filename,
-                'template_skipped_rows': len(parsed_data) - len(rows)}
+
+def excel_template_source_rows(parsed_data, filename):
+    """Keep source labels until fill, unwrapping values without exposing quotes."""
     if isinstance(parsed_data, dict):
-        for key in ['data', 'rows', 'items', 'records']:
-            candidate = parsed_data.get(key)
-            if isinstance(candidate, list):
-                rows = excel_coerce_rows_to_template(candidate, template_headers)
-                if rows:
-                    return {'mode': 'rows', 'columns': template_headers, 'rows': rows, 'source_file': filename,
-                            'template_skipped_rows': len(candidate) - len(rows)}
+        parsed_data = next((parsed_data[k] for k in ('data', 'rows', 'items', 'records')
+                            if isinstance(parsed_data.get(k), list) and parsed_data[k]), None)
+    if not isinstance(parsed_data, list):
+        return None
+    rows = []
+    columns = {}
+    for item in parsed_data:
+        if not isinstance(item, dict):
+            continue
+        row = {}
+        for key, value in item.items():
+            if not isinstance(key, str) or not key.strip():
+                continue
+            if isinstance(value, dict):
+                value = value.get('value')
+            row[key] = '' if value is None else str(value).strip()
+        if any(row.values()):
+            columns.update(dict.fromkeys(row))
+            rows.append(row)
+    return {'mode': 'rows', 'columns': list(columns), 'rows': rows, 'source_file': filename,
+            'template_skipped_rows': len(parsed_data) - len(rows)}
+
+
+def excel_coerce_parsed_template_result_to_rows(parsed_data: excel_JsonType, template_headers: excel_List[str], filename: str, engine_name: str='DeepSeek') -> excel_Dict[str, excel_Any]:
+    records = excel_template_source_rows(parsed_data, filename)
+    if records is not None:
+        return records
+    if isinstance(parsed_data, dict):
         template_to_candidate = match_headers(template_headers, parsed_data)
         fields: excel_Dict[str, excel_Dict[str, str]] = {}
         for header in template_headers:
@@ -2293,9 +2312,8 @@ def _template_rows(item):
     return [fields]
 
 
-def _write_template_records(ws, records, engine_name):
-    """Keep the record-to-task boundaries until the actual writes are known."""
-    from bisect import bisect_right
+def _template_plan(ws, records):
+    """Resolve the physical layout before applying any user edits to field names."""
     from backend.excel_template import template_headers
 
     sources = {}
@@ -2305,18 +2323,55 @@ def _write_template_records(ws, records, engine_name):
         labels = item.get('columns') or excel_union_row_columns(source)
         if not isinstance(labels, list) or not all(isinstance(label, str) for label in labels):
             raise excel_HTTPException(409, 'The saved result is missing or damaged. Retry extraction for this file.')
-        sources.update(dict.fromkeys(labels))
+        for row in source:
+            sources.update(dict.fromkeys(row))
         groups.append((item, source, labels))
     info = template_headers(ws, sources)
     headers = info['headers']
     names, cells = excel_collect_placeholders_from_workbook(ws.parent, ws.title)
-    rows, ends = [], []
-    omitted = 0
     # Scalar forms have one destination per placeholder. Detail tables have
     # one destination per row, including batches made up only of field tasks.
-    has_detail = bool(match_headers(headers, sources))
+    has_detail = len(headers) >= 2 or bool(match_headers(headers, sources))
     mixed = bool(names and has_detail and all(cell.row < info['row_index'] for cell, _ in cells))
     form = bool(names) and not mixed
+    targets = list(names)
+    if not form:
+        for header, col in zip(headers, info['column_indices']):
+            cell = ws._cells.get((info['row_index'] + 1, col))
+            if cell is None or cell.data_type != 'f':
+                targets.append(header)
+    return groups, info, names, cells, form, sources, list(dict.fromkeys(targets))
+
+
+def excel_preview_template(records, template_file):
+    wb = excel_open_template_workbook(template_file.file)
+    try:
+        groups, *_, sources, targets = _template_plan(wb.worksheets[0], records)
+        if not targets:
+            raise excel_HTTPException(400, 'No placeholders or matching column headers found in the template.')
+        rows = (row for _, group, _ in groups for row in group)
+        return mapping_preview(sources, targets, rows=rows)
+    finally:
+        wb.close()
+
+
+def _write_template_records(ws, records, engine_name, mapping=None):
+    """Keep the record-to-task boundaries until the actual writes are known."""
+    from bisect import bisect_right
+
+    groups, info, names, cells, form, sources, targets = _template_plan(ws, records)
+    if mapping:
+        revised = []
+        for item, source, _ in groups:
+            mapped = apply_mapping(source, targets, mapping, sources=sources)
+            revised.append((item, mapped, excel_union_row_columns(mapped)))
+        groups = revised
+    excluded = {key for key, value in (mapping or {}).items() if not value}
+    names = [name for name in names if name not in excluded]
+    headers = [header for header in info['headers'] if header not in excluded]
+    columns_by_header = dict(zip(info['headers'], info['column_indices']))
+    rows, ends = [], []
+    omitted = 0
     for item, source, columns in groups:
         skipped = item.get('template_skipped_rows', 0)
         if isinstance(skipped, int) and skipped > 0:
@@ -2335,12 +2390,12 @@ def _write_template_records(ws, records, engine_name):
         if any(cell.data_type == 'f' for cell in ws._cells.values()):
             restore_measures(rows, headers)
         filled = excel_fill_rows_into_template_by_ai_mapping(
-            ws, rows, headers, info['row_index'], engine_name, column_indices=info['column_indices'])
+            ws, rows, headers, info['row_index'], engine_name, column_indices=[columns_by_header[h] for h in headers])
     if not filled.get('header_hits') and not filled.get('placeholder_hits'):
         raise excel_HTTPException(400, 'No placeholders or matching column headers found in the template.')
 
     used = {bisect_right(ends, index) for index in filled.pop('written_indices')}
-    if mixed:
+    if names and not form:
         # Only contributing tasks can supply common fields above the detail
         # table. Conflicting customers or dates must not overwrite each other.
         fixed = _fill_form(names, cells, [row for i in sorted(used) for row in groups[i][1]])
@@ -2354,12 +2409,12 @@ def _write_template_records(ws, records, engine_name):
     return filled
 
 
-def excel_autofill_excel_flex(template_path: str, output_path: str, payload: dict, engine_name: str) -> dict:
+def excel_autofill_excel_flex(template_path: str, output_path: str, payload: dict, engine_name: str, *, mapping=None) -> dict:
     wb = excel_open_template_workbook(template_path)
     try:
         ws = wb.worksheets[0]
         records = payload['records'] if payload.get('mode') == 'batch' else [payload]
-        diagnostics = _write_template_records(ws, records, engine_name)
+        diagnostics = _write_template_records(ws, records, engine_name, mapping)
         diagnostics['formatting'] = excel_apply_table_format_instructions_to_workbook(
             wb, user_requirement=str(payload.get('user_requirement') or ''),
             format_config=payload.get('format_instructions'), header_row_index=diagnostics['template_header_row_index'],
@@ -2511,11 +2566,11 @@ def excel_background_parse_task(task_id: str, file_path: str, engine_name: str, 
             if template_headers and filtered_rows:
                 if excel_is_task_cancelled(db, task_id):
                     return
-                # Source rows are already in workbook order. Sorting by a
-                # non-unique value can regroup distinct, repeated records.
-                aligned = excel_parse_excel_with_llm(excel_payload, filename, engine_name, user_requirement,
-                                                     template_headers, template_header_to_standard)
-                final_result.update(aligned, template_header_row_index=template_row_index,
+                # Save original field names and unmatched columns for the mapping
+                # editor. Project onto the template only when the user fills it.
+                final_result.update(template_headers=template_headers,
+                                    template_header_map=match_headers(template_headers, excel_payload['columns']),
+                                    template_header_row_index=template_row_index,
                                     template_header_to_standard=template_header_to_standard,
                                     excel_header_row_index=excel_payload.get('header_row_index'))
                 if excel_is_task_cancelled(db, task_id):
@@ -2780,6 +2835,10 @@ async def excel_auto_fill_template(task_id: str=excel_Form(...), template_file: 
     if template_file.filename.lower().endswith('.docx'):
         from .docx_backend import docx_auto_fill_template
         return await docx_auto_fill_template(task_id=task_id, template_file=template_file, db=db)
+    return excel_fill_single_template(task_id, template_file, db)
+
+
+def excel_template_record(task_id, db):
     task = db.get(excel_ParseTask, task_id)
     if not task or not task.result_json:
         raise excel_HTTPException(404, 'Task not found or results not ready.')
@@ -2790,16 +2849,20 @@ async def excel_auto_fill_template(task_id: str=excel_Form(...), template_file: 
     if (task.status not in {'parsed', 'completed'} or not isinstance(data, dict)
             or data.get('mode', 'fields') not in ('fields', 'rows')):
         raise excel_HTTPException(409, 'The saved result is missing or damaged. Retry extraction for this file.')
-    return _save_filled_template(data, template_file, task_id)
+    return data
 
 
-def _save_filled_template(payload, template_file, task_id=''):
+def excel_fill_single_template(task_id, template_file, db, mapping=None):
+    return _save_filled_template(excel_template_record(task_id, db), template_file, task_id, mapping=mapping)
+
+
+def _save_filled_template(payload, template_file, task_id='', *, mapping=None):
     name = storage.safe_filename(template_file.filename)
     token = excel_uuid.uuid4().hex[:12]
     filename = f'{task_id}_Filled_{token}_{name}' if task_id else f'Combined_Results_{token}_{name}'
     output = str(storage.history_path(filename))
     storage.validate_upload(template_file, {'.xlsx'})
-    result = excel_autofill_excel_flex(template_file.file, output, payload, engine_name='DeepSeek')
+    result = excel_autofill_excel_flex(template_file.file, output, payload, engine_name='DeepSeek', mapping=mapping)
     summary = {key: result.get(key, 0) for key in ('written_rows', 'skipped_rows', 'incomplete_rows', 'protected_cells')}
     summary['missing_fields'] = result.get('missing_fields', [])
     response = {'message': 'Template filled successfully.', 'download_url': f'/download/{filename}', 'fill_summary': summary}
@@ -2822,10 +2885,10 @@ async def excel_batch_auto_fill_template(task_ids: str=excel_Form(...), template
     return excel_fill_batch_template(task_results, template_file)
 
 
-def excel_fill_batch_template(task_results: list[dict], template_file: excel_UploadFile):
+def excel_fill_batch_template(task_results: list[dict], template_file: excel_UploadFile, *, mapping=None):
     payload = {'mode': 'batch', 'records': task_results,
                'user_requirement': '\n'.join(dict.fromkeys(str(item.get('user_requirement') or '') for item in task_results))}
-    return _save_filled_template(payload, template_file)
+    return _save_filled_template(payload, template_file, mapping=mapping)
 
 @excel_app.get('/favicon.ico')
 async def excel_favicon():

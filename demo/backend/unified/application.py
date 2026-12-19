@@ -103,7 +103,7 @@ from backend.file_storage import (
 from backend.local_config import PROJECT_ROOT, delete_model_settings, save_provider
 from backend.model_endpoint import model_http_client, validate_base_url
 from backend.parser import DocumentReadError, read_text_file
-from backend.template_matching import detail_rows
+from backend.template_matching import detail_rows, parse_mapping
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 from pathlib import Path
@@ -2552,21 +2552,54 @@ async def download_file(filename: str):
     return download_history_file(filename)
 
 
+@app.post("/autofill/preview")
+def preview_template_mapping(
+    template_file: UploadFile = File(...),
+    task_ids: str = Form(""),
+    task_id: str = Form(""),
+    db: Session = Depends(main_excel.get_db),
+):
+    """Read the same records and template layout as filling, without writing a file."""
+    validate_upload(template_file, TEMPLATE_TYPES)
+    ids = _normalize_task_ids_value(task_ids or task_id)
+    if not ids:
+        raise HTTPException(400, "No task IDs provided.")
+    word = use_main_docx(template_file)
+    skipped = 0
+    if word:
+        if len(ids) != 1:
+            raise HTTPException(400, "Batch templates must be .xlsx files.")
+        preview = main_docx.preview_template(ids[0], template_file, db)
+    else:
+        if len(ids) == 1:
+            records = [main_excel.template_record(ids[0], db)]
+        else:
+            results, summary = _batch_export_data(",".join(ids), db)
+            records = [data for _, _, data in results]
+            skipped = summary["skipped"]
+        preview = main_excel.preview_template(records, template_file)
+    return {**preview, "format": "docx" if word else "xlsx", "skipped_tasks": skipped}
+
+
 @app.post("/autofill")
 async def auto_fill_template(
     task_id: str = Form(...),
     template_file: UploadFile = File(...),
+    mapping: str = Form(""),
     db: Session = Depends(main_excel.get_db)
 ):
+    overrides = parse_mapping(mapping)
     if use_main_docx(template_file):
-        return await main_docx.auto_fill_template(task_id=task_id, template_file=template_file, db=db)
-    return await main_excel.auto_fill_template(task_id=task_id, template_file=template_file, db=db)
+        return await main_docx.auto_fill_template(task_id=task_id, template_file=template_file, db=db, mapping=overrides)
+    validate_upload(template_file, {".xlsx"})
+    return main_excel.fill_single_template(task_id, template_file, db, overrides)
 
 
 @app.post("/autofill/batch")
 async def batch_auto_fill_template(
     task_ids: str = Form(...),
     template_file: UploadFile = File(...),
+    mapping: str = Form(""),
     db: Session = Depends(main_excel.get_db)
 ):
     validate_upload(template_file, TEMPLATE_TYPES)
@@ -2574,7 +2607,7 @@ async def batch_auto_fill_template(
         raise HTTPException(400, "Batch templates must be .xlsx files.")
     results, summary = _batch_export_data(task_ids, db)
     payloads = [data for _, _, data in results]
-    result = main_excel.fill_batch_template(payloads, template_file)
+    result = main_excel.fill_batch_template(payloads, template_file, mapping=parse_mapping(mapping))
     unmatched = result.pop("skipped_tasks", [])
     if unmatched:
         summary["exported"] -= len(unmatched)

@@ -3,6 +3,7 @@
 
 源 PDF 通过 pdfplumber 提取文本和表格，模板支持 .xlsx 和 .pdf，导出为 .xlsx。"""
 from backend.llm_gateway import resolve_backend_engine as _a23_resolve_backend_engine, task_error_message
+from backend.template_matching import align_rows
 
 # The legacy monolith intentionally shared a number of helpers by directly
 # referring to ``excel_*`` globals. Import those prefixed names into this module
@@ -1147,16 +1148,10 @@ def pdf_convert_fields_payload_to_template_rows(fields_payload: pdf_Dict[str, pd
 pdf_coerce_rows_to_template = excel_coerce_rows_to_template  # shared identical helper
 
 def pdf_coerce_parsed_template_result_to_rows(parsed_data: pdf_JsonType, template_headers: pdf_List[str], filename: str, engine_name: str='DeepSeek') -> pdf_Dict[str, pdf_Any]:
-    if isinstance(parsed_data, list):
-        rows = pdf_coerce_rows_to_template(parsed_data, template_headers)
-        return {'mode': 'rows', 'columns': template_headers, 'rows': rows, 'source_file': filename}
+    records = excel_template_source_rows(parsed_data, filename)
+    if records is not None:
+        return records
     if isinstance(parsed_data, dict):
-        for key in ['data', 'rows', 'items', 'records']:
-            candidate = parsed_data.get(key)
-            if isinstance(candidate, list):
-                rows = pdf_coerce_rows_to_template(candidate, template_headers)
-                if rows:
-                    return {'mode': 'rows', 'columns': template_headers, 'rows': rows, 'source_file': filename}
         candidate_keys = [str(k).strip() for k in parsed_data.keys() if str(k).strip()]
         normalized_key_map = {pdf_normalize_label(k): k for k in candidate_keys}
         template_to_candidate = pdf_smart_match_labels(template_headers, candidate_keys, engine_name)
@@ -1522,17 +1517,21 @@ def pdf__validate_supplement_rows(rows: pdf_List[pdf_Dict[str, pdf_Any]], source
 def pdf__merge_rows_additive(base_rows: pdf_List[pdf_Dict[str, pdf_Any]], supplement_rows: pdf_List[pdf_Dict[str, pdf_Any]], headers: pdf_List[str]=None) -> pdf_Tuple[pdf_List[pdf_Dict[str, pdf_Any]], int]:
     merged: pdf_List[pdf_Dict[str, pdf_Any]] = []
     seen = set()
-    for row in base_rows or []:
-        if not isinstance(row, dict):
-            continue
-        item = {str(k).strip(): str(v or '').strip() for k, v in row.items() if str(k).strip()}
-        if headers:
-            item = {h: item.get(h, '') for h in headers}
-        sig = pdf__row_signature_for_dedupe(item, headers)
-        if sig in seen:
-            continue
-        seen.add(sig)
-        merged.append(item)
+    # Compare supplements on template fields only. Never replace original
+    # records with that projection or collapse distinct unmatched rows.
+    if headers:
+        merged = [row for row in base_rows or [] if isinstance(row, dict)]
+        seen = {pdf__row_signature_for_dedupe(row, headers) for row in align_rows(merged, headers)}
+    else:
+        for row in base_rows or []:
+            if not isinstance(row, dict):
+                continue
+            item = {str(k).strip(): str(v or '').strip() for k, v in row.items() if str(k).strip()}
+            sig = pdf__row_signature_for_dedupe(item, headers)
+            if sig in seen:
+                continue
+            seen.add(sig)
+            merged.append(item)
     added = 0
     for row in supplement_rows or []:
         if not isinstance(row, dict):
@@ -1593,7 +1592,11 @@ def pdf__analyze_pdf_text_chunk_with_openai_sdk(chunk_text: str, engine_name: st
 
 def pdf__coerce_chunk_parsed_to_result(parsed_data: pdf_JsonType, template_headers: pdf_List[str], filename: str, engine_name: str) -> pdf_Dict[str, pdf_Any]:
     if template_headers:
-        return pdf_coerce_parsed_template_result_to_rows(parsed_data, template_headers, filename, engine_name=engine_name)
+        result = pdf_coerce_parsed_template_result_to_rows(parsed_data, template_headers, filename, engine_name=engine_name)
+        if result.get('rows'):
+            result['rows'] = pdf_coerce_rows_to_template(result['rows'], template_headers)
+            result['columns'] = template_headers
+        return result
     try:
         return pdf_detect_structured_rows(parsed_data, filename)
     except Exception:
@@ -1759,8 +1762,8 @@ def pdf_maybe_improve_pdf_completeness(file_path: str, filename: str, engine_nam
     improved = dict(current_result)
     improved['mode'] = 'rows'
     if template_headers:
-        improved['columns'] = template_headers
-        improved['rows'] = [{h: str(row.get(h, '')).strip() for h in template_headers} for row in merged_rows]
+        improved['columns'] = pdf_union_row_columns(merged_rows)
+        improved['rows'] = merged_rows
     else:
         columns = improved.get('columns') or pdf_union_row_columns(merged_rows)
         if not improved.get('columns') and not has_page_field and '来源页码' in columns and 'Source page' not in columns:

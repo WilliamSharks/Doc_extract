@@ -11,6 +11,7 @@ const scripts = Array.from(html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi
 const elementIds = new Set(Array.from(html.matchAll(/\bid="([\w-]+)"/g), match => match[1]));
 const cacheKey = 'a23.llm.gateway.config';
 const languageKey = 'a23.ui.language';
+const resumeKey = 'a23.batch.resume.v1';
 const sessionPath = '/auth/local-session';
 const statusPath = '/llm/config/status';
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -51,7 +52,8 @@ function model() {
   return { ...item, internal_only: true, provider_configs: { kimi: { ...item, internal_only: true } } };
 }
 
-async function openPage(url, { config = model(), bootstrap = true, cookies = true, savedStorage } = {}) {
+async function openPage(url, { config = model(), bootstrap = true, cookies = true, savedStorage,
+                               savedSession, readTask, beforeGateway } = {}) {
   const elements = new Map();
   function field(id) {
     if (!elementIds.has(id)) return null;
@@ -76,7 +78,7 @@ async function openPage(url, { config = model(), bootstrap = true, cookies = tru
   const location = new URL(url);
   const manualToken = randomUUID(), modelKey = randomUUID();
   const local = savedStorage || storage([[cacheKey, JSON.stringify({ provider: 'obsolete', api_key: modelKey })]]);
-  const session = storage([['a23.access.token', manualToken]]);
+  const session = savedSession || storage([['a23.access.token', manualToken]]);
   const calls = [];
   let cookieIssued = false;
   const ready = () => Boolean(config && (config.provider_type === 'local' || config.has_api_key));
@@ -97,6 +99,7 @@ async function openPage(url, { config = model(), bootstrap = true, cookies = tru
       return reply(401, { detail: 'A valid access token is required.' });
     }
     if (route === statusPath) return reply(200, { exists: !!config, model_ready: ready(), config });
+    if (readTask && /^\/task\/[^/]+\/result$/.test(route)) return reply(200, await readTask(route.split('/')[2]));
     if (route === '/llm/test') return reply(200, { ok: true });
     if (route === '/llm/config/save') {
       const input = JSON.parse(options.body);
@@ -132,11 +135,12 @@ async function openPage(url, { config = model(), bootstrap = true, cookies = tru
   for (const symbol of ['const ui = (', 'function apiFetch(', 'function refreshProgress(', 'function bindGateway(']) {
     const script = scripts.find(code => code.includes(symbol));
     assert.ok(script);
+    if (symbol === 'function bindGateway(') beforeGateway?.(page);
     vm.runInContext(script, page);
   }
   await tick();
   return {
-    apiFetch: page.apiFetch, field, calls, local, manualToken, modelKey, document, dialogs,
+    apiFetch: page.apiFetch, field, calls, local, session, manualToken, modelKey, document, dialogs,
     evaluate: code => vm.runInContext(code, page),
     select(id, value) { field(id).value = value; field(id).dispatchEvent(new Event('change')); },
     inGateway: () => body.classes.has('llm-gateway-active'),
@@ -249,8 +253,8 @@ test('switching languages preserves running progress, user content and extracted
 });
 
 // Drive the page's real upload, polling and export handlers with a manual clock.
-async function extractionPage(mode = 'pro') {
-  const page = await openPage('http://localhost/');
+async function extractionPage(mode = 'pro', savedStorage) {
+  const page = await openPage('http://localhost/', { savedStorage });
   const timers = new Set(), requests = [], downloads = [], rendered = [];
   Object.assign(page.evaluate('window'), {
     FormData, URLSearchParams,
@@ -284,6 +288,165 @@ async function extractionPage(mode = 'pro') {
     }
   };
 }
+
+async function confirmTemplate(p, previewOnly = false) {
+  await p.reply('/autofill/preview', { sources: ['City'], targets: [{ target: 'City', source: 'City', status: 'exact' }] });
+  assert.equal(p.requests.length, 0);
+  assert.ok(!p.field('mappingDownload').disabled);
+  await p.click(previewOnly ? 'mappingPreviewFilled' : 'mappingDownload');
+}
+
+async function savedBatch(mode = 'pro', template = false) {
+  const p = await extractionPage(mode);
+  p.evaluate(`
+    const files = new FormData();
+    for (const name of ["one.txt", "two.txt", "guide.xlsx"]) {
+      files.append("file", new Blob(["private document contents"]), name);
+    }
+    const [one, two, guide] = files.getAll("file");
+    state[currentMode()].sourceFiles = [one, two];
+    state[currentMode()].styleFile = ${template} ? guide : null;
+  `);
+  p.type(mode === 'simple' ? 'promptInputSimple' : 'promptInputPro', 'private instructions ' + p.modelKey);
+  await p.click('startBtn');
+  await p.reply('/llm/parse/batch', { batch_id: 'batch', tasks: [{ task_id: 'a' }, { task_id: 'b' }] });
+  return p;
+}
+
+async function reloadBatch(savedSession, readTask, bootstrap = true) {
+  const timers = new Set(), rendered = [], downloads = [], previews = [];
+  const p = await openPage('http://localhost/', {
+    savedSession, readTask, bootstrap,
+    beforeGateway(scope) {
+      scope.setInterval = callback => { timers.add(callback); return callback; };
+      scope.clearInterval = callback => timers.delete(callback);
+      scope.renderResults = () => rendered.push(vm.runInContext('currentTaskIds.join(",")', scope));
+      scope.downloadResult = async url => downloads.push(url);
+      scope.previewTemplateMapping = async () => previews.push(vm.runInContext('activeOutputTemplateFile.name', scope));
+    }
+  });
+  return { ...p, timers, rendered, downloads, previews, async poll() {
+    for (const callback of timers) await callback();
+  } };
+}
+
+test('reloading a batch restores progress and results through GETs only, keeping private contents out of storage', async () => {
+  const p = await savedBatch('simple', true);
+  p.poll();
+  await p.reply('/task/a/result', { status: 'parsed', fields: { private: 'private value' } });
+  await p.reply('/task/b/result', { status: 'processing' });
+  assert.deepEqual(JSON.parse(p.session.getItem(resumeKey)), {
+    mode: 'simple', paused: false, progress: 50, batchId: 'batch', templateName: 'guide.xlsx',
+    jobs: [{ task_id: 'a', name: 'one.txt' }, { task_id: 'b', name: 'two.txt' }], approved: null
+  });
+  for (const [key, value] of p.session.writes) {
+    assert.equal(key, resumeKey);
+    assert.ok(!value.includes('private') && !value.includes(p.modelKey) && !value.includes(p.manualToken));
+  }
+  assert.equal(p.local.getItem(resumeKey), null);
+  let pending = true;
+  const read = id => ({ status: id === 'b' && pending ? 'processing' : 'parsed' });
+  const restored = await reloadBatch(p.session, read);
+  assert.equal(restored.evaluate('currentMode()'), 'simple');
+  assert.equal(restored.field('simpleProgressStatus').textContent, '50%');
+  assert.equal(restored.evaluate('state.simple.sourceFiles.length'), 0);
+  pending = false;
+  await restored.poll();
+  assert.deepEqual(restored.rendered, ['a,b']);
+  assert.deepEqual(restored.calls.map(x => x.route), [sessionPath, statusPath, '/task/a/result', '/task/b/result', '/task/b/result']);
+  assert.ok(restored.calls.every(x => x.method === 'GET' && !x.hasBody));
+  const finished = await reloadBatch(p.session, read);
+  assert.deepEqual(finished.rendered, ['a,b']);
+  assert.deepEqual(finished.downloads, []);
+  assert.deepEqual(finished.previews, []);
+  assert.match(finished.field('batchResumeStatus').textContent, /guide\.xlsx/);
+  await finished.click('simpleExportBtn');
+  assert.match(finished.dialogs.pop(), /guide\.xlsx/);
+  assert.deepEqual(finished.downloads, []);
+  const input = finished.field('resumeTemplateInput');
+  for (const name of ['wrong.xlsx', 'guide.xlsx']) {
+    input.files = [Object.assign(new Blob(['template']), { name })];
+    input.dispatchEvent(new Event('change'));
+    await tick();
+  }
+  assert.match(finished.dialogs.pop(), /guide\.xlsx/);
+  assert.deepEqual(finished.previews, ['guide.xlsx']);
+  await finished.click('clearBatchResumeBtn');
+  finished.evaluate('refreshProgress()');
+  assert.equal(p.session.getItem(resumeKey), null);
+  assert.equal(finished.evaluate('runState'), 'done');
+});
+
+test('reloaded partial failures cannot resubmit missing files and respect the confirmed export scope', async () => {
+  const p = await savedBatch();
+  const read = id => id === 'a' ? { status: 'parsed' } : { status: 'error', details: 'bad file' };
+  const restored = await reloadBatch(p.session, read);
+  restored.select('languageSelect', 'zh');
+  assert.match(restored.field('batchResumeStatus').textContent, /重新选择失败文件/);
+  assert.match(restored.field('batchFailures').textContent, /two\.txt.*bad file/);
+  assert.ok(restored.field('retryFailedBtn').disabled);
+  await restored.click('retryFailedBtn');
+  assert.ok(restored.calls.every(call => call.method === 'GET'));
+  await restored.click('exportSuccessfulBtn');
+  assert.deepEqual(restored.rendered, ['a']);
+  assert.equal(restored.downloads.length, 1);
+  const again = await reloadBatch(p.session, read);
+  assert.deepEqual(again.rendered, ['a']);
+  assert.deepEqual(again.downloads, []);
+  assert.equal(again.evaluate('currentTaskFilenames().join(",")'), 'one.txt');
+});
+
+test('restored partial exports with a template require reselection before a mapping preview', async () => {
+  const p = await savedBatch('pro', true);
+  const restored = await reloadBatch(p.session, id => ({ status: id === 'a' ? 'completed' : 'error' }));
+  assert.ok(restored.field('exportSuccessfulBtn').disabled);
+  const input = restored.field('resumeTemplateInput');
+  input.files = [Object.assign(new Blob(['template']), { name: 'guide.xlsx' })];
+  input.dispatchEvent(new Event('change'));
+  await tick();
+  assert.deepEqual(restored.previews, []);
+  assert.ok(!restored.field('exportSuccessfulBtn').disabled);
+  await restored.click('exportSuccessfulBtn');
+  assert.deepEqual(restored.rendered, ['a']);
+  assert.deepEqual(restored.previews, ['guide.xlsx']);
+  assert.deepEqual(restored.downloads, []);
+  assert.ok(restored.calls.every(call => call.method === 'GET'));
+});
+
+test('recovery waits for authentication and ignores outstanding reads after stop', async () => {
+  const p = await savedBatch();
+  let complete;
+  const late = new Promise(resolve => { complete = resolve; });
+  const restored = await reloadBatch(p.session, () => late, false);
+  assert.deepEqual(restored.calls.map(call => call.route), [sessionPath]);
+  restored.type('a23AccessToken', restored.manualToken);
+  await restored.click('a23Connect');
+  assert.deepEqual(restored.calls.map(call => call.route), [sessionPath, statusPath, '/task/a/result', '/task/b/result']);
+  await restored.click('stopBtn');
+  complete({ status: 'completed' });
+  await tick();
+  assert.equal(restored.timers.size, 0);
+  assert.deepEqual(restored.rendered, []);
+  assert.equal(p.session.getItem(resumeKey), null);
+});
+
+test('paused batches stay paused after reload and invalid recovery IDs never reach the server', async () => {
+  const p = await savedBatch();
+  await p.click('pauseResumeBtn');
+  const restored = await reloadBatch(p.session, () => ({ status: 'processing' }));
+  assert.equal(restored.evaluate('runState'), 'paused');
+  assert.equal(restored.calls.length, 2);
+  await restored.click('pauseResumeBtn');
+  await restored.poll();
+  assert.equal(restored.calls.length, 4);
+  const invalid = JSON.parse(p.session.getItem(resumeKey));
+  invalid.jobs[0].task_id = '../wrong';
+  p.session.setItem(resumeKey, JSON.stringify(invalid));
+  const fresh = await reloadBatch(p.session, () => assert.fail('Invalid ID'));
+  assert.equal(fresh.calls.length, 2);
+  assert.equal(p.session.getItem(resumeKey), null);
+  assert.match(fresh.field('batchResumeStatus').textContent, /invalid/);
+});
 
 test('stopping during upload prevents parsing and duplicate starts', async () => {
   const p = await extractionPage('simple');
@@ -418,6 +581,9 @@ test('batch retry preserves order, template and instructions without resubmittin
   assert.equal(p.evaluate('currentTaskFilenames().join(",")'), 'first.txt,retry.txt,last.txt');
   assert.equal(p.requests[0].body.get('task_ids'), 'a,b2,c');
   assert.equal(p.requests[0].body.get('template_file').name, 'original.xlsx');
+  await confirmTemplate(p, true);
+  assert.equal(p.requests[0].body.get('task_ids'), 'a,b2,c');
+  assert.equal(p.requests[0].body.get('template_file').name, 'original.xlsx');
   await p.reply('/autofill/batch', { download_url: '/download/results.xlsx' });
   await p.reply('/table/edit/source', { html: '<table></table>' });
   assert.equal(p.timers.size, 0);
@@ -495,6 +661,7 @@ test('partial template exports identify skipped files and preserve edits made du
     export_summary: { requested: 2, exported: 1, skipped: 1, reasons: { empty_result: 1 },
                       items: [{ index: 2, reason: 'empty_result' }] }
   };
+  await confirmTemplate(p, true);
   await p.reply('/autofill/batch', response);
   p.evaluate('docUndoStack.push({}); docEditor.innerHTML = "edited"');
   await p.reply('/table/edit/source', { html: '<table>old</table>' });
@@ -515,6 +682,7 @@ test('template feedback combines skipped tasks and missing values, then clears a
   p.poll();
   await p.reply('/task/a/result', { status: 'completed' });
   await p.reply('/task/b/result', { status: 'completed' });
+  await confirmTemplate(p);
   await p.reply('/autofill/batch', {
     download_url: '/download/result.xlsx',
     export_summary: { requested: 2, exported: 1, skipped: 1, reasons: { template_mismatch: 1 },
@@ -532,7 +700,7 @@ test('template feedback combines skipped tasks and missing values, then clears a
   await p.click('simpleExportBtn');
   await p.reply('/autofill/batch', { download_url: '/download/all.xlsx', fill_summary: { written_rows: 11 } });
   assert.ok(notice.classes.has('hidden'));
-  assert.deepEqual(p.downloads, ['/download/all.xlsx']);
+  assert.deepEqual(p.downloads, ['/download/result.xlsx', '/download/all.xlsx']);
 });
 
 test('partial single Word template fill is visible even without a batch summary', async () => {
@@ -541,10 +709,138 @@ test('partial single Word template fill is visible even without a batch summary'
   await p.start('a');
   p.poll();
   await p.reply('/task/a/result', { status: 'completed' });
+  await confirmTemplate(p);
   await p.reply('/autofill', { download_url: '/download/filled.docx',
                               fill_summary: { written_rows: 1, missing_fields: ['City'] } });
   assert.match(p.field('exportNotice').textContent, /Unfilled fields \(1\) City/);
   assert.deepEqual(p.dialogs, []);
+});
+
+const mappingFixture = {
+  sources: ['城市', 'Total', 'QTY', 'Client', 'Internal <code>'],
+  targets: [
+    { target: 'City', source: '城市', status: 'synonym' },
+    { target: 'Total', source: 'Total', status: 'exact' },
+    { target: 'qty', source: 'QTY', status: 'normalized' },
+    { target: 'Owner', source: '', status: 'ambiguous', candidates: ['Client', 'Internal <code>'] },
+    { target: '<b>Ref</b>', source: '', status: 'unmatched' }
+  ]
+};
+
+async function reviewPage(storage, template = 'report.xlsx', task = 'a') {
+  const p = await extractionPage('simple', storage);
+  p.evaluate('state.simple.styleFile = { name: ' + JSON.stringify(template) + ' }');
+  await p.start(task);
+  p.poll();
+  await p.reply('/task/' + task + '/result', { status: 'parsed', fields: { '城市': 'private value' } });
+  assert.equal(p.requests[0].path, '/autofill/preview');
+  assert.equal(p.requests[0].body.get('task_ids'), task);
+  return p;
+}
+
+function chooseMapping(p, index, value) {
+  p.field('mappingRows').dataset.mapIndex = String(index);
+  p.select('mappingRows', String(value));
+}
+
+test('custom mapping waits for confirmation, escapes labels and reuses only compatible local rules', async () => {
+  const p = await reviewPage();
+  await p.reply('/autofill/preview', mappingFixture);
+  assert.equal(p.requests.length, 0);
+  assert.deepEqual(p.downloads, []);
+  const rows = () => p.field('mappingRows').innerHTML;
+  for (const label of ['Exact', 'Normalized', 'Synonym', 'Ambiguous', 'Unmatched']) assert.ok(rows().includes(label));
+  assert.ok(!rows().includes('<b>Ref</b>') && rows().includes('&lt;b&gt;Ref&lt;/b&gt;'));
+  p.select('languageSelect', 'zh');
+  assert.match(rows(), /同义匹配/);
+  p.field('mappingReviewOnly').checked = true;
+  p.select('mappingReviewOnly', 'on');
+  assert.doesNotMatch(rows(), /同义匹配/);
+  chooseMapping(p, 3, 3);
+  chooseMapping(p, 4, 'skip');
+  assert.match(p.field('mappingSummary').textContent, /0 个待确认/);
+  await p.click('mappingSave');
+  const stored = p.local.getItem('a23.template-rules.v1');
+  for (const privateValue of [p.manualToken, p.modelKey, 'private value', 'in.txt', 'report.xlsx']) {
+    assert.ok(!stored.includes(privateValue));
+  }
+  await p.click('mappingDownload');
+  const expected = { Owner: 'Client', '<b>Ref</b>': '' };
+  assert.deepEqual(JSON.parse(p.requests[0].body.get('mapping')), expected);
+  await p.reply('/autofill', { download_url: '/download/manual.xlsx', fill_summary: { written_rows: 1, skipped_rows: 1 } });
+  assert.deepEqual(p.downloads, ['/download/manual.xlsx']);
+  assert.ok(p.field('mappingPreviewFilled').classes.has('hidden'));
+  await p.click('proModeBtn');
+  assert.ok(!p.field('mappingPreviewFilled').classes.has('hidden'));
+  assert.match(p.evaluate('currentDownloadUrl'), /manual\.xlsx$/);
+  assert.ok(!p.field('exportNotice').classes.has('hidden'));
+  chooseMapping(p, 3, 'auto');
+  assert.equal(p.evaluate('currentDownloadUrl'), '');
+  assert.ok(p.field('exportNotice').classes.has('hidden'));
+  await p.click('simpleModeBtn');
+  assert.ok(p.field('mappingPreviewFilled').classes.has('hidden'));
+  const next = await reviewPage(p.local, 'other.xlsx', 'b');
+  await next.reply('/autofill/preview', mappingFixture);
+  assert.equal(next.field('mappingReuse').disabled, false);
+  await next.click('mappingReuse');
+  await next.click('simpleExportBtn');
+  assert.equal(next.requests[0].body.get('task_id'), 'b');
+  assert.deepEqual(JSON.parse(next.requests[0].body.get('mapping')), expected);
+  await next.reply('/autofill', { download_url: '/download/reused.xlsx' });
+  const incompatible = await reviewPage(p.local, 'other.docx');
+  await incompatible.reply('/autofill/preview', mappingFixture);
+  assert.ok(incompatible.field('mappingReuse').disabled);
+  const changed = await reviewPage(p.local);
+  await changed.reply('/autofill/preview', { ...mappingFixture, sources: ['城市', 'Total', 'QTY'] });
+  await changed.click('mappingReuse');
+  assert.match(changed.field('mappingMessage').textContent, /未应用/);
+  assert.equal(changed.evaluate('mappingReview.overrides.size'), 0);
+  await changed.click('mappingForget');
+  assert.equal(p.local.getItem('a23.template-rules.v1'), null);
+});
+
+test('a stale or failed preview cannot fill, retries work and source conflicts block submission', async () => {
+  const p = await reviewPage();
+  await p.reply('/autofill/preview', new Error('offline'));
+  assert.match(p.field('mappingMessage').textContent, /offline/);
+  assert.equal(p.requests.length, 0);
+  await p.click('mappingRetry');
+  await p.reply('/autofill/preview', mappingFixture);
+  chooseMapping(p, 3, 1);
+  assert.ok(p.field('mappingDownload').disabled && p.field('mappingSave').disabled);
+  await p.click('simpleExportBtn');
+  assert.equal(p.requests.length, 0);
+  assert.match(p.dialogs.pop(), /source conflicts/);
+  await p.click('mappingReset');
+  assert.ok(!p.field('mappingDownload').disabled);
+  p.evaluate('previewTemplateMapping()');
+  await p.click('startBtn');
+  await p.reply('/autofill/preview', mappingFixture);
+  assert.ok(p.field('mappingPanel').classes.has('hidden'));
+  assert.equal(p.evaluate('mappingReview'), null);
+});
+
+test('batch template mappings support pagination and unavailable local storage', async () => {
+  const p = await savedBatch('simple', true);
+  p.poll();
+  await p.reply('/task/a/result', { status: 'parsed' });
+  await p.reply('/task/b/result', { status: 'parsed' });
+  const targets = Array.from({ length: 35 }, (_, i) => ({ target: 'Col' + i, source: '', status: 'unmatched' }));
+  await p.reply('/autofill/preview', { sources: ['Owner'], targets, skipped_tasks: 1 });
+  assert.equal((p.field('mappingRows').innerHTML.match(/<select /g) || []).length, 10);
+  await p.click('mappingNext');
+  assert.match(p.field('mappingRows').innerHTML, /Col10/);
+  p.type('mappingSearch', 'Col29');
+  assert.match(p.field('mappingRows').innerHTML, /Col29/);
+  chooseMapping(p, 29, 0);
+  p.local.setItem = () => { throw new Error('storage refused'); };
+  await p.click('mappingSave');
+  assert.match(p.field('mappingMessage').textContent, /unavailable/);
+  await p.click('mappingDownload');
+  assert.deepEqual(JSON.parse(p.requests[0].body.get('mapping')), { Col29: 'Owner' });
+  assert.equal(p.requests[0].body.get('task_ids'), 'a,b');
+  await p.reply('/autofill/batch', { download_url: '/download/manual.xlsx' });
+  assert.deepEqual(p.downloads, ['/download/manual.xlsx']);
 });
 
 test('template export failure keeps completed results available for retry', async () => {
@@ -554,6 +850,7 @@ test('template export failure keeps completed results available for retry', asyn
   p.poll();
   await p.reply('/task/a/result', { status: 'parsed' });
   assert.ok(p.field('simpleExportBtn').disabled);
+  await confirmTemplate(p);
   await p.reply('/autofill', new Error('busy'));
   assert.match(p.dialogs.pop(), /Extraction complete.*busy/);
   assert.equal(p.field('progressStatus').textContent, 'Completed');
@@ -571,6 +868,7 @@ test('late preview from the previous extraction leaves the new editor empty', as
   await p.start('a');
   p.poll();
   await p.reply('/task/a/result', { status: 'parsed' });
+  await confirmTemplate(p, true);
   await p.reply('/autofill', { download_url: '/download/out.xlsx' });
   p.evaluate('currentTraceItems = [{ value: "old" }]; currentTraceSourceHtml = "old"');
   await p.click('startBtn');
@@ -705,6 +1003,119 @@ test('all-skipped and preview-only exports give actionable errors without downlo
     json: async () => ({ detail: { message: 'The results contain only preview_rows. Parse the source file again and save all rows before exporting or filling a template.' } })
   });
   await assert.rejects(p.evaluate('downloadResult("/export/excel/batch")'), /预览数据.*重新解析/);
+});
+
+test('batch file filters and progress remain independent of retry and export scope', async () => {
+  const p = await openPage('http://localhost/');
+  p.evaluate(`
+    activeRun = { jobs: [
+      {task_id: "a", file: {name: "Beijing.xlsx"}, result: {status: "parsed"}},
+      {task_id: "b", file: {name: "two.pdf"}, result: {status: "error", details: {error: "Run OCR"}}},
+      {task_id: "c", file: {name: "three.txt"}, result: null}
+    ] };
+    runState = "running";
+    refreshBatchFeedback();
+  `);
+  const list = p.field('batchFailures');
+  assert.equal(p.field('batchProgress').value, 2);
+  assert.equal(p.field('batchProgress').max, 3);
+  assert.match(list.textContent, /Beijing\.xlsx.*Succeeded/);
+  p.select('batchStatusFilter', 'failed');
+  assert.equal(list.textContent, 'two.pdf — Failed · Run OCR');
+  p.type('batchFileSearch', 'ocr');
+  assert.match(list.textContent, /two\.pdf/);
+  p.select('batchStatusFilter', 'succeeded');
+  assert.match(list.textContent, /No files match/);
+  p.type('batchFileSearch', 'BEIJING');
+  p.select('languageSelect', 'zh');
+  assert.equal(list.textContent, 'Beijing.xlsx — 成功');
+  assert.match(p.field('batchMatchCount').textContent, /1 \/ 3/);
+  p.evaluate('activeRun.jobs[2].result = {status: "completed"}; runState = "error"; refreshBatchFeedback()');
+  assert.equal(p.field('batchProgress').value, 3);
+  assert.equal(p.field('retryFailedBtn').disabled, false);
+  assert.match(p.field('exportSuccessfulBtn').textContent, /成功的 2 个文件/);
+  p.evaluate('activeRun.restored = true; activeRun.templateName = "form.xlsx"; refreshBatchFeedback()');
+  assert.ok(p.field('retryFailedBtn').disabled && p.field('exportSuccessfulBtn').disabled);
+  p.evaluate('activeRun.jobs[1].result.readError = "offline"; activeOutputTemplateFile = {}; refreshBatchFeedback()');
+  assert.ok(!p.field('retryFailedBtn').disabled && !p.field('exportSuccessfulBtn').disabled);
+});
+
+test('large trace tables page lazily and preserve task-local row identities through edits', async () => {
+  const p = await openPage('http://localhost/');
+  const table = p.field('traceDataList');
+  const editorCalls = [];
+  Object.assign(p.evaluate('window'), {
+    renderRowsTable(columns, rows) { editorCalls.push([columns.length, rows.length, rows.at(-1).City]); },
+    activatePreviewEditTable() {},
+  });
+  p.evaluate(`
+    currentTaskIds = ["first", "second"];
+    currentResults = currentTaskIds.map((task_id, batch) => {
+      const rows = Array.from({length: 121}, (_, i) => ({City: task_id + i, Value: i || false}));
+      const trace_items = rows.flatMap((row, row_index) =>
+        Object.entries(row).map(([field, value]) => ({field, value, row_index, id: field + row_index})));
+      return {task_id, result: {mode: "rows", rows, trace_items, source_file: batch + "%done.xlsx"}};
+    });
+    renderResults();
+  `);
+  assert.deepEqual(editorCalls, []);
+  assert.match(table.innerHTML, /Page 1 of 5/);
+  assert.match(table.innerHTML, /1–50 \/ 242/);
+  assert.equal((table.innerHTML.match(/data-trace-index=/g) || []).length, 100);
+  assert.ok(!table.innerHTML.includes('second120'));
+  assert.equal(p.evaluate('currentTraceItems.filter(t => t.__trace_confidence_runtime).length'), 100);
+  p.evaluate('setTraceDataPage(1)');
+  assert.match(table.innerHTML, /51–100 \/ 242/);
+  p.type('traceSearchInput', 'second120');
+  const matches = p.evaluate('runTraceLocatorSearch({locateFirst: false})');
+  assert.equal(matches[0].traceIndex, 482);
+  p.evaluate('locateVisibleTraceSearchMatch(0)');
+  assert.match(table.innerHTML, /Page 5 of 5/);
+  assert.match(table.innerHTML, /second120/);
+  assert.match(table.innerHTML, /data-zh="第 5 \/ 5 页/);
+  assert.equal(p.evaluate('updateTraceItemValue(482, "changed")'), true);
+  assert.equal(p.evaluate('currentResults[0].result.rows[120].City'), 'first120');
+  assert.equal(p.evaluate('currentResults[1].result.rows[120].City'), 'changed');
+  assert.equal(p.evaluate('currentResults[0].result.trace_items[240].value'), 'first120');
+  assert.equal(p.evaluate('currentResults[1].result.trace_items[240].value'), 'changed');
+  assert.equal(p.evaluate('currentRowData.length'), 242);
+  p.evaluate('showPanel("previewPanel")');
+  assert.deepEqual(editorCalls, [[2, 242, "changed"]]);
+  assert.match(p.evaluate('buildDirectExportUrl("xlsx")'), /task_ids=first%2Csecond/);
+});
+
+test('thousands of legacy rows without trace metadata are searchable and exportable in full', async () => {
+  const p = await openPage('http://localhost/');
+  p.evaluate(`
+    const rows = Array.from({length: 3001}, (_, i) => ({Name: "Name" + i, Value: i}));
+    currentResults = [{task_id: "large", result: {mode: "rows", rows}}];
+    renderResults();
+  `);
+  const table = p.field('traceDataList');
+  assert.match(table.innerHTML, /Page 1 of 61/);
+  assert.equal((table.innerHTML.match(/data-trace-index=/g) || []).length, 100);
+  assert.equal(p.evaluate('findTraceSearchMatches("Name3000")[0].traceIndex'), 6000);
+  p.evaluate('setTraceDataPage(60)');
+  assert.match(table.innerHTML, /Name3000/);
+  assert.equal(p.evaluate('currentResults[0].result.rows.length'), 3001);
+  assert.equal(p.evaluate('currentResults[0].result.trace_items'), undefined);
+  assert.equal(p.evaluate('buildCurrentResultEditorHtml().includes("Name3000")'), true);
+});
+
+test('flat trace pages preserve zero and false, reset the page for replacement results', async () => {
+  const p = await openPage('http://localhost/');
+  const table = p.field('traceDataList');
+  p.evaluate(`
+    currentTraceItems = Array.from({length: 52}, (_, i) => ({field: "x" + i, value: i === 50 ? 0 : false}));
+    setTraceDataPage(999);
+  `);
+  assert.match(table.innerHTML, /data-trace-index="50"/);
+  assert.match(table.innerHTML, /trace-data-value">0</);
+  assert.match(table.innerHTML, /trace-data-value">false</);
+  p.evaluate('currentTraceItems = [{field:"Replaced", value:"fresh"}]; renderTraceDataTable()');
+  assert.match(table.innerHTML, /fresh/);
+  assert.equal(p.evaluate('traceDataPageIndex'), 0);
+  assert.equal(p.evaluate('getTraceTableView().pageByItem.has(50)'), false);
 });
 
 test('server messages and location labels switch between English and Chinese', async () => {

@@ -49,18 +49,173 @@ class WordTemplateTests(unittest.TestCase):
         mode = "rows" if "rows" in payload else "fields"
         self.client.post("/save", json={"task_id": self.task, "mode": mode, **payload}).raise_for_status()
 
-    def fill(self, template, filename="模板.docx"):
+    def preview(self, template):
         data = template if isinstance(template, bytes) else template_bytes(template)
-        return self.client.post("/autofill", data={"task_id": self.task},
-                                files={"template_file": (filename, data)})
+        return self.client.post("/autofill/preview", data={"task_ids": self.task},
+                                files={"template_file": ("模板.docx", data)})
 
-    def result(self, doc):
-        response = self.fill(doc)
+    def fill(self, template, filename="模板.docx", mapping=None):
+        data = template if isinstance(template, bytes) else template_bytes(template)
+        payload = {"task_id": self.task}
+        if mapping is not None:
+            payload["mapping"] = json.dumps(mapping)
+        return self.client.post("/autofill", data=payload, files={"template_file": (filename, data)})
+
+    def result(self, doc, mapping=None):
+        response = self.fill(doc, mapping=mapping)
         self.assertEqual(response.status_code, 200, response.text)
         info = response.json()
         result = self.client.get(info["download_url"])
         result.raise_for_status()
         return Document(BytesIO(result.content)), info["fill_summary"]
+
+    def test_preview_form_and_override_split_tokens_without_writing_preview_or_values(self):
+        self.save(fields={"原始抬头": {"value": "机密公司"}, "姓名": "隐藏姓名", "数量": 0, "签字标记": False})
+        doc = Document()
+        p = doc.add_paragraph()
+        p.add_run("{{ 抬").bold = True
+        p.add_run("头 }} {Name}，{Qty}件").italic = True
+        doc.sections[0].header.paragraphs[0].text = "｛签字｝"
+        doc.add_paragraph("={不允许修改}")
+        before = set(self.root.iterdir())
+        response = self.preview(doc)
+        self.assertEqual(response.status_code, 200, response.text)
+        info = response.json()
+        self.assertEqual(info["format"], "docx")
+        self.assertEqual(info["sources"], ["原始抬头", "姓名", "数量", "签字标记"])
+        self.assertEqual([(item["target"], item["source"]) for item in info["targets"]],
+                         [("抬头", ""), ("Name", "姓名"), ("Qty", "数量"), ("签字", "")])
+        self.assertNotIn("机密公司", response.text)
+        self.assertNotIn("隐藏姓名", response.text)
+        self.assertEqual(set(self.root.iterdir()), before)
+        result, summary = self.result(doc, {"抬头": "原始抬头", "Name": "", "签字": "签字标记"})
+        self.assertEqual(result.paragraphs[0].text, "机密公司 {Name}，0件")
+        self.assertTrue(result.paragraphs[0].runs[0].bold)
+        self.assertTrue(result.paragraphs[0].runs[1].italic)
+        self.assertEqual(result.sections[0].header.paragraphs[0].text, "False")
+        self.assertEqual(summary["missing_fields"], [])
+        self.assertEqual(summary["incomplete_rows"], 0)
+        # Neither the task nor the original template is changed by the override.
+        self.assertEqual(self.preview(doc).json(), info)
+
+    def test_repeated_placeholder_aliases_share_only_automatic_sources(self):
+        self.save(fields={"姓名": "甲", "来访原因": "参观"})
+        doc = Document()
+        doc.add_paragraph("{Name} / {姓名} / {事由}")
+        info = self.preview(doc).json()
+        self.assertEqual([item["source"] for item in info["targets"]], ["姓名", "姓名", ""])
+        filled, _ = self.result(doc, {"事由": "来访原因"})
+        self.assertEqual(filled.paragraphs[0].text, "甲 / 甲 / 参观")
+        filled, _ = self.result(doc, {"Name": "姓名"})
+        self.assertEqual(filled.paragraphs[0].text, "甲 / {姓名} / {事由}")
+        self.assertEqual(self.fill(doc, mapping={"Name": "姓名", "事由": "姓名"}).status_code, 400)
+        self.assertEqual(self.fill(doc, mapping={"Name": "不存在的来源"}).status_code, 400)
+
+    def test_embedded_form_keeps_legacy_upload_contract_and_accepts_mapping_json(self):
+        self.save(fields={"姓名": "甲", "来访原因": "参观"})
+        doc = Document()
+        doc.add_paragraph("{Name} / {事由}")
+        with api_client(self.app.docx_app) as client:
+            for extra, expected in (({}, "甲 / {事由}"),
+                                    ({"mapping": json.dumps({"事由": "来访原因"})}, "甲 / 参观")):
+                response = client.post("/autofill", data={"task_id": self.task, **extra},
+                                       files={"template_file": ("template.docx", template_bytes(doc))})
+                self.assertEqual(response.status_code, 200, response.text)
+                result = self.client.get(response.json()["download_url"])
+                self.assertEqual(Document(BytesIO(result.content)).paragraphs[0].text, expected)
+
+    def test_preview_unrelated_multilevel_headers_and_fill_explicitly(self):
+        self.save(rows=[{"源名称": "甲", "X": 0, "Y": 7}, {"源名称": "乙", "X": 8, "Y": False}])
+        doc = Document()
+        table = doc.add_table(rows=4, cols=4)
+        table.cell(0, 0).merge(table.cell(1, 0)).text = "对象"
+        table.cell(0, 1).merge(table.cell(0, 2)).text = "当期"
+        table.cell(1, 1).text = "支出"
+        table.cell(1, 2).text = "收入"
+        table.cell(0, 3).merge(table.cell(1, 3)).text = "固定公式"
+        add_formula(table.cell(2, 3), "=SUM(LEFT)")
+        table.cell(3, 0).merge(table.cell(3, 3)).text = "合计"
+        info = self.preview(doc).json()
+        self.assertEqual([item["target"] for item in info["targets"]], ["对象", "当期 / 支出", "当期 / 收入"])
+        self.assertEqual({item["status"] for item in info["targets"]}, {"unmatched"})
+        self.assertEqual(self.fill(doc).status_code, 400)
+        result, summary = self.result(doc, {"对象": "源名称", "当期 / 收入": "X", "当期 / 支出": "Y"})
+        rows = result.tables[0].rows
+        self.assertEqual([[c.text for c in r.cells] for r in rows[2:4]],
+                         [["甲", "7", "0", ""], ["乙", "False", "8", ""]])
+        self.assertIn("=SUM(LEFT)", rows[3].cells[3]._tc.xml)
+        self.assertEqual(rows[4].cells[0].text, "合计")
+        self.assertEqual(summary["written_rows"], 2)
+
+    def test_preview_detail_placeholders_override_column_titles_and_skip_automatic(self):
+        self.save(rows=[{"姓名": "甲", "项目": "A", "数量": 2}, {"姓名": "乙", "项目": "B", "数量": 3}])
+        doc = Document()
+        table = table_with_headers(doc, "Name", "活动名称", "Qty")
+        p = table.cell(1, 1).paragraphs[0]
+        p.add_run("项目 {活")
+        p.add_run("动}").bold = True
+        info = self.preview(doc).json()
+        self.assertEqual([item["target"] for item in info["targets"]], ["Name", "活动", "Qty"])
+        result, summary = self.result(doc, {"活动": "项目", "Qty": ""})
+        self.assertEqual([[c.text for c in r.cells] for r in result.tables[0].rows[1:]],
+                         [["甲", "项目 A", ""], ["乙", "项目 B", ""]])
+        self.assertEqual(summary["missing_fields"], [])
+        self.assertEqual(summary["incomplete_rows"], 0)
+
+    def test_preview_preserves_prefilled_identity_rows_and_rejects_unrelated_data_targets(self):
+        self.save(rows=[{"编号": "乙", "甲": 0}, {"编号": "甲", "甲": 1}])
+        doc = Document()
+        table = table_with_headers(doc, "成员", "测量", rows=3)
+        table.cell(1, 0).text = "甲"
+        table.cell(2, 0).text = "乙"
+        info = self.preview(doc).json()
+        self.assertEqual([item["target"] for item in info["targets"]], ["成员", "测量"])
+        self.assertEqual(self.fill(doc, mapping={"甲": "编号"}).status_code, 400)
+        result, summary = self.result(doc, {"成员": "编号", "测量": "甲"})
+        self.assertEqual([[c.text for c in r.cells] for r in result.tables[0].rows[1:]],
+                         [["甲", "1"], ["乙", "0"]])
+        self.assertEqual(summary["written_rows"], 2)
+
+    def test_preview_does_not_promote_detail_values_below_a_sparse_heading(self):
+        self.save(rows=[{"姓名": "甲", "数量": 3}])
+        doc = Document()
+        table = table_with_headers(doc, "人员", "")
+        table.cell(1, 0).text = "姓名"
+        table.cell(1, 1).text = "模板内已有的个人信息"
+        response = self.preview(doc)
+        self.assertNotIn("模板内已有的个人信息", response.text)
+        self.assertEqual([item["target"] for item in response.json()["targets"]], ["人员"])
+        self.assertEqual(self.fill(doc).status_code, 400)
+
+    def test_preview_rejects_ambiguous_tables_and_validates_result_and_file(self):
+        self.save(rows=[{"姓名": "甲", "数量": 1}])
+        before = set(self.root.iterdir())
+        doc = Document()
+        table_with_headers(doc, "目标一", "目标二")
+        table_with_headers(doc, "目标三", "目标四")
+        response = self.preview(doc)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["detail"], word_template.NO_MATCH)
+        self.assertEqual(self.fill(doc, mapping={"目标三": "数量"}).status_code, 400)
+        self.assertEqual(self.preview(b"not a document").status_code, 415)
+        doc = Document()
+        table_with_headers(doc, "重复", "重复")
+        self.assertEqual(self.preview(doc).status_code, 400)
+        with SessionLocal() as db:
+            update_task(db, self.task, "completed", '{"mode":"rows","preview_rows":[{"x":1}]}')
+        self.assertEqual(self.preview(doc).status_code, 409)
+        self.assertEqual(set(self.root.iterdir()), before)
+
+    def test_manual_city_bindings_cannot_redirect_groups(self):
+        self.save(rows=[{"城市": "上海市", "代号": "甲"}, {"城市": "北京市", "代号": "乙"}])
+        doc = Document()
+        for city in ("北京市", "上海市"):
+            doc.add_paragraph(city)
+            table_with_headers(doc, "城市", "代码")
+        info = self.preview(doc).json()
+        self.assertEqual([item["target"] for item in info["targets"]], ["城市", "代码"])
+        result, _ = self.result(doc, {"城市": "", "代码": "代号"})
+        self.assertEqual([[c.text for c in t.rows[1].cells] for t in result.tables], [["", "乙"], ["", "甲"]])
 
     def test_placeholders_across_formatted_runs_headers_and_nested_tables(self):
         self.save(fields={"姓名": {"value": "王{Qty}"}, "数量": 0, "开票": False, "地址": None})

@@ -123,6 +123,7 @@ class FillStats:
     misses: int = 0
     expected: dict = field(default_factory=dict)
     filled: set = field(default_factory=set)
+    overrides: dict = field(default_factory=dict)
     bytes_written: int = 0
 
     def reserve(self, size):
@@ -157,6 +158,30 @@ def _tokens(text):
     return _TOKEN.finditer(text.translate(_BRACES))
 
 
+def _paragraphs(doc):
+    # Visiting each XML paragraph once also covers nested tables and merged cells.
+    parts = [doc.part] + [rel.target_part for rel in doc.part.rels.values()
+                          if rel.reltype in (RT.HEADER, RT.FOOTER) and not rel.is_external]
+    for part in parts:
+        for p in part.element.iter(qn("w:p")):
+            yield Paragraph(p, part)
+
+
+def _protected_paragraph(paragraph, text):
+    return _protected(paragraph._p) or text.lstrip().startswith(("=", "＝"))
+
+
+def field_targets(doc):
+    names = {}
+    for paragraph in _paragraphs(doc):
+        text = "".join(run.text for run in paragraph.runs)
+        if ("{" in text or "｛" in text) and not _protected_paragraph(paragraph, text):
+            for match in _tokens(text):
+                if name := match[2].strip():
+                    names[name] = None
+    return list(names)
+
+
 def replace_text_in_paragraph(paragraph, flat_data, stats=None):
     """Replace original tokens once, retaining the runs on both sides of each token."""
     stats = stats or FillStats()
@@ -164,7 +189,7 @@ def replace_text_in_paragraph(paragraph, flat_data, stats=None):
     text = "".join(run.text for run in runs)
     if not text or not any(c in text for c in "{｛"):
         return 0
-    if _protected(paragraph._p) or text.lstrip().startswith("="):
+    if _protected_paragraph(paragraph, text):
         stats.protected += 1
         stats.blocked_values += int(any(match_headers([m[2].strip()], flat_data) for m in _tokens(text)))
         return 0
@@ -172,7 +197,11 @@ def replace_text_in_paragraph(paragraph, flat_data, stats=None):
     edits = []
     for match in _tokens(text):
         name = match[2].strip()
-        key = match_headers([name], flat_data).get(name)
+        if not name or stats.overrides.get(name) == "":
+            continue
+        # apply_mapping already resolved automatic aliases and reserved manual
+        # sources. Matching the projected keys again could undo that decision.
+        key = name if stats.overrides else match_headers([name], flat_data).get(name)
         value = stats.value(name, flat_data, key)
         if value is not None:
             edits.append((match.start(), match.end(), value))
@@ -196,12 +225,8 @@ def replace_text_in_paragraph(paragraph, flat_data, stats=None):
 
 
 def fill_fields(doc, flat_data, stats):
-    # Walking XML paragraphs once also covers nested tables and merged cells.
-    parts = [doc.part] + [rel.target_part for rel in doc.part.rels.values()
-                          if rel.reltype in (RT.HEADER, RT.FOOTER) and not rel.is_external]
-    for part in parts:
-        for p in part.element.iter(qn("w:p")):
-            replace_text_in_paragraph(Paragraph(p, part), flat_data, stats)
+    for paragraph in _paragraphs(doc):
+        replace_text_in_paragraph(paragraph, flat_data, stats)
     stats.rows = int(stats.hits > 0)
     stats.incomplete = int(bool(stats.expected.keys() - stats.filled))
 
@@ -229,16 +254,16 @@ def _formula_texts(tr):
             yield text
 
 
-def _header_mapping(labels, fields):
+def _header_mapping(labels, fields, *, projected=False):
     # Both sides of an exact duplicate heading are unsafe to fill.
     counts = Counter(labels.values())
     names = [s for s, count in counts.items() if count == 1]
-    mapped = match_headers(names, fields)
+    mapped = {k: k for k in names if k in fields} if projected else match_headers(names, fields)
     return {i: mapped[name] for i, name in labels.items() if name in mapped}
 
 
-def detect_table(table, fields):
-    """Look for the strongest header row or an explicit row of placeholders."""
+def detect_table(table, fields, *, allow_unmatched=False):
+    """Find the header before matching so a detail value cannot become a header."""
     best = None
     parents = {}
     vertical = {}
@@ -257,12 +282,14 @@ def detect_table(table, fields):
                 vertical.pop(col, None)
             if not label:
                 continue
-            names = [m[2].strip() for m in _tokens(label)]
+            if _protected(tc) or label.startswith(("=", "＝")):
+                continue
+            names = [m[2].strip() for m in _tokens(label) if m[2].strip()]
             if names:
                 tokens[col] = names
             elif tc.grid_span > 1:
                 groups.update(dict.fromkeys(range(col, col + tc.grid_span), label))
-            elif not _protected(tc):
+            else:
                 labels[col] = label
         if tokens:
             if _is_total(row):
@@ -278,9 +305,9 @@ def detect_table(table, fields):
                 matches = match_headers(names, fields)
                 if matches:
                     mapping[col] = next(iter(matches.values()))
-            if mapping:
-                return _target(index, headers, mapping, "placeholder_row")
-            break
+            if mapping or allow_unmatched:
+                return _target(index, headers, mapping, "placeholder_row", tokens)
+            return None
         if len(labels) <= 1 and _is_total(row):
             break
         # A title spanning the whole table is not part of the column names.
@@ -289,26 +316,33 @@ def detect_table(table, fields):
         parents = groups if len(set(groups.values())) > 1 or labels else {}
         if groups:
             continue
-        mapping = _header_mapping(labels, fields)
-        if mapping and (not best or len(mapping) > best["score"]):
-            best = _target(index, labels, mapping, "header")
-        if best and index > best["header_row_index"]:
+        if best and (len(best["headers"]) > 1 or best["score"] or len(labels) < 2):
             break
-    return best
+        if labels:
+            mapping = _header_mapping(labels, fields)
+            # A sparse heading may also be a caption. Only promote the next
+            # row if all its labels are independently known source fields.
+            if best and len(mapping) != len(labels):
+                break
+            best = _target(index, labels, mapping, "header")
+    if best and (best["score"] or allow_unmatched):
+        return best
+    return None
 
 
-def _target(index, labels, mapping, mode):
+def _target(index, labels, mapping, mode, tokens=None):
     return {"header_row_index": index, "headers_by_column": labels, "column_mapping": mapping,
+            "tokens_by_column": tokens or {},
             "headers": list(labels.values()), "header_mapping": {labels[i]: key for i, key in mapping.items()
                                                                if i in labels},
             "score": len(mapping), "mode": mode}
 
 
-def detect_best_target(doc, rows_data):
+def detect_best_target(doc, rows_data, *, allow_unmatched=False):
     fields = list(dict.fromkeys(k for row in rows_data for k in row))
     choices = []
     for i, table in enumerate(doc.tables):
-        target = detect_table(table, fields)
+        target = detect_table(table, fields, allow_unmatched=allow_unmatched)
         if target:
             choices.append(dict(target, table_index=i))
     choices.sort(key=lambda t: (t["score"], t["mode"] == "placeholder_row"), reverse=True)
@@ -320,6 +354,22 @@ def detect_best_target(doc, rows_data):
     return dict(best, field_names=fields, table_count=len(doc.tables))
 
 
+def table_targets(table, target):
+    """Return names in physical column order, excluding duplicate headings and formulas."""
+    headers = target["headers_by_column"]
+    counts = Counter(headers.values())
+    names = {i: [name] for i, name in headers.items() if counts[name] == 1}
+    names.update(target["tokens_by_column"])
+    first = target["header_row_index"] + int(target["mode"] == "header")
+    if first < len(table.rows):
+        row = table.rows[first]
+        if not _is_total(row):
+            for col, cell in _cells(row):
+                if _locked(cell):
+                    names.pop(col, None)
+    return [name for col in sorted(names) for name in names[col]]
+
+
 def _locked(cell):
     return (_protected(cell._tc) or cell._tc.vMerge is not None or bool(cell.tables)
             or cell.text.lstrip().startswith(("=", "＝")))
@@ -328,8 +378,8 @@ def _locked(cell):
 def _fill_row(row, target, record, stats):
     misses = stats.misses
     before = stats.hits
-    labels = target["headers_by_column"]
-    mapping = _header_mapping(labels, record)
+    labels = {i: label for i, label in target["headers_by_column"].items() if stats.overrides.get(label) != ""}
+    mapping = _header_mapping(labels, record, projected=bool(stats.overrides))
     for col, cell in _cells(row):
         if (cell._tc.vMerge is not None or cell._tc.grid_span > 1 and not any(_tokens(cell.text))):
             if any(i in mapping for i in range(col, col + cell._tc.grid_span)):
@@ -362,6 +412,9 @@ def _fill_row(row, target, record, stats):
 
 def write_rows(table, target, rows, stats):
     """Use each existing detail row once; grow by cloning the unfilled prototype."""
+    # Manual bindings can rename an identity column after table selection.
+    fields = dict.fromkeys(key for record in rows for key in record)
+    columns = _header_mapping(target["headers_by_column"], fields, projected=bool(stats.overrides))
     first = target["header_row_index"] + int(target["mode"] == "header")
     original = list(table.rows)
     existing = []
@@ -374,7 +427,7 @@ def write_rows(table, target, rows, stats):
         for col, cell in _cells(row):
             if _locked(cell) or not cell.text.strip() or any(_tokens(cell.text)):
                 continue
-            key = target["column_mapping"].get(col)
+            key = columns.get(col)
             if key:
                 labels[key] = cell.text.strip()
             else:
