@@ -218,6 +218,53 @@ def save_upload(upload, prefix, allowed=SOURCE_TYPES):
 
 TASK_TIMEOUT_MESSAGE = 'Task timed out. Retry extraction.'
 current_parse = ContextVar('current_parse', default=None)
+_STATUS_CATEGORIES = {'cancelled': 'cancelled', 'timed_out': 'timeout', 'interrupted': 'interrupted'}
+_ERROR_CATEGORIES = frozenset({
+    'rate_limit', 'network', 'file_format', 'template_mismatch', 'cancelled', 'timeout', 'interrupted', 'model', 'unknown',
+})
+
+
+def classify_error(error, status='error'):
+    """Return a safe category for current failures and recognizable legacy diagnostics."""
+    from backend.model_endpoint import InvalidModelConfig
+    from backend.parser import DocumentReadError
+
+    if status in _STATUS_CATEGORIES:
+        return _STATUS_CATEGORIES[status]
+    if isinstance(error, str) and error.lstrip().startswith('{'):
+        try:
+            error = json.loads(error)
+        except (ValueError, RecursionError):
+            return 'unknown'
+    if isinstance(error, dict):
+        category = error.get('error_category')
+        message = error.get('error') or error.get('message')
+    else:
+        category = getattr(error, 'category', None)
+        message = str(error) if isinstance(error, BaseException) else error
+    if isinstance(category, str) and category in _ERROR_CATEGORIES:
+        return category
+    text = message.strip().casefold() if isinstance(message, str) else ''
+    if getattr(error, 'status_code', None) == 429 or 'http 429' in text or 'rate limit' in text:
+        return 'rate_limit'
+    if isinstance(error, TimeoutError) or 'timed out' in text or 'request timeout' in text:
+        return 'timeout'
+    if isinstance(error, ConnectionError) or text in {
+        'the model service request failed.', 'could not connect to the model service.', 'connection error.',
+    }:
+        return 'network'
+    if 'template' in text or 'no matching column headers' in text:
+        return 'template_mismatch'
+    if isinstance(error, (DocumentReadError, BadZipFile, UnicodeError)) or text.startswith((
+            'could not read the ', 'could not decode the text file', 'no readable ', 'unsupported file ',
+            'the word document has no readable', 'the excel workbook ', 'the pdf file ')):
+        return 'file_format'
+    if isinstance(error, InvalidModelConfig) or text.startswith((
+                        'the cloud api key is missing', 'the model name is missing',
+                        'model service request failed', 'the model returned ', 'the model service ',
+                        'could not parse json from the model response', 'parsing failed. model settings')):
+        return 'model'
+    return 'unknown'
 
 
 def max_concurrent_tasks():
@@ -234,18 +281,23 @@ class _ParseQueue:
 
     def _wake_next(self):
         while self._waiting and self._running < max_concurrent_tasks():
-            event, loop = next(iter(self._waiting.items()))
+            event, (loop, _) = next(iter(self._waiting.items()))
             try:
                 loop.call_soon_threadsafe(event.set)
                 break
             except RuntimeError:  # A request's loop closed during shutdown.
                 self._waiting.pop(event)
 
+    def waiting_ids(self):
+        """Only readers that reached acquire() have a place in this process's FIFO."""
+        with self._lock:
+            return tuple(task_id for _, task_id in self._waiting.values())
+
     async def acquire(self, task_id):
         from backend.database import task_has_status
         event = asyncio.Event()
         with self._lock:
-            self._waiting[event] = asyncio.get_running_loop()
+            self._waiting[event] = (asyncio.get_running_loop(), task_id)
         try:
             while True:
                 with self._lock:
@@ -273,6 +325,19 @@ class _ParseQueue:
 
 
 _parse_queue = _ParseQueue()
+
+
+def queue_positions(db):
+    """Exclude cancellations that have not yet woken their waiting coroutine."""
+    from sqlalchemy import select
+    from backend.database import ParseTask
+
+    waiting = _parse_queue.waiting_ids()
+    live = set()
+    for i in range(0, len(waiting), 500):
+        live.update(db.scalars(select(ParseTask.task_id).where(
+            ParseTask.task_id.in_(waiting[i:i + 500]), ParseTask.status == 'queued')))
+    return {task_id: i for i, task_id in enumerate((key for key in waiting if key in live), 1)}
 
 
 def task_timeout_seconds():

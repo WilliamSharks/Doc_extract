@@ -1,6 +1,6 @@
 """Durable, ordered parse batches. Only selected metadata is exposed to the UI."""
 from contextlib import contextmanager
-from datetime import timezone
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -8,13 +8,14 @@ import re
 import uuid
 
 from fastapi import HTTPException, UploadFile
-from sqlalchemy import delete, func, insert, literal, select, update
+from sqlalchemy import case, delete, func, insert, literal, select, update
 
 from backend.database import (
-    BatchResult, ParseBatch, ParseTask, SessionLocal, insert_parse_tasks, recover_interrupted, write_with_retry,
+    BatchResult, ParseBatch, ParseTask, ParseTaskMetrics, SessionLocal, insert_parse_tasks,
+    recover_interrupted, write_with_retry,
 )
 from backend.file_storage import (
-    PARSE_TEMPLATE_TYPES, max_batch_files, max_upload_bytes, safe_filename, save_upload,
+    PARSE_TEMPLATE_TYPES, classify_error, max_batch_files, max_upload_bytes, queue_positions, safe_filename, save_upload,
     stored_history_path, validate_upload,
 )
 
@@ -103,13 +104,62 @@ def _jobs(record):
     return []
 
 
-def _tasks(db, ids):
+def _tasks(db, ids, *, observe=False):
     tasks = {}
     for i in range(0, len(ids), 500):
         stmt = select(ParseTask.task_id, ParseTask.file_name, ParseTask.file_path, ParseTask.status).where(
             ParseTask.task_id.in_(ids[i:i + 500]))
+        if observe:
+            # Use compact metadata for new tasks. Only old failures need a bounded
+            # diagnostic for classification. Never fetch successful result bodies here.
+            legacy_error = case((
+                (ParseTask.status == 'error') & ParseTaskMetrics.error_category.is_(None),
+                func.substr(ParseTask.result_json, 1, 2048),
+            )).label("legacy_error")
+            stmt = stmt.outerjoin(ParseTaskMetrics, ParseTaskMetrics.task_id == ParseTask.task_id).add_columns(
+                ParseTaskMetrics.started_at, ParseTaskMetrics.finished_at, ParseTaskMetrics.batch_position,
+                ParseTaskMetrics.error_category, legacy_error)
         tasks.update((row.task_id, row) for row in db.execute(stmt))
     return tasks
+
+
+def _observations(task, positions, batch_position=None):
+    result = {}
+    if task.status == 'queued':
+        # A later reader in the same request has a file number, but it has not
+        # reached the process FIFO yet. Never turn its file number into a rank.
+        position = task.batch_position or batch_position
+        if position:
+            result['batch_position'] = position
+        if task.task_id in positions:
+            result.update(queue_scope='process', queue_position=positions[task.task_id])
+        else:
+            result['queue_scope'] = 'batch' if position else 'unknown'
+    if task.status in _RETRYABLE:
+        error = {'error_category': task.error_category} if task.error_category else task.legacy_error
+        result['error_category'] = classify_error(error, task.status)
+    # No clock is inferred from the upload timestamp or time spent offline before recovery.
+    if task.started_at and task.status not in ('queued', 'uploaded', 'interrupted'):
+        end = datetime.now(timezone.utc).replace(tzinfo=None) if task.status == 'processing' else task.finished_at
+        if end is not None:
+            result['elapsed_seconds'] = max(0.0, round((end - task.started_at).total_seconds(), 3))
+    return result
+
+
+def add_task_observations(db, task_id, result):
+    """Attach live metadata to the response, keeping extracted rows and saved JSON intact."""
+    for key in ('batch_position', 'queue_scope', 'queue_position', 'elapsed_seconds', 'error_category'):
+        result.pop(key, None)
+    task = _tasks(db, [task_id], observe=True).get(task_id)
+    status = result.get('status')
+    if task and status == task.status:
+        result.update(_observations(task, queue_positions(db) if status == 'queued' else {}))
+    elif status == 'queued':
+        # A worker may have claimed this item between the result and metadata queries.
+        result['queue_scope'] = 'unknown'
+    elif status in _RETRYABLE:
+        result['error_category'] = classify_error(result.get('details'), status)
+    return result
 
 
 def _source(job, task):
@@ -128,12 +178,13 @@ def _source(job, task):
 
 def _summaries(db, records):
     rows = [(row, _jobs(row)) for row in records]
-    known = _tasks(db, [job['task_id'] for _, jobs in rows for job in jobs])
+    known = _tasks(db, [job['task_id'] for _, jobs in rows for job in jobs], observe=True)
+    positions = queue_positions(db) if any(task.status == 'queued' for task in known.values()) else {}
     for row, jobs in rows:
         if not jobs or not row.created_at:
             continue
         tasks = []
-        for job in jobs:
+        for index, job in enumerate(jobs, 1):
             task = known.get(job['task_id'])
             name = job.get('filename') or (task and task.file_name)
             try:
@@ -142,7 +193,8 @@ def _summaries(db, records):
                 break  # Incomplete or malformed legacy aggregate.
             status = task.status if task else 'missing'
             retryable = bool(row.has_requirement and status in _RETRYABLE and _source(job, task))
-            tasks.append(dict(task_id=job['task_id'], filename=name, status=status, retryable=retryable))
+            extra = _observations(task, positions, index if row.mode is not None else None) if task else {}
+            tasks.append(dict(task_id=job['task_id'], filename=name, status=status, retryable=retryable, **extra))
         else:
             yield dict(batch_id=row.batch_id, created_at=row.created_at.replace(tzinfo=timezone.utc),
                        mode=row.mode or 'pro', template_name=row.template_name, tasks=tasks,
@@ -304,7 +356,8 @@ def prepare_retry(db, batch_id, task_ids, mode, template_file):
         def write():
             if db.execute(claim).rowcount != 1:
                 raise HTTPException(409, _CHANGED)
-            insert_parse_tasks(db, sources, 'queued', result_json='')
+            positions = {job['task_id']: i for i, job in enumerate(jobs, 1)}
+            insert_parse_tasks(db, sources, 'queued', result_json='', batch_positions=positions)
 
         write_with_retry(db, write)
     except BaseException:

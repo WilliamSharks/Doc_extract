@@ -10,7 +10,7 @@ from backend.parser import (
     DocumentReadError, TEXT_EXTENSIONS, read_docx_file, read_text_file, require_document_text, word_row_values,
 )
 from backend.llm_gateway import public_task_result, redact_model_text, task_result_json
-from backend.model_endpoint import MODEL_MAX_RETRIES, model_http_client, model_request_errors, model_request_timeout, validate_base_url
+from backend.model_endpoint import MODEL_MAX_RETRIES, model_http_client, ModelRequestError, model_request_errors, model_request_timeout, validate_base_url
 from fastapi.responses import FileResponse as excel_FileResponse, Response as excel_Response
 from sqlalchemy.orm import Session as excel_Session
 from backend.database import BatchResult, save_batch_result
@@ -95,14 +95,14 @@ def excel__analyze_document_with_langchain(file_path: str, engine_name: str, use
 def excel_analyze_document(file_path: str, engine: str='DeepSeek', user_requirement: str='') -> str:
     try:
         return excel__primary_analyze_document(file_path, engine=engine, user_requirement=user_requirement)
-    except TimeoutError:
+    except (TimeoutError, ModelRequestError):
         raise
     except Exception as primary_err:
         storage.ensure_parse_active()
         excel_logger.debug('Switching to the LangChain parser (%s).', type(primary_err).__name__)
         try:
             return excel__analyze_document_with_langchain(file_path=file_path, engine_name=engine, user_requirement=user_requirement)
-        except DocumentReadError:
+        except (DocumentReadError, TimeoutError, ModelRequestError):
             raise
         except Exception as fallback_err:
             raise RuntimeError(f'Primary parser failed: {primary_err}. LangChain fallback failed: {fallback_err}') from fallback_err
@@ -1345,6 +1345,8 @@ def excel_classify_labels_by_ai(candidate_labels: excel_List[str], target_labels
                 v = str(parsed.get(k, '')).strip()
                 out[k] = v if v in right else ''
             return out
+    except (ModelRequestError, TimeoutError):
+        raise
     except Exception:
         pass
     normalized_targets = {excel_normalize_label(x): x for x in right}
@@ -1377,6 +1379,8 @@ def excel_classify_template_headers_by_ai(template_headers: excel_List[str], eng
                 mp = {str(k).strip(): str(v).strip() for k, v in mp.items() if str(k).strip() and str(v).strip()}
                 if std and mp:
                     return (std, mp)
+    except (ModelRequestError, TimeoutError):
+        raise
     except Exception:
         pass
     return (headers[:], {h: h for h in headers})
@@ -2100,6 +2104,8 @@ def excel_ai_detect_row_structure(columns: excel_List[str], sample_rows: excel_L
             metric_value_field = str(parsed.get('metric_value_field', '')).strip()
             if table_type in {'wide', 'long'}:
                 return {'table_type': table_type, 'dimension_fields': [str(x).strip() for x in dim_fields if str(x).strip()], 'metric_name_field': metric_name_field, 'metric_value_field': metric_value_field, 'reason': str(parsed.get('reason', '')).strip()}
+    except (ModelRequestError, TimeoutError):
+        raise
     except Exception:
         pass
     metric_name_field = ''
@@ -2595,6 +2601,8 @@ def excel_background_parse_task(task_id: str, file_path: str, engine_name: str, 
                             return
                         if retry_converted.get('rows') or retry_converted.get('mode') == 'fields':
                             converted = retry_converted
+                    except (ModelRequestError, TimeoutError):
+                        raise
                     except Exception:
                         pass
                 if converted.get('mode') == 'fields':
@@ -2662,6 +2670,8 @@ def excel_background_parse_task(task_id: str, file_path: str, engine_name: str, 
                                     final_result = retry_upgraded
                                 else:
                                     final_result = retry_field_result
+                        except (ModelRequestError, TimeoutError):
+                            raise
                         except Exception:
                             pass
         if isinstance(final_result, dict):
@@ -2674,7 +2684,8 @@ def excel_background_parse_task(task_id: str, file_path: str, engine_name: str, 
             excel_cleanup_uploaded_files_for_task(task_id, file_path=file_path)
     except Exception as exc:
         db.rollback()
-        error = {'error': task_error_message(exc, engine_name), 'error_stage': 'background_parse'}
+        error = {'error': task_error_message(exc, engine_name), 'error_stage': 'background_parse',
+                 'error_category': storage.classify_error(exc)}
         update_task(db, task_id, 'error', excel_json.dumps(error, ensure_ascii=False), unless_cancelled=True)
     finally:
         db.close()

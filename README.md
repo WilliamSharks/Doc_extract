@@ -47,6 +47,18 @@ The model setup page saves settings to `A23_llm_config.local.json` in the applic
 
 Existing DeepSeek and Kimi configurations remain supported. You can also use Ollama, LM Studio, vLLM, Xinference, and other OpenAI-compatible services. `backend/llm_gateway.py` implements the shared gateway. The top-level `llm_gateway.py` preserves older import paths.
 
+### Model request limits
+
+Each running service process shares one request queue across documents, chunks, PDF follow-up calls, AI table edits and connection tests. Set these environment variables before startup. Use decimal integers without spaces, signs or leading zeros. Missing or invalid values use the defaults.
+
+| Setting | Default | Accepted range | Meaning |
+| --- | ---: | ---: | --- |
+| `A23_MODEL_MAX_CONCURRENCY` | 4 | 1 to 16 | Maximum simultaneous model requests |
+| `A23_MODEL_MIN_INTERVAL_MS` | 200 | 0 to 60000 | Minimum milliseconds between starts, including retries. Zero disables spacing |
+| `A23_MODEL_MAX_RETRIES` | 2 | 0 to 3 | Extra attempts per request. Zero disables automatic retries |
+
+If the provider returns HTTP 429 or a temporary network error, the service waits before trying that request again. With the defaults, a request gets at most three attempts including the first. A 429 also delays other requests in the same process. An explicit quota exhaustion response or a requested delay above 30 seconds ends the retry sequence. Check your quota before resubmitting. If a connection drops after the provider receives a request, another attempt can incur another charge.
+
 ### Files and database
 
 Uploads, exports, and file history default to `test_files/` in the application root. `HISTORY_FILE_DIR` accepts an absolute path or a subdirectory relative to that root. The default limits are 20 MiB per file and 20 source files per batch. Use `A23_MAX_UPLOAD_BYTES` and `A23_MAX_BATCH_FILES` to adjust the respective limits.
@@ -80,8 +92,10 @@ These ages determine eligibility for manual cleanup. For unsubmitted uploads and
 
 - Select one or more `.xlsx`, `.docx`, `.pdf`, `.txt`, `.md`, `.csv`, `.json`, `.html`, or `.htm` files. Empty or unsupported selections are reported before submission. The service validates a batch before queuing any files. Damaged documents and PDFs without readable text require a new copy or a text layer.
 - **Queued** files are waiting for their turn. **Processing** files have started. Each batch runs in file order. Single files, batches and manual retries share a limit of four active documents per service process. Set `A23_MAX_CONCURRENT_TASKS` to an integer from 1 to 16 before startup to change it. Invalid values use 4. This limit counts documents. A document may use multiple model requests for its text chunks.
+- A queue position of 1 means the file is next in this process. Later files in a batch show their original file number until they join the queue. Processing time starts when a file leaves the document queue and includes any waits for model capacity or retries. Older tasks may lack timing information.
 - Filter a batch by name or status. **Cancel queued tasks only** cancels files that are still waiting without calling the model. Files that have already started continue. **Cancel unfinished tasks** also stops tracking active work on the server and prevents late results from replacing cancellation. An in-flight model call may still incur charges and occupies a processing slot until its parser exits. Completed results remain available. **Pause** and **Stop tracking** only affect the browser.
 - Each file has a processing timeout of 1,800 seconds by default, starting when its worker begins. Set `A23_TASK_TIMEOUT_SECONDS` to a finite positive number of seconds to change it. Cancelled and timed-out tasks are never retried automatically. For a single file, **Upload again and retry** starts a fresh task. For batches, review the unsuccessful files before retrying or explicitly exporting just the successful subset.
+- Review the failure category and suggested action for each file. Batch filters distinguish rate limits, network failures, file format issues, template mismatches, model errors, cancellations, timeouts, interruptions and other errors. A filter changes the view only. Manual batch retry still includes all eligible failed files.
 - Source lookup pages large result tables. Searching can locate a row on a different page. Exports use the full selected results.
 - Check partial export notices for skipped files and their reasons. Template fills also report omitted records, missing fields, and protected values. If an export fails, correct the mapping or template and retry the export from the completed results.
 
@@ -119,6 +133,7 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `backend/generic_regex_rule_library.py` | Local pattern matching rules |
 | `backend/learning/` | Reference examples, evidence alignment, and few-shot learning |
 | `backend/database.py` | SQLAlchemy data layer |
+| `backend/model_endpoint.py`, `backend/model_limits.py` | Model transport, request concurrency, spacing and bounded retries |
 | `backend/batch_history.py` | Ordered batch records, retention, recovery, and retry checks |
 | `backend/file_storage.py`, `backend/storage_cleanup.py` | Uploads, task queue, timeouts, storage inventory, reference checks and cleanup audit |
 | `backend/template_matching.py`, `backend/excel_template.py`, `backend/word_template.py` | Field mapping and safe template filling |

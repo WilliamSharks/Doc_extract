@@ -115,13 +115,30 @@ async function run() {
   while ((await api(first + '/result')).status === 'queued' && Date.now() < until) {
     await new Promise(resolve => setTimeout(resolve, 25));
   }
-  assert.equal((await api(first + '/result')).status, 'processing');
+  const running = await api(first + '/result');
+  assert.equal(running.status, 'processing');
+  assert.ok(Number.isFinite(running.elapsed_seconds) && running.elapsed_seconds >= 0);
   const second = await submit('second.txt');
-  assert.equal((await api(second + '/result')).status, 'queued');
+  let queued = await api(second + '/result');
+  // The receipt can reach the browser before the background coroutine joins the FIFO.
+  while (queued.queue_scope === 'unknown' && Date.now() < until) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+    queued = await api(second + '/result');
+  }
+  assert.equal(queued.status, 'queued');
+  assert.equal(queued.queue_scope, 'process');
+  assert.equal(queued.queue_position, 1);
+  assert.ok(!Object.hasOwn(queued, 'elapsed_seconds'));
   const queuedOnly = path => api(path + '/cancel?queued_only=true', {method: 'POST'});
   assert.equal((await queuedOnly(first)).status, 'processing');
   assert.equal((await queuedOnly(second)).status, 'cancelled');
   assert.equal((await api(first + '/cancel', {method: 'POST'})).status, 'cancelled');
+  const stopped = await api(first + '/result');
+  const skipped = await api(second + '/result');
+  assert.equal(stopped.error_category, 'cancelled');
+  assert.ok(stopped.elapsed_seconds >= running.elapsed_seconds);
+  assert.equal(skipped.error_category, 'cancelled');
+  assert.ok(!Object.hasOwn(skipped, 'queue_position') && !Object.hasOwn(skipped, 'elapsed_seconds'));
 }
 
 run().catch(error => { console.error(error); process.exitCode = 1; });

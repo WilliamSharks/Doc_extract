@@ -210,7 +210,7 @@ def _request_model_config(payload):
 
 
 @app.post("/llm/test")
-async def test_llm_connection(payload: dict = Body(...)):
+def test_llm_connection(payload: dict = Body(...)):
     config = _request_model_config(payload)
     url = _chat_completions_url(config["base_url"], config["provider_type"])
     if not config["api_key"]:
@@ -1086,7 +1086,10 @@ def _a23_trace_confidence_metadata_prior(result_data: dict) -> dict:
 @app.get("/task/{task_id}/result")
 async def get_task_result(task_id: str, db: Session = Depends(main_excel.get_db)):
     result = await main_excel.get_task_result(task_id=task_id, db=db)
-    return _a23_trace_confidence_metadata_prior(result) if isinstance(result, dict) else result
+    if not isinstance(result, dict):
+        return result
+    batch_history.add_task_observations(db, task_id, result)
+    return _a23_trace_confidence_metadata_prior(result)
 
 @app.post("/task/{task_id}/cancel")
 async def cancel_task(task_id: str, db: Session = Depends(main_excel.get_db), queued_only: bool = False):
@@ -2509,7 +2512,8 @@ async def ai_adjust_table_edit(payload: dict = Body(...)):
     rows, existing_styles = _html_table_to_rows_and_styles(body_html)
     selection = payload.get("selection") if isinstance(payload.get("selection"), dict) else None
     try:
-        adjusted = _call_ai_adjust_table(rows=rows, command=command, engine_name=engine_name, selection=selection)
+        adjusted = await run_in_threadpool(_call_ai_adjust_table, rows=rows, command=command,
+                                           engine_name=engine_name, selection=selection)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"AI table edit failed: {exc}") from exc
 

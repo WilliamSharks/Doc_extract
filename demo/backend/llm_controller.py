@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import threading
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from contextvars import copy_context
 from time import monotonic
@@ -15,7 +16,8 @@ from backend.llm_gateway import (
     redact_model_text,
 )
 from backend.parser import READ_ERROR, extract_all_text, require_document_text
-from backend.model_endpoint import model_request_errors, model_request_timeout
+from backend.model_endpoint import ModelRequestError, model_request_errors, model_request_timeout
+from backend.model_limits import chunk_budget
 from backend.generic_regex_rule_library import GenericRegexRuleLibrary, find_nearby_value_candidates
 
 PARA_TARGET_CHARS = int(os.getenv("PARA_TARGET_CHARS", "1400"))
@@ -737,6 +739,11 @@ def _extract_one_chunk(chunk_text: str, user_requirement: str, engine: str) -> s
     return raw_content.strip()
 
 
+def _run_chunk(deadline, stopped, *args):
+    with chunk_budget(deadline, stopped):
+        return _extract_one_chunk(*args)
+
+
 def analyze_document(file_path, engine="DeepSeek", user_requirement="请提取文档的核心关键信息"):
     print(f"1. Reading file: {file_path}")
     document_text = extract_all_text(file_path)
@@ -774,13 +781,14 @@ def analyze_document(file_path, engine="DeepSeek", user_requirement="请提取�
     chunk_errors: Dict[int, str] = {}
     pending = {}
     next_chunk = 0
-    timed_out = False
+    stopped = threading.Event()
     try:
         while next_chunk < len(chunks) or pending:
             while next_chunk < len(chunks) and len(pending) < PARA_REQUEST_WORKERS:
                 ensure_parse_active()
                 deadline = monotonic() + chunk_timeout
-                future = executor.submit(copy_context().run, _extract_one_chunk, chunks[next_chunk], user_requirement, engine)
+                future = executor.submit(copy_context().run, _run_chunk, deadline, stopped,
+                                         chunks[next_chunk], user_requirement, engine)
                 pending[future] = (next_chunk, deadline)
                 next_chunk += 1
             oldest = next(iter(pending))
@@ -794,14 +802,20 @@ def analyze_document(file_path, engine="DeepSeek", user_requirement="请提取�
                 try:
                     ordered_results[idx] = future.result(timeout=max(0, deadline - monotonic()))
                 except TimeoutError:
-                    timed_out = True
                     raise TimeoutError(f"Model request timed out for chunk {idx + 1}.") from None
+                except ModelRequestError:
+                    # A spent retry budget cannot be bypassed via a fallback
+                    # parser, or silently turn a missing chunk into success.
+                    raise
                 except Exception as exc:
                     chunk_errors[idx] = type(exc).__name__
                     print(f"Warning: Extraction failed for chunk {idx + 1}: {type(exc).__name__}")
+    except (TimeoutError, ModelRequestError):
+        stopped.set()
+        raise
     finally:
-        # Running SDK calls have their own network timeout. Do not join a stuck worker here.
-        executor.shutdown(wait=not timed_out, cancel_futures=True)
+        # Any in-flight SDK call keeps its own global permit until it exits.
+        executor.shutdown(wait=not stopped.is_set(), cancel_futures=True)
     raw_json_texts = [ordered_results[idx] for idx in sorted(ordered_results)]
 
     if not raw_json_texts:

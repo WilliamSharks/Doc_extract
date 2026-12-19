@@ -7,7 +7,9 @@ import re
 from urllib.parse import urlsplit
 
 import httpx
-from openai import APIError, APIStatusError, APITimeoutError, DEFAULT_CONNECTION_LIMITS, DefaultHttpxClient
+from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError, DEFAULT_CONNECTION_LIMITS, DefaultHttpxClient
+
+from backend.model_limits import send_with_limits
 
 CLOUD_HOSTS = {'api.deepseek.com', 'api.moonshot.cn', 'api.moonshot.ai', 'api.openai.com'}
 LOOPBACK_HOSTS = {'localhost', '127.0.0.1', '::1'}
@@ -71,10 +73,27 @@ def model_request_timeout(*, probe=False):
     return min(timeout, _timeout_seconds('LLM_TEST_TIMEOUT', 30)) if probe else timeout
 
 
+class ModelRequestError(RuntimeError):
+    """Sanitized terminal failure. Repeating the call via another parser is unsafe."""
+
+    def __init__(self, message, category):
+        super().__init__(message)
+        self.category = category
+
+
+class _ModelClient(DefaultHttpxClient):
+    def send(self, request, **kwargs):
+        # All current model operations are buffered JSON calls. Hold admission
+        # through the body read, including SDK and LangChain requests.
+        send = super().send
+        replayable = isinstance(request.stream, httpx.ByteStream) and not kwargs.get('stream')
+        return send_with_limits(lambda: send(request, **kwargs), replayable=replayable)
+
+
 def model_http_client(*, probe=False):
     timeout = model_request_timeout(probe=probe)
     transport = httpx.HTTPTransport(retries=MODEL_MAX_RETRIES, trust_env=False, limits=DEFAULT_CONNECTION_LIMITS)
-    return DefaultHttpxClient(timeout=timeout, transport=transport, follow_redirects=False, trust_env=False)
+    return _ModelClient(timeout=timeout, transport=transport, follow_redirects=False, trust_env=False)
 
 
 @contextmanager
@@ -85,6 +104,12 @@ def model_request_errors():
     except (APITimeoutError, httpx.TimeoutException):
         raise TimeoutError('The model service request timed out.') from None
     except APIStatusError as exc:
-        raise RuntimeError(f'Model service request failed (HTTP {exc.status_code}).') from None
+        category = 'rate_limit' if exc.status_code == 429 else 'model'
+        raise ModelRequestError(f'Model service request failed (HTTP {exc.status_code}).', category) from None
+    except (APIConnectionError, httpx.TransportError) as exc:
+        # The SDK wraps a local deadline raised during admission in APIConnectionError.
+        if isinstance(exc.__cause__, TimeoutError):
+            raise TimeoutError('The model service request timed out.') from None
+        raise ModelRequestError('The model service request failed.', 'network') from None
     except (APIError, httpx.HTTPError):
-        raise RuntimeError('The model service request failed.') from None
+        raise ModelRequestError('The model service did not return a valid reply.', 'model') from None

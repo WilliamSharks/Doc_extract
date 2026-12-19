@@ -20,7 +20,7 @@ from backend import file_storage as storage, template_matching, word_template
 from backend.template_matching import match_headers, normalize_header
 from backend.parser import DocumentReadError, word_row_values
 from backend.llm_gateway import public_task_result, redact_model_text, task_result_json
-from backend.model_endpoint import MODEL_MAX_RETRIES, model_http_client, model_request_errors, model_request_timeout, validate_base_url
+from backend.model_endpoint import MODEL_MAX_RETRIES, model_http_client, ModelRequestError, model_request_errors, model_request_timeout, validate_base_url
 from fastapi.responses import FileResponse as docx_FileResponse, Response as docx_Response
 from sqlalchemy.orm import Session as docx_Session
 from typing import List as docx_List, Dict as docx_Dict, Any as docx_Any, Tuple as docx_Tuple, Union as docx_Union
@@ -72,14 +72,14 @@ def docx__analyze_document_with_langchain(file_path: str, engine_name: str, user
 def docx_analyze_document(file_path: str, engine: str='DeepSeek', user_requirement: str='') -> str:
     try:
         return docx__primary_analyze_document(file_path, engine=engine, user_requirement=user_requirement)
-    except TimeoutError:
+    except (TimeoutError, ModelRequestError):
         raise
     except Exception as primary_err:
         storage.ensure_parse_active()
         docx_logger.debug('Switching to the LangChain parser (%s).', type(primary_err).__name__)
         try:
             return docx__analyze_document_with_langchain(file_path=file_path, engine_name=engine, user_requirement=user_requirement)
-        except DocumentReadError:
+        except (DocumentReadError, TimeoutError, ModelRequestError):
             raise
         except Exception as fallback_err:
             raise RuntimeError(f'Primary parser failed: {primary_err}. LangChain fallback failed: {fallback_err}') from fallback_err
@@ -1218,6 +1218,8 @@ def docx_classify_labels_by_ai(candidate_labels: docx_List[str], target_labels: 
                 v = str(parsed.get(k, '')).strip()
                 out[k] = v if v in right else ''
             return out
+    except (ModelRequestError, TimeoutError):
+        raise
     except Exception:
         pass
     normalized_targets = {docx_normalize_label(x): x for x in right}
@@ -1289,6 +1291,8 @@ def docx_smart_match_labels(candidate_labels: docx_List[str], target_labels: doc
                     continue
                 result[l] = v
                 used_right.add(v)
+        except (ModelRequestError, TimeoutError):
+            raise
         except Exception:
             for l in remaining_left:
                 result[l] = ''
@@ -2041,6 +2045,8 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
                 template_header_to_standard = template_meta.get('template_header_to_standard', {}) or {}
             except docx_HTTPException as exc:
                 raise DocumentReadError(str(exc.detail)) from exc
+            except (ModelRequestError, TimeoutError):
+                raise
             except Exception:
                 template_headers = []
                 template_header_to_standard = {}
@@ -2163,6 +2169,7 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
         except OSError:
             source_size = None
         error = {'error': task_error_message(exc, engine_name), 'error_stage': 'background_parse',
+                 'error_category': storage.classify_error(exc),
                  'source_file': filename, 'source_exists': source_size is not None, 'source_size': source_size or 0,
                  'engine': engine_name if engine_name in {'DeepSeek', 'Kimi'} else 'Configured model'}
         update_task(db, task_id, 'error', docx_json.dumps(error, ensure_ascii=False), unless_cancelled=True)

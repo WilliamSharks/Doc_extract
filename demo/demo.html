@@ -511,6 +511,7 @@
 
     .progress-top {
       display: flex;
+      flex-wrap: wrap;
       justify-content: space-between;
       align-items: center;
       gap: 12px;
@@ -542,7 +543,7 @@
     #batchHistoryDetails { padding: 12px; margin-top: 8px; border-radius: 12px; border: 1px solid var(--line); }
     #batchHistoryDetails label, #batchHistoryStatus { color: var(--sub); }
     #batchHistorySelect { flex: 1 1 280px; }
-    #batchHistoryStatus { margin: 8px 0 0; overflow-wrap: anywhere; }
+    #batchHistoryStatus { margin: 8px 0 0; overflow-wrap: anywhere; white-space: pre-wrap; max-height: 12rem; overflow-y: auto; }
 
     .bar {
       width: 100%;
@@ -2971,6 +2972,7 @@
             <div class="history-toolbar">
               <div>
                 <div class="panel-title" style="margin-bottom: 4px;" data-zh="文档定位">Source lookup</div>
+                <div class="history-status" id="traceElapsed"></div>
                 <div class="history-status" id="traceStatus" data-zh="提取完成后，可搜索左侧提取数据表中的字段、城市或数值，并自动跳转到原文定位处；双击左侧表格单元格可修改内容。">After extraction, search for a field, city, or value on the left to locate it in the source. Double-click a cell to edit it.</div>
                 <div class="trace-confidence-legend" aria-label="Source match confidence" data-zh-aria-label="定位可信度说明">
                   <span class="trace-confidence-legend-item"><span class="trace-confidence-dot trace-confidence-high" aria-hidden="true"></span><span data-zh="高可信">High confidence</span></span>
@@ -3190,6 +3192,7 @@
               <option value="queued" data-zh="仅排队中">Queued only</option>
               <option value="processing" data-zh="仅处理中">Processing only</option>
               <option value="succeeded" data-zh="已成功">Succeeded</option>
+              <optgroup id="batchFailureCategories" label="Failure category" hidden></optgroup>
             </select>
             <input id="batchFileSearch" type="search" aria-label="Filter batch files" data-zh-aria-label="筛选批次文件"
               placeholder="Search filenames or errors" data-zh-placeholder="搜索文件名或失败原因">
@@ -5910,7 +5913,7 @@
     function batchRecordFromServer(batch, prior = null) {
       const jobs = batch.tasks.map(task => ({
         task_id: task.task_id, name: task.filename,
-        phase: pendingPhase(task.status),
+        phase: pendingPhase(task.status), metric: pendingPhase(task.status) && taskMetric(task),
         unavailable: task.status === "missing" || (isFailedStatus(task.status) && !task.retryable)
       }));
       const unchanged = prior && prior.jobs.length === jobs.length &&
@@ -5960,8 +5963,13 @@
       if (busy) {
         ui.set(historyControl("Status"), ui.msg("正在读取批次…", "Loading batches…"));
       } else if (batch) {
+        const files = batch.tasks.map(task => {
+          const category = failureCategory(task);
+          return [task.filename, taskStatusLabel(task.status), ui.text(taskMetric(task)),
+            category && ui.text(failureGuidance[category].label)].filter(Boolean).join(" · ");
+        });
         const label = batch.batch_id + (batch.sheet_name ? " · " + batch.sheet_name : "") +
-          " · " + batch.tasks.map(task => task.filename).join(", ");
+          ui.choose("（上次查询）", " (last checked)") + "\n" + files.join("\n");
         ui.set(historyControl("Status"), !batch.recoverable
           ? ui.msg("旧批次仅支持查看和导出。" + label, "Older batch. View and export only. " + label)
           : ui.msg("恢复仅查询已有任务，重试需手动确认。" + label, "Restore checks existing tasks. Retries are manual. " + label));
@@ -6216,8 +6224,9 @@
     function restoreBatchRecord(record) {
       const run = {
         mode: record.mode, restored: true, pauseVersion: 0,
-        jobs: record.jobs.map(({ task_id, name, unavailable, phase }) =>
-          ({ task_id, name, unavailable, phase: pendingPhase(phase), file: null, result: null })),
+        jobs: record.jobs.map(({ task_id, name, unavailable, phase, metric }) =>
+          ({ task_id, name, unavailable, phase: pendingPhase(phase), metric: !record.paused && record.serverBatchId ? metric : null,
+            file: null, result: null })),
         serverBatchId: record.serverBatchId,
         sheetName: record.sheetName || "",
         templateName: record.templateName, approved: record.approved,
@@ -6285,7 +6294,12 @@
       if (activeRun?.cancelling) pauseResumeBtn.disabled = true;
 
       progressBar.style.width = `${progress}%`;
-      ui.set(progressStatus, statusText);
+      const metric = jobs.length === 1 && (waiting || processing || jobs[0].result) ? jobs[0].metric : null;
+      const withMetric = label => metric
+        ? ui.msg(ui.chinese(label) + " · " + metric.zh, ui.english(label) + " · " + metric.en)
+        : label;
+      ui.set(progressStatus, withMetric(statusText));
+      ui.set(document.getElementById("traceElapsed"), runState === "done" && metric ? metric : "");
       const stages = [10, 35, 70, 100];
       const currentStep = stages.findIndex(limit => progress < limit);
       const stepStatus = waiting ? statusText : runState === "running" ? "处理中" :
@@ -6295,8 +6309,8 @@
       });
 
       if (simpleProgressBar) simpleProgressBar.style.width = `${progress}%`;
-      if (simpleProgressStatus) ui.set(simpleProgressStatus,
-        waiting || processing || runState === "stopped" || runState === "error" ? statusText : `${progress}%`);
+      if (simpleProgressStatus) ui.set(simpleProgressStatus, withMetric(
+        waiting || processing || runState === "stopped" || runState === "error" ? statusText : `${progress}%`));
       simpleExportBtn.classList.toggle("hidden", !hasExportableResults());
       updateOutputPanelState();
     }
@@ -6352,8 +6366,7 @@
       }
       jobs.forEach((job, index) => {
         job.task_id = tasks[index].task_id;
-        job.phase = pendingPhase(tasks[index].status);
-        job.result = null;
+        resetTaskState(job, tasks[index]);
       });
       currentTaskIds = run.jobs.map(job => job.task_id);
       // A retry batch ID cannot identify the previously successful files.
@@ -6380,8 +6393,7 @@
       run.jobs.forEach((job, i) => {
         if (selected.has(job)) {
           job.task_id = record.jobs[i].task_id;
-          job.phase = record.jobs[i].phase;
-          job.result = null;
+          resetTaskState(job, result.tasks[i]);
           job.unavailable = false;
         }
       });
@@ -6423,8 +6435,7 @@
       const submitted = await apiJson(API_BASE + "/llm/parse", { method: "POST", body: form });
       if (run === activeRun) {
         job.task_id = uploaded.task_id;
-        job.phase = pendingPhase(submitted?.status);
-        job.result = null;
+        resetTaskState(job, submitted);
         currentTaskIds = [uploaded.task_id];
       }
     }
@@ -10520,6 +10531,46 @@
       return status === "queued" || status === "processing" ? status : "";
     }
 
+    function taskMetric(task) {
+      if (task?.status === "queued") {
+        const { queue_scope, queue_position, batch_position } = task;
+        if (queue_scope === "batch" && Number.isSafeInteger(batch_position) && batch_position > 0) {
+          return ui.msg("批内第 " + batch_position + " 个文件，等待按批次顺序处理",
+            "Batch file " + batch_position + " · Waiting for its turn in the batch");
+        }
+        if ((!queue_scope || queue_scope === "process") && Number.isSafeInteger(queue_position) && queue_position > 0) {
+          return ui.msg("本进程队列第 " + queue_position + " 位", "Queue position " + queue_position + " in this process");
+        }
+        return queue_scope === "unknown" ? ui.msg("位置暂不可用", "Position unavailable") : null;
+      }
+      const seconds = task?.elapsed_seconds;
+      if (!Number.isFinite(seconds) || seconds < 0) return null;
+      const elapsed = Number(seconds.toFixed(3));
+      return ui.msg("处理耗时 " + elapsed + " 秒", "Processing time " + elapsed + " s");
+    }
+
+    // Replace the whole snapshot on each read. Omitted metadata must not survive a retry or cache expiry.
+    function resetTaskState(job, task) {
+      job.phase = pendingPhase(task?.status);
+      job.metric = taskMetric(task);
+      job.result = null;
+    }
+
+    function taskStatusLabel(status) {
+      switch (status) {
+        case "interrupted": return ui.choose("已中断", "Interrupted");
+        case "timed_out": return ui.choose("已超时", "Timed out");
+        case "cancelled": return ui.choose("已取消", "Cancelled");
+        case "error": return ui.choose("失败", "Failed");
+        case "missing": return ui.choose("任务缺失", "Task missing");
+        case "parsed":
+        case "completed": return ui.choose("成功", "Succeeded");
+        case "queued": return ui.choose("排队中", "Queued");
+        case "processing": return ui.choose("处理中", "Processing");
+        default: return ui.choose("待完成", "Pending");
+      }
+    }
+
     function phaseCounts(statuses) {
       const queued = statuses.filter(status => status === "queued").length;
       const processing = statuses.filter(status => status === "processing").length;
@@ -10550,18 +10601,82 @@
       return isFailedStatus(job.result?.status);
     }
 
+    const failureGuidance = {
+      rate_limit: {
+        label: ui.msg("请求限流", "Rate limit"),
+        action: ui.msg("检查剩余额度并降低请求频率，稍后重试。", "Check the remaining quota and reduce the request rate. Retry later.")
+      },
+      network: {
+        label: ui.msg("网络错误", "Network error"),
+        action: ui.msg("检查网络和模型服务地址后重试。", "Check the network and model service URL before retrying.")
+      },
+      file_format: {
+        label: ui.msg("文件格式问题", "File format"),
+        action: ui.msg("确认原文件可打开且格式正确，修复后重新上传。", "Check that the file opens and its format is correct, then upload it again.")
+      },
+      template_mismatch: {
+        label: ui.msg("模板不匹配", "Template mismatch"),
+        action: ui.msg("检查模板、工作表和表头，修正后新建任务。", "Check the template, sheet and headers, then start a new task.")
+      },
+      cancelled: {
+        label: ui.msg("用户取消", "User cancellation"),
+        action: ui.msg("如需继续，请手动重试。", "Retry manually to continue.")
+      },
+      timeout: {
+        label: ui.msg("处理超时", "Timeout"),
+        action: ui.msg("检查模型服务后手动重试，或拆分大文件。", "Check the model service and retry manually, or split large files.")
+      },
+      interrupted: {
+        label: ui.msg("服务中断", "Service interruption"),
+        action: ui.msg("服务恢复后请手动重试。", "Retry manually once the service is available.")
+      },
+      model: {
+        label: ui.msg("模型错误", "Model error"),
+        action: ui.msg("核对模型配置并测试连接后重试。", "Check the model settings and test the connection before retrying.")
+      },
+      unknown: {
+        label: ui.msg("原因未分类", "Unclassified error"),
+        action: ui.msg("查看错误详情，若反复失败请检查服务日志。", "Review the details and check service logs if the error persists.")
+      }
+    };
+
+    function failureCategory(task) {
+      const key = task?.error_category;
+      return isFailedStatus(task?.status) && typeof key === "string" && Object.hasOwn(failureGuidance, key) ? key : "";
+    }
+
     function taskFailureReason(result) {
-      if (result.status === "timed_out") return ui.text("Task timed out. Retry extraction.");
-      if (result.status === "cancelled") return ui.choose("已按请求取消。", "Cancelled by request.");
-      if (result.status === "interrupted") return ui.choose("服务在处理完成前停止，任务已中断。请重试提取。",
-        "The service stopped before processing finished. Retry extraction.");
       if (result.readError) return ui.text(result.readError);
       let details = result.details;
       if (typeof details === "string") {
         try { details = JSON.parse(details); } catch (_) { /* Plain text from older workers. */ }
       }
-      const reason = details?.error || details?.message || (typeof details === "string" && details);
-      return documentErrorText(reason || result.message || "Unknown error");
+      const reason = details?.error || details?.message || (typeof details === "string" && details) || result.message;
+      const guidance = failureGuidance[failureCategory(result)];
+      if (guidance) {
+        const generic = ["Parsing failed", "Task stopped by the user.", "Task timed out. Retry extraction.",
+          "The service stopped before processing finished. Retry extraction."];
+        const cause = reason && !generic.includes(reason) ? documentErrorText(reason) : "";
+        return [ui.text(guidance.label), cause, ui.text(guidance.action)].filter(Boolean).join(" · ");
+      }
+      if (reason) return documentErrorText(reason);
+      if (result.status === "timed_out") return ui.text("Task timed out. Retry extraction.");
+      if (result.status === "cancelled") return ui.choose("已按请求取消。", "Cancelled by request.");
+      if (result.status === "interrupted") return ui.text("The service stopped before processing finished. Retry extraction.");
+      return documentErrorText("Unknown error");
+    }
+
+    function updateFailureCategories(jobs) {
+      const group = document.getElementById("batchFailureCategories");
+      const available = new Set(jobs.map(job => failureCategory(job.result)).filter(Boolean));
+      const options = Object.keys(failureGuidance).filter(key => available.has(key)).map(key =>
+        '<option value="category:' + key + '">' + escapeHtml(ui.text(failureGuidance[key].label)) + '</option>').join("");
+      group.label = ui.choose("失败类别", "Failure category");
+      group.hidden = !options;
+      if (group.innerHTML === options) return;
+      const previous = batchStatusFilter.value;
+      group.innerHTML = options;
+      if (previous.startsWith("category:")) batchStatusFilter.value = available.has(previous.slice(9)) ? previous : "all";
     }
 
     function filterBatchFiles() {
@@ -10572,22 +10687,17 @@
       for (const job of jobs) {
         const status = taskFailed(job) ? "failed" : taskSucceeded(job) ? "succeeded" : "pending";
         const outcome = job.result?.status || job.phase;
-        if (selected !== "all" && selected !== status && selected !== outcome) continue;
+        if (selected !== "all" && selected !== status && selected !== outcome &&
+            selected !== "category:" + failureCategory(job.result)) continue;
         const name = jobFilename(job);
         const reason = status === "failed" ? taskFailureReason(job.result) : "";
         if (query && !(name + " " + reason).toLowerCase().includes(query)) continue;
-        const label = outcome === "interrupted" ? ui.choose("已中断", "Interrupted")
-          : outcome === "timed_out" ? ui.choose("已超时", "Timed out")
-          : outcome === "cancelled" ? ui.choose("已取消", "Cancelled")
-          : status === "failed" ? ui.choose("失败", "Failed")
-          : status === "succeeded" ? ui.choose("成功", "Succeeded")
-          : outcome === "queued" ? ui.choose("排队中", "Queued")
-          : outcome === "processing" ? ui.choose("处理中", "Processing")
-          : job.task_id ? ui.choose("待完成", "Pending") : ui.choose("等待提交", "Awaiting submission");
-        lines.push(`${name} — ${label}${reason ? " · " + reason : ""}`);
+        const label = job.task_id ? taskStatusLabel(outcome) : ui.choose("等待提交", "Awaiting submission");
+        lines.push(name + " — " + [label, ui.text(job.metric), reason].filter(Boolean).join(" · "));
       }
       ui.set(batchMatchCount, ui.msg(`显示 ${lines.length} / ${jobs.length} 个文件`, `Showing ${lines.length} of ${jobs.length} files`));
-      batchFailures.classList.toggle("failed", (selected === "failed" || isFailedStatus(selected)) && lines.length > 0);
+      batchFailures.classList.toggle("failed", (selected === "failed" || isFailedStatus(selected) ||
+        selected.startsWith("category:")) && lines.length > 0);
       const text = lines.join("\n") || ui.choose("没有符合条件的文件。", "No files match these filters.");
       if (batchFailures.textContent !== text) batchFailures.textContent = text;
     }
@@ -10604,6 +10714,7 @@
       if (!show) {
         ui.set(batchSummary, "");
         batchStatusFilter.value = "all";
+        updateFailureCategories([]);
         batchFileSearch.value = "";
         batchProgress.value = 0;
         ui.set(batchMatchCount, "");
@@ -10633,6 +10744,7 @@
       }
       batchProgress.max = jobs.length;
       batchProgress.value = count + failed.length;
+      updateFailureCategories(failed);
       filterBatchFiles();
       batchActions.classList.toggle("hidden", !review);
       const retryable = failed.filter(job => canRetryJob(activeRun, job));
@@ -10652,28 +10764,34 @@
 
     retryFailedBtn.addEventListener("click", async () => {
       if (runState !== "error" || retryFailedBtn.disabled || !activeRun) return;
-      const failed = activeRun.jobs.filter(job => canRetryJob(activeRun, job) && !job.result.readError);
-      const run = { ...activeRun, timer: null, pauseVersion: 0 };
+      const previous = activeRun.jobs;
+      const failed = [];
+      const jobs = previous.map(job => {
+        if (!canRetryJob(activeRun, job)) return job;
+        const retry = { ...job, phase: "", metric: null, result: null };
+        // A failed GET does not mean parsing failed. Recheck its existing ID.
+        if (!job.result.readError) failed.push(retry);
+        return retry;
+      });
+      const run = { ...activeRun, jobs, timer: null, pauseVersion: 0 };
       activeRun = run;
       runState = "running";
       progress = 0;
       refreshProgress();
       try {
-        // A failed GET does not mean parsing failed. Recheck its existing ID.
         if (failed.length) {
           if (run.jobs.length === 1) await submitSingle(run);
           else if (run.serverBatchId && !failed.some(job => job.unavailable)) await retryStoredFiles(run, failed);
           else await submitBatch(run, failed);
         }
         if (run !== activeRun) return;
-        for (const job of run.jobs) {
-          if (job.result?.readError) job.result = null;
-        }
         pollTasks(run.mode, run);
       } catch (error) {
         if (run !== activeRun) return;
+        run.jobs = previous;
         if (run.serverBatchId && error.message === "The source file is unavailable. Select the failed file again.") {
-          failed.forEach(job => { job.unavailable = true; });
+          const unavailable = new Set(failed.map(job => job.task_id));
+          previous.forEach(job => { if (unavailable.has(job.task_id)) job.unavailable = true; });
         }
         runState = "error";
         refreshProgress();
@@ -10683,7 +10801,11 @@
 
     function publishResults(run, jobs) {
       currentTaskIds = jobs.map(job => job.task_id);
-      currentResults = jobs.map(({ task_id, result }) => ({ task_id, result }));
+      currentResults = jobs.map(({ task_id, result }) => {
+        // Strip only response metadata. Identically named user fields inside rows/fields are data.
+        const { queue_scope, queue_position, batch_position, elapsed_seconds, error_category, ...payload } = result;
+        return { task_id, result: payload };
+      });
       renderResults();
       run.approved = jobs.length < run.jobs.length ? currentTaskIds.slice() : null;
       progress = 100;
@@ -10775,9 +10897,11 @@
           if (stale()) return;
           // Cache only terminal responses, after the stale-response check.
           results.forEach((result, index) => {
-            run.jobs[index].phase = pendingPhase(result.status);
-            if (!run.jobs[index].phase) run.jobs[index].result = result;
-            if (result.unavailable) run.jobs[index].unavailable = true;
+            const job = run.jobs[index];
+            if (job.result) return;
+            resetTaskState(job, result);
+            if (!job.phase) job.result = result;
+            if (result.unavailable) job.unavailable = true;
           });
           const doneCount = run.jobs.filter(taskSucceeded).length;
           const failed = run.jobs.filter(taskFailed);
@@ -11027,6 +11151,7 @@
       if (pauseResumeBtn.disabled) return;
       if (runState === "running") {
         activeRun.pauseVersion++;
+        for (const job of activeRun.jobs) if (!job.result) job.metric = null;
         runState = "paused";
         refreshProgress();
       } else if (runState === "paused") {

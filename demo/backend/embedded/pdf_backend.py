@@ -19,7 +19,7 @@ from backend.api_security import create_app
 from backend import file_storage as storage
 from backend.parser import DocumentReadError
 from backend.llm_gateway import build_openai_client, public_task_result, redact_model_text, task_result_json
-from backend.model_endpoint import model_request_errors
+from backend.model_endpoint import ModelRequestError, model_request_errors
 from fastapi.responses import FileResponse as pdf_FileResponse, Response as pdf_Response
 from sqlalchemy.orm import Session as pdf_Session
 from sqlalchemy import text as pdf_text
@@ -176,14 +176,14 @@ def pdf_analyze_document(file_path: str, engine: str='DeepSeek', user_requiremen
             return raw
         primary_err_msg = f'The primary parser does not support this file format: {raw[:200]}'
         pdf_logger.warning('Primary controller returned unsupported-format, switching to openai-sdk fallback. %s', primary_err_msg)
-    except TimeoutError:
+    except (TimeoutError, ModelRequestError):
         raise
     except Exception as primary_err:
         primary_err_msg = str(primary_err)
         pdf_logger.debug('Switching to the OpenAI SDK parser (%s).', type(primary_err).__name__)
     try:
         return pdf__analyze_document_with_openai_sdk(file_path=file_path, engine_name=engine, user_requirement=user_requirement)
-    except DocumentReadError:
+    except (DocumentReadError, TimeoutError, ModelRequestError):
         raise
     except Exception as fallback_err:
         raise RuntimeError(f'Primary parser failed: {primary_err_msg}. OpenAI SDK fallback failed: {fallback_err}') from fallback_err
@@ -444,6 +444,8 @@ def pdf_classify_labels_by_ai(candidate_labels: pdf_List[str], target_labels: pd
                 v = str(parsed.get(k, '')).strip()
                 out[k] = v if v in right else ''
             return out
+    except (ModelRequestError, TimeoutError):
+        raise
     except Exception as exc:
         pdf_logger.warning('classify_labels_by_ai failed, falling back to string matching: %s', exc)
     normalized_targets = {pdf_normalize_label(x): x for x in right}
@@ -509,6 +511,8 @@ def pdf_smart_match_labels(candidate_labels: pdf_List[str], target_labels: pdf_L
                 if v in remaining_right and (not pdf_is_conflicting_label_match(l, v)):
                     result[l] = v
                     used_right.add(v)
+        except (ModelRequestError, TimeoutError):
+            raise
         except Exception:
             pass
     return result
@@ -528,6 +532,8 @@ def pdf_classify_template_headers_by_ai(template_headers: pdf_List[str], engine_
                 mp = {str(k).strip(): str(v).strip() for k, v in mp.items() if str(k).strip() and str(v).strip()}
                 if std and mp:
                     return (std, mp)
+    except (ModelRequestError, TimeoutError):
+        raise
     except Exception as exc:
         pdf_logger.warning('classify_template_headers_by_ai failed, using raw headers: %s', exc)
     return (headers[:], {h: h for h in headers})
@@ -1249,6 +1255,8 @@ def pdf_ai_detect_row_structure(columns: pdf_List[str], sample_rows: pdf_List[pd
             metric_value_field = str(parsed.get('metric_value_field', '')).strip()
             if table_type in {'wide', 'long'}:
                 return {'table_type': table_type, 'dimension_fields': [str(x).strip() for x in dim_fields if str(x).strip()], 'metric_name_field': metric_name_field, 'metric_value_field': metric_value_field, 'reason': str(parsed.get('reason', '')).strip()}
+    except (ModelRequestError, TimeoutError):
+        raise
     except Exception as exc:
         pdf_logger.warning('ai_detect_row_structure failed, using wide fallback: %s', exc)
     return {'table_type': 'wide', 'dimension_fields': [], 'metric_name_field': '', 'metric_value_field': '', 'reason': 'fallback wide'}
@@ -1750,6 +1758,10 @@ def pdf_maybe_improve_pdf_completeness(file_path: str, filename: str, engine_nam
             diagnostics['rejected_rows'] += rejected
             diagnostics['chunk_rows_valid'] += len(valid_rows)
             supplement_rows.extend(valid_rows)
+        except (ModelRequestError, TimeoutError) as exc:
+            diagnostics['chunk_errors'].append({'chunk': idx, 'pages': chunk.get('pages', []),
+                                                'error': 'Model request stopped.', 'error_category': storage.classify_error(exc)})
+            break
         except Exception:
             diagnostics['chunk_errors'].append({'chunk': idx, 'pages': chunk.get('pages', []), 'error': 'Chunk extraction failed.'})
     if not supplement_rows:
@@ -1810,6 +1822,8 @@ def pdf_background_parse_task(task_id: str, file_path: str, engine_name: str, us
                     _, template_header_to_standard = pdf_classify_template_headers_by_ai(template_headers, engine_name)
             except pdf_HTTPException as exc:
                 raise DocumentReadError(str(exc.detail)) from exc
+            except (ModelRequestError, TimeoutError):
+                raise
             except Exception:
                 # A missing AI classification must not discard known worksheet labels.
                 template_header_to_standard = {h: h for h in template_headers}
@@ -1842,6 +1856,8 @@ def pdf_background_parse_task(task_id: str, file_path: str, engine_name: str, us
                         retry_converted = pdf_coerce_parsed_template_result_to_rows(retry_parsed, template_headers, filename, engine_name=engine_name)
                         if retry_converted.get('rows') or retry_converted.get('mode') == 'fields':
                             converted = retry_converted
+                    except (ModelRequestError, TimeoutError):
+                        raise
                     except Exception:
                         pass
                 if converted.get('mode') == 'fields':
@@ -1880,6 +1896,8 @@ def pdf_background_parse_task(task_id: str, file_path: str, engine_name: str, us
                                     final_result = retry_upgraded
                                 else:
                                     final_result = retry_field
+                        except (ModelRequestError, TimeoutError):
+                            raise
                         except Exception:
                             pass
                 final_result['source_columns'] = pdf_payload.get('columns', [])
@@ -1917,7 +1935,8 @@ def pdf_background_parse_task(task_id: str, file_path: str, engine_name: str, us
             excel_cleanup_uploaded_files_for_task(task_id, file_path=file_path)
     except Exception as exc:
         db.rollback()
-        error = {'error': task_error_message(exc, engine_name), 'error_stage': 'background_parse'}
+        error = {'error': task_error_message(exc, engine_name), 'error_stage': 'background_parse',
+                 'error_category': storage.classify_error(exc)}
         update_task(db, task_id, 'error', pdf_json.dumps(error, ensure_ascii=False), unless_cancelled=True)
     finally:
         db.close()

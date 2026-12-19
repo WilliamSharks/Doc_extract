@@ -603,6 +603,171 @@ test('queued single tasks stay pollable and announce actual start in both modes'
   }
 });
 
+test('single task progress tracks live queue rank and processing time without changing extraction data', async () => {
+  for (const mode of ['simple', 'pro']) {
+    const p = await extractionPage(mode);
+    const status = p.field(mode === 'simple' ? 'simpleProgressStatus' : 'progressStatus');
+    const result = async data => {
+      p.poll();
+      await p.reply('/task/live/result', data);
+    };
+    await p.start('live');
+    await result({status:'queued', queue_scope:'process', queue_position:3, batch_position:8, elapsed_seconds:100});
+    assert.match(status.textContent, /Queued.*Queue position 3 in this process/);
+    assert.doesNotMatch(status.textContent, /100|8/);
+    p.select('languageSelect', 'zh');
+    assert.match(status.textContent, /排队中.*本进程队列第 3 位/);
+    await result({status:'queued', queue_scope:'unknown', queue_position:99});
+    assert.match(status.textContent, /位置暂不可用/);
+    assert.doesNotMatch(status.textContent, /99|第 3 位/);
+    await result({status:'queued', queue_scope:'process', queue_position:0});
+    assert.equal(status.textContent, '排队中');
+    await result({status:'processing', elapsed_seconds:0});
+    assert.match(status.textContent, /处理中.*处理耗时 0 秒/);
+    await result({status:'processing', elapsed_seconds:1.234});
+    p.select('languageSelect', 'en');
+    assert.match(status.textContent, /Processing time 1\.234 s/);
+    await result({status:'processing'});
+    assert.doesNotMatch(status.textContent, /Processing time|Queue position/);
+    const data = {status:'parsed', mode:'rows', columns:['elapsed_seconds', 'queue_position'],
+      rows:[{elapsed_seconds:45, queue_position:'user data'}], fields:{error_category:'from the document'}};
+    await result({...data, elapsed_seconds:2.75, queue_scope:'process', queue_position:5,
+                  batch_position:6, error_category:'unknown'});
+    assert.match(status.textContent, /Processing time 2\.75 s/);
+    assert.equal(p.field('traceElapsed').textContent, 'Processing time 2.75 s');
+    assert.deepEqual(JSON.parse(p.evaluate('JSON.stringify(currentResults[0].result)')), data);
+    await p.start('next');
+    assert.equal(p.field('traceElapsed').textContent, '');
+    assert.doesNotMatch(status.textContent, /Processing time/);
+  }
+});
+
+test('history distinguishes a batch file number from a queue position and refreshes on restore', async () => {
+  const p = await extractionPage();
+  const batch = {...archivedBatch, tasks:[
+    {...archivedBatch.tasks[0], status:'queued', queue_scope:'process', queue_position:4},
+    {...archivedBatch.tasks[1], status:'queued', queue_scope:'batch', batch_position:2},
+    {task_id:'c',filename:'third.txt',status:'error',error_category:'network',elapsed_seconds:0.05,retryable:true}
+  ]};
+  await p.click('batchHistoryToggle');
+  await p.reply('/batches', {total:1,batches:[batch]});
+  const history = p.field('batchHistoryStatus');
+  assert.match(history.textContent, /first&co\.txt.*Queue position 4/);
+  assert.match(history.textContent, /second\.txt.*Batch file 2.*Waiting for its turn/);
+  assert.match(history.textContent, /third\.txt.*Processing time 0\.05 s.*Network error/);
+  p.select('languageSelect', 'zh');
+  assert.match(history.textContent, /批内第 2 个文件.*等待按批次顺序处理/);
+  assert.match(history.textContent, /third\.txt.*网络错误/);
+  await p.click('batchHistoryRestore');
+  await p.reply('/batches/archived', batch);
+  const lines = p.field('batchFailures');
+  assert.match(lines.textContent, /队列第 4 位/);
+  assert.match(lines.textContent, /批内第 2 个文件/);
+  await p.reply('/task/a/result', {status:'parsed',elapsed_seconds:0});
+  await p.reply('/task/b/result', {status:'queued',queue_scope:'process',queue_position:1,batch_position:2});
+  await p.reply('/task/c/result', {status:'error', error_category:'network', elapsed_seconds:0.05,
+    details:JSON.stringify({error:'service <offline>'})});
+  assert.match(lines.textContent, /first&co\.txt.*处理耗时 0 秒/);
+  assert.match(lines.textContent, /second\.txt.*队列第 1 位/);
+  assert.doesNotMatch(lines.textContent, /批内第 2|队列第 4/);
+  assert.match(lines.textContent, /third\.txt.*网络错误.*service <offline>.*检查网络/);
+  p.poll();
+  assert.deepEqual(p.requests.map(req => req.path), ['/task/b/result']);
+  await p.reply('/task/b/result', {status:'parsed'});
+  assert.doesNotMatch(lines.textContent, /队列第/);
+  assert.doesNotMatch(p.session.getItem(resumeKey), /offline|metric|queue_position|elapsed_seconds|error_category/);
+  p.select('batchStatusFilter', 'category:network');
+  p.select('languageSelect', 'en');
+  assert.equal(p.field('batchStatusFilter').value, 'category:network');
+  assert.match(lines.textContent, /Network error.*service <offline>.*Check the network/);
+  assert.doesNotMatch(lines.textContent, /first|second/);
+  await p.click('retryFailedBtn');
+  assert.doesNotMatch(lines.textContent, /offline|Network error|0\.05 s/);
+  assert.equal(p.field('batchStatusFilter').value, 'all');
+  assert.match(lines.textContent, /first&co\.txt.*Processing time 0 s/);
+  assert.equal(p.requests[0].body.get('task_ids'), 'c');
+  await p.reply('/batches/archived/retry', {...batch, tasks:[...batch.tasks.slice(0,2),
+    {task_id:'c2',filename:'third.txt',status:'queued',queue_scope:'process',queue_position:2}]});
+  assert.match(lines.textContent, /third\.txt.*Queue position 2/);
+  p.poll();
+  await p.reply('/task/c2/result', {status:'completed',elapsed_seconds:1});
+  assert.deepEqual(p.rendered, ['a,b,c2']);
+  assert.match(lines.textContent, /third\.txt.*Processing time 1 s/);
+});
+
+test('failure categories remain actionable and searchable in both languages alongside the raw cause', async () => {
+  const p = await extractionPage();
+  const cases = [
+    ['rate_limit', 'Rate limit', 'Retry later', '请求限流', '稍后重试'],
+    ['network', 'Network error', 'Check the network', '网络错误', '检查网络'],
+    ['file_format', 'File format', 'upload it again', '文件格式问题', '重新上传'],
+    ['template_mismatch', 'Template mismatch', 'Check the template', '模板不匹配', '检查模板'],
+    ['cancelled', 'User cancellation', 'Retry manually', '用户取消', '手动重试', 'cancelled'],
+    ['timeout', 'Timeout', 'split large files', '处理超时', '拆分大文件', 'timed_out'],
+    ['interrupted', 'Service interruption', 'Retry manually', '服务中断', '服务恢复', 'interrupted'],
+    ['model', 'Model error', 'model settings', '模型错误', '核对模型配置'],
+    ['unknown', 'Unclassified error', 'service logs', '原因未分类', '服务日志']
+  ];
+  const jobs = cases.map(([error_category, , , , , status = 'error'], index) =>
+    ({task_id:'j' + index, name:index + '.txt', result:{status, error_category, details:{error:'cause-' + index}}}));
+  jobs.push({task_id:'old',name:'old.txt',result:{status:'error',error_category:'__proto__',details:'legacy reason'}});
+  p.evaluate('window').testJobs = jobs;
+  p.evaluate('activeRun = {jobs:testJobs}; runState = "error"; refreshBatchFeedback()');
+  const categories = p.field('batchFailureCategories');
+  const lines = p.field('batchFailures');
+  assert.doesNotMatch(categories.innerHTML, /__proto__/);
+  assert.match(lines.textContent, /old\.txt — Failed · legacy reason/);
+  for (const [i, [key, en, action, zh, advice]] of cases.entries()) {
+    assert.ok(categories.innerHTML.includes('category:' + key));
+    p.select('batchStatusFilter', 'category:' + key);
+    assert.equal(lines.textContent.split('\n').length, 1);
+    for (const text of [en, action, 'cause-' + i]) assert.ok(lines.textContent.includes(text), text);
+    p.select('languageSelect', 'zh');
+    for (const text of [zh, advice, 'cause-' + i]) assert.ok(lines.textContent.includes(text), text);
+    p.select('languageSelect', 'en');
+  }
+  p.select('batchStatusFilter', 'all');
+  p.type('batchFileSearch', 'model settings');
+  assert.match(lines.textContent, /^7\.txt.*Model error/);
+  assert.equal(lines.textContent.split('\n').length, 1);
+});
+
+test('single retry restores the original failure only on submission error and ignores stale timings', async () => {
+  const p = await extractionPage();
+  const status = p.field('progressStatus');
+  const lines = p.field('batchFailures');
+  await p.start('old');
+  p.poll();
+  await p.reply('/task/old/result', {status:'processing', elapsed_seconds:3.5});
+  assert.match(status.textContent, /3\.5 s/);
+  p.poll();
+  await p.click('pauseResumeBtn');
+  await p.click('pauseResumeBtn');
+  await p.reply('/task/old/result', {status:'processing', elapsed_seconds:7.5});
+  assert.doesNotMatch(status.textContent, /Processing time/);
+  p.poll();
+  await p.reply('/task/old/result', {status:'error', elapsed_seconds:8, error_category:'rate_limit',
+    details:{error:'HTTP 429'}});
+  assert.match(p.dialogs.pop(), /Rate limit.*HTTP 429.*Retry later/);
+  p.select('languageSelect', 'zh');
+  assert.match(lines.textContent, /处理耗时 8 秒.*请求限流.*HTTP 429.*稍后重试/);
+  await p.click('retryFailedBtn');
+  assert.equal(lines.textContent, '');
+  assert.doesNotMatch(status.textContent, /8 秒/);
+  await p.reply('/upload', new Error('offline'));
+  assert.match(lines.textContent, /处理耗时 8 秒.*请求限流.*HTTP 429/);
+  assert.equal(p.field('retryFailedBtn').disabled, false);
+  await p.click('retryFailedBtn');
+  await p.reply('/upload', {task_id:'new'});
+  await p.reply('/llm/parse', {status:'queued', queue_scope:'process', queue_position:1});
+  assert.match(status.textContent, /本进程队列第 1 位/);
+  assert.equal(p.field('batchFailureCategories').innerHTML, '');
+  p.poll();
+  await p.reply('/task/new/result', {status:'completed', elapsed_seconds:-1});
+  assert.doesNotMatch(status.textContent, /队列|耗时/);
+  assert.deepEqual(p.rendered, ['new']);
+});
+
 test('fresh queued batches can be cancelled before the first poll and retried by new IDs', async () => {
   const p = await extractionPage('simple');
   p.evaluate('state.simple.sourceFiles = [{name:"first.txt"},{name:"second.txt"}]');

@@ -16,6 +16,16 @@ The configuration API uses `backend/local_config.py` to read and write `A23_llm_
 
 `backend/llm_controller.py` splits documents into chunks, applies extraction rules, sends concurrent model requests using threads, and merges JSON results locally. By default, it runs the single chunk preparation task directly. Set `PARA_USE_PROCESS_POOL=1` to restore the previous process pool behavior.
 
+### Shared model request limits
+
+`backend/model_endpoint.py` routes synchronous SDK, LangChain, probe and table requests through one HTTP client implementation. `backend/model_limits.py` schedules each attempt in FIFO order across threads and ASGI loops in the same process. The parser limit counts documents and the request limit counts in-flight model calls, including response reads. The probe and AI editor run their blocking calls off the event loop.
+
+* `A23_MODEL_MAX_CONCURRENCY` accepts 1 to 16, default 4. `A23_MODEL_MIN_INTERVAL_MS` accepts 0 to 60000, default 200. The interval applies between request starts, even when slots are free. Zero disables the interval.
+* `A23_MODEL_MAX_RETRIES` accepts 0 to 3 additional attempts, default 2. Settings use unsigned decimal integers without padding. Invalid values fall back independently. SDK, LangChain and HTTP transport retries stay disabled.
+* Only buffered requests are replayed. Eligible failures are HTTP 429 and transient connection, read, write, timeout or remote protocol failures. Backoff starts at 0.5 seconds and doubles with up to 0.25 seconds of jitter. A 429 sets a process-wide cooldown before releasing the slot. A valid `Retry-After` in seconds or HTTP date format can lengthen the wait. A requested delay above 30 seconds stops the retry and caps the shared cooldown at 30 seconds. Explicit quota and billing exhaustion responses stop retries too.
+* Attempts release their slot during backoff and rejoin the queue. Waiters check stop signals and deadlines at intervals of at most 50 ms. The dispatcher also checks the stored task state before each attempt. In-flight calls may still finish. The chunk supervisor's deadline of `LLM_REQUEST_TIMEOUT` plus five seconds covers admission and retries. Expired or abandoned chunks cannot dispatch another call.
+* Once model attempts are exhausted, a terminal error bypasses parser fallback and prevents a partial set of primary chunks from being merged as a complete response. An optional PDF completeness pass can keep an existing extraction and record why it stopped. Error responses omit upstream bodies.
+
 ## 3. Local extraction rules
 
 `GenericRegexRuleLibrary` compiles its default regular expressions once per process. Each instance keeps its own rule list, so `add_rule()` affects only that instance. `extract_candidates()` uses the matches from a single scan to build category summaries.
@@ -95,7 +105,15 @@ Multi-file submissions to `POST /llm/parse/batch` register a `parse_batches` row
 
 `backend/file_storage.py` shares a FIFO queue across single submissions, batches and retries within one service process. Each batch offers one reader at a time in source order. Waiting readers suspend asynchronously and periodically check for cancellation, without holding a thread or database connection between checks. `A23_MAX_CONCURRENT_TASKS` limits active document parsers per process (1 to 16, default and fallback 4). Multiple service processes have separate limits. Within a document, `PARA_REQUEST_WORKERS` still controls chunk requests.
 
-Submissions register tasks as `queued`. When a slot opens, a conditional database update changes only a still-queued task to `processing`. This starts the monotonic deadline using `A23_TASK_TIMEOUT_SECONDS` (default 1800, finite positive seconds). The UI polls both states, counts them separately and caches only terminal results. A timeout marks the task `timed_out` and lets the monitor advance to the next file. No retry is automatic.
+Submissions register tasks as `queued`. When a slot opens, a conditional database update changes only a still-queued task to `processing`. This starts the monotonic deadline using `A23_TASK_TIMEOUT_SECONDS` (default 1800, finite positive seconds). The UI polls both states, counts them separately and caches only terminal results. A timeout marks the task `timed_out` and lets the monitor advance to the next file. Replaying an entire task always requires a manual retry.
+
+### Task observations
+
+Task result and batch history responses include optional metadata. The page keeps these fields out of extracted data and resets them on retry.
+
+* `queue_scope=process` provides a one-based `queue_position` snapshot among ready readers on this process. Cancelled readers are excluded. A later batch file may have only `queue_scope=batch` and its original one-based `batch_position`. Other processes cannot report a local queue rank. When neither value is known, the scope is `unknown`.
+* The additive `parse_task_metrics` table records the batch position, UTC start and finish times and failure category in the same transactions as task changes. `elapsed_seconds` excludes the document queue and includes time spent waiting for model requests. Saving an edit preserves the original duration. Interrupted and older tasks with no reliable interval omit it.
+* `error_category` is one of `rate_limit`, `network`, `file_format`, `template_mismatch`, `model`, `cancelled`, `timeout`, `interrupted` or `unknown`. History uses compact metadata and reads at most 2048 characters for legacy failure classification. It never returns the diagnostic body in the list.
 
 `POST /task/{task_id}/cancel` can change an uploaded, queued or processing task to `cancelled`. The optional `?queued_only=true` requires the task to still be queued at write time. If cancellation wins, the reader skips the parser and all model requests. If processing wins, this option leaves the worker running and returns its current state. The UI rechecks unfinished IDs after cancellation. Pausing and stopping tracking affect the browser only. Individual retry uploads the file under a fresh ID. Submitting an already processed ID to `/llm/parse` returns HTTP 409.
 
@@ -124,6 +142,6 @@ The request owns its temporary parse template until its queue finishes, includin
 
 ### Offline regression and Windows source checks
 
-The regression suite includes a real HTTP smoke test using Uvicorn on an ephemeral loopback port and the served page's session and request scripts in Node. It checks cancellation under load and the cleanup audit with an isolated database and no live model.
+The regression suite includes a real HTTP smoke test using Uvicorn on an ephemeral loopback port and the served page's session and request scripts in Node. It checks cancellation under load and the cleanup audit with an isolated database and no live model. `tests/test_model_pressure.py` runs overlapping batches against a simulated model transport and checks peak concurrency, retry counts, cancellation, timeouts, SQLite connections and temporary templates.
 
 `tests/test_pack_consistency.py` compares the Windows product allowlist with all backend Python modules, checks private data exclusions, confirms installer and launcher names and verifies the two README copies. It checks direct requirements against the Windows wheel lock and validates the runtime checksum list without creating a package. Only the source baselines for `.gitignore` and `requirements.txt` normalize CRLF to LF. Binary, archive and wheel integrity checks remain byte-exact. The build rejects a stale shipped lock before resolving dependencies.

@@ -65,6 +65,17 @@ class ParseTaskOwner(Base):
     worker_slot = Column(Integer, nullable=False)
 
 
+class ParseTaskMetrics(Base):
+    """Optional processing metadata kept separately so old task rows remain readable."""
+    __tablename__ = "parse_task_metrics"
+
+    task_id = Column(String, primary_key=True)
+    batch_position = Column(Integer, nullable=True)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+    error_category = Column(String(24), nullable=True)
+
+
 class ParseBatch(Base):
     """The current ordered task IDs are independent of any user-edited export."""
     __tablename__ = "parse_batches"
@@ -229,12 +240,19 @@ def write_with_retry(db, write):
             time.sleep(0.05 * (2 ** attempt))
 
 
-def insert_parse_tasks(db, sources, status, result_json=None):
+def insert_parse_tasks(db, sources, status, result_json=None, *, batch_positions=None):
     """Insert within the caller's transaction so a batch and its jobs commit together."""
     rows = [dict(task_id=task_id, file_name=name, file_path=path, status=status, result_json=result_json)
             for task_id, name, path in sources]
     db.execute(insert(ParseTask), rows)
     if status in ('queued', 'processing'):
+        started = _naive_utc_now() if status == 'processing' else None
+        if batch_positions is None:
+            batch_positions = {row['task_id']: i for i, row in enumerate(rows, 1)} if len(rows) > 1 else {}
+        db.execute(insert(ParseTaskMetrics), [
+            dict(task_id=row['task_id'], batch_position=batch_positions.get(row['task_id']), started_at=started)
+            for row in rows
+        ])
         owners = _owner_rows([row['task_id'] for row in rows])
         if owners:
             db.execute(insert(ParseTaskOwner), owners)
@@ -253,13 +271,38 @@ def task_processing(task_id):
     return task_has_status(task_id, 'processing')
 
 
+def _record_transition(db, task_id, status, result_json=None):
+    """Run only after the guarded status update wins, in its same transaction."""
+    from backend.file_storage import classify_error
+
+    stmt = update(ParseTaskMetrics).where(ParseTaskMetrics.task_id == task_id)
+    if status in ('queued', 'processing'):
+        values = dict(started_at=_naive_utc_now() if status == 'processing' else None,
+                      finished_at=None, error_category=None)
+        if not db.execute(stmt.values(**values)).rowcount:
+            db.execute(insert(ParseTaskMetrics).values(task_id=task_id, **values))
+        return
+    if status in ('parsed', 'completed', 'error', 'cancelled', 'timed_out'):
+        category = classify_error(result_json, status) if status not in ('parsed', 'completed') else None
+        # Editing a previously parsed result must not extend its processing time.
+        db.execute(stmt.where(ParseTaskMetrics.finished_at.is_(None)).values(
+            finished_at=_naive_utc_now(), error_category=category))
+
+
 def start_queued_task(task_id):
     """Claim a slot once, retaining the process owner registered at submission."""
     with SessionLocal() as db:
         stmt = update(ParseTask).where(
             ParseTask.task_id == task_id, ParseTask.status == 'queued',
         ).values(status='processing')
-        return write_with_retry(db, lambda: db.execute(stmt).rowcount == 1)
+
+        def start():
+            if not db.execute(stmt).rowcount:
+                return False
+            _record_transition(db, task_id, 'processing')
+            return True
+
+        return write_with_retry(db, start)
 
 
 def update_task(db, task_id, status, result_json=None, *, unless_cancelled=False, only_uploaded=False):
@@ -287,11 +330,15 @@ def update_task(db, task_id, status, result_json=None, *, unless_cancelled=False
             db.rollback()
             return 0
         if changed:
+            _record_transition(db, task_id, status, result_json)
             db.execute(delete(ParseTaskOwner).where(ParseTaskOwner.task_id == task_id))
             if status in ('queued', 'processing'):
                 owners = _owner_rows([task_id])
                 if owners:
                     db.execute(insert(ParseTaskOwner), owners)
+            if run and run.stopped():
+                db.rollback()
+                return 0
         return changed
 
     return write_with_retry(db, write)
@@ -310,6 +357,7 @@ def cancel_parse_task(db, task_id, *, queued_only=False) -> tuple[str | None, bo
 
     def cancel():
         if db.execute(stmt).rowcount:
+            _record_transition(db, task_id, "cancelled")
             db.execute(delete(ParseTaskOwner).where(ParseTaskOwner.task_id == task_id))
             return "cancelled", True
         current = db.scalar(select(ParseTask.status).where(ParseTask.task_id == task_id))

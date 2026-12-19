@@ -31,7 +31,7 @@ class BatchHistoryTests(unittest.TestCase):
         self.enterContext(offline_network())
         self.client = self.enterContext(api_client(self.main.app))
         self.calls = []
-        self.fail = {'second.txt', 'third.pdf'}
+        self.failed_names = {'second.txt', 'third.pdf'}
         from backend.embedded import excel_backend, docx_backend, pdf_backend
         for kind, module in [('excel', excel_backend), ('docx', docx_backend), ('pdf', pdf_backend)]:
             self.enterContext(patch.object(module, kind + '_background_parse_task', self.worker(kind)))
@@ -45,7 +45,7 @@ class BatchHistoryTests(unittest.TestCase):
             if template:
                 self.assertTrue(Path(template).is_file())
             with database.SessionLocal() as db:
-                if name in self.fail:
+                if name in self.failed_names:
                     database.update_task(db, task_id, 'error', '{"error":"private failure details"}')
                 else:
                     payload = json.dumps({'mode': 'rows', 'columns': ['name'], 'rows': [{'name': name}]})
@@ -91,9 +91,13 @@ class BatchHistoryTests(unittest.TestCase):
             self.assertEqual(history.json()['batches'], [entry.json()])
             self.assertEqual(entry.json()['mode'], 'simple')
             self.assertEqual(entry.json()['template_name'], '')
-            self.assertEqual(entry.json()['tasks'], [
+            tasks = entry.json()['tasks']
+            for task in tasks:
+                self.assertGreaterEqual(task.pop('elapsed_seconds'), 0)
+            self.assertEqual(tasks, [
                 {'task_id': ids[0], 'filename': 'first.txt', 'status': 'parsed', 'retryable': False},
-                {'task_id': ids[1], 'filename': 'second.txt', 'status': 'error', 'retryable': True},
+                {'task_id': ids[1], 'filename': 'second.txt', 'status': 'error', 'retryable': True,
+                 'error_category': 'unknown'},
             ])
             self.assertNotIn('private', history.text)
             self.assertNotIn(key, history.text)
@@ -113,7 +117,7 @@ class BatchHistoryTests(unittest.TestCase):
                                                   'base_url': 'http://localhost:1234/v1'}).raise_for_status()
         self.client.post('/batch/save', json={'batch_id': batch, 'task_ids': ids, 'mode': 'rows',
                                               'columns': ['name'], 'rows': [{'name': 'obsolete'}]}).raise_for_status()
-        self.fail.clear()
+        self.failed_names.clear()
         data = {'task_ids': ids[1], 'mode': 'pro', 'file_path': '../no.txt', 'user_requirement': 'new',
                 'base_url': 'http://example.invalid', 'api_key': 'different'}
         result = self.client.post(url, data=data)
@@ -157,7 +161,7 @@ class BatchHistoryTests(unittest.TestCase):
         self.assertNotEqual(replacement, ids[2])
         self.assertEqual(self.calls[-1][:3], self.calls[2][:3])
         self.assertEqual(self.calls[-1][0], 'pdf')
-        self.fail.clear()
+        self.failed_names.clear()
         self.client.post(url + '/retry', data={'task_ids': replacement},
                          files={'template_file': self.template()}).raise_for_status()
         self.assertFalse(list(self.root.glob('batch_template_*')))
@@ -246,7 +250,10 @@ class BatchHistoryTests(unittest.TestCase):
             self.assertEqual(self.client.delete(url).status_code, 409)
             late_save = self.client.post('/save', json={'task_id': detail['tasks'][0]['task_id'], 'fields': {}})
             self.assertEqual(late_save.status_code, 409)
-            self.assertEqual(self.client.get(url).json()['tasks'], detail['tasks'])
+            current = self.client.get(url).json()['tasks']
+            for before, after in zip(detail['tasks'], current):
+                self.assertGreaterEqual(after.pop('elapsed_seconds'), before.pop('elapsed_seconds'))
+            self.assertEqual(current, detail['tasks'])
             retry = self.client.post(url + '/retry', data={'task_ids': detail['tasks'][0]['task_id']})
             self.assertEqual(retry.status_code, 409)
             self.assertEqual(worker.call_count, 2)
@@ -326,7 +333,7 @@ class BatchHistoryTests(unittest.TestCase):
                 self.assertEqual(summary['reasons'], {'interrupted': 2})
                 self.assertEqual(summary['items'], [{'index': i, 'reason': 'interrupted'} for i in (2, 3)])
             self.assertFalse(self.calls)
-            self.fail.clear()
+            self.failed_names.clear()
             retry = restarted.post(url + '/retry', data={'task_ids': old_ids[1]})
             retry.raise_for_status()
             ids = [t['task_id'] for t in retry.json()['tasks']]
