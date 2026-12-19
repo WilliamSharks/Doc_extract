@@ -807,6 +807,17 @@ def preview_storage(response: Response, db: Session = Depends(main_excel.get_db)
     return storage_cleanup.preview(db)
 
 
+@app.post("/storage/vacuum")
+def vacuum_storage(request: Request, response: Response, payload: object = Body(None),
+                   db: Session = Depends(main_excel.get_db)):
+    from backend import database_maintenance
+    response.headers["Cache-Control"] = "private, no-store"
+    if request.query_params or payload not in (None, {}):
+        raise HTTPException(400, "Database maintenance does not accept parameters.")
+    vacuum = database_maintenance.vacuum(db)
+    return {**storage_cleanup.preview(db), "vacuum": vacuum}
+
+
 @app.post("/storage/cleanup")
 def clean_storage(payload: dict = Body(...), db: Session = Depends(main_excel.get_db)):
     # The server owns candidate selection. Never treat a client value as a path.

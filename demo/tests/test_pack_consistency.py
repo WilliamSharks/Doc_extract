@@ -33,6 +33,7 @@ class WindowsPackConsistencyTests(unittest.TestCase):
                     tuple(name for name in files if name != 'backend/model_limits.py'),
                     tuple(name for name in files if name != 'backend/model_usage.py'),
                     tuple(name for name in files if name != 'backend/usage_reports.py'),
+                    tuple(name for name in files if name != 'backend/database_maintenance.py'),
                     files + ('main.py',), files + ('MAIN.py',)):
             with self.subTest(size=len(bad)), patch.object(verify, 'PRODUCT_FILES', bad):
                 with self.assertRaises(verify.Invalid):
@@ -92,7 +93,7 @@ class WindowsPackConsistencyTests(unittest.TestCase):
         for setting in (b'A23_MAX_CONCURRENT_TASKS', b'A23_TASK_TIMEOUT_SECONDS', b'A23_BATCH_HISTORY_LIMIT',
                         b'A23_MODEL_MAX_CONCURRENCY', b'A23_MODEL_MIN_INTERVAL_MS', b'A23_MODEL_MAX_RETRIES',
                         b'A23_DAILY_REQUEST_BUDGET', b'A23_DAILY_TOKEN_BUDGET',
-                        b'A23_BUDGET_WARNING_PERCENT', b'A23_USAGE_RETENTION_DAYS',
+                        b'A23_BUDGET_WARNING_PERCENT', b'A23_USAGE_RETENTION_DAYS', b'A23_SQLITE_TIMEOUT',
                         b'A23_STORAGE_RETENTION_DAYS', b'A23_TEMP_RETENTION_HOURS'):
             self.assertIn(setting + b'=', self.files['.env.example'].splitlines())
             self.assertIn(setting, readme)

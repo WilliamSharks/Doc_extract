@@ -92,7 +92,7 @@ def database_files(db=None):
         paths = [Path(path) for _, kind, path in db.connection().exec_driver_sql("PRAGMA database_list")
                  if kind != "temp" and path]
     return {Path(str(base) + suffix) for path in paths for base in (path.absolute(), path.resolve())
-            for suffix in ("", "-wal", "-shm", "-journal", "-workers.lock")}
+            for suffix in ("", "-wal", "-shm", "-journal", "-workers.lock", "-maintenance.lock")}
 
 
 def is_database_file(path, reserved=None):
@@ -433,6 +433,12 @@ def _count(stats, outcome, item):
         stats["bytes"] += item.size
 
 
+def trim_audit(connection):
+    table = StorageCleanupAudit.__table__
+    expired = select(table.c.id).order_by(table.c.id.desc()).offset(_AUDIT_LIMIT).limit(1)
+    connection.execute(delete(table).where(table.c.id <= expired.scalar_subquery()))
+
+
 @contextmanager
 def _deleting(db, action=None):
     """Reserve the SQLite writer before rechecking references and preparing a manual audit."""
@@ -460,8 +466,7 @@ def _deleting(db, action=None):
             yield stats
             if action:
                 connection.execute(update(table).where(table.c.id == audit_id).values(**stats))
-                expired = select(table.c.id).order_by(table.c.id.desc()).offset(_AUDIT_LIMIT).limit(1)
-                connection.execute(delete(table).where(table.c.id <= expired.scalar_subquery()))
+                trim_audit(connection)
             if own:
                 db.commit()
         except BaseException as exc:
@@ -474,7 +479,7 @@ def _deleting(db, action=None):
 
 def _recent_cleanups(db):
     rows = db.scalars(select(StorageCleanupAudit).where(
-        StorageCleanupAudit.action.in_(("cleanup", "clear", "delete", "retain_success"))
+        StorageCleanupAudit.action.in_(("cleanup", "clear", "delete", "retain_success", "vacuum"))
     ).order_by(StorageCleanupAudit.id.desc()).limit(5))
     recent = []
     for item in rows:
@@ -495,6 +500,7 @@ class _Preview:
 
 
 def preview(db):
+    from backend.database_maintenance import health
     root = _root()
     policy = _retention()
     reserved = database_files(db)
@@ -523,7 +529,8 @@ def preview(db):
     return {"usage": usage, "candidates": [item.public() for item in candidates], "token": token,
             "count": len(candidates), "bytes": sum(item.size for item in candidates), "protected": len(protected),
             "retention_days": policy.days, "temporary_hours": policy.hours,
-            "retention_fallbacks": list(policy.fallbacks), "recent_cleanups": recent}
+            "retention_fallbacks": list(policy.fallbacks), "recent_cleanups": recent,
+            "database_health": health(db)}
 
 
 def cleanup(db, token):

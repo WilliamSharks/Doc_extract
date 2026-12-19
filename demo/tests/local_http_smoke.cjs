@@ -51,11 +51,18 @@ async function loadApi() {
   vm.runInContext(script, page, { filename: 'demo.html' });
   await vm.runInContext('localSessionSetup', page);
   assert.equal(field.disabled, true);
-  return async (path, options, status = 200) => {
+  const rules = scripts.find(source => /\bconst\s+resultQuality\s*=/.test(source));
+  assert.ok(rules, 'The served page must contain its quality checker');
+  const quality = vm.runInContext(rules + '\nresultQuality', vm.createContext({}), {filename: 'demo.html'});
+  async function api(path, options, status = 200) {
     const result = await page.apiFetch(path, options);
     assert.equal(result.status, status, path + ' returned HTTP ' + result.status);
+    if (status === 200 && ['/storage/preview', '/storage/vacuum'].includes(path)) {
+      assert.match(result.headers.get('cache-control') || '', /\bno-store\b/i);
+    }
     return result.headers.get('content-type').startsWith('text/csv') ? result.text() : result.json();
-  };
+  }
+  return {api, quality};
 }
 
 async function waitUntilSettled(api, path) {
@@ -159,15 +166,70 @@ async function checkUsageAndRetry(api, submit) {
   const blocked = await api('/tasks?status=failed&error_category=budget_exceeded');
   assert.deepEqual(blocked.tasks.map(t => t.filename), ['budget.txt']);
   assert.deepEqual(blocked.daily_usage, spent);
+  return [updated.tasks[0].task_id, updated.tasks[3].task_id];
+}
+
+async function checkQuality(api, quality, ids) {
+  const jobs = await Promise.all(ids.map(async task_id => ({
+    task_id, result: await api('/task/' + task_id + '/result')
+  })));
+  const original = structuredClone(jobs);
+  const issues = quality.check(jobs);
+  assert.deepEqual(jobs, original);
+  assert.deepEqual(Array.from(issues, issue => [issue.taskId, issue.row, issue.code, issue.matchTaskId, issue.matchRow]), [
+    [ids[1], 0, 'duplicate', ids[0], 0], [ids[1], 1, 'duplicate', ids[0], 1]
+  ]);
+  const path = '/task/' + ids[1] + '/result';
+  async function saveAndReview(rows) {
+    const edited = {task_id: ids[1], mode: 'rows', columns: ['city', 'amount'], rows};
+    await api('/save', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(edited)
+    });
+    jobs[1].result = await api(path);
+    assert.equal(jobs[1].result.status, 'completed');
+    assert.deepEqual(jobs[1].result.rows, rows);
+  }
+  const rows = [{city: 'East', amount: '1,2'}, {city: 'West', amount: 0}];
+  await saveAndReview(rows);
+  assert.deepEqual(Array.from(quality.check(jobs), issue => [issue.taskId, issue.row, issue.column, issue.code]),
+    [[ids[1], 0, 'amount', 'amount']]);
+  rows[0].amount = '1.20';
+  await saveAndReview(rows);
+  assert.equal(quality.check(jobs).length, 0);
+  return {path, rows};
+}
+
+async function checkCompaction(api, saved) {
+  await api('/storage/vacuum?force=true', {method: 'POST'}, 400);
+  const before = (await api('/storage/preview')).database_health;
+  assert.equal(before.can_vacuum, true);
+  assert.ok(before.reclaimable_bytes > 0);
+  const spent = await api('/usage/today');
+  const {vacuum, database_health: health} = await api('/storage/vacuum', {method: 'POST'});
+  assert.equal(vacuum.before_bytes, before.page_count * before.page_size);
+  assert.ok(vacuum.before_bytes > vacuum.after_bytes && vacuum.after_bytes > 0);
+  assert.equal(vacuum.reclaimed_bytes, vacuum.before_bytes - vacuum.after_bytes);
+  assert.equal(health.freelist_count, 0);
+  assert.equal(health.reclaimable_bytes, 0);
+  const after = await api('/storage/preview');
+  const audit = after.recent_cleanups[0];
+  assert.equal(audit.action, 'vacuum');
+  assert.equal(audit.bytes, vacuum.reclaimed_bytes);
+  assert.deepEqual([audit.deleted, audit.skipped, audit.failed], [0, 0, 0]);
+  assert.deepEqual((await api(saved.path)).rows, saved.rows);
+  assert.deepEqual(await api('/usage/today'), spent);
 }
 
 async function run() {
-  for (const path of ['/llm/config/status', '/usage/today', '/usage/history', '/usage/export', '/tasks']) {
+  for (const path of ['/llm/config/status', '/usage/today', '/usage/history', '/usage/export', '/tasks', '/storage/preview']) {
     const denied = await localFetch(path);
     assert.equal(denied.status, 401);
     await denied.json();
   }
-  const api = await loadApi();
+  const unauthorized = await localFetch('/storage/vacuum', {method: 'POST'});
+  assert.equal(unauthorized.status, 401);
+  await unauthorized.json();
+  const {api, quality} = await loadApi();
   const form = new FormData();
   form.append('file', new Blob(['document'], { type: 'text/plain' }), 'smoke.txt');
   const { task_id: id } = await api('/upload', { method: 'POST', body: form });
@@ -181,6 +243,12 @@ async function run() {
   assert.equal(preview.usage.history.count, 2);
   assert.equal(preview.usage.other.count, 1);
   assert.ok(preview.usage.database.bytes > 0);
+  const health = preview.database_health;
+  assert.equal(health.supported, true);
+  assert.equal(health.can_vacuum, true);
+  assert.equal(health.reason, null);
+  assert.ok(health.page_size > 0 && health.page_count > health.freelist_count && health.freelist_count > 0);
+  assert.equal(health.reclaimable_bytes, health.page_size * health.freelist_count);
   assert.equal(preview.retention_days, 40);
   assert.equal(preview.temporary_hours, 8);
   assert.deepEqual(preview.candidates.map(file => file.name), [process.argv[3]]);
@@ -234,6 +302,16 @@ async function run() {
   assert.equal(queued.queue_scope, 'process');
   assert.equal(queued.queue_position, 1);
   assert.ok(!Object.hasOwn(queued, 'elapsed_seconds'));
+  const active = (await api('/storage/preview')).database_health;
+  assert.equal(active.can_vacuum, false);
+  assert.equal(active.reason, 'active');
+  const refused = await api('/storage/vacuum', {method: 'POST'}, 409);
+  assert.equal(refused.detail, 'Stop or finish all parsing tasks before compacting the database.');
+  const blocked = await api('/storage/preview');
+  assert.ok(blocked.database_health.reclaimable_bytes > 0);
+  const audit = blocked.recent_cleanups[0];
+  assert.equal(audit.action, 'vacuum');
+  assert.deepEqual([audit.deleted, audit.bytes, audit.skipped, audit.failed], [0, 0, 1, 0]);
   const queuedOnly = path => api(path + '/cancel?queued_only=true', {method: 'POST'});
   assert.equal((await queuedOnly(first)).status, 'processing');
   assert.equal((await queuedOnly(second)).status, 'cancelled');
@@ -244,7 +322,9 @@ async function run() {
   assert.ok(stopped.elapsed_seconds >= running.elapsed_seconds);
   assert.equal(skipped.error_category, 'cancelled');
   assert.ok(!Object.hasOwn(skipped, 'queue_position') && !Object.hasOwn(skipped, 'elapsed_seconds'));
-  await checkUsageAndRetry(api, submit);
+  const ids = await checkUsageAndRetry(api, submit);
+  const saved = await checkQuality(api, quality, ids);
+  await checkCompaction(api, saved);
 }
 
 run().catch(error => { console.error(error); process.exitCode = 1; });

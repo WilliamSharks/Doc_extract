@@ -133,7 +133,7 @@ async function openPage(url, { config = model(), bootstrap = true, cookies = tru
     alert: message => dialogs.push(message), confirm: message => { dialogs.push(message); return false; } };
   page.window = page;
   vm.createContext(page);
-  for (const symbol of ['const ui = (', 'function apiFetch(', 'function refreshProgress(', 'function bindGateway(']) {
+  for (const symbol of ['const resultQuality = (', 'const ui = (', 'function apiFetch(', 'function refreshProgress(', 'function bindGateway(']) {
     const script = scripts.find(code => code.includes(symbol));
     assert.ok(script);
     if (symbol === 'function bindGateway(') beforeGateway?.(page);
@@ -1005,6 +1005,148 @@ async function showCleanup(p, fixture = cleanupFixture()) {
   await p.reply('/test_file', {files:[]});
   await p.reply('/storage/preview', fixture);
 }
+
+function databaseFixture(health = {}) {
+  const plan = cleanupFixture();
+  plan.usage.database = {count:2,bytes:65536};
+  plan.database_health = {supported:true,can_vacuum:true,reason:null,
+    page_size:4096,page_count:16,freelist_count:4,reclaimable_bytes:16384,...health};
+  return plan;
+}
+
+function vacuumAudit(skipped, failed, bytes = 0) {
+  return {created_at:'2026-01-02T10:00:00Z',action:'vacuum',deleted:0,skipped,failed,bytes};
+}
+
+test('database maintenance needs a reviewed preview and a separate confirmation, then replaces the file cleanup preview', async () => {
+  const p = await extractionPage();
+  await showCleanup(p,databaseFixture());
+  assert.equal(p.field('storagePageCount').textContent,'16');
+  assert.equal(p.field('storagePageSize').textContent,'4.0 KB');
+  assert.equal(p.field('storageFreePages').textContent,'4');
+  assert.equal(p.field('storageReclaimable').textContent,'16.0 KB');
+  assert.match(p.field('storageDatabaseStatus').textContent,/Actual savings may differ/);
+  assert.ok(!p.field('storageReviewVacuumBtn').disabled && p.field('storageVacuumBtn').disabled);
+  await p.click('storageVacuumBtn');
+  assert.equal(p.dialogs.length,0);
+  await p.click('storageReviewVacuumBtn');
+  assert.ok(!p.field('storageVacuumReview').classes.has('hidden'));
+  assert.equal(p.requests.length,0);
+  await p.click('storageVacuumCancelBtn');
+  assert.ok(p.field('storageVacuumBtn').disabled);
+  await p.click('storageReviewVacuumBtn');
+  await p.click('storageVacuumBtn');
+  assert.match(p.dialogs.pop(), /Compact the SQLite database.*16\.0 KB.*backup/);
+  assert.equal(p.requests.length,0);
+  assert.ok(p.field('storageVacuumReview').classes.has('hidden'));
+  p.select('languageSelect','zh');
+  assert.match(p.field('storageDatabaseStatus').textContent,/按空闲页估算/);
+  p.evaluate('window').confirm = message => { p.dialogs.push(message); return true; };
+  await p.click('storageReviewVacuumBtn');
+  await p.click('storageVacuumBtn');
+  assert.match(p.dialogs.pop(),/压缩 SQLite 数据库.*16\.0 KB.*备份/);
+  assert.ok(p.field('refreshHistoryBtn').disabled && p.field('storageConfirmBtn').disabled);
+  await p.click('storageVacuumBtn');
+  await p.click('storageConfirmBtn');
+  await p.click('refreshHistoryBtn');
+  assert.deepEqual(p.requests.map(r => [r.path,r.method,r.body]), [['/storage/vacuum','POST',undefined]]);
+  await p.reply('/storage/vacuum',{...databaseFixture({page_count:13,freelist_count:0,reclaimable_bytes:0}),
+    token:'replacement',vacuum:{before_bytes:65536,after_bytes:53248,reclaimed_bytes:12288},
+    recent_cleanups:[vacuumAudit(0,0,12288)]});
+  assert.equal(p.requests.length,0);
+  assert.equal(p.field('storageFreePages').textContent,'0');
+  assert.equal(p.field('storagePageCount').textContent,'13');
+  assert.match(p.field('storageDatabaseStatus').textContent,/没有空闲页.*可能不会释放/);
+  assert.match(p.field('storageVacuumResult').textContent,/压缩前 64\.0 KB.*压缩后 52\.0 KB.*实际回收 12\.0 KB/);
+  assert.match(p.field('storageAudit').textContent,/数据库压缩.*已完成.*12\.0 KB/);
+  p.select('languageSelect','en');
+  assert.match(p.field('storageVacuumResult').textContent,/Database compacted.*Reclaimed 12\.0 KB/);
+  assert.match(p.field('storageAudit').textContent,/Database compaction.*12\.0 KB reclaimed/);
+  assert.doesNotMatch(p.field('storageAudit').textContent,/deleted/);
+  assert.ok(!p.field('storageReviewVacuumBtn').disabled);
+  await p.click('storageConfirmBtn');
+  assert.equal(p.requests[0].path,'/storage/cleanup');
+  assert.deepEqual(JSON.parse(p.requests[0].body),{token:'replacement'});
+  p.checkStorage();
+});
+
+test('database actions stay separate from file cleanup on missing, inconsistent, unsupported or busy health data', async () => {
+  const p = await extractionPage();
+  p.evaluate('window').confirm = () => true;
+  for (const [preview,notice] of [
+    [cleanupFixture(),/status unavailable/],
+    [databaseFixture({freelist_count:33}),/status unavailable/],
+    [databaseFixture({reclaimable_bytes:1}),/status unavailable/],
+    [databaseFixture({reason:'unavailable',page_size:null,can_vacuum:false}),/status unavailable/],
+    [databaseFixture({reason:'unsupported',supported:false,can_vacuum:false}),/Only a local SQLite/],
+    [databaseFixture({reason:'active',can_vacuum:false}),/running, queued/],
+    [databaseFixture({reason:'busy',can_vacuum:false}),/maintenance is busy/]
+  ]) {
+    await showCleanup(p,preview);
+    assert.match(p.field('storageDatabaseStatus').textContent,notice);
+    assert.ok(p.field('storageReviewVacuumBtn').disabled && !p.field('storageConfirmBtn').disabled);
+    await p.click('storageReviewVacuumBtn');
+    await p.click('storageVacuumBtn');
+    assert.equal(p.requests.length,0);
+  }
+  await showCleanup(p,databaseFixture());
+  await p.click('storageReviewVacuumBtn');
+  await showCleanup(p,databaseFixture());
+  await p.click('storageVacuumBtn');
+  assert.equal(p.requests.length,0);
+  await p.click('storageReviewVacuumBtn');
+  await p.start('active');
+  await p.click('storageVacuumBtn');
+  assert.equal(p.requests.length,0);
+  assert.match(p.field('storageDatabaseStatus').textContent,/running, queued/);
+});
+
+test('database maintenance can run without cleanup candidates and cannot claim inconsistent savings', async () => {
+  const p = await extractionPage();
+  const empty = {...cleanupFixture([]),database_health:databaseFixture().database_health};
+  p.evaluate('window').confirm = () => true;
+  await showCleanup(p,empty);
+  assert.ok(p.field('storageConfirmBtn').disabled);
+  assert.ok(!p.field('storageReviewVacuumBtn').disabled);
+  await p.click('storageReviewVacuumBtn');
+  await p.click('storageVacuumBtn');
+  await p.reply('/storage/vacuum',{...empty,vacuum:{before_bytes:65536,after_bytes:65536,reclaimed_bytes:16384}});
+  await p.reply('/storage/preview',empty);
+  assert.match(p.field('storageVacuumResult').textContent,/Incomplete maintenance result/);
+  assert.doesNotMatch(p.field('storageVacuumResult').textContent,/Database compacted/);
+  assert.ok(p.field('storageVacuumBtn').disabled);
+  await p.click('storageReviewVacuumBtn');
+  await p.click('storageVacuumBtn');
+  await p.reply('/storage/vacuum',{...empty,vacuum:{before_bytes:65536,after_bytes:65536,reclaimed_bytes:0}});
+  assert.match(p.field('storageVacuumResult').textContent,/Reclaimed 0 B/);
+  assert.equal(p.requests.length,0);
+});
+
+test('database maintenance refreshes server-side blocks and distinguishes blocked and failed audits', async () => {
+  const p = await extractionPage();
+  p.evaluate('window').confirm = () => true;
+  await showCleanup(p,databaseFixture());
+  await p.click('storageReviewVacuumBtn');
+  await p.click('storageVacuumBtn');
+  await p.reply('/storage/vacuum',new Error('Stop or finish all parsing tasks before compacting the database.'));
+  assert.ok(p.field('storageReviewVacuumBtn').disabled);
+  await p.reply('/storage/preview',{...databaseFixture({can_vacuum:false,reason:'active'}),
+    recent_cleanups:[vacuumAudit(1,0),vacuumAudit(0,1)]});
+  assert.match(p.field('storageVacuumResult').textContent,/Stop or finish all parsing tasks/);
+  assert.match(p.field('storageAudit').textContent,/Database compaction.*Blocked\n.*Database compaction.*Failed/);
+  p.select('languageSelect','zh');
+  assert.match(p.field('storageAudit').textContent,/已阻止\n.*失败/);
+  assert.match(p.field('storageVacuumResult').textContent,/取消所有解析任务/);
+  assert.ok(p.field('storageReviewVacuumBtn').disabled);
+  await showCleanup(p,databaseFixture());
+  await p.click('storageReviewVacuumBtn');
+  await p.click('storageVacuumBtn');
+  await p.reply('/storage/vacuum',new Error('Could not compact the database. Try again later.'));
+  await p.reply('/storage/preview',new Error('offline'));
+  assert.match(p.field('storageVacuumResult').textContent,/压缩失败.*稍后重试/);
+  assert.ok(p.field('storageConfirmBtn').disabled && p.field('storageReviewVacuumBtn').disabled);
+  assert.equal(p.field('storageFreePages').textContent,'—');
+});
 
 test('storage cleanup confirms the visible snapshot, submits only its token and refreshes counts', async () => {
   const p = await extractionPage();
@@ -2486,6 +2628,212 @@ test('flat trace pages preserve zero and false, reset the page for replacement r
   assert.match(table.innerHTML, /fresh/);
   assert.equal(p.evaluate('traceDataPageIndex'), 0);
   assert.equal(p.evaluate('getTraceTableView().pageByItem.has(50)'), false);
+});
+
+test('quality checks explain missing fields, malformed values, empty and repeated records without scoring or rewriting them', async () => {
+  const p = await openPage('http://localhost/');
+  const good = { 'Name *': 'Alice', '金额（元）': '(￥1,200.10)', 'Invoice_Date': '2024-02-29', 'Qty': 0 };
+  const items = [
+    { task_id: 'one', result: { mode: 'rows', columns: Object.keys(good), rows: [
+      good, {}, { source_file: 'ignored.txt' }, { 'Name *': ' ', '金额（元）': '12,00', Invoice_Date: '1900-02-29', Qty: '9a' },
+      { ...good, '金额（元）': 'USD 0.00', Qty: '１，０００', Invoice_Date: '2000年2月29日' }
+    ] } },
+    { task_id: 'two', result: { mode: 'rows', rows: [{ Qty: '0', Invoice_Date: good.Invoice_Date, '金额（元）': good['金额（元）'], 'Name *': 'Alice ' }] } },
+    { task_id: 'three', result: { mode: 'rows', rows: [{ City: 'Nanjing' }] } },
+    { task_id: 'bad', result: { status: 'error', mode: 'rows', rows: [{}] } }
+  ];
+  const before = structuredClone(items);
+  p.evaluate('window').samples = items;
+  const issues = structuredClone(p.evaluate('resultQuality.check(samples)'));
+  assert.deepEqual(issues.map(i => [i.index, i.column, i.code]), [
+    [1, '', 'empty'], [2, '', 'empty'], [3, 'Name *', 'missing'], [3, '金额（元）', 'amount'],
+    [3, 'Invoice_Date', 'date'], [3, 'Qty', 'number'], [5, '', 'duplicate']
+  ]);
+  assert.deepEqual(issues.at(-1), {taskId:'two', row:0, index:5, column:'', code:'duplicate', matchTaskId:'one', matchRow:0});
+  assert.ok(issues.every(issue => !('confidence' in issue || 'score' in issue)));
+  assert.deepEqual(items, before);
+  assert.deepEqual(p.calls.map(r => r.route), [sessionPath, statusPath]);
+});
+
+test('single file field checks preserve zero and false, calendar boundaries, valid currencies and optional fields', async () => {
+  const p = await openPage('http://localhost/');
+  const codes = p.evaluate('fields => resultQuality.check([{task_id:"t", result:{fields}}]).map(x => x.code).join(",")');
+  assert.equal(codes({名称: 'A', 金额: {value:0}, 数量: 0, active: false, date: '20251231', note: ''}), '');
+  assert.equal(codes({金额: '￥-1,024.60', 交易日期: '2024/2/29 23:59', 税率: '13%', Weight: '1e-4'}), '');
+  assert.equal(codes({金额: '1元2', 日期: '2024-04-31', 数量: 'NaN', '项目(必填)': '', ID: {}}), 'amount,date,number,missing,missing');
+  assert.equal(codes({Amount:'Infinity', OrderDate:'2023-13-01', Qty: '1e999'}), 'amount,date,number');
+  assert.equal(codes({Date: '2023-02-29', 'Invoice no.': '  ', number: '1.2.3', memo: ''}), 'date,missing,number');
+  const check = p.evaluate('resultQuality.check');
+  const issues = check([
+    {task_id:'one', result:{mode:'rows', rows:[{'金额（元）': 5}]}},
+    {task_id:'two', result:{mode:'rows', rows:[{'金额（万元）': 5}]}},
+    {task_id:'three', result:{mode:'rows', template_headers:['Name', 'Amount'], rows:[{Name:'A'}]}}
+  ]);
+  assert.deepEqual(Array.from(issues, i => [i.index, i.column, i.code]), [[2, 'Amount', 'missing']]);
+});
+
+// Supply table DOM nodes to the shipped preview handlers. Clone serialization includes
+// all data attributes so the test catches leaking review marks and hidden rows.
+async function reviewEditor(items) {
+  const p = await openPage('http://localhost/');
+  const editor = p.field('docEditor');
+  const rows = [], headers = [], selected = [];
+  const cell = value => Object.assign(new Control(), {textContent: String(value ?? '')});
+  function fill(columns, values) {
+    headers.splice(0, headers.length, ...columns.map(cell));
+    rows.splice(0, rows.length, ...values.map(values => Object.assign(new Control(), {cells: values.map(cell)})));
+  }
+  const table = {
+    querySelectorAll(selector) { return selector === 'tbody tr' ? rows : selector === 'thead th' ? headers : []; },
+    querySelector(selector) { return rows.find(row => selector === 'tbody tr[data-qorigin="' + row.dataset.qorigin + '"]'); }
+  };
+  editor.querySelector = selector => selector === 'table' ? table : editor.querySelectorAll(selector)[0];
+  editor.querySelectorAll = selector => {
+    if (selector.includes('data-qorigin')) return rows;
+    if (selector === '[data-qmark]') return rows.flatMap(row => row.cells).filter(cell => cell.dataset.qmark);
+    return [];
+  };
+  editor.cloneNode = () => {
+    const copy = structuredClone(rows.map(row => ({
+      dataset:row.dataset, cells: row.cells.map(c => ({dataset:c.dataset, value:c.textContent}))
+    })));
+    return {
+      querySelectorAll: selector => selector.includes('data-qorigin') ? copy.flatMap(row => [row, ...row.cells]) : [],
+      get innerHTML() { return JSON.stringify(copy); }
+    };
+  };
+  Object.assign(p.evaluate('window'), {
+    samples: items, setTimeout(callback) { callback(); }, clearTimeout() {},
+    renderRowsTable(columns, data) { fill(columns, data.map(row => columns.map(col => row[col]))); },
+    renderFieldsTable(data) { fill(['field','value','source','location'], data.map(r => [r.field,r.value,r.source,r.location])); },
+    startCellDirectEdit(cell) { selected.push(cell); }
+  });
+  p.evaluate('currentResults = samples; renderResults()');
+  function action(dataset) {
+    const list = p.field('qualityIssues');
+    list.dataset = dataset;
+    list.dispatchEvent(new Event('click'));
+  }
+  return {...p, rows, headers, selected,
+    only(value) { p.field('qualityOnly').checked = value; p.select('qualityOnly', ''); },
+    edit(row, col, value) { rows[row].cells[col].textContent = value; editor.dispatchEvent(new Event('input')); },
+    confirmRow(index) { action({qconfirm:String(index)}); },
+    locate(index) { action({qfocus:String(index)}); },
+    list: () => p.field('qualityIssues').innerHTML
+  };
+}
+
+test('review queue locates and confirms corrected rows, reopens on edits and saves a complete unmarked table under filtering', async () => {
+  const samples = [{task_id:'a', result:{mode:'rows', source_file:'<source>.xlsx', rows:[
+    {Name:'A', Amount:'0'}, {Name:'B', Amount:'bad'}, {Name:'C', Amount:5}
+  ]}}];
+  const before = structuredClone(samples);
+  const p = await reviewEditor(samples);
+  assert.match(p.list(), /Check the amount/);
+  assert.match(p.list(), /&lt;source&gt;\.xlsx/);
+  assert.match(p.field('traceDataList').innerHTML, /trace-quality/);
+  p.only(true);
+  assert.deepEqual(Array.from(p.rows, row => row.dataset.qhide), ['1', undefined, '1']);
+  assert.equal(p.rows[1].cells[1].dataset.qmark, 'pending');
+  p.locate(1);
+  assert.equal(p.selected[0], p.rows[1].cells[1]);
+  p.edit(1, 1, '42.00');
+  assert.match(p.list(), /No rule violations after editing/);
+  assert.ok(!p.rows[1].dataset.qhide);
+  p.confirmRow(1);
+  assert.match(p.list(), /No rows need review/);
+  assert.equal(p.rows[1].cells[1].dataset.qmark, 'reviewed');
+  assert.ok(p.rows.every(row => row.dataset.qhide));
+  const submitted = p.evaluate('editorHtmlForSubmission()');
+  assert.doesNotMatch(submitted, /qorigin|qmark|qhide/);
+  assert.deepEqual(JSON.parse(submitted).map(row => row.cells.map(c => c.value)), [['A','0'],['B','42.00'],['C','5']]);
+  assert.deepEqual(samples, before);
+  p.evaluate('runTableAction("deleteRow")');
+  assert.match(p.field('docEditorStatus').textContent, /Turn off the review filter/);
+  p.only(false);
+  assert.match(p.list(), /Reopen/);
+  p.confirmRow(1);
+  assert.match(p.list(), /Needs review/);
+  p.confirmRow(1);
+  p.edit(1, 1, 'new error');
+  assert.match(p.list(), /Check the amount/);
+  p.select('languageSelect', 'zh');
+  assert.match(p.list(), /金额格式异常/);
+  assert.match(p.field('qualitySummary').textContent, /待复核 1 行/);
+  p.select('languageSelect', 'en');
+  assert.match(p.list(), /Confirm review/);
+  p.evaluate('resetDocEditorForNewResult()');
+  assert.ok(p.field('qualityNotice').classes.has('hidden'));
+  assert.equal(p.list(), '');
+  p.checkStorage();
+});
+
+test('field review highlights only the extracted value and stops at the template boundary', async () => {
+  const p = await reviewEditor([{task_id:'field',result:{ fields:{ Date:{value:'2025/2/29'}, name:'Ann', ID:0 } }}]);
+  assert.match(p.list(), /unrecognized date/);
+  assert.equal(p.rows[0].cells[1].dataset.qmark, 'pending');
+  assert.equal(p.rows[0].cells[0].dataset.qmark, undefined);
+  p.edit(0, 1, '2024-02-29');
+  p.confirmRow(0);
+  await p.click('qualityRecheck');
+  assert.match(p.list(), /Confirmed/);
+  p.evaluate('qualityReview.begin(true)');
+  assert.ok(p.field('qualityPanel').classes.has('hidden'));
+  await p.click('qualityOpen');
+  assert.match(p.dialogs.pop(), /closes the template preview/);
+  assert.ok(p.evaluate('qualityReview.showingTemplate()'));
+  let submitted;
+  Object.assign(p.evaluate('window'), {
+    confirm: () => true,
+    apiJson: async (url, options) => { submitted = JSON.parse(options.body); return {}; }
+  });
+  p.evaluate('currentDownloadUrl = "/download/filled.xlsx"; activeOutputTemplateFile = {name:"input.xlsx"}');
+  await p.click('qualityOpen');
+  p.evaluate('currentTaskIds = ["field"]; runState = "done"; refreshDocumentEditState()');
+  await p.evaluate('saveEditedDocumentToServer()');
+  assert.equal(submitted.source_filename, '');
+  assert.equal(submitted.template_filename, '');
+  assert.equal(submitted.sheet_name, '');
+  assert.deepEqual(submitted.task_ids, ['field']);
+  assert.doesNotMatch(submitted.html, /qmark|qhide|qorigin/);
+});
+
+test('mixed batches use file-specific schemas and preserve the correct trace offset after a field-only document', async () => {
+  const p = await reviewEditor([
+    {task_id:'fields', result:{fields:{Name:{value:'A'}}}},
+    {task_id:'first', result:{mode:'rows',rows:[{Amount:0}]}},
+    {task_id:'last', result:{mode:'rows',rows:[{Amount:0}]}}
+  ]);
+  await p.click('qualityRecheck');
+  assert.equal(p.rows.length, 3);
+  assert.match(p.list(), /Identical to first · Row 1/);
+  assert.doesNotMatch(p.list(), /blank/);
+  assert.equal(p.evaluate('currentTraceItems.map(item => item.row_index).join()'), '0,1,2');
+  p.confirmRow(2);
+  p.edit(1, 1, '42');
+  assert.match(p.list(), /No rule violations after editing/);
+  assert.equal(p.rows[2].cells[0].dataset.qmark, 'pending');
+  p.edit(0, 1, 'xyz');
+  assert.match(p.list(), /Check the amount/);
+});
+
+test('large result review defers the editor, pages issues and confines confirmations to the present result', async () => {
+  const p = await reviewEditor([{task_id:'many',result:{mode:'rows',
+    rows:Array.from({length: 220}, (_, i) => ({Name:'row' + i, Amount:'x'}))}}]);
+  assert.match(p.field('qualitySummary').textContent, /220 rows to review/);
+  assert.equal(p.rows.length, 0);
+  assert.equal(p.evaluate('updateTraceItemValue(currentTraceItems.findIndex(item => item.field === "Amount"), "5.00")'), true);
+  assert.equal(p.rows.length, 0);
+  await p.click('qualityOpen');
+  assert.equal(p.rows.length, 220);
+  assert.match(p.list(), /No rule violations after editing/);
+  assert.equal((p.list().match(/data-qconfirm/g) || []).length, 5);
+  await p.click('qualityNext');
+  assert.match(p.list(), /data-qconfirm="5"/);
+  p.confirmRow(5);
+  assert.match(p.field('qualitySummary').textContent, /219 rows to review/);
+  p.evaluate('renderResults()');
+  assert.match(p.field('qualitySummary').textContent, /219 rows to review · 0 confirmed/);
 });
 
 test('server messages and location labels switch between English and Chinese', async () => {

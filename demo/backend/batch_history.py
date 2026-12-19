@@ -44,7 +44,7 @@ def register(db, sources, mode, template_name, requirement, sheet_name=''):
         db.execute(stmt)
         insert_parse_tasks(db, sources, 'queued', result_json='', batch_id=batch_id)
 
-    write_with_retry(db, write)
+    write_with_retry(db, write, registering=True)
     return batch_id
 
 
@@ -577,7 +577,7 @@ def prepare_retry(db, batch_id, task_ids, mode, template_file):
             insert_parse_tasks(db, sources, 'queued', result_json='', batch_positions=positions,
                                batch_id=batch_id, retry_of=retry_of)
 
-        write_with_retry(db, write)
+        write_with_retry(db, write, registering=True)
     except BaseException:
         if template_path:
             Path(template_path).unlink(missing_ok=True)

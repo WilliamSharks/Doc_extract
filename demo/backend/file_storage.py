@@ -297,6 +297,10 @@ class _ParseQueue:
         with self._lock:
             return tuple(task_id for _, task_id in self._waiting.values())
 
+    def has_running_tasks(self):
+        with self._lock:
+            return self._running > 0
+
     async def acquire(self, task_id):
         from backend.database import task_has_status
         event = asyncio.Event()
@@ -373,6 +377,7 @@ def ensure_parse_active():
 
 async def _watch_parse(worker, args, options, late_cleanup):
     from backend.database import SessionLocal, start_queued_task, task_processing, update_task
+    from backend.database_maintenance import worker_guard
     task_id = args[0]
 
     def fail(status, message):
@@ -394,8 +399,9 @@ async def _watch_parse(worker, args, options, late_cleanup):
         def execute():
             current_parse.set(run)
             try:
-                if not run.stopped() and task_processing(task_id):
-                    worker(*args, **options)
+                with worker_guard():
+                    if not run.stopped() and task_processing(task_id):
+                        worker(*args, **options)
             except Exception:
                 fail('error', 'The parser stopped unexpectedly. Retry extraction.')
             finally:

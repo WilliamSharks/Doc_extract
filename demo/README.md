@@ -84,7 +84,7 @@ Set `A23_USAGE_RETENTION_DAYS` to 30 through 3650 days (default 90). At startup 
 
 Uploads, exports, and file history default to `test_files/` in the application root. `HISTORY_FILE_DIR` accepts an absolute path or a subdirectory relative to that root. The default limits are 20 MiB per file and 20 source files per batch. Use `A23_MAX_UPLOAD_BYTES` and `A23_MAX_BATCH_FILES` to adjust the respective limits.
 
-The default SQLite database is `A23_data.db` in the application root. To use a different database, set `A23_DATABASE_URL` before starting the service.
+The default SQLite database is `A23_data.db` in the application root. To use a different database, set `A23_DATABASE_URL` before starting the service. `A23_SQLITE_TIMEOUT` controls the normal SQLite lock wait in seconds. Leave it blank for 30 seconds or set a finite positive number.
 
 ```bash
 export A23_DATABASE_URL=sqlite:///./your_data.db
@@ -109,6 +109,14 @@ These ages determine eligibility for manual cleanup. For unsubmitted uploads and
 
 **Recent cleanups** shows the five latest manual operations with local time, deleted, skipped and failed counts, and bytes freed. The database keeps up to 50 summaries without file names or paths. Automatic removal of temporary files and successful standalone uploads is excluded.
 
+### Compact a local SQLite database
+
+In **File history**, refresh the preview to see the main database page count, page size and free pages. SQLite already reuses free pages. The estimate multiplies free pages by page size. Disk usage includes companion files and can change by a different amount.
+
+Back up the database, allow extra disk space for rebuilding it and choose a quiet period. Choose **Review database compaction**, then **Compact database** and confirm. This is independent of file cleanup. The service refuses compaction while tasks are queued, processing or still held by a worker. Wait for those tasks to finish before trying again. New submissions can also be rejected while maintenance runs.
+
+Recent operations include successful, blocked and failed compactions. The reported saving is the reduction in main database pages. Readers can delay disk space recovery. A read-only database or an external write lock can prevent even a blocked attempt from being logged.
+
 ## Extract, review, and export
 
 - Select one or more `.xlsx`, `.docx`, `.pdf`, `.txt`, `.md`, `.csv`, `.json`, `.html`, or `.htm` files. Empty or unsupported selections are reported before submission. The service validates a batch before queuing any files. Damaged documents and PDFs without readable text require a new copy or a text layer.
@@ -119,6 +127,14 @@ These ages determine eligibility for manual cleanup. For unsubmitted uploads and
 - Review the failure category and suggested action for each file. Filters distinguish daily budgets, provider rate limits, network failures, file format issues, template mismatches, model errors, cancellations, timeouts, interruptions and other errors. After filtering a batch, use **Retry matches only** for the visible eligible files or **Retry all available** for the entire batch.
 - Source lookup pages large result tables. Searching can locate a row on a different page. Exports use the full selected results.
 - Check partial export notices for skipped files and their reasons. Template fills also report omitted records, missing fields, and protected values. If an export fails, correct the mapping or template and retry the export from the completed results.
+
+### Review extracted results
+
+1. Choose **Review extracted results** after a single extraction or batch. The page checks the available results locally, without model requests or confidence scores. Open **Only show rows needing review** to focus on flagged rows.
+2. Check the reason and select **Locate** to edit the cell. Orange outlines indicate pending review. A corrected row stays on the list until you choose **Confirm review**. Green outlines indicate confirmed rows. Turn the filter off to reopen a row or use table-wide tools.
+3. Use **Save and download** for the edited table. It includes all rows and omits review markers. Direct exports and template fills still use the results stored on the server. Review decisions are temporary and reset when you reload the page, replace the preview or start another extraction.
+
+Checks flag empty detail rows, later copies of an identical row, missing core values and unrecognized amount, number or date formats. They use recognized English and Chinese headers, including names, IDs, amounts, quantities and dates, plus explicit required markers. Each file supplies its own headers. Dates should use a year-first format such as `2024-02-29`. Unusual formats and legitimate repeated rows may need manual confirmation. A clean check cannot establish that a value agrees with its source.
 
 ### Templates and reusable rules
 
@@ -157,7 +173,7 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `backend/parser.py` | Text conversion for TXT, DOCX, and XLSX files |
 | `backend/generic_regex_rule_library.py` | Local pattern matching rules |
 | `backend/learning/` | Reference examples, evidence alignment, and few-shot learning |
-| `backend/database.py` | SQLAlchemy data layer |
+| `backend/database.py`, `backend/database_maintenance.py` | SQLAlchemy data layer, SQLite health counters and guarded manual compaction |
 | `backend/model_endpoint.py`, `backend/model_limits.py` | Model transport, request concurrency, spacing and bounded retries |
 | `backend/model_usage.py`, `backend/usage_reports.py` | Usage counters, budgets, warnings, trends, exports and retention |
 | `backend/batch_history.py` | Ordered batch records, retention, recovery, and retry checks |
@@ -176,6 +192,6 @@ node tests/local_autoconfig_ui.cjs
 python tools/benchmark_core.py
 ```
 
-With Node.js installed, the suite also starts a temporary HTTP server on a random loopback port and runs the served page's session and API code to check uploads, queueing, cancellation and cleanup records. This test uses an isolated database and temporary files. It does not render a browser or call a live model. The suite also checks the Windows file list, pinned dependencies and runtime checksum list offline without creating a package. To exercise the full model workflow, install the dependencies in `requirements.txt` and configure a cloud API or a local model service.
+With Node.js installed, the suite also starts a temporary HTTP server on a random loopback port and runs the served page's scripts to check uploads, queueing, cancellation, result checks, cleanup records and database compaction. This test uses an isolated database and temporary files. It does not render a browser or call a live model. The suite also checks the Windows file list, pinned dependencies and runtime checksum list offline without creating a package. To exercise the full model workflow, install the dependencies in `requirements.txt` and configure a cloud API or a local model service.
 
 See `ARCHITECTURE.md` and `OPTIMIZATION_NOTES.md` beside `main.py` for implementation details, performance measurements, and compatibility information.

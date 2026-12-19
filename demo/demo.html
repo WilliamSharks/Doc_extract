@@ -595,6 +595,22 @@
       margin-top: 14px;
     }
 
+    .quality-box {
+      text-align: left; margin: 12px 0; padding: 12px 16px; border-radius: 12px;
+      background: #fff; border: 1px solid var(--line); font-size: 14px; overflow-wrap: anywhere;
+    }
+    .quality-line { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .quality-line > span:first-child { flex: 1 1 200px; }
+    .quality-line .btn { font-size: 13px; padding: 6px 10px; }
+    .quality-box p { margin: 6px 0 0; color: var(--sub); font-size: 13px; }
+    #qualityNotice.pending { background: #fff8e8; border-color: #f3ce82; color: #844304; }
+    #qualityIssues > div { padding: 6px 0; border-bottom: 1px solid var(--line); }
+    #qualityIssues { max-height: 220px; overflow: auto; }
+    .trace-quality { display: block; font-size: 11px; line-height: 1.4; color: #884509; background: #fff1d3; border-radius: 6px; }
+    #docEditor [data-qhide] { display: none !important; }
+    #docEditor [data-qmark="pending"] { box-shadow: inset 0 0 0 2px #d67d0b; background-color: #fff2d3; }
+    #docEditor [data-qmark="reviewed"] { box-shadow: inset 0 0 0 2px #19815d; }
+
     #mappingPanel {
       margin: 16px auto;
       padding: 20px;
@@ -1514,6 +1530,14 @@
     }
     #storageUsage { color: var(--sub); margin: 0 0 8px; }
     #storageResult { margin-top: 8px; font-size: 14px; }
+    .database-review { margin: 14px 0; padding: 14px 0; border-block: 1px solid var(--line); }
+    .database-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(136px, 1fr)); gap: 10px; margin: 10px 0; }
+    .database-stats div { padding: 10px; background: #f6f8fa; border-radius: 10px; }
+    .database-stats dt { color: var(--sub); font-size: 13px; }
+    .database-stats dd { margin: 4px 0 0; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    #storageVacuumReview { background: #fff7e8; padding: 12px; border-radius: 10px; }
+    #storageVacuumReview p { margin: 0 0 10px; }
+    #storageVacuumResult:not(:empty) { margin-top: 10px; line-height: 1.65; }
 
     .history-file-row,
     .history-empty {
@@ -2762,6 +2786,10 @@
 
       <div class="center">
         <div id="exportNotice" role="alert" class="hidden"></div>
+        <div class="quality-box quality-line hidden" id="qualityNotice">
+          <span id="qualitySummary" role="status"></span>
+          <button class="btn" id="qualityOpen" type="button" data-zh="复核提取结果">Review extracted results</button>
+        </div>
         <section id="mappingPanel" class="hidden" aria-labelledby="mappingTitle">
           <div class="mapping-line">
             <h2 id="mappingTitle" data-zh="核对模板映射">Review template mapping</h2>
@@ -3132,6 +3160,21 @@
               </div>
             </div>
 
+            <section id="qualityPanel" class="quality-box hidden" aria-label="Result checks" data-zh-aria-label="结果校验">
+              <div class="quality-line">
+                <span><strong data-zh="规则检查">Rule checks</strong> · <span id="qualityCounts"></span></span>
+                <label><input type="checkbox" id="qualityOnly"> <span data-zh="仅看待复核项">Only show rows needing review</span></label>
+                <button class="btn" type="button" id="qualityRecheck" data-zh="重新检查">Recheck</button>
+              </div>
+              <div id="qualityIssues"></div>
+              <div class="quality-line hidden" id="qualityPager">
+                <span id="qualityPage"></span>
+                <button type="button" class="btn" id="qualityPrevious" data-zh="上一页">Previous</button>
+                <button type="button" class="btn" id="qualityNext" data-zh="下一页">Next</button>
+              </div>
+              <p data-zh="橙框表示待复核，绿框表示已确认。确认仅在当前页面有效。修改后请用“保存并下载”保留全部行。直接导出与模板填充仍使用服务端原结果。">Orange outlines need review. Green outlines are confirmed for this page only. Use Save and download to keep edits and all rows. Direct exports and template fills still use the original server results.</p>
+            </section>
+
             <div class="doc-editor-shell merged-table-editor">
               <div class="doc-ai-command-bar" aria-label="Edit the table with AI" data-zh-aria-label="AI 表格自然语言调整">
                 <input
@@ -3249,7 +3292,7 @@
                 <div class="panel-title" style="margin-bottom: 4px;" data-zh="文件与存储空间">Files and storage</div>
               </div>
               <div class="history-actions">
-                <button class="btn" id="refreshHistoryBtn" type="button" data-zh="刷新并预览清理">Refresh cleanup preview</button>
+                <button class="btn" id="refreshHistoryBtn" type="button" data-zh="刷新存储状态与清理预览">Refresh storage and cleanup preview</button>
               </div>
             </div>
             <div class="storage-review">
@@ -3259,7 +3302,27 @@
               <pre id="storageCandidates" tabindex="0" aria-label="Cleanup candidates" data-zh-aria-label="待清理文件"></pre>
               <button class="btn danger" id="storageConfirmBtn" type="button" disabled data-zh="清理预览中的文件">Clean up listed files</button>
               <div id="storageResult" role="status"></div>
-              <strong data-zh="最近清理记录">Recent cleanups</strong>
+              <div class="database-review">
+                <strong data-zh="数据库健康与维护">Database health and maintenance</strong>
+                <div class="history-status" data-zh="空间变化按 SQLite 主数据库的页数和每页大小计算。日志及附属文件会影响磁盘实际占用。">Space savings use the main SQLite database’s page count and page size. Logs and related files may affect disk usage.</div>
+                <dl class="database-stats">
+                  <div><dt data-zh="数据库页数">Total pages</dt><dd id="storagePageCount"></dd></div>
+                  <div><dt data-zh="每页大小">Page size</dt><dd id="storagePageSize"></dd></div>
+                  <div><dt data-zh="空闲页数">Free pages</dt><dd id="storageFreePages"></dd></div>
+                  <div><dt data-zh="预计可回收空间">Estimated reclaimable space</dt><dd id="storageReclaimable"></dd></div>
+                </dl>
+                <div id="storageDatabaseStatus" role="status" class="history-status"></div>
+                <button class="btn" type="button" id="storageReviewVacuumBtn" aria-expanded="false" aria-controls="storageVacuumReview" disabled data-zh="查看数据库压缩方案">Review database compaction</button>
+                <div id="storageVacuumReview" class="hidden">
+                  <p data-zh="此操作会重建 SQLite 数据库以回收空闲空间，保留任务、结果和用户文件。维护期间可能暂停读写并需要额外磁盘空间，请先备份数据库并确认当前服务空闲。">Compaction rebuilds the SQLite database to recover free space. Tasks, results and user files are kept. Reads and writes may pause and extra disk space may be needed. Back up the database and make sure the service is idle.</p>
+                  <div class="history-actions">
+                    <button class="btn primary" type="button" id="storageVacuumBtn" disabled data-zh="压缩数据库">Compact database</button>
+                    <button class="btn" type="button" id="storageVacuumCancelBtn" data-zh="取消维护">Cancel maintenance</button>
+                  </div>
+                </div>
+                <div id="storageVacuumResult" role="status"></div>
+              </div>
+              <strong data-zh="最近清理和维护记录">Recent cleanup and maintenance</strong>
               <pre id="storageAudit" tabindex="0"></pre>
             </div>
             <div class="history-status" id="historyStatus" role="status"></div>
@@ -3308,6 +3371,117 @@
   </div>
 
   
+  <script id="result-quality">
+    // A local, deterministic check. No calls to a model, no writes to source values.
+    const resultQuality = (() => {
+      const text = value => String(value ?? "").normalize("NFKC").trim();
+      const label = value => text(value).toLowerCase().replace(/[\s_./:()*\[\]-]/g, "")
+        .replace(/(?:必填|required)$/, "").replace(/(?:万元|元|cny|rmb|usd)$/, "");
+      const identity = /^(?:姓名|名称|客户名称|商品名称|产品名称|公司名称|编号|订单号|发票号(?:码)?|合同号|证件号码|身份证号|name|fullname|customername|productname|companyname|id|orderid|orderno|invoice(?:no|number|id)|contractno)$/;
+      const amount = /^(?:金额|价款|总额|价格|单价|总价|价税合计|合计金额|税额|(?:应收|应付|实付|支付|含税|不含税|订单|发票|合同|销售|总)金额|amount|totalamount|amountdue|invoiceamount|price|unitprice|totalprice|subtotal|taxamount|balance|cost)$/;
+      const date = /^(?:日期|时间日期|生日|(?:出生|开票|签订|交易|支付|到期|入职|开始|结束|订单|发票|生产|申请|报销|交付|采购|收款)日期|(?:birth|invoice|order|payment|transaction|due|start|end|delivery)?date|dateofbirth|dob)$/;
+      const number = /^(?:数量|件数|人数|个数|总数|数值|数字|年龄|重量|单据数量|比例|税率|百分比|quantity|qty|count|number|age|weight|rate|percentage|units|numericvalue)$/;
+      const origin = /^(?:来源文件|原文片段|源文件|sourcefile|sourcefilename|sourceexcerpt)$/;
+
+      function rule(name) {
+        const key = label(name);
+        const kind = amount.test(key) ? "amount" : date.test(key) ? "date" : number.test(key) ? "number" : "";
+        // A rule may ignore units, but duplicate detection must distinguish them.
+        return { name, key: text(name).toLowerCase(), kind, skip: origin.test(key),
+          required: identity.test(key) || Boolean(kind) || /\*|必填|\brequired\b/i.test(text(name)) };
+      }
+
+      function validDate(value) {
+        const parts = value.match(/^(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?:[ T](?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?)?$/);
+        const compact = value.match(/^(\d{4})(\d\d)(\d\d)$/) || value.match(/^(\d{4})年(\d{1,2})月(\d{1,2})日?$/);
+        if (!parts && !compact) return false;
+        const [year, month, day] = (parts ? [parts[1], parts[3], parts[4]] : compact.slice(1)).map(Number);
+        const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+        return year > 0 && day > 0 && day <= [0,31,leap ? 29 : 28,31,30,31,30,31,31,30,31,30,31][month];
+      }
+
+      function validNumber(value, money) {
+        let raw = value.replace(/−/g, "-");
+        if (money) {
+          const negative = /^\(.*\)$/.test(raw);
+          if (negative) raw = raw.slice(1, -1).trim();
+          raw = raw.replace(/^([+-]?)\s*(?:[¥$€£]|CNY|RMB|USD|EUR|人民币)\s*/i, "$1")
+            .replace(/\s*(?:万元|元|CNY|RMB|USD|EUR)$/i, "");
+          if (negative && /^[+-]/.test(raw)) return false;
+        } else raw = raw.replace(/\s*%$/, "");
+        return /^[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw)
+          && Number.isFinite(Number(raw.replace(/,/g, "")));
+      }
+
+      function columns(result) {
+        if (Array.isArray(result.columns) && result.columns.length) return result.columns;
+        return Array.isArray(result.template_headers) ? result.template_headers : [];
+      }
+
+      function records(items) {
+        const vertical = !items.some(item => item.result?.mode === "rows");
+        const rows = [];
+        for (const {task_id: taskId, result} of items) {
+          if (!result || (result.status && !["parsed", "completed"].includes(result.status))) continue;
+          if (result.mode === "rows") {
+            const source = Array.isArray(result.rows) ? result.rows : [];
+            const names = new Set(columns(result).filter(Boolean));
+            for (const data of source) Object.keys(data || {}).forEach(name => names.add(name));
+            const schema = Array.from(names, rule);
+            source.forEach((data, row) => rows.push({ taskId, row, data: data || {}, schema }));
+          } else {
+            const fields = Object.entries(result.fields || {}).map(([key, info]) =>
+              [key, info && typeof info === "object" ? info.value ?? "" : info ?? ""]);
+            if (vertical) {
+              fields.forEach(([key, value], row) => rows.push({ taskId, row, vertical, data: {[key]: value}, schema: [rule(key)] }));
+            } else if (fields.length) {
+              rows.push({ taskId, row: 0, data: Object.fromEntries(fields), schema: fields.map(([key]) => rule(key)) });
+            }
+          }
+        }
+        return rows;
+      }
+
+      function scan(rows) {
+        const issues = [];
+        const seen = new Map();
+        rows.forEach(({taskId, row, schema, data, vertical}, index) => {
+          const base = {taskId, row, index, column: ""};
+          const cells = [];
+          const marks = [];
+          let hasValue = false, comparable = true;
+          for (const {name, key, kind, skip, required} of schema) {
+            if (skip) continue;
+            const raw = Object.hasOwn(data, name) ? data[name] : "";
+            if (raw && typeof raw === "object") comparable = false;
+            const value = text(raw);
+            if (value) hasValue = true;
+            if (!vertical) cells.push([key, value]);
+            if (!value) {
+              if (required) marks.push({...base, column: name, code: "missing"});
+            } else if (kind && !(kind === "date" ? validDate(value) : validNumber(value, kind === "amount"))) {
+              marks.push({...base, column: name, code: kind});
+            }
+          }
+          if (!hasValue && !vertical) {
+            issues.push({...base, code: "empty"});
+            return;
+          }
+          for (const mark of marks) issues.push(mark);
+          // Compare whole detail rows across files. Repeated scalar values alone are ordinary.
+          if (vertical || !comparable) return;
+          const signature = JSON.stringify(cells.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+          const first = seen.get(signature);
+          if (first) issues.push({...base, code: "duplicate", matchTaskId: first.taskId, matchRow: first.row});
+          else seen.set(signature, base);
+        });
+        return issues;
+      }
+
+      return { records, scan, rule, columns, check: items => scan(records(items)) };
+    })();
+  </script>
+
   <script id="ui-language">
     const ui = (() => {
       const storageKey = "a23.ui.language";
@@ -3448,6 +3622,11 @@
         "结果已合并并填入模板。": "Results combined and template filled successfully.",
         "该接口已停用，请改用 /batch/save 保存批量结果。": "This endpoint has been retired. Use /batch/save to save batch results.",
         "无法记录清理操作，请刷新存储统计后再试。": "Could not record the cleanup. Refresh storage usage before trying again.",
+        "请先取消所有解析任务或等待其完成，再压缩数据库。": "Stop or finish all parsing tasks before compacting the database.",
+        "数据库维护繁忙，请稍后再试。": "Database maintenance is busy. Try again later.",
+        "仅支持压缩本机 SQLite 数据库。": "Only a local SQLite database can be compacted.",
+        "数据库压缩失败，请稍后重试。": "Could not compact the database. Try again later.",
+        "数据库维护不接受参数。": "Database maintenance does not accept parameters.",
         "任务不存在或暂无结果": "Task not found or results not ready.",
         "任务不存在或暂无可导出数据": "Task not found or no data available for export.",
         "用户已终止任务": "Task stopped by the user.",
@@ -4783,6 +4962,7 @@
       docEditor.innerHTML = snapshot.html || "";
       ui.updateHeadings(docEditor);
       setAllDocTableCellsEditable(true);
+      qualityReview.recheck();
       docUndoInputSessionActive = false;
       clearTableCellSelection();
       lastSelectedTableRow = null;
@@ -4820,8 +5000,14 @@
     }
 
     function editorHtmlForSubmission() {
-      if (!docEditor.querySelector("[data-ui-heading]")) return docEditor.innerHTML;
+      const reviewAttrs = "[data-qorigin], [data-qmark], [data-qhide]";
+      if (!docEditor.querySelector("[data-ui-heading]") && !docEditor.querySelector(reviewAttrs)) return docEditor.innerHTML;
       const copy = docEditor.cloneNode(true);
+      for (const node of copy.querySelectorAll(reviewAttrs)) {
+        delete node.dataset.qorigin;
+        delete node.dataset.qmark;
+        delete node.dataset.qhide;
+      }
       ui.updateHeadings(copy, true);
       return copy.innerHTML;
     }
@@ -4864,10 +5050,10 @@
     }
 
     function activatePreviewEditTable(message = "结果表格已显示，可直接预览和编辑。") {
-      const filename = parseDownloadFilename(currentDownloadUrl);
       currentDocumentEdit = {
-        sourceFilename: filename || currentDocumentEdit.sourceFilename || "",
-        sourceDownloadUrl: currentDownloadUrl || currentDocumentEdit.sourceDownloadUrl || "",
+        fromExtraction: true,
+        sourceFilename: "",
+        sourceDownloadUrl: "",
         savedFilename: currentDocumentEdit.savedFilename || "",
         savedDownloadUrl: currentDocumentEdit.savedDownloadUrl || "",
         previewLimited: Boolean(currentDocumentEdit.previewLimited),
@@ -4940,6 +5126,7 @@
     }
 
     function resetDocEditorForNewResult(message = "等待主程序生成结果表格。") {
+      qualityReview.clear();
       pendingResultPreview = null;
       currentDocumentEdit = {
         sourceFilename: "",
@@ -4963,9 +5150,8 @@
     }
 
     function refreshDocumentEditState() {
-      // Keep an open editor tied to the workbook and worksheet it loaded.
-      // A subsequent direct download may belong to a different sheet.
-      if (currentDocumentEdit.loaded && currentDocumentEdit.sheetName) return;
+      // A direct download must never bind the original extraction to a filled template.
+      if (currentDocumentEdit.loaded && (currentDocumentEdit.fromExtraction || currentDocumentEdit.sheetName)) return;
       const filename = parseDownloadFilename(currentDownloadUrl);
       if (currentDownloadUrl) currentDocumentEdit.sourceDownloadUrl = currentDownloadUrl;
       if (filename) currentDocumentEdit.sourceFilename = filename;
@@ -5345,6 +5531,7 @@
     }
 
     function runDocCommand(command, value = null) {
+      if (!qualityReview.allowBulkEdit()) return;
       const cmd = String(command || "");
       if (cmd === "fontName") {
         applyStyleToSelectedCells(cell => { setCellCss(cell, "font-family", value || "宋体"); }, ui.msg(`字体 ${value || "宋体"}`, `Font ${ui.english(value || "宋体")}`));
@@ -5385,11 +5572,13 @@
     }
 
     function applyDocFontSize(size) {
+      if (!qualityReview.allowBulkEdit()) return;
       const pt = Number(size || 14);
       applyStyleToSelectedCells(cell => { setCellCss(cell, "font-size", `${pt}pt`); }, ui.msg(`字号 ${pt}pt`, `Font size ${pt}pt`));
     }
 
     function applyDocTitleStyle() {
+      if (!qualityReview.allowBulkEdit()) return;
       if (!docEditor || docEditor.contentEditable !== "true") {
         setDocStatus("请先等待主程序生成结果表格。" );
         return;
@@ -5444,6 +5633,7 @@
     }
 
     function runTableAction(action) {
+      if (!["undo", "clearSelection"].includes(action) && !qualityReview.allowBulkEdit()) return;
       if (!docEditor || docEditor.contentEditable !== "true") {
         setDocStatus("请先等待主程序生成结果表格。" );
         return;
@@ -5661,10 +5851,13 @@
         }
 
         docEditor.innerHTML = editableHtml || "";
+        qualityReview.begin(Boolean(filename));
+        if (!filename) qualityReview.attach();
         bindWorkbookNotice(docEditor, filename, sourceMeta);
         clearTableCellSelection();
         clearDocUndoStack();
         currentDocumentEdit = {
+          fromExtraction: !filename,
           sourceFilename: filename,
           sheetName,
           sourceDownloadUrl: currentDownloadUrl,
@@ -5965,6 +6158,7 @@
     }
 
     async function runAiTableCommand() {
+      if (!qualityReview.allowBulkEdit()) return;
       const run = activeRun;
       if (!currentDocumentEdit.loaded || !docEditor || docEditor.contentEditable !== "true") {
         alert(ui.text("请先载入或生成结果表格。"));
@@ -6017,6 +6211,7 @@
           docEditor.innerHTML = tableHtml;
         }
         setAllDocTableCellsEditable(true);
+        qualityReview.recheck();
         applyTitleStyleFromBackend(data.title_style || {});
         applyTitleStyleFromCommand(command);
         applyAiTableStyleUpdates(data.style_updates || []);
@@ -6077,7 +6272,7 @@
             task_ids: currentTaskIds,
             batch_id: currentBatchId,
             output_kind: expectedKind,
-            template_filename: activeOutputTemplateFile ? activeOutputTemplateFile.name : "",
+            template_filename: !currentDocumentEdit.fromExtraction && activeOutputTemplateFile ? activeOutputTemplateFile.name : "",
             expected_extension: expectedExtension
           })
         });
@@ -7213,37 +7408,80 @@
     const storageField = name => document.getElementById("storage" + name);
     let cleanupPlan = null;
     let storageBusy = false;
+    let reviewedDatabase = null;
+
+    function updateDatabaseReview(open = false) {
+      const health = cleanupPlan?.database_health;
+      const measured = !storageBusy && health?.supported === true && health.page_size > 0 &&
+        [health.page_size, health.page_count, health.freelist_count, health.reclaimable_bytes].every(usageCount) &&
+        health.freelist_count <= health.page_count && health.reclaimable_bytes === health.freelist_count * health.page_size;
+      const active = health?.reason === "active" || trackingActive();
+      const ready = measured && health.can_vacuum === true && health.reason === null && !active;
+      reviewedDatabase = open && ready ? health : null;
+      const panel = storageField("VacuumReview");
+      panel.classList.toggle("hidden", !reviewedDatabase);
+      const button = storageField("ReviewVacuumBtn");
+      button.setAttribute("aria-expanded", String(Boolean(reviewedDatabase)));
+      button.disabled = !ready || Boolean(reviewedDatabase);
+      storageField("VacuumBtn").disabled = !reviewedDatabase;
+      storageField("PageCount").textContent = measured ? String(health.page_count) : "—";
+      storageField("PageSize").textContent = measured ? formatHistorySize(health.page_size) : "—";
+      storageField("FreePages").textContent = measured ? String(health.freelist_count) : "—";
+      storageField("Reclaimable").textContent = measured ? formatHistorySize(health.reclaimable_bytes) : "—";
+      const status = storageBusy ? ui.msg("正在更新存储状态…", "Updating storage status…")
+        : health?.reason === "unsupported" ? "Only a local SQLite database can be compacted."
+        : health?.reason === "busy" ? "Database maintenance is busy. Try again later."
+        : runState === "paused" ? ui.msg("请先恢复跟踪，等任务结束后刷新预览。", "Resume tracking, then refresh the preview when the tasks finish.")
+        : active ? ui.msg("有任务正在运行、排队或跟踪中，请等待任务结束后刷新预览。",
+            "Tasks are running, queued or being tracked. Wait for them to finish and refresh the preview.")
+        : !ready ? ui.msg("数据库状态不可用，无法维护。请刷新预览或检查本机服务。", "Database status unavailable. Refresh the preview or check the local service.")
+        : health.freelist_count ? ui.msg("预计空间按空闲页估算，实际回收量可能不同。", "The estimate is based on free pages. Actual savings may differ.")
+        : ui.msg("没有空闲页。压缩仍可整理页内碎片，可能不会释放空间。",
+            "No free pages. Compaction may reorganize fragmented pages without freeing space.");
+      ui.set(storageField("DatabaseStatus"), status);
+      if (reviewedDatabase) {
+        ui.set(storageField("VacuumResult"), "");
+        storageField("VacuumBtn").focus();
+      }
+    }
 
     function setStorageBusy(busy) {
       storageBusy = busy;
       refreshHistoryBtn.disabled = busy;
       storageConfirmBtn.disabled = busy || !cleanupPlan?.count;
+      updateDatabaseReview();
     }
 
     function renderCleanupAudit(records) {
       const labels = {
         cleanup: ["按预览清理", "Preview cleanup"], delete: ["删除文件", "File deletion"],
-        clear: ["清空历史文件", "History cleanup"], retain_success: ["清理成功任务的源文件", "Remove sources of successful tasks"]
+        clear: ["清空历史文件", "History cleanup"], retain_success: ["清理成功任务的源文件", "Remove sources of successful tasks"],
+        vacuum: ["数据库压缩", "Database compaction"]
       };
       const lines = lang => records.slice(0, 5).map(row => {
         const date = new Date(row.created_at).toLocaleString(lang ? "en-US" : "zh-CN");
         const action = labels[row.action][lang];
         const size = formatHistorySize(row.bytes);
+        if (row.action === "vacuum") {
+          const outcome = row.failed ? ["失败", "Failed"] : row.skipped ? ["已阻止", "Blocked"]
+            : ["已完成，回收 " + size, "Completed · " + size + " reclaimed"];
+          return date + " · " + action + " · " + outcome[lang];
+        }
         const counts = lang
           ? `${row.deleted} deleted · ${row.skipped} skipped · ${row.failed} failed · ${size} freed`
           : `删除 ${row.deleted} 个 · 跳过 ${row.skipped} 个 · 失败 ${row.failed} 个 · 释放 ${size}`;
         return date + " · " + action + " · " + counts;
       }).join("\n");
       ui.set(storageField("Audit"), records.length ? ui.msg(lines(0), lines(1)) :
-        ui.msg("暂无清理记录。", "No cleanups recorded yet."));
+        ui.msg("暂无清理或维护记录。", "No cleanups or maintenance recorded yet."));
     }
 
-    async function previewStorage() {
+    async function previewStorage(snapshot) {
       cleanupPlan = null;
       ui.set(storageField("Summary"), ui.msg("正在统计文件占用…", "Measuring storage…"));
       for (const field of ["Candidates", "Usage", "Policy", "Audit"]) ui.set(storageField(field), "");
       try {
-        const plan = await apiJson(API_BASE + "/storage/preview", { cache: "no-store" });
+        const plan = snapshot ?? await apiJson(API_BASE + "/storage/preview", { cache: "no-store" });
         const categories = [
           ["uploads", "上传文件", "Uploads"], ["temporary", "临时文件", "Temporary files"],
           ["history", "历史产物", "History outputs"], ["other", "其他文件", "Other files"],
@@ -7254,7 +7492,7 @@
         const fallbacks = plan?.retention_fallbacks;
         if (!categories.every(([key]) => valid(plan?.usage?.[key]?.bytes) && valid(plan.usage[key].count)) ||
             !Array.isArray(records) || !records.every(row => row && Number.isFinite(Date.parse(row.created_at)) &&
-              ["cleanup", "delete", "clear", "retain_success"].includes(row.action) &&
+              ["cleanup", "delete", "clear", "retain_success", "vacuum"].includes(row.action) &&
               [row.deleted, row.skipped, row.failed, row.bytes].every(valid)) ||
             !Array.isArray(fallbacks) || !valid(plan.protected) ||
             !valid(plan.temporary_hours) || !plan.temporary_hours || !valid(plan.retention_days) || !plan.retention_days ||
@@ -7293,8 +7531,47 @@
       if (storageBusy) return;
       setStorageBusy(true);
       ui.set(storageField("Result"), "");
+      ui.set(storageField("VacuumResult"), "");
       try {
         await Promise.all([loadHistoryFiles(), previewStorage()]);
+      } finally {
+        setStorageBusy(false);
+      }
+    }
+
+    async function compactDatabase() {
+      if (storageBusy || !reviewedDatabase || reviewedDatabase !== cleanupPlan?.database_health) return;
+      if (trackingActive()) {
+        updateDatabaseReview();
+        return;
+      }
+      const estimate = formatHistorySize(reviewedDatabase.reclaimable_bytes);
+      if (!confirm(ui.choose(
+        "现在压缩 SQLite 数据库？预计可回收 " + estimate + "，实际回收量可能为零。读写可能短暂暂停，建议先备份。",
+        "Compact the SQLite database now? Estimated savings are " + estimate + " and may be zero. Reads and writes may pause. A backup is recommended."))) {
+        updateDatabaseReview();
+        return;
+      }
+      cleanupPlan = null;
+      setStorageBusy(true);
+      const result = storageField("VacuumResult");
+      ui.set(result, ui.msg("正在核对活动任务并压缩数据库…", "Checking active tasks and compacting the database…"));
+      try {
+        const snapshot = await apiJson(API_BASE + "/storage/vacuum", { method: "POST" });
+        const report = snapshot?.vacuum;
+        if (!report || ![report.before_bytes, report.after_bytes, report.reclaimed_bytes].every(usageCount) ||
+            report.reclaimed_bytes !== Math.max(0, report.before_bytes - report.after_bytes)) {
+          throw ui.error("未收到完整的维护结果，请核对最新记录。", "Incomplete maintenance result. Check the latest audit records.");
+        }
+        const before = formatHistorySize(report.before_bytes);
+        const after = formatHistorySize(report.after_bytes);
+        const reclaimed = formatHistorySize(report.reclaimed_bytes);
+        ui.set(result, ui.msg("已完成数据库压缩。压缩前 " + before + "，压缩后 " + after + "，实际回收 " + reclaimed + "。",
+          "Database compacted. Before " + before + " · After " + after + " · Reclaimed " + reclaimed));
+        await previewStorage(snapshot);
+      } catch (error) {
+        ui.set(result, ui.failure("无法确认数据库压缩结果", "Could not confirm database compaction", error));
+        await previewStorage();
       } finally {
         setStorageBusy(false);
       }
@@ -7395,6 +7672,7 @@
           sourceParts.push(`<section class="trace-source-file-block" data-source-file="${escapeHtml(sourceDoc.fileName)}">${sourceDoc.html}</section>`);
           sourceNames.push(sourceDoc.fileName);
         }
+        const mixedFields = currentResultMode === "rows" && result.mode !== "rows" && Object.keys(result.fields || {}).length;
         if (Array.isArray(result.trace_items) && result.trace_items.length) {
           result.trace_items.forEach(item => {
             if (!item || typeof item !== "object") return;
@@ -7404,7 +7682,7 @@
               // preview uses global indices, while writes still need the local index.
               ...(traceItemHasRowIndex(item) && result.mode === "rows"
                 ? { row_index: rowOffset + Number(item.row_index), localRowIndex: Number(item.row_index) }
-                : {}),
+                : mixedFields ? { row_index: rowOffset } : {}),
               task_id: resultItem.task_id || item.task_id || "",
               source_file: item.source_file || result.source_file || sourceDoc?.fileName || ""
             });
@@ -7418,8 +7696,13 @@
                 task_id: resultItem.task_id, source_file: result.source_file || sourceDoc?.fileName || "" });
             }
           });
+        } else if (mixedFields) {
+          for (const item of normalizeTaskResult(resultItem.task_id, result)) {
+            items.push({ ...item, row_index: rowOffset, source_file: result.source_file || item.source });
+          }
         }
         if (result.mode === "rows" && Array.isArray(result.rows)) rowOffset += result.rows.length;
+        else if (mixedFields) rowOffset++;
       });
       return {
         items,
@@ -8676,7 +8959,7 @@
         );
         const rowUid = `preview:${group?.sourceIndex ?? 0}:${rowIdx}`;
         const trAttrs = renderTraceRowLocateTrAttributes(rowTraceIndices, rowPayload, rowUid);
-        return `<tr${trAttrs}><td class="trace-row-head">${renderTraceRowLocateButton(`第 ${rowIdx + 1} 行`, rowTraceIndices, rowPayload, rowUid)}</td>${tds}</tr>`;
+        return `<tr${trAttrs}><td class="trace-row-head">${renderTraceRowLocateButton(`第 ${rowIdx + 1} 行`, rowTraceIndices, rowPayload, rowUid)}${qualityReview.badge(rowOffset + rowIdx)}</td>${tds}</tr>`;
       }).join("") : `<tr><td class="trace-row-head">—</td><td colspan="${Math.max(1, maxCols)}"><span class="trace-cell-empty" data-zh="该预览表格没有数据行，但仍按预览编辑区表格顺序保留此页。">This empty table keeps its place in the preview order.</span></td></tr>`;
       return `<table class="trace-data-table"><colgroup><col style="width:72px"></colgroup>${thead}<tbody>${tbody}</tbody></table>`;
     }
@@ -8721,7 +9004,7 @@
         const trAttrs = renderTraceRowLocateTrAttributes(rowTraceIndices, rowPayload, rowUid);
         return `
           <tr${trAttrs}>
-            <td class="trace-row-head">${renderTraceRowLocateButton(`第 ${row.rowIndex + 1} 行`, rowTraceIndices, rowPayload, rowUid)}</td>
+            <td class="trace-row-head">${renderTraceRowLocateButton(`第 ${row.rowIndex + 1} 行`, rowTraceIndices, rowPayload, rowUid)}${qualityReview.badge(row.rowIndex)}</td>
             ${cellsHtml}
           </tr>
         `;
@@ -8751,7 +9034,7 @@
           : `<span class="trace-cell-empty">—</span>`;
         return `
           <tr${trAttrs}>
-            <td class="trace-row-head">${renderTraceRowLocateButton(rowHint, rowTraceIndices, rowPayload, rowUid)}</td>
+            <td class="trace-row-head">${renderTraceRowLocateButton(rowHint, rowTraceIndices, rowPayload, rowUid)}${qualityReview.badge(item.row_index, item)}</td>
             <td>${item.field || item.source_file ? escapeHtml(fieldText) : ui.span(fieldText, `Data ${Number(traceIndex) + 1}`)}</td>
             <td>${renderTraceValueButton(traceIndex, item, "trace-data-btn")}</td>
             <td>${actionHtml}</td>
@@ -8814,18 +9097,18 @@
       if (!item) return;
       const field = String(item.field || item.label || "").trim();
       const rowIndex = traceItemHasRowIndex(item) ? Number(item.row_index) : -1;
-      const previewTable = docEditor ? docEditor.querySelector("table") : null;
+      const previewTable = docEditor && !qualityReview.showingTemplate() ? docEditor.querySelector("table") : null;
 
       if (currentResultMode === "rows" && rowIndex >= 0 && field) {
         if (currentRowData[rowIndex] && Object.prototype.hasOwnProperty.call(currentRowData[rowIndex], field)) {
           currentRowData[rowIndex][field] = newValue;
         }
 
-        const colIndex = currentRowColumns.indexOf(field);
-        const bodyRows = previewTable ? Array.from(previewTable.querySelectorAll("tbody tr")) : [];
-        if (colIndex >= 0 && bodyRows[rowIndex]) {
-          const targetCell = bodyRows[rowIndex].children[colIndex];
-          if (targetCell) targetCell.textContent = newValue;
+        if (previewTable) {
+          const header = Array.from(previewTable.querySelectorAll("thead th"), th => th.textContent);
+          const target = previewTable.querySelector('tbody tr[data-qorigin="' + rowIndex + '"]');
+          const cell = target?.cells[header.indexOf(field)];
+          if (cell) cell.textContent = newValue;
         }
         return;
       }
@@ -8901,6 +9184,7 @@
 
       syncTraceEditToPreviewTable(item, newValue);
       syncTraceEditToCurrentResults(item, newValue);
+      qualityReview.traceChanged();
       if (traceStatus) {
         const fieldText = item.field || item.label || "提取值";
         ui.set(traceStatus, ui.msg(`已修改：${fieldText} → ${newValue || "空值"}。单击该单元格仍可按原始来源定位。`, `Edited ${item.field || item.label || "Extracted value"} → ${newValue || "empty"}. Click the cell to locate its original source.`));
@@ -10474,6 +10758,266 @@
       }
     }
 
+    // Review state belongs to this preview. It never enters a result, mapping or saved file.
+    const qualityReview = (() => {
+      const el = suffix => document.getElementById("quality" + suffix);
+      const pageSize = 5;
+      let source = [], files = new Map(), bodyRows = [], entries = [], page = 0;
+      let history = new WeakMap(), mounted = false, template = false, timer = null;
+      const pendingOrigins = new Set();
+      const fieldKey = (id, name) => JSON.stringify([id, name]);
+
+      function badge(index, item) {
+        const key = item && currentResultMode === "fields" ? fieldKey(item.task_id, item.field) : Number(index);
+        return pendingOrigins.has(key) ? '<span class="trace-quality" data-zh="待复核">Review</span>' : "";
+      }
+
+      function reason(issue) {
+        const field = issue.column ? issue.column + " · " : "";
+        switch (issue.code) {
+          case "missing": return field + ui.choose("核心或必填字段为空", "Core or required field is blank");
+          case "empty": return ui.choose("整行无有效内容", "Empty record");
+          case "amount": return field + ui.choose("金额格式异常，请核对小数点和千位分隔符", "Check the amount and its decimal and thousands separators");
+          case "number": return field + ui.choose("数字格式异常", "Invalid number format");
+          case "date": return field + ui.choose("日期无效或格式不符，请核对年月日", "Invalid or unrecognized date. Check year, month and day");
+          case "duplicate": {
+            const original = location(issue.matchTaskId, issue.matchRow);
+            return ui.choose("整行与 " + original + " 重复", "Identical to " + original);
+          }
+        }
+      }
+
+      function location(id, row) {
+        const file = files.get(id) || id;
+        const place = ui.choose("第 " + (row + 1) + " 行", "Row " + (row + 1));
+        return file ? file + " · " + place : place;
+      }
+
+      function render() {
+        const pending = entries.filter(entry => !entry.confirmed);
+        pendingOrigins.clear();
+        for (const {index} of pending) {
+          const origin = mounted ? Number(bodyRows[index]?.dataset.qorigin) : index;
+          const record = source[origin];
+          if (record) pendingOrigins.add(record.vertical ? fieldKey(record.taskId, record.schema[0].name) : origin);
+        }
+        const confirmed = entries.length - pending.length;
+        const counts = ui.choose("待复核 " + pending.length + " 行，已确认 " + confirmed + " 行",
+          ui.count(pending.length, "row") + " to review · " + confirmed + " confirmed");
+        el("Notice").classList.toggle("hidden", !source.length);
+        el("Notice").classList.toggle("pending", !!pending.length);
+        el("Summary").textContent = ui.choose("提取结果检查 · ", "Extraction checks · ") + counts;
+        el("Counts").textContent = counts;
+        el("Panel").classList.toggle("hidden", !mounted);
+        if (!mounted) {
+          el("Issues").innerHTML = "";
+          return;
+        }
+        const only = el("Only").checked;
+        const visible = only ? pending : entries;
+        const pages = Math.max(1, Math.ceil(visible.length / pageSize));
+        page = Math.max(0, Math.min(pages - 1, page));
+        el("Pager").classList.toggle("hidden", pages === 1);
+        el("Page").textContent = (page + 1) + " / " + pages;
+        el("Previous").disabled = !page;
+        el("Next").disabled = page + 1 >= pages;
+        el("Issues").innerHTML = visible.slice(page * pageSize, (page + 1) * pageSize).map(entry => {
+          const { index, taskId, row, reasons, confirmed } = entry;
+          const message = reasons.length ? reasons.map(reason).join(" · ") :
+            ui.choose("修改后已无规则提示", "No rule violations after editing");
+          const status = confirmed ? ui.choose("已确认", "Confirmed") : ui.choose("待复核", "Needs review");
+          return '<div class="quality-line"><span><strong>' + status + ' · ' + escapeHtml(location(taskId, row)) +
+            '</strong> · ' + escapeHtml(message) + '</span><button class="btn" type="button" data-qfocus="' + index +
+            '">' + ui.choose("定位", "Locate") + '</button><button class="btn" type="button" data-qconfirm="' + index +
+            '">' + (confirmed ? ui.choose("重新复核", "Reopen") : ui.choose("确认复核", "Confirm review")) + '</button></div>';
+        }).join("") || ui.choose("当前没有待复核项。", "No rows need review.");
+      }
+
+      function paint() {
+        const pending = new Set();
+        for (const cell of docEditor.querySelectorAll("[data-qmark]")) delete cell.dataset.qmark;
+        for (const entry of entries) {
+          if (!entry.confirmed) pending.add(entry.index);
+          const tr = bodyRows[entry.index];
+          if (!tr) continue;
+          for (const i of entry.columns) {
+            if (tr.cells[i]) tr.cells[i].dataset.qmark = entry.confirmed ? "reviewed" : "pending";
+          }
+        }
+        const only = el("Only").checked;
+        bodyRows.forEach((tr, index) => {
+          if (only && !pending.has(index)) tr.dataset.qhide = "1";
+          else if (tr.dataset.qhide) delete tr.dataset.qhide;
+        });
+        render();
+      }
+
+      function collect(records, names) {
+        const groups = new Map();
+        const allColumns = names.map((_, i) => i);
+        const byName = new Map(names.map((name, i) => [name, i]));
+        for (const issue of resultQuality.scan(records)) {
+          if (!groups.has(issue.index)) groups.set(issue.index, []);
+          groups.get(issue.index).push(issue);
+        }
+        entries = [];
+        records.forEach((record, index) => {
+          const {taskId, row, data, vertical} = record;
+          const tr = bodyRows[index];
+          const old = history.get(tr || record);
+          const reasons = groups.get(index) || [];
+          if (!reasons.length && !old) return;
+          // Keep a corrected row in the queue until a person acknowledges it.
+          const signature = tr ? JSON.stringify([data, reasons]) : "";
+          const columns = !reasons.length ? old.columns : vertical ? [1] :
+            reasons.some(issue => !issue.column) ? allColumns :
+              reasons.map(issue => byName.get(issue.column));
+          const entry = { taskId, row, index, reasons, signature, columns,
+            confirmed: !!old?.confirmed && old.signature === signature };
+          entries.push(entry);
+          history.set(tr || record, entry);
+        });
+        if (mounted) paint();
+        else render();
+      }
+
+      function clear() {
+        if (timer !== null) clearTimeout(timer);
+        timer = null;
+        source = bodyRows = entries = [];
+        files.clear();
+        history = new WeakMap();
+        mounted = template = el("Only").checked = false;
+        page = 0;
+        render();
+      }
+
+      function begin(showingTemplate = false) {
+        clear();
+        template = showingTemplate;
+        source = resultQuality.records(currentResults);
+        for (const {task_id, result} of currentResults) {
+          files.set(task_id, result?.source_file || result?.source_document?.file_name || task_id);
+        }
+        collect(source, currentRowColumns);
+        return source;
+      }
+
+      function attach() {
+        const table = docEditor.querySelector("table");
+        if (!table || !source.length || template) return;
+        mounted = true;
+        bodyRows = Array.from(table.querySelectorAll("tbody tr"));
+        bodyRows.forEach((tr, index) => { tr.dataset.qorigin = String(index); });
+        for (const entry of entries) {
+          const tr = bodyRows[entry.index];
+          if (tr) history.set(tr, entry);
+        }
+        paint();
+      }
+
+      function recheck() {
+        if (!mounted) return;
+        if (timer !== null) clearTimeout(timer);
+        timer = null;
+        const table = docEditor.querySelector("table");
+        const names = table ? Array.from(table.querySelectorAll("thead th"), cell => cell.textContent) : [];
+        bodyRows = table ? Array.from(table.querySelectorAll("tbody tr")) : [];
+        const schema = names.map(resultQuality.rule);
+        const originals = new Map(), sourceColumns = new Set(currentRowColumns);
+        const rows = bodyRows.map((tr, index) => {
+          const original = source[Number(tr.dataset.qorigin)];
+          const taskId = original?.taskId, row = original?.row ?? index;
+          if (currentResultMode === "fields") {
+            const name = tr.cells[0]?.textContent ?? "";
+            return { taskId, row, vertical: true, data: {[name]: tr.cells[1]?.textContent ?? ""}, schema: [resultQuality.rule(name)] };
+          }
+          if (original && !originals.has(original.schema)) {
+            originals.set(original.schema, new Set(original.schema.map(field => field.name)));
+          }
+          const known = originals.get(original?.schema);
+          const data = Object.create(null);
+          // A blank column originating only in another file is not a missing value here.
+          const applicable = schema.filter(({name}, i) => {
+            const value = tr.cells[i]?.textContent ?? "";
+            if (known && !known.has(name) && sourceColumns.has(name) && !value.trim()) return false;
+            data[name] = value;
+            return true;
+          });
+          return { taskId, row, data, schema: applicable };
+        });
+        collect(rows, names);
+      }
+
+      function onEdit() {
+        if (!mounted) return;
+        if (typeof setTimeout !== "function") return recheck();
+        if (timer !== null) clearTimeout(timer);
+        timer = setTimeout(recheck, 250);
+      }
+
+      function act({qconfirm, qfocus}) {
+        const index = Number(qconfirm ?? qfocus);
+        if (!Number.isInteger(index)) return;
+        if (timer !== null || (qconfirm !== undefined && !entries.find(row => row.index === index)?.signature)) recheck();
+        const entry = entries.find(row => row.index === index);
+        const tr = bodyRows[index];
+        if (!entry || !tr) return;
+        if (qconfirm !== undefined) {
+          entry.confirmed = !entry.confirmed;
+          clearTableCellSelection();
+          paint();
+        } else {
+          const cell = tr.cells[entry.columns[0]] || tr.cells[0];
+          cell?.scrollIntoView?.({ block: "center", inline: "nearest" });
+          if (cell) startCellDirectEdit(cell);
+        }
+      }
+
+      function allowBulkEdit() {
+        if (!mounted || !el("Only").checked) return true;
+        setDocStatus(ui.msg("请先关闭“仅看待复核项”，再对全表或选区执行操作。",
+          "Turn off the review filter before applying a table or selection action."));
+        return false;
+      }
+
+      el("Open").addEventListener("click", () => {
+        if (template) {
+          if (!confirm(ui.choose("返回提取结果将关闭当前模板预览，未保存的表格编辑将丢失。继续？",
+              "Return to extracted results? This closes the template preview and discards unsaved table edits."))) return;
+          resetDocEditorForNewResult();
+          renderResults();
+        }
+        if (currentMode() !== "pro") setMode("pro");
+        showPanel("previewPanel");
+        el("Panel").scrollIntoView?.({block: "nearest"});
+      });
+      el("Issues").addEventListener("click", event => act(event.target.dataset));
+      el("Only").addEventListener("change", () => {
+        clearTableCellSelection();
+        page = 0;
+        recheck();
+      });
+      el("Recheck").addEventListener("click", recheck);
+      el("Previous").addEventListener("click", () => { page--; render(); });
+      el("Next").addEventListener("click", () => { page++; render(); });
+      for (const id of ["languageSelect", "llmGatewayLanguageSelect"]) {
+        document.getElementById(id).addEventListener("change", render);
+      }
+      function traceChanged() {
+        if (mounted) return recheck();
+        if (!source.length) return;
+        // Source lookup can edit a field before the deferred editor is opened.
+        // Preserve any outstanding review even when the correction clears the rule.
+        const updated = resultQuality.records(currentResults);
+        source.forEach((record, i) => { record.data = updated[i].data; });
+        collect(source, currentRowColumns);
+      }
+
+      return { begin, clear, attach, recheck, onEdit, allowBulkEdit, badge, traceChanged,
+        showingTemplate: () => template };
+    })();
+
     function renderResultPreview(rowCount, columnCount, render) {
       // Save and edit always use the full table. Delay its DOM allocation while
       // users are browsing source pages or exporting in simple mode.
@@ -10491,21 +11035,26 @@
       const rowModeItems = currentResults.filter(item => item.result && item.result.mode === "rows");
       if (rowModeItems.length > 0) {
         currentResultMode = "rows";
-        currentRowData = rowModeItems.flatMap(item => item.result.rows || []);
         const mergedColumns = new Set();
-        rowModeItems.forEach(item => {
-          (item.result.columns || []).forEach(col => { if (col) mergedColumns.add(col); });
+        currentResults.forEach(item => {
+          if (item.result.mode !== "rows") {
+            Object.keys(item.result.fields || {}).forEach(col => mergedColumns.add(col));
+            return;
+          }
+          resultQuality.columns(item.result).forEach(col => { if (col) mergedColumns.add(col); });
           (item.result.rows || []).forEach(row => {
             Object.keys(row || {}).forEach(col => { if (col) mergedColumns.add(col); });
           });
         });
         currentRowColumns = Array.from(mergedColumns);
+        currentRowData = qualityReview.begin().map(row => row.data);
         currentSourceFile = rowModeItems[0].result.source_file || "";
         currentSourceColumns = rowModeItems[0].result.source_columns || [];
         currentSourceHeaderMap = rowModeItems[0].result.source_header_map || {};
 
         renderResultPreview(currentRowData.length, currentRowColumns.length, () => {
           renderRowsTable(currentRowColumns, currentRowData);
+          qualityReview.attach();
           activatePreviewEditTable(ui.msg(`已生成 ${currentRowData.length} 行、${currentRowColumns.length} 列结果，可直接预览和编辑。`, `${ui.count(currentRowData.length, "row")} and ${ui.count(currentRowColumns.length, "column")} ready to preview and edit.`));
         });
 
@@ -10514,6 +11063,7 @@
       }
 
       currentResultMode = "fields";
+      qualityReview.begin();
       const fieldRows = () => currentResults.flatMap(item => normalizeTaskResult(item.task_id, item.result));
       const rows = fieldRows();
 
@@ -10531,6 +11081,7 @@
 
       renderResultPreview(rows.length, 4, () => {
         renderFieldsTable(pendingResultPreview ? fieldRows() : rows);
+        qualityReview.attach();
         activatePreviewEditTable(ui.msg(`已生成 ${rows.length} 条字段结果，可直接预览和编辑。`, `${ui.count(rows.length, "field")} ready to preview and edit.`));
       });
     }
@@ -11692,7 +12243,10 @@
     }
 
     document.querySelectorAll("[data-doc-table-action]").forEach(btn => {
-      btn.addEventListener("click", () => runTableAction(btn.dataset.docTableAction));
+      btn.addEventListener("click", () => {
+        runTableAction(btn.dataset.docTableAction);
+        qualityReview.recheck();
+      });
     });
 
     if (docEditor) {
@@ -11747,7 +12301,8 @@
 
       docEditor.addEventListener("beforeinput", event => {
         if (!currentDocumentEdit.loaded || docEditor.contentEditable !== "true") return;
-        const cell = event.target && event.target.closest ? event.target.closest("td,th") : null;
+        // Nested editable cells can dispatch beforeinput on the outer editing host.
+        const cell = event.target === docEditor ? getActiveTableCell() : event.target?.closest?.("td,th");
         if (!cell || !docEditor.contains(cell)) return;
         if (!docUndoInputSessionActive) {
           pushDocUndoState("手动编辑");
@@ -11756,6 +12311,7 @@
         delete cell.dataset.uiHeading;
       });
 
+      docEditor.addEventListener("input", qualityReview.onEdit);
       docEditor.addEventListener("focusout", () => {
         docUndoInputSessionActive = false;
       });
@@ -11895,6 +12451,9 @@
 
     refreshHistoryBtn.addEventListener("click", refreshStorage);
     storageConfirmBtn.addEventListener("click", applyStorageCleanup);
+    storageField("ReviewVacuumBtn").addEventListener("click", () => updateDatabaseReview(true));
+    storageField("VacuumCancelBtn").addEventListener("click", () => updateDatabaseReview());
+    storageField("VacuumBtn").addEventListener("click", compactDatabase);
 
     if (historyFileList) {
       historyFileList.addEventListener("click", (e) => {

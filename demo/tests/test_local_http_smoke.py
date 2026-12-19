@@ -39,12 +39,19 @@ class LocalHttpSmokeTests(unittest.TestCase):
             "A23_MODEL_MAX_RETRIES": "0", "A23_MODEL_MIN_INTERVAL_MS": "0",
         }))
         self.enterContext(patch.object(local_config, "CONFIG_PATH", root / "models.json"))
-        # Keep today's counters and batch history independent of test discovery order.
+        # All maintenance and usage requests must target this disposable database.
         engine = create_engine(f"sqlite:///{root / 'http.db'}", connect_args={"check_same_thread": False})
         self.addCleanup(engine.dispose)
         with engine.begin() as db:
+            db.exec_driver_sql("PRAGMA auto_vacuum=NONE")
             db.exec_driver_sql("PRAGMA journal_mode=WAL")
-            database.Base.metadata.create_all(db)
+        database.initialize_schema(engine)
+        # Leave enough free pages for real compaction even after the batch writes.
+        with engine.begin() as db:
+            db.exec_driver_sql("CREATE TABLE smoke_reclaim (payload BLOB)")
+            db.exec_driver_sql("INSERT INTO smoke_reclaim VALUES (zeroblob(524288))")
+            db.exec_driver_sql("DROP TABLE smoke_reclaim")
+            self.assertGreater(db.exec_driver_sql("PRAGMA freelist_count").scalar_one(), 0)
         database.SessionLocal.configure(bind=engine)
         self.addCleanup(database.SessionLocal.configure, bind=database.engine)
 
@@ -108,6 +115,10 @@ class LocalHttpSmokeTests(unittest.TestCase):
                 server.should_exit = True
                 serving.result(timeout=10)
         self.assertTrue(server.started)
+        with engine.connect() as db:
+            self.assertEqual(db.exec_driver_sql("PRAGMA quick_check").scalar_one(), "ok")
+            self.assertEqual(db.exec_driver_sql("PRAGMA journal_mode").scalar_one(), "wal")
+            self.assertEqual(db.exec_driver_sql("PRAGMA freelist_count").scalar_one(), 0)
         self.assertEqual(started, ["first.txt"])
         self.assertCountEqual(sent, ["network-a.txt", "network-b.txt"] * 2 + ["ok.txt"])
         self.assertFalse(expired.exists())

@@ -24,7 +24,7 @@ SQLALCHEMY_DATABASE_URL = os.getenv("A23_DATABASE_URL", f"sqlite:///{DEFAULT_DAT
 
 _engine_kwargs = {}
 if make_url(SQLALCHEMY_DATABASE_URL).get_backend_name() == "sqlite":
-    timeout = float(os.getenv("A23_SQLITE_TIMEOUT", "30"))
+    timeout = float(os.getenv("A23_SQLITE_TIMEOUT") or "30")
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("A23_SQLITE_TIMEOUT must be a finite positive number.")
     _engine_kwargs["connect_args"] = {"check_same_thread": False, "timeout": timeout}
@@ -279,10 +279,15 @@ def _mark_interrupted(db, inactive):
     return write_with_retry(db, write)
 
 
-def write_with_retry(db, write):
+def write_with_retry(db, write, *, registering=False):
     """Replay only the database mutation after a SQLite lock, including a failed flush/commit."""
     for attempt in range(3):
         try:
+            if registering:
+                # Batch registration and retry claim the batch row before
+                # inserting tasks. Take the shared gate before that first write.
+                from backend.database_maintenance import reserve_registration
+                reserve_registration(db)
             result = write()
             db.commit()
             return result
@@ -299,6 +304,8 @@ def write_with_retry(db, write):
 
 def insert_parse_tasks(db, sources, status, result_json=None, *, batch_positions=None, batch_id=None, retry_of=None):
     """Insert within the caller's transaction so a batch and its jobs commit together."""
+    from backend.database_maintenance import reserve_registration
+    reserve_registration(db)
     rows = [dict(task_id=task_id, file_name=name, file_path=path, status=status, result_json=result_json)
             for task_id, name, path in sources]
     db.execute(insert(ParseTask), rows)
@@ -404,7 +411,7 @@ def update_task(db, task_id, status, result_json=None, *, unless_cancelled=False
                 return 0
         return changed
 
-    return write_with_retry(db, write)
+    return write_with_retry(db, write, registering=status in ('queued', 'processing'))
 
 
 def cancel_parse_task(db, task_id, *, queued_only=False) -> tuple[str | None, bool]:
