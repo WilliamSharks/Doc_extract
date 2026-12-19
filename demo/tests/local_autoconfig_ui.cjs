@@ -60,6 +60,9 @@ async function openPage(url, { config = model(), bootstrap = true, cookies = tru
   }
   const body = new Control();
   const markup = html.split('<script id="ui-language">')[0];
+  for (const match of markup.matchAll(/<input id="(sourceInput\w+)"[^>]+accept="([^"]+)"/g)) {
+    field(match[1]).accept = match[2];
+  }
   for (const match of markup.matchAll(/<\w+ [^>]*id="([\w-]+)"[^>]*data-zh="([^"]+)">([^<]+)</g)) {
     const element = field(match[1]);
     element.setAttribute('data-zh', match[2]);
@@ -122,7 +125,7 @@ async function openPage(url, { config = model(), bootstrap = true, cookies = tru
     items = { add: file => this.files.push(file) };
   }
   const dialogs = [];
-  const page = { URL, Headers, Blob, Option: Control, DataTransfer, fetch, location, localStorage: local, sessionStorage: session, document,
+  const page = { URL, URLSearchParams, Headers, Blob, Option: Control, DataTransfer, fetch, location, localStorage: local, sessionStorage: session, document,
     alert: message => dialogs.push(message), confirm: message => { dialogs.push(message); return false; } };
   page.window = page;
   vm.createContext(page);
@@ -253,8 +256,8 @@ async function extractionPage(mode = 'pro') {
     FormData, URLSearchParams,
     setInterval(callback) { timers.add(callback); return callback; },
     clearInterval(callback) { timers.delete(callback); },
-    apiJson(url) {
-      return new Promise((resolve, reject) => requests.push({ path: new URL(url).pathname, resolve, reject }));
+    apiJson(url, { body } = {}) {
+      return new Promise((resolve, reject) => requests.push({ path: new URL(url).pathname, body, resolve, reject }));
     },
     renderResults() { rendered.push(page.evaluate('currentTaskIds.join(",")')); },
     downloadResult(url) { downloads.push(new URL(url).pathname); }
@@ -326,7 +329,7 @@ test('polling cannot overlap or apply stale responses after pause, stop and rest
   assert.ok(p.field('stopBtn').disabled && !p.field('startBtn').disabled);
 });
 
-test('a cancelled or failed batch cannot be exported', async () => {
+test('cancelled batches stop and partial batches only export after explicit selection', async () => {
   const p = await extractionPage('simple');
   p.select('languageSelect', 'zh');
   p.evaluate('state.simple.sourceFiles.push({ name: "two.txt" })');
@@ -337,13 +340,171 @@ test('a cancelled or failed batch cannot be exported', async () => {
     await p.reply('/task/a/result', { status: 'parsed' });
     await p.reply('/task/b/result', { status, details: { error: 'bad file' } });
     assert.equal(p.timers.size, 0);
-    assert.equal(p.field('simpleProgressStatus').textContent, status === 'cancelled' ? '已终止' : '解析失败');
+    assert.equal(p.field('simpleProgressStatus').textContent, status === 'cancelled' ? '已终止' : '部分文件失败');
+    assert.equal(p.field('batchFeedback').classes.has('hidden'), status === 'cancelled');
     assert.ok(p.field('simpleExportBtn').disabled);
     await p.click('simpleExportBtn');
     assert.deepEqual(p.downloads, []);
     assert.deepEqual(p.rendered, []);
   }
+  assert.deepEqual(p.dialogs, []);
+  assert.match(p.field('batchFailures').textContent, /two\.txt.*bad file/);
+  assert.match(p.field('exportSuccessfulBtn').textContent, /仅导出成功的 1 个文件/);
+  await p.click('exportSuccessfulBtn');
+  await p.click('exportSuccessfulBtn');
+  assert.deepEqual(p.rendered, ['a']);
+  assert.deepEqual(p.downloads, ['/export/excel']);
+  assert.match(p.evaluate('currentDownloadUrl'), /\?task_id=a$/);
+  assert.equal(p.evaluate('currentTaskFilenames().join(",")'), 'in.txt');
+  assert.match(p.field('batchSummary').textContent, /已排除 1 个失败文件/);
+  p.evaluate('state.simple.sourceFiles.pop()');
+  await p.start('single');
+  assert.equal(p.field('batchSummary').textContent, '');
+  assert.equal(p.field('batchFailures').textContent, '');
+  assert.ok(p.field('batchFeedback').classes.has('hidden'));
+  p.poll();
+  await p.reply('/task/single/result', { status: 'error', details: { error: 'bad file' } });
   assert.deepEqual(p.dialogs, ['解析失败：bad file']);
+  assert.ok(p.field('retryFailedBtn').disabled);
+});
+
+test('batch retry preserves order, template and instructions without resubmitting completed files', async () => {
+  const p = await extractionPage();
+  p.evaluate(`
+    function localFile(name) {
+      const fd = new FormData();
+      fd.append("file", new Blob([name]), name);
+      return fd.get("file");
+    }
+    state.pro.sourceFiles = ["first.txt", "retry.txt", "last.txt"].map(localFile);
+    state.pro.styleFile = localFile("original.xlsx");
+  `);
+  p.type('promptInputPro', 'original prompt');
+  await p.click('startBtn');
+  await p.reply('/llm/parse/batch', { batch_id: 'old', tasks: ['a', 'b', 'c'].map(task_id => ({ task_id })) });
+  p.poll();
+  await p.reply('/task/a/result', { status: 'parsed' });
+  await p.reply('/task/b/result', { status: 'error', details: '{"error":"bad data"}' });
+  await p.reply('/task/c/result', { status: 'processing' });
+  assert.match(p.field('batchSummary').textContent, /1 succeeded.*1 failed.*1 pending/);
+  assert.match(p.field('batchFailures').textContent, /retry\.txt.*bad data/);
+  assert.ok(p.field('retryFailedBtn').disabled);
+  p.poll();
+  assert.equal(p.requests.length, 1);
+  await p.reply('/task/c/result', { status: 'completed' });
+  assert.ok(!p.field('retryFailedBtn').disabled);
+  assert.equal(p.requests.length, 0);
+  p.select('languageSelect', 'zh');
+  assert.match(p.field('batchSummary').textContent, /成功 2 个，失败 1 个/);
+  await p.click('simpleModeBtn');
+  assert.ok(!p.field('simpleProgressPanel').classes.has('hidden'));
+  p.type('promptInputPro', 'changed prompt');
+  p.evaluate('state.pro.sourceFiles.length = 0; state.pro.styleFile = localFile("other.xlsx")');
+  await p.click('retryFailedBtn');
+  await p.click('retryFailedBtn');
+  assert.equal(p.requests.length, 1);
+  const retry = p.requests[0].body;
+  assert.deepEqual(retry.getAll('files').map(file => file.name), ['retry.txt']);
+  assert.equal(retry.get('user_requirement'), 'original prompt');
+  assert.equal(retry.get('template_file').name, 'original.xlsx');
+  await p.reply('/llm/parse/batch', { batch_id: 'retry', tasks: [{ task_id: 'b2' }] });
+  await p.click('proModeBtn');
+  assert.ok(p.field('progressPanel').classes.has('show'));
+  p.poll();
+  assert.equal(p.requests.length, 1);
+  await p.reply('/task/b2/result', { status: 'parsed' });
+  assert.deepEqual(p.rendered, ['a,b2,c']);
+  assert.equal(p.evaluate('currentBatchId'), '');
+  assert.equal(p.evaluate('currentTaskFilenames().join(",")'), 'first.txt,retry.txt,last.txt');
+  assert.equal(p.requests[0].body.get('task_ids'), 'a,b2,c');
+  assert.equal(p.requests[0].body.get('template_file').name, 'original.xlsx');
+  await p.reply('/autofill/batch', { download_url: '/download/results.xlsx' });
+  await p.reply('/table/edit/source', { html: '<table></table>' });
+  assert.equal(p.timers.size, 0);
+  assert.equal(p.requests.length, 0);
+  assert.ok(p.field('retryFailedBtn').disabled);
+});
+
+test('a failed retry submission remains retryable and stopping ignores a late retry response', async () => {
+  const p = await extractionPage('simple');
+  p.evaluate('state.simple.sourceFiles.push({ name: "two.txt" })');
+  await p.click('startBtn');
+  await p.reply('/llm/parse/batch', { tasks: [{ task_id: 'a' }, { task_id: 'b' }] });
+  p.poll();
+  await p.reply('/task/a/result', new Error('unreachable'));
+  await p.reply('/task/b/result', { status: 'error', details: 'bad file' });
+  assert.match(p.field('batchFailures').textContent, /in\.txt.*unreachable\ntwo\.txt.*bad file/);
+  assert.ok(p.field('exportSuccessfulBtn').disabled);
+  await p.click('retryFailedBtn');
+  assert.equal(p.requests[0].body.getAll('files').length, 1);
+  await p.reply('/llm/parse/batch', { tasks: [] });
+  assert.match(p.dialogs.pop(), /invalid batch task IDs/);
+  assert.ok(!p.field('retryFailedBtn').disabled);
+  await p.click('retryFailedBtn');
+  await p.click('simpleStopBtn');
+  await p.reply('/llm/parse/batch', { tasks: [{ task_id: 'b2' }] });
+  assert.equal(p.timers.size, 0);
+  assert.equal(p.field('progressStatus').textContent, 'Stopped');
+  assert.deepEqual(p.rendered, []);
+});
+
+test('retrying a result read failure only checks the original task and does not re-upload', async () => {
+  const p = await extractionPage('simple');
+  p.evaluate('state.simple.sourceFiles.push({ name: "two.txt" })');
+  await p.click('startBtn');
+  await p.reply('/llm/parse/batch', { tasks: [{ task_id: 'a' }, { task_id: 'b' }] });
+  p.poll();
+  await p.reply('/task/a/result', { status: 'parsed' });
+  await p.reply('/task/b/result', new Error('interrupted'));
+  await p.click('retryFailedBtn');
+  assert.equal(p.requests.length, 0);
+  p.poll();
+  await p.reply('/task/b/result', { status: 'parsed' });
+  assert.deepEqual(p.rendered, ['a,b']);
+  assert.equal(p.requests.length, 0);
+});
+
+test('a missing task needs a new ID while successful files retain theirs', async () => {
+  const p = await extractionPage('simple');
+  p.evaluate('state.simple.sourceFiles.push({ name: "two.txt" })');
+  await p.click('startBtn');
+  await p.reply('/llm/parse/batch', { tasks: [{ task_id: 'a' }, { task_id: 'b' }] });
+  p.poll();
+  await p.reply('/task/a/result', { status: 'parsed' });
+  await p.reply('/task/b/result', Object.assign(new Error('missing'), { status: 404 }));
+  assert.match(p.field('batchFailures').textContent, /two\.txt.*Task not found/);
+  await p.click('retryFailedBtn');
+  assert.equal(p.requests[0].body.getAll('files').length, 1);
+  await p.reply('/llm/parse/batch', { tasks: [{ task_id: 'c' }] });
+  p.poll();
+  await p.reply('/task/c/result', { status: 'parsed' });
+  assert.deepEqual(p.rendered, ['a,c']);
+  assert.equal(p.requests.length, 0);
+});
+
+test('partial template exports identify skipped files and preserve edits made during preview loading', async () => {
+  const p = await extractionPage();
+  p.evaluate('state.pro.sourceFiles.push({ name: "two.txt" }); state.pro.styleFile = { name: "form.xlsx" }');
+  await p.click('startBtn');
+  await p.reply('/llm/parse/batch', { tasks: [{ task_id: 'a' }, { task_id: 'b' }] });
+  p.poll();
+  await p.reply('/task/a/result', { status: 'parsed' });
+  await p.reply('/task/b/result', { status: 'parsed' });
+  const response = {
+    download_url: '/download/results.xlsx',
+    export_summary: { requested: 2, exported: 1, skipped: 1, reasons: { empty_result: 1 },
+                      items: [{ index: 2, reason: 'empty_result' }] }
+  };
+  await p.reply('/autofill/batch', response);
+  p.evaluate('docUndoStack.push({}); docEditor.innerHTML = "edited"');
+  await p.reply('/table/edit/source', { html: '<table>old</table>' });
+  assert.match(p.field('exportNotice').textContent, /Partial export.*\nNo data to export \(1\) two\.txt/);
+  assert.equal(p.field('docEditor').innerHTML, 'edited');
+  await p.click('proExportBtn');
+  await p.reply('/autofill/batch', response);
+  assert.deepEqual(p.downloads, ['/download/results.xlsx']);
+  assert.equal(p.field('docEditor').innerHTML, 'edited');
+  assert.equal(p.requests.length, 0);
 });
 
 test('template export failure keeps completed results available for retry', async () => {
@@ -416,6 +577,94 @@ test('download uses an English fallback and preserves server file names', async 
     await page.evaluate('downloadResult("/export/excel")');
     assert.equal(anchor.download, expected);
   }
+});
+
+test('mixed selection skips empty and unsupported sources and rejects an empty template', async () => {
+  const p = await openPage('http://localhost/');
+  p.evaluate(`addSourceFiles("pro", proRefs, [
+    { name: "ok.XLSX", size: 12 }, { name: "bad.xls", size: 8 }, { name: "empty.pdf", size: 0 }
+  ])`);
+  assert.deepEqual(Array.from(p.field('sourceInputPro').files, file => file.name), ['ok.XLSX']);
+  assert.match(p.dialogs.pop(), /Unsupported file type: bad.xls\nEmpty file: empty.pdf/);
+  p.select('languageSelect', 'zh');
+  const input = p.field('styleInputPro');
+  for (const size of [10, 0]) {
+    input.files = [{ name: size ? 'valid.docx' : 'empty.docx', size }];
+    input.dispatchEvent(new Event('change'));
+  }
+  assert.equal(p.dialogs.pop(), '模板为空：empty.docx');
+  assert.equal(input.files[0].name, 'valid.docx');
+  assert.match(p.evaluate('documentErrorText("No readable text or tables found in the PDF. Run OCR on scanned pages and upload it again.")'), /文字识别/);
+});
+
+test('a batch rejected during upload identifies the failed file and explains rollback', async () => {
+  const p = await openPage('http://localhost/');
+  p.select('languageSelect', 'zh');
+  p.evaluate(`apiFetch = async () => ({ ok: false, text: async () => JSON.stringify({
+    detail: { message: 'The file contents do not match the PDF format.', file_index: 2, submitted: 0 }
+  }) })`);
+  await assert.rejects(p.evaluate(`apiJson("/llm/parse/batch", {
+    body: { getAll: () => [{name: "ok.xlsx"}, {name: "broken.pdf"}] }
+  })`), /broken.pdf.*PDF.*未提交任何文件/);
+});
+
+test('professional export displays skipped files and reasons, clears the notice after a complete export', async () => {
+  const p = await openPage('http://localhost/');
+  const notice = p.field('exportNotice');
+  const downloads = [];
+  p.document.createElement = () => ({ click() { downloads.push(this.download); }, remove() {} });
+  const summary = { requested: 3, exported: 1, skipped: 2, reasons: { not_ready: 1, invalid_result: 1 },
+                    items: [{ index: 2, reason: 'not_ready' }, { index: 3, reason: 'invalid_result' }] };
+  const window = p.evaluate('window');
+  window.apiFetch = async url => {
+    assert.equal(new URL(url).searchParams.get('task_ids'), 'A,B,C');
+    return { ok: true, headers: new Headers({ 'X-A23-Export-Summary': JSON.stringify(summary) }),
+             blob: async () => new Blob() };
+  };
+  p.evaluate(`
+    setTimeout = callback => callback();
+    currentTaskIds = ["A", "B", "C"];
+    activeRun = { jobs: currentTaskIds.map(task_id => ({
+      task_id, file: { name: task_id + ".xlsx" }, result: { status: "parsed" }
+    })) };
+    runState = "done";
+    refreshProgress();
+  `);
+  await p.click('proExportBtn');
+  assert.deepEqual(p.dialogs, []);
+  assert.equal(downloads.length, 1);
+  assert.ok(!notice.classList.contains('hidden'));
+  assert.match(notice.textContent, /Partial export.*1 of 3.*Skipped 2/);
+  assert.match(notice.textContent, /Not ready \(1\) B.xlsx/);
+  p.select('languageSelect', 'zh');
+  assert.match(notice.textContent, /部分导出.*跳过 2 个/);
+  assert.match(notice.textContent, /结果损坏（1） C.xlsx/);
+  Object.assign(summary, { exported: 3, skipped: 0, reasons: {}, items: [] });
+  await p.click('proExportBtn');
+  assert.equal(downloads.length, 2);
+  assert.ok(notice.classList.contains('hidden'));
+  assert.equal(notice.textContent, '');
+  assert.deepEqual(p.dialogs, []);
+});
+
+test('all-skipped and preview-only exports give actionable errors without downloading', async () => {
+  const p = await openPage('http://localhost/');
+  p.document.createElement = () => assert.fail('failed exports must not download a file');
+  const summary = { requested: 2, exported: 0, skipped: 2, reasons: { missing: 2 },
+                    items: [{ index: 1, reason: 'missing' }, { index: 2, reason: 'missing' }] };
+  const window = p.evaluate('window');
+  window.apiFetch = async () => ({
+    ok: false, status: 404, headers: new Headers({ 'X-A23-Export-Summary': JSON.stringify(summary) }),
+    json: async () => ({ detail: { summary } })
+  });
+  await assert.rejects(p.evaluate('downloadResult("/export/word/batch")'), /Nothing exported.*Skipped 2/);
+  assert.match(p.field('exportNotice').textContent, /Task not found \(2\) #1, #2/);
+  p.select('languageSelect', 'zh');
+  window.apiFetch = async () => ({
+    ok: false, status: 409, headers: new Headers(),
+    json: async () => ({ detail: { message: 'The results contain only preview_rows. Parse the source file again and save all rows before exporting or filling a template.' } })
+  });
+  await assert.rejects(p.evaluate('downloadResult("/export/excel/batch")'), /预览数据.*重新解析/);
 });
 
 test('server messages and location labels switch between English and Chinese', async () => {

@@ -17,7 +17,7 @@ del _shared_name
 from fastapi import UploadFile as docx_UploadFile, File as docx_File, Form as docx_Form, Depends as docx_Depends, HTTPException as docx_HTTPException, BackgroundTasks as docx_BackgroundTasks
 from backend.api_security import create_app
 from backend import file_storage as storage
-from backend.parser import DocumentReadError
+from backend.parser import DocumentReadError, word_row_values
 from backend.llm_gateway import public_task_result, redact_model_text, task_result_json
 from backend.model_endpoint import MODEL_MAX_RETRIES, model_http_client, model_request_errors, model_request_timeout, validate_base_url
 from fastapi.responses import FileResponse as docx_FileResponse, Response as docx_Response
@@ -54,17 +54,17 @@ def docx__analyze_document_with_langchain(file_path: str, engine_name: str, user
         from langchain_openai import ChatOpenAI
     except Exception as import_err:
         raise RuntimeError(f'The primary parser failed and LangChain is unavailable: {import_err}') from import_err
+    document_text = docx__read_file_for_langchain(file_path)
     model_kwargs = docx__langchain_model_kwargs(engine_name)
     if not model_kwargs.get('api_key'):
         raise RuntimeError('The primary parser failed and no API key is configured for LangChain.')
-    document_text = docx__read_file_for_langchain(file_path)
-    prompt = ChatPromptTemplate.from_messages([('system', '你是稳定、保守、可复现的文档结构化抽取助手。必须严格按用户要求和模板表头抽取；只输出合法 JSON；禁止解释、前言、备注、Markdown、代码块。不得凭空增删记录；同一输入重复运行时，记录粒度、字段名和记录数量应保持一致。'), ('human', '用户要求：\n{user_requirement}\n\n文件路径：{file_path}\n\n文档内容：\n{document_text}')])
+    prompt = ChatPromptTemplate.from_messages([('system', '你是稳定、保守、可复现的文档结构化抽取助手。必须严格按用户要求和模板表头抽取；只输出合法 JSON；禁止解释、前言、备注、Markdown、代码块。不得凭空增删记录；同一输入重复运行时，记录粒度、字段名和记录数量应保持一致。'), ('human', '用户要求：\n{user_requirement}\n\n文件名：{filename}\n\n文档内容：\n{document_text}')])
     base_url = validate_base_url(model_kwargs['base_url'], model_kwargs['provider_type'])
     with model_http_client() as client, model_request_errors():
         llm = ChatOpenAI(model=model_kwargs['model'], base_url=base_url, api_key=model_kwargs['api_key'], temperature=0,
                          http_client=client, timeout=model_request_timeout(), max_retries=MODEL_MAX_RETRIES)
         chain = prompt | llm
-        response = chain.invoke({'user_requirement': user_requirement, 'file_path': file_path, 'document_text': document_text[:120000]})
+        response = chain.invoke({'user_requirement': user_requirement, 'filename': docx_os.path.basename(file_path), 'document_text': document_text[:120000]})
     return redact_model_text(str(getattr(response, 'content', response)), model_kwargs)
 
 def docx_analyze_document(file_path: str, engine: str='DeepSeek', user_requirement: str='') -> str:
@@ -73,7 +73,7 @@ def docx_analyze_document(file_path: str, engine: str='DeepSeek', user_requireme
     except TimeoutError:
         raise
     except Exception as primary_err:
-        docx_logger.exception('Primary analyze_document failed, switching to LangChain fallback')
+        docx_logger.debug('Switching to the LangChain parser (%s).', type(primary_err).__name__)
         try:
             return docx__analyze_document_with_langchain(file_path=file_path, engine_name=engine, user_requirement=user_requirement)
         except DocumentReadError:
@@ -275,15 +275,14 @@ def docx__build_docx_trace_source(file_path: str, source_filename: str) -> docx_
         except Exception:
             header_by_col = {}
         for row_idx, row in enumerate(table.rows):
-            row_texts = [str(cell.text or '').strip() for cell in row.cells]
+            row_texts = word_row_values(row)
             row_non_empty = [docx_text for docx_text in row_texts if docx_text]
             if not row_non_empty:
                 continue
             row_text = ' '.join(row_non_empty)
             row_norm = docx__trace_norm(row_text)
             cells = []
-            for col_idx, cell in enumerate(row.cells):
-                docx_text = str(cell.text or '').strip()
+            for col_idx, docx_text in enumerate(row_texts):
                 selector = f't{table_idx}-r{row_idx}-c{col_idx}'
                 norm = docx__trace_norm(docx_text)
                 header_text = header_by_col.get(col_idx, '')
@@ -325,8 +324,8 @@ def docx_build_source_trace_document(file_path: str, source_filename: str) -> do
         if ext == '.docx':
             return docx__build_docx_trace_source(file_path, source_filename)
         return docx__build_text_trace_source(file_path, source_filename)
-    except Exception as exc:
-        return {'html': f'<div class="trace-source-document" data-source-file="{docx__trace_escape(source_filename)}"><div class="trace-source-title">{docx__trace_escape(source_filename)}</div><p>Could not generate the source preview: {docx__trace_escape(exc)}</p></div>', 'cell_index': {}, 'type': ext.lstrip('.') or 'unknown'}
+    except Exception:
+        return {'html': f'<div class="trace-source-document" data-source-file="{docx__trace_escape(source_filename)}"><div class="trace-source-title">{docx__trace_escape(source_filename)}</div><p>Could not generate the source preview.</p></div>', 'cell_index': {}, 'type': ext.lstrip('.') or 'unknown'}
 
 def docx__trace_is_numeric_like(value: docx_Any) -> bool:
     text = str(value if value is not None else '').strip().replace(',', '').replace('，', '')
@@ -997,8 +996,8 @@ def docx_attach_trace_bundle_to_result(final_result: docx_Dict[str, docx_Any], f
         final_result = docx__repair_rounded_numeric_values_from_source(final_result, cell_index)
         final_result['source_document'] = {'file_name': source_filename, 'file_type': source_doc.get('type', ''), 'html': source_doc.get('html', '')}
         final_result['trace_items'] = docx_build_trace_items_for_result(final_result, source_filename, cell_index)
-    except Exception as exc:
-        final_result['source_document'] = {'file_name': source_filename, 'file_type': docx_os.path.splitext(str(file_path).lower())[1].lstrip('.'), 'html': f'<div class="trace-source-document"><p>Could not locate the source: {docx__trace_escape(exc)}</p></div>'}
+    except Exception:
+        final_result['source_document'] = {'file_name': source_filename, 'file_type': docx_os.path.splitext(str(file_path).lower())[1].lstrip('.'), 'html': '<div class="trace-source-document"><p>Could not locate the source.</p></div>'}
         final_result['trace_items'] = []
     return final_result
 docx_TABLE_FORMAT_FONT_NAMES = ['微软雅黑', 'Microsoft YaHei', '黑体', 'SimHei', '宋体', 'SimSun', '仿宋', 'FangSong', '楷体', 'KaiTi', '等线', 'Arial', 'Calibri', 'Times New Roman', '华文宋体', '华文黑体', '华文仿宋', '华文楷体']
@@ -1428,94 +1427,10 @@ def docx_apply_requirement_filters(rows: docx_List[docx_Dict[str, docx_Any]], us
 
 docx__sheet_row_values = excel__sheet_row_values  # shared identical helper
 
-def docx__pick_best_header_index(raw_rows: docx_List[docx_Tuple[docx_Any, ...]]) -> int | None:
-    if not raw_rows:
-        return None
-    best_header_idx = None
-    best_score = -10 ** 9
-    scan_limit = docx__effective_scan_limit(len(raw_rows), docx_EXCEL_HEADER_SCAN_LIMIT)
-
-    def _is_numeric_like(text: str) -> bool:
-        return bool(docx_re.fullmatch('[0-9.\\-/%]+', str(text or '').strip()))
-    for idx in range(scan_limit):
-        row = [str(x).strip() if x is not None else '' for x in raw_rows[idx]]
-        non_empty_cells = [x for x in row if x]
-        non_empty = len(non_empty_cells)
-        if non_empty < 2:
-            continue
-        score = non_empty * 10
-        text_like = sum((1 for x in non_empty_cells if not _is_numeric_like(x)))
-        numeric_like = sum((1 for x in non_empty_cells if _is_numeric_like(x)))
-        score += text_like * 8
-        score -= numeric_like * 5
-        row_join = ' '.join(non_empty_cells)
-        if len(non_empty_cells) <= 2 and len(row_join) > 20:
-            score -= 30
-        if any((k in row_join for k in ['数据来源', '导出时间', '统计时间', '说明', '备注'])):
-            score -= 20
-        next_row = raw_rows[idx + 1] if idx + 1 < len(raw_rows) else None
-        if next_row:
-            next_cells = [str(x).strip() if x is not None else '' for x in next_row]
-            next_non_empty = [x for x in next_cells if x]
-            next_numeric = sum((1 for x in next_non_empty if _is_numeric_like(x)))
-            if next_numeric >= max(1, len(next_non_empty) // 2):
-                score += 12
-        if score > best_score:
-            best_score = score
-            best_header_idx = idx
-    return best_header_idx if best_score > 0 else None
+docx__pick_best_header_index = excel__pick_best_header_index  # shared identical helper
 
 def docx_extract_excel_rows(file_path: str, max_rows: int=docx_EXCEL_MAX_ROWS) -> dict:
-    wb = docx_openpyxl.load_workbook(file_path, data_only=True, read_only=False)
-    try:
-        all_rows: docx_List[docx_Dict[str, str]] = []
-        columns_order: docx_List[str] = []
-        sheet_summaries: docx_List[docx_Dict[str, docx_Any]] = []
-        total_source_rows = 0
-        truncated = False
-        for sheet_name in wb.sheetnames:
-            ws = wb[sheet_name]
-            raw_rows = docx__sheet_row_values(ws)
-            if not raw_rows:
-                sheet_summaries.append({'sheet_name': sheet_name, 'header_row_index': None, 'row_count': 0, 'source_row_count': 0, 'truncated': False})
-                continue
-            best_header_idx = docx__pick_best_header_index(raw_rows)
-            if best_header_idx is None:
-                sheet_summaries.append({'sheet_name': sheet_name, 'header_row_index': None, 'row_count': 0, 'source_row_count': 0, 'truncated': False})
-                continue
-            headers = [str(x).strip() if x is not None else '' for x in raw_rows[best_header_idx]]
-            non_empty_headers = [h for h in headers if h]
-            if not non_empty_headers:
-                sheet_summaries.append({'sheet_name': sheet_name, 'header_row_index': best_header_idx + 1, 'row_count': 0, 'source_row_count': 0, 'truncated': False})
-                continue
-            row_count = 0
-            source_data_rows = raw_rows[best_header_idx + 1:]
-            total_source_rows += len(source_data_rows)
-            if max_rows and max_rows > 0:
-                data_rows = source_data_rows[:max_rows]
-                sheet_truncated = len(source_data_rows) > max_rows
-                truncated = truncated or sheet_truncated
-            else:
-                data_rows = source_data_rows
-                sheet_truncated = False
-            for row in data_rows:
-                item: docx_Dict[str, str] = {}
-                has_value = False
-                for h, v in zip(headers, row):
-                    if not h:
-                        continue
-                    item[h] = '' if v is None else str(v).strip()
-                    if item[h] != '':
-                        has_value = True
-                    if h not in columns_order:
-                        columns_order.append(h)
-                if has_value:
-                    all_rows.append(item)
-                    row_count += 1
-            sheet_summaries.append({'sheet_name': sheet_name, 'header_row_index': best_header_idx + 1, 'row_count': row_count, 'source_row_count': len(source_data_rows), 'truncated': sheet_truncated, 'headers': non_empty_headers})
-        return {'mode': 'rows', 'columns': columns_order, 'rows': all_rows, 'preview_rows': all_rows[:docx_EXCEL_PREVIEW_ROWS], 'row_count': len(all_rows), 'source_row_count': total_source_rows, 'truncated': truncated, 'source_file_type': 'excel', 'sheet_count': len(wb.sheetnames), 'sheet_names': wb.sheetnames[:], 'sheets': sheet_summaries}
-    finally:
-        wb.close()
+    return excel__extract_source_rows(file_path, max_rows, include_sheet=False, preview_rows=docx_EXCEL_PREVIEW_ROWS)
 
 docx_detect_structured_rows = excel_detect_structured_rows  # shared identical helper
 

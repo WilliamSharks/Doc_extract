@@ -5,7 +5,9 @@ from backend.llm_gateway import resolve_backend_engine as _a23_resolve_backend_e
 from fastapi import UploadFile as excel_UploadFile, File as excel_File, Form as excel_Form, Depends as excel_Depends, HTTPException as excel_HTTPException, BackgroundTasks as excel_BackgroundTasks
 from backend.api_security import create_app
 from backend import file_storage as storage
-from backend.parser import DocumentReadError, TEXT_EXTENSIONS, read_text_file, require_document_text
+from backend.parser import (
+    DocumentReadError, TEXT_EXTENSIONS, read_docx_file, read_text_file, require_document_text, word_row_values,
+)
 from backend.llm_gateway import public_task_result, redact_model_text, task_result_json
 from backend.model_endpoint import MODEL_MAX_RETRIES, model_http_client, model_request_errors, model_request_timeout, validate_base_url
 from fastapi.responses import FileResponse as excel_FileResponse, Response as excel_Response
@@ -37,66 +39,9 @@ def excel__read_file_for_langchain(file_path: str) -> str:
         # A Word template may select the Word adapter for a PDF source.
         from .pdf_backend import pdf__read_file_for_langchain
         return pdf__read_file_for_langchain(file_path)
+    if ext == '.docx':
+        return read_docx_file(file_path)
     try:
-        if ext == '.docx':
-            doc = excel_docx.Document(file_path)
-            parts = []
-            seen = set()
-
-            def _append_docx_text(value):
-                value = str(value or '').strip()
-                if not value:
-                    return
-                norm = excel_re.sub(r'\s+', ' ', value).strip()
-                if not norm or norm in seen:
-                    return
-                seen.add(norm)
-                parts.append(value)
-
-            # Standard body paragraphs + tables (original behavior).
-            for p in doc.paragraphs:
-                _append_docx_text(p.text)
-            for table in doc.tables:
-                for row in table.rows:
-                    cells = [str(cell.text or '').strip() for cell in row.cells]
-                    if any(cells):
-                        _append_docx_text(' | '.join(cells))
-
-            # New-file compatibility: many Word files keep useful text in
-            # headers/footers or text boxes. python-docx's document.paragraphs
-            # does not expose text-box paragraphs, so add them as a fallback
-            # without replacing or removing the original extraction path.
-            try:
-                for section in doc.sections:
-                    for p in section.header.paragraphs:
-                        _append_docx_text(p.text)
-                    for p in section.footer.paragraphs:
-                        _append_docx_text(p.text)
-            except Exception:
-                pass
-
-            try:
-                import zipfile as _a23_zipfile
-                import xml.etree.ElementTree as _a23_et
-                _ns = {'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
-                with _a23_zipfile.ZipFile(file_path, 'r') as _zf:
-                    xml_names = [name for name in _zf.namelist() if name == 'word/document.xml' or name.startswith('word/header') or name.startswith('word/footer')]
-                    for xml_name in xml_names:
-                        try:
-                            root = _a23_et.fromstring(_zf.read(xml_name))
-                        except Exception:
-                            continue
-                        if xml_name == 'word/document.xml':
-                            paragraphs = root.findall('.//w:txbxContent//w:p', _ns)
-                        else:
-                            paragraphs = root.findall('.//w:p', _ns)
-                        for para in paragraphs:
-                            text_nodes = [node.text or '' for node in para.findall('.//w:t', _ns)]
-                            _append_docx_text(''.join(text_nodes))
-            except Exception:
-                pass
-
-            return require_document_text('\n'.join(parts))
         if ext == '.xlsx':
             wb = excel_openpyxl.load_workbook(file_path, data_only=True, read_only=True)
             try:
@@ -132,17 +77,17 @@ def excel__analyze_document_with_langchain(file_path: str, engine_name: str, use
         from langchain_openai import ChatOpenAI
     except Exception as import_err:
         raise RuntimeError(f'The primary parser failed and LangChain is unavailable: {import_err}') from import_err
+    document_text = excel__read_file_for_langchain(file_path)
     model_kwargs = excel__langchain_model_kwargs(engine_name)
     if not model_kwargs.get('api_key'):
         raise RuntimeError('The primary parser failed and no API key is configured for LangChain.')
-    document_text = excel__read_file_for_langchain(file_path)
-    prompt = ChatPromptTemplate.from_messages([('system', '你是稳定、保守、可复现的文档结构化抽取助手。必须严格按用户要求和模板表头抽取；只输出合法 JSON；禁止解释、前言、备注、Markdown、代码块。不得凭空增删记录；同一输入重复运行时，记录粒度、字段名和记录数量应保持一致。'), ('human', '用户要求：\n{user_requirement}\n\n文件路径：{file_path}\n\n文档内容：\n{document_text}')])
+    prompt = ChatPromptTemplate.from_messages([('system', '你是稳定、保守、可复现的文档结构化抽取助手。必须严格按用户要求和模板表头抽取；只输出合法 JSON；禁止解释、前言、备注、Markdown、代码块。不得凭空增删记录；同一输入重复运行时，记录粒度、字段名和记录数量应保持一致。'), ('human', '用户要求：\n{user_requirement}\n\n文件名：{filename}\n\n文档内容：\n{document_text}')])
     base_url = validate_base_url(model_kwargs['base_url'], model_kwargs['provider_type'])
     with model_http_client() as client, model_request_errors():
         llm = ChatOpenAI(model=model_kwargs['model'], base_url=base_url, api_key=model_kwargs['api_key'], temperature=0,
                          http_client=client, timeout=model_request_timeout(), max_retries=MODEL_MAX_RETRIES)
         chain = prompt | llm
-        response = chain.invoke({'user_requirement': user_requirement, 'file_path': file_path, 'document_text': document_text[:120000]})
+        response = chain.invoke({'user_requirement': user_requirement, 'filename': excel_os.path.basename(file_path), 'document_text': document_text[:120000]})
     return redact_model_text(str(getattr(response, 'content', response)), model_kwargs)
 
 def excel_analyze_document(file_path: str, engine: str='DeepSeek', user_requirement: str='') -> str:
@@ -151,7 +96,7 @@ def excel_analyze_document(file_path: str, engine: str='DeepSeek', user_requirem
     except TimeoutError:
         raise
     except Exception as primary_err:
-        excel_logger.exception('Primary analyze_document failed, switching to LangChain fallback')
+        excel_logger.debug('Switching to the LangChain parser (%s).', type(primary_err).__name__)
         try:
             return excel__analyze_document_with_langchain(file_path=file_path, engine_name=engine, user_requirement=user_requirement)
         except DocumentReadError:
@@ -334,15 +279,14 @@ def excel__build_docx_trace_source(file_path: str, source_filename: str) -> exce
         except Exception:
             header_by_col = {}
         for row_idx, row in enumerate(table.rows):
-            row_texts = [str(cell.text or '').strip() for cell in row.cells]
+            row_texts = word_row_values(row)
             row_non_empty = [excel_text for excel_text in row_texts if excel_text]
             if not row_non_empty:
                 continue
             row_text = ' '.join(row_non_empty)
             row_norm = excel__trace_norm(row_text)
             cells = []
-            for col_idx, cell in enumerate(row.cells):
-                excel_text = str(cell.text or '').strip()
+            for col_idx, excel_text in enumerate(row_texts):
                 selector = f't{table_idx}-r{row_idx}-c{col_idx}'
                 norm = excel__trace_norm(excel_text)
                 header_text = header_by_col.get(col_idx, '')
@@ -384,8 +328,8 @@ def excel_build_source_trace_document(file_path: str, source_filename: str) -> e
         if ext == '.docx':
             return excel__build_docx_trace_source(file_path, source_filename)
         return excel__build_text_trace_source(file_path, source_filename)
-    except Exception as exc:
-        return {'html': f'<div class="trace-source-document" data-source-file="{excel__trace_escape(source_filename)}"><div class="trace-source-title">{excel__trace_escape(source_filename)}</div><p>Could not generate the source preview: {excel__trace_escape(exc)}</p></div>', 'cell_index': {}, 'type': ext.lstrip('.') or 'unknown'}
+    except Exception:
+        return {'html': f'<div class="trace-source-document" data-source-file="{excel__trace_escape(source_filename)}"><div class="trace-source-title">{excel__trace_escape(source_filename)}</div><p>Could not generate the source preview.</p></div>', 'cell_index': {}, 'type': ext.lstrip('.') or 'unknown'}
 
 def excel__trace_is_numeric_like(value: excel_Any) -> bool:
     excel_text = str(value if value is not None else '').strip().replace(',', '').replace('，', '')
@@ -974,8 +918,8 @@ def excel_attach_trace_bundle_to_result(final_result: excel_Dict[str, excel_Any]
         source_doc = excel_build_source_trace_document(file_path, source_filename)
         final_result['source_document'] = {'file_name': source_filename, 'file_type': source_doc.get('type', ''), 'html': source_doc.get('html', '')}
         final_result['trace_items'] = excel_build_trace_items_for_result(final_result, source_filename, source_doc.get('cell_index', {}) or {})
-    except Exception as exc:
-        final_result['source_document'] = {'file_name': source_filename, 'file_type': excel_os.path.splitext(str(file_path).lower())[1].lstrip('.'), 'html': f'<div class="trace-source-document"><p>Could not locate the source: {excel__trace_escape(exc)}</p></div>'}
+    except Exception:
+        final_result['source_document'] = {'file_name': source_filename, 'file_type': excel_os.path.splitext(str(file_path).lower())[1].lstrip('.'), 'html': '<div class="trace-source-document"><p>Could not locate the source.</p></div>'}
         final_result['trace_items'] = []
     return final_result
 excel_TABLE_FORMAT_FONT_NAMES = ['微软雅黑', 'Microsoft YaHei', '黑体', 'SimHei', '宋体', 'SimSun', '仿宋', 'FangSong', '楷体', 'KaiTi', '等线', 'Arial', 'Calibri', 'Times New Roman', '华文宋体', '华文黑体', '华文仿宋', '华文楷体']
@@ -1516,73 +1460,182 @@ def excel__pick_best_header_index(raw_rows: excel_List[excel_Tuple[excel_Any, ..
             best_header_idx = idx
     return best_header_idx if best_score > 0 else None
 
-def excel_extract_excel_rows(file_path: str, max_rows: int=excel_EXCEL_MAX_ROWS) -> dict:
-    """Extract all structured rows from every worksheet.
+def excel__source_text(value):
+    return '' if value is None else str(value).strip()
 
-    The old implementation only read the first worksheet. This version mirrors
-    the DOCX branch: it scans every sheet, stores full rows in `rows`, and keeps
-    a small `preview_rows` only for display.
-    """
-    wb = excel_openpyxl.load_workbook(file_path, data_only=True, read_only=False)
+
+def excel__source_merges(ws):
+    """Return zero-based, half-open spans without allocating cells for merged rectangles."""
+    from xml.etree.ElementTree import iterparse
+
+    spans = []
+    merged_cells = 0
+    # ReadOnlyWorksheet (openpyxl 3.1) exposes values but not merged_cells.
+    # Read the same sheet stream so reordered or renamed sheets stay aligned.
+    with ws._get_source() as source:
+        for _, element in iterparse(source):
+            if element.tag.endswith('}mergeCell'):
+                left, top, right, bottom = excel_openpyxl.utils.range_boundaries(element.attrib['ref'])
+                if not (1 <= left <= right <= 16384 and 1 <= top <= bottom <= 1048576):
+                    raise ValueError('Invalid merged cell range.')
+                merged_cells += (right - left + 1) * (bottom - top + 1)
+                # A later preview opens a standard workbook, which materializes each merged cell.
+                if merged_cells > 100_000:
+                    raise DocumentReadError('The Excel workbook contains too many merged cells. Unmerge large ranges and upload it again.')
+                spans.append((left - 1, top - 1, right, bottom))
+            element.clear()
+    return spans
+
+
+def excel__unique_source_headers(headers):
+    # Reserve real labels before generating suffixes, including e.g. "Amount (2)".
+    reserved = set(headers)
+    counts = {}
+    result = []
+    for label in headers:
+        if not label or label not in counts:
+            counts[label] = 1
+            result.append(label)
+            continue
+        while True:
+            counts[label] += 1
+            candidate = f'{label} ({counts[label]})'
+            if candidate not in reserved:
+                result.append(candidate)
+                reserved.add(candidate)
+                break
+    return result
+
+
+def excel__source_headers(rows, spans):
+    index = excel__pick_best_header_index(rows)
+    if index is None:
+        return None, []
+    groups = {}
+    for left, top, right, bottom in spans:
+        if top <= index and top + 1 < len(rows) and bottom == top + 1 and right - left > 1:
+            groups.setdefault(top, []).append((left, right))
+
+    for top in sorted(groups):
+        parents = [excel__source_text(value) for value in rows[top]]
+        children = [excel__source_text(value) for value in rows[top + 1]]
+        children.extend([''] * (len(parents) - len(children)))
+        # A single heading spanning all named columns is usually a report title.
+        if len(groups[top]) == 1:
+            left, right = groups[top][0]
+            if not any(parents[:left] + parents[right:] + children[:left] + children[right:]):
+                continue
+        grouped = False
+        for left, right in groups[top]:
+            if left >= len(parents) or not parents[left]:
+                continue
+            labels = rows[top + 1][left:right]
+            if sum(isinstance(value, str) and bool(value.strip()) for value in labels) < 2:
+                continue
+            grouped = True
+            for col in range(left, min(right, len(children))):
+                if children[col]:
+                    children[col] = f'{parents[left]} / {children[col]}'
+        if grouped:
+            for col, parent in enumerate(parents):
+                if not children[col]:
+                    children[col] = parent
+            return top + 1, excel__unique_source_headers(children)
+
+    return index, excel__unique_source_headers([excel__source_text(value) for value in rows[index]])
+
+
+def excel__source_data_rows(rows, spans, index, headers, limit):
+    columns = [(col, label) for col, label in enumerate(headers) if label]
+    starts = {}
+    for left, top, right, bottom in spans:
+        if top > index and right == left + 1 and bottom > top + 1 and left < len(headers):
+            starts.setdefault(top, []).append((headers[left], bottom))
+
+    active = {}
+    for row_idx in range(index + 1, index + 1 + limit):
+        row = rows[row_idx]
+        if not row:
+            continue
+        item = {label: excel__source_text(row[col]) if col < len(row) else '' for col, label in columns}
+        # An entirely blank physical row must not become a record solely via a merge.
+        if not any(item.values()):
+            continue
+        for label, end in starts.get(row_idx, ()):
+            if item.get(label):
+                active[label] = (end, item[label])
+        for label, (end, value) in active.items():
+            if row_idx < end and not item[label]:
+                item[label] = value
+        yield item
+
+
+def excel__source_sheets(file_path):
+    """Keep format errors at the workbook boundary, separate from row processing."""
+    from contextlib import closing, nullcontext
+
     try:
-        all_rows: excel_List[excel_Dict[str, str]] = []
-        columns_order: excel_List[str] = []
-        sheet_summaries: excel_List[excel_Dict[str, excel_Any]] = []
-        total_source_rows = 0
-        truncated = False
-        first_header_row_index = None
-        for sheet_name in wb.sheetnames:
-            ws = wb[sheet_name]
-            raw_rows = excel__sheet_row_values(ws)
-            if not raw_rows:
-                sheet_summaries.append({'sheet_name': sheet_name, 'header_row_index': None, 'row_count': 0, 'source_row_count': 0, 'truncated': False})
-                continue
-            best_header_idx = excel__pick_best_header_index(raw_rows)
-            if best_header_idx is None:
-                sheet_summaries.append({'sheet_name': sheet_name, 'header_row_index': None, 'row_count': 0, 'source_row_count': 0, 'truncated': False})
-                continue
-            if first_header_row_index is None:
-                first_header_row_index = best_header_idx + 1
-            headers = [str(x).strip() if x is not None else '' for x in raw_rows[best_header_idx]]
-            non_empty_headers = [h for h in headers if h]
-            if not non_empty_headers:
-                sheet_summaries.append({'sheet_name': sheet_name, 'header_row_index': best_header_idx + 1, 'row_count': 0, 'source_row_count': 0, 'truncated': False})
-                continue
-            source_data_rows = raw_rows[best_header_idx + 1:]
-            total_source_rows += len(source_data_rows)
-            if max_rows and max_rows > 0:
-                data_rows = source_data_rows[:max_rows]
-                sheet_truncated = len(source_data_rows) > max_rows
-                truncated = truncated or sheet_truncated
-            else:
-                data_rows = source_data_rows
-                sheet_truncated = False
-            sheet_label = 'Source sheet'
-            while sheet_label in non_empty_headers:
-                sheet_label += ' (input)'
-            row_count = 0
-            for row in data_rows:
-                item: excel_Dict[str, str] = {}
-                has_value = False
-                for h, v in zip(headers, row):
-                    if not h:
-                        continue
-                    item[h] = '' if v is None else str(v).strip()
-                    if item[h] != '':
-                        has_value = True
-                    if h not in columns_order:
-                        columns_order.append(h)
-                if has_value:
-                    if len(wb.sheetnames) > 1 and '来源工作表' not in item:
-                        item[sheet_label] = sheet_name
-                        if sheet_label not in columns_order:
-                            columns_order.insert(0, sheet_label)
-                    all_rows.append(item)
-                    row_count += 1
-            sheet_summaries.append({'sheet_name': sheet_name, 'header_row_index': best_header_idx + 1, 'row_count': row_count, 'source_row_count': len(source_data_rows), 'truncated': sheet_truncated, 'headers': non_empty_headers})
-        return {'mode': 'rows', 'columns': columns_order, 'rows': all_rows, 'preview_rows': all_rows[:excel_EXCEL_PREVIEW_ROWS], 'row_count': len(all_rows), 'source_row_count': total_source_rows, 'truncated': truncated, 'source_file_type': 'excel', 'header_row_index': first_header_row_index, 'sheet_count': len(wb.sheetnames), 'sheet_names': wb.sheetnames[:], 'sheets': sheet_summaries}
-    finally:
-        wb.close()
+        source = nullcontext(file_path) if hasattr(file_path, 'read') else open(file_path, 'rb')
+        with source as stream, closing(excel_openpyxl.load_workbook(
+                stream, data_only=True, read_only=True)) as workbook:
+            sheets = workbook.worksheets
+            for ws in sheets:
+                spans = excel__source_merges(ws)
+                ws.reset_dimensions()  # Ignore inflated bounds and avoid padding sparse rows.
+                yield ws.title, len(sheets), spans, excel__sheet_row_values(ws)
+    except DocumentReadError:
+        raise
+    except Exception as exc:
+        raise DocumentReadError('Could not read the Excel workbook. Check the file and upload it again.') from exc
+
+
+def excel__extract_source_rows(file_path, max_rows, *, include_sheet, preview_rows):
+    """Share source parsing while retaining each adapter's metadata conventions."""
+    all_rows, columns, sheets = [], {}, []
+    total_source_rows = 0
+    first_header = None
+    for title, sheet_count, spans, rows in excel__source_sheets(file_path):
+        index, headers = excel__source_headers(rows, spans)
+        summary = {'sheet_name': title, 'header_row_index': None, 'row_count': 0,
+                   'source_row_count': 0, 'truncated': False}
+        sheets.append(summary)
+        if index is None:
+            continue
+        if first_header is None:
+            first_header = index + 1
+        labels = [label for label in headers if label]
+        count = len(rows) - index - 1
+        total_source_rows += count
+        limit = min(max_rows, count) if max_rows and max_rows > 0 else count
+        summary.update(header_row_index=index + 1, headers=labels, source_row_count=count,
+                       truncated=count > limit)
+        if limit:
+            columns.update(dict.fromkeys(labels))
+        sheet_label = 'Source sheet'
+        while sheet_label in labels:
+            sheet_label += ' (input)'
+        for item in excel__source_data_rows(rows, spans, index, headers, limit):
+            if include_sheet and sheet_count > 1 and '来源工作表' not in item:
+                item[sheet_label] = title
+                if sheet_label not in columns:
+                    columns = {sheet_label: None, **columns}
+            all_rows.append(item)
+            summary['row_count'] += 1
+
+    truncated = any(sheet['truncated'] for sheet in sheets)
+    if not all_rows and not truncated:
+        raise DocumentReadError('No readable data rows found in the Excel workbook. Check the headers and data, then upload it again.')
+    result = {'mode': 'rows', 'columns': list(columns), 'rows': all_rows, 'preview_rows': all_rows[:preview_rows],
+              'row_count': len(all_rows), 'source_row_count': total_source_rows, 'truncated': truncated,
+              'source_file_type': 'excel', 'sheet_count': len(sheets),
+              'sheet_names': [sheet['sheet_name'] for sheet in sheets], 'sheets': sheets}
+    if include_sheet:
+        result['header_row_index'] = first_header
+    return result
+
+
+def excel_extract_excel_rows(file_path: str, max_rows: int=excel_EXCEL_MAX_ROWS) -> dict:
+    return excel__extract_source_rows(file_path, max_rows, include_sheet=True, preview_rows=excel_EXCEL_PREVIEW_ROWS)
 
 def excel_detect_structured_rows(parsed_data: excel_JsonType, filename: str) -> dict:
     rows_source = None
@@ -2355,7 +2408,10 @@ def excel_fill_rows_into_template_by_ai_mapping(ws, rows_data: excel_List[excel_
             value = row_data.get(matched_candidate, '')
             if str(value).strip() == '':
                 continue
-            ws.cell(row=target_row, column=header_to_col[template_header]).value = value
+            target = ws.cell(row=target_row, column=header_to_col[template_header])
+            if isinstance(target, excel_openpyxl.cell.cell.MergedCell):
+                raise excel_HTTPException(400, 'The template has merged cells in the data area. Unmerge them and try again.')
+            target.value = value
             row_hit += 1
             row_map[template_header] = matched_candidate
             aggregate_map[template_header] = matched_candidate
@@ -2831,15 +2887,23 @@ async def excel_get_task_result(task_id: str, db: excel_Session=excel_Depends(ex
     elif task.status == excel_CANCELLED_STATUS:
         try:
             result_data = excel_json.loads(public_task_result(task.result_json))
-        except Exception:
+        except (ValueError, TypeError, RecursionError):
+            result_data = None
+        if not isinstance(result_data, dict):
             result_data = {}
         result_data['status'] = excel_CANCELLED_STATUS
         result_data.setdefault('cancelled', True)
         result_data.setdefault('message', 'Task stopped by the user.')
         return result_data
     else:
+        try:
+            result_data = excel_json.loads(public_task_result(task.result_json))
+        except (ValueError, TypeError, RecursionError):
+            result_data = None
+        if not isinstance(result_data, dict) or not result_data:
+            message = 'The saved result is missing or damaged. Retry extraction for this file.'
+            return {'status': 'error', 'message': message, 'details': excel_json.dumps({'error': message})}
         excel_cleanup_uploaded_files_by_task_id(task_id, db=db)
-        result_data = excel_json.loads(public_task_result(task.result_json))
         result_data['status'] = task.status
         return result_data
 
@@ -2899,11 +2963,22 @@ async def excel_batch_export_excel(batch_id: str, db: excel_Session=excel_Depend
     batch = excel_get_batch_result(db, batch_id)
     if not batch or not batch.get('result_json'):
         raise excel_HTTPException(status_code=404, detail='Batch results not found.')
-    saved_data = excel_json.loads(batch['result_json'])
+    try:
+        saved_data = excel_json.loads(batch['result_json'])
+    except (ValueError, TypeError, RecursionError):
+        saved_data = None
+    damaged = 'The saved batch is damaged. Save the results again before exporting.'
+    if not isinstance(saved_data, dict):
+        raise excel_HTTPException(409, damaged)
     if saved_data.get('mode') == 'rows':
+        rows = saved_data.get('rows', [])
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise excel_HTTPException(409, damaged)
         df = excel_pd.DataFrame(excel_get_full_rows_or_error(saved_data))
     else:
         fields = saved_data.get('fields', {})
+        if not isinstance(fields, dict):
+            raise excel_HTTPException(409, damaged)
         flat_data = {key: info.get('value', '') for key, info in fields.items() if isinstance(info, dict)}
         df = excel_pd.DataFrame([flat_data])
     if df.empty:
@@ -2979,6 +3054,10 @@ async def excel_batch_auto_fill_template(task_ids: str=excel_Form(...), template
             task_results.append(excel_json.loads(task.result_json))
     if not task_results:
         raise excel_HTTPException(status_code=404, detail='No valid extracted data found.')
+    return excel_fill_batch_template(task_results, template_file)
+
+
+def excel_fill_batch_template(task_results: list[dict], template_file: excel_UploadFile):
     batch_task_id = str(excel_uuid.uuid4())[:8]
     clean_template_name = storage.safe_filename(template_file.filename)
     output_filename = f'Combined_Results_{batch_task_id}_{clean_template_name}'
@@ -2989,7 +3068,10 @@ async def excel_batch_auto_fill_template(task_ids: str=excel_Form(...), template
         ext = ext.lower()
         if ext != '.xlsx':
             raise excel_HTTPException(status_code=400, detail='Batch templates must be .xlsx files.')
-        template_info = excel_extract_template_headers_from_workbook(user_template_path)
+        try:
+            template_info = excel_extract_template_headers_from_workbook(user_template_path)
+        except Exception as exc:
+            raise excel_HTTPException(400, 'Could not read the Excel template. Check the file and upload it again.') from exc
         template_fields = template_info.get('headers', [])
         if any((item.get('mode') == 'rows' for item in task_results)):
             merged_rows: excel_List[excel_Dict[str, excel_Any]] = []
@@ -3012,7 +3094,7 @@ async def excel_batch_auto_fill_template(task_ids: str=excel_Form(...), template
                 fields = item.get('fields', {})
                 for k, v in fields.items():
                     val = v.get('value', '') if isinstance(v, dict) else v
-                    if val and str(val).strip() not in ['', 'None']:
+                    if val is not None and str(val).strip() not in ['', 'None']:
                         merged_flat_data[k] = val
             fill_result = excel_autofill_excel_flex(user_template_path, output_path, {'mode': 'fields', 'flat_data': merged_flat_data, 'user_requirement': '\n'.join((str(item.get('user_requirement', '') or '') for item in task_results)), 'format_instructions': excel_parse_table_format_instructions('\n'.join((str(item.get('user_requirement', '') or '') for item in task_results)))}, engine_name='DeepSeek')
         if fill_result.get('placeholder_hits', 0) == 0 and fill_result.get('header_hits', 0) == 0:

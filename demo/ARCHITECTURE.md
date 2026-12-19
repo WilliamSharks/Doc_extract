@@ -40,4 +40,16 @@ All three parsers use `backend.database.cancel_parse_task` to cancel tasks. `wri
 
 ## 6. Compatibility
 
-The shared application continues to provide endpoints for uploads, extraction, export, template filling, the Learning center, source tracing, editing, and model configuration. Excel, Word, and PDF each retain their original parsing workflow.
+The shared application continues to provide endpoints for uploads, extraction, export, template filling, the Learning center, source tracing, editing, and model configuration. In mixed batches, each file uses the same parser selection as a single upload. Upload validation is atomic. Once parsing starts, the UI retains completed tasks and retries failed files in their original positions. A failed status request is retried with the existing ID unless the server reports a missing task.
+
+### Batch export feedback
+
+Saved Excel batches take precedence over the individual tasks. When combining individual results, Excel and Word downloads return a JSON summary in the CORS-exposed `X-A23-Export-Summary` header. Batch template filling returns it as `export_summary` in the response body. The summary counts tasks, regardless of how many rows they contain.
+
+```json
+{"requested":3,"exported":2,"skipped":1,"reasons":{"missing":1},"items":[{"index":2,"reason":"missing"}]}
+```
+
+The server trims and deduplicates IDs in request order. Indexes start at 1 in that list. The first 50 skipped tasks are listed individually. Counts cover all skips, grouped by `missing`, `not_ready`, `failed`, `cancelled`, `invalid_result`, or `empty_result`. The UI resolves file names locally.
+
+A partial download returns HTTP 200. If every task is skipped, the server returns HTTP 404 with `detail.summary` and creates no file. A preview-only result blocks the entire export with HTTP 409 so users can regenerate the full data.

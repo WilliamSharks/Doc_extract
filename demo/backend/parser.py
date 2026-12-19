@@ -69,14 +69,30 @@ def _build_country_first_view(title: str, body_text: str) -> str:
     return "\n\n".join(sections).strip()
 
 
+def word_row_values(row) -> List[str]:
+    """Keep grid positions and repeated records without copying horizontal spans."""
+    values = []
+    previous = None
+    has_own_text = False
+    for cell in row.cells:
+        # python-docx repeats the same XML cell for each position in a merge.
+        if cell._tc is previous:
+            values.append("")
+            continue
+        previous = cell._tc
+        text = cell.text.strip()
+        values.append(text)
+        if text and cell._tc.getparent() is row._tr:
+            has_own_text = True
+    # A vertical merge alone should not manufacture a new record.
+    return values if has_own_text else []
+
+
 def _table_to_lines(table) -> List[str]:
     lines = []
     for row in table.rows:
-        cells = []
-        for cell in row.cells:
-            cell_text = _clean_text("\n".join(p.text for p in cell.paragraphs))
-            cells.append(cell_text)
-        if any(cells):
+        cells = word_row_values(row)
+        if cells:
             lines.append(" | ".join(cells))
     return lines
 
@@ -119,60 +135,61 @@ def parse_text_file(file_path: str) -> str:
         return f"{READ_ERROR} {exc}"
 
 
-def parse_docx_file(file_path: str) -> str:
+def _word_paragraphs(part) -> List[str]:
+    lines = [_clean_text(para.text) for para in part.paragraphs]
+    # Text boxes are not exposed through the normal paragraph collection.
+    for para in part._element.xpath(".//w:txbxContent//w:p"):
+        lines.append(_clean_text("".join(para.xpath(".//w:t/text()"))))
+    return [line for line in lines if line]
+
+
+def read_docx_file(file_path: str, *, formatted: bool = False) -> str:
+    """Share Word content between the primary parser and all model adapters."""
     try:
         doc = Document(file_path)
-
-        paragraphs = []
-        for para in doc.paragraphs:
-            text = _clean_text(para.text)
-            if text:
-                paragraphs.append(text)
+        paragraphs = _word_paragraphs(doc)
 
         tables = []
         for idx, table in enumerate(doc.tables, start=1):
             lines = _table_to_lines(table)
             if lines:
-                tables.append(f"【表格 {idx}】\n" + "\n".join(lines))
+                tables.append((f"【表格 {idx}】\n" if formatted else "") + "\n".join(lines))
 
         headers = []
         footers = []
         for sec_idx, section in enumerate(doc.sections, start=1):
-            header_lines = []
-            for para in section.header.paragraphs:
-                t = _clean_text(para.text)
-                if t:
-                    header_lines.append(t)
-            if header_lines:
-                headers.append(f"【页眉 {sec_idx}】\n" + "\n".join(header_lines))
+            for label, target, parts in (
+                ("页眉", headers, (section.header, section.first_page_header, section.even_page_header)),
+                ("页脚", footers, (section.footer, section.first_page_footer, section.even_page_footer)),
+            ):
+                for part in parts:
+                    if part.is_linked_to_previous:
+                        continue
+                    lines = _word_paragraphs(part)
+                    for table in part.tables:
+                        lines.extend(_table_to_lines(table))
+                    if lines:
+                        target.append((f"【{label} {sec_idx}】\n" if formatted else "") + "\n".join(lines))
+    except Exception as exc:
+        raise DocumentReadError("Could not read the Word document. Check the file and upload it again.") from exc
 
-            footer_lines = []
-            for para in section.footer.paragraphs:
-                t = _clean_text(para.text)
-                if t:
-                    footer_lines.append(t)
-            if footer_lines:
-                footers.append(f"【页脚 {sec_idx}】\n" + "\n".join(footer_lines))
+    if not (paragraphs or tables or headers or footers):
+        raise DocumentReadError("The Word document has no readable content.")
+    if not formatted:
+        return "\n".join([*paragraphs, *tables, *headers, *footers])
+    body_parts = headers[:]
+    if paragraphs:
+        body_parts.append("【段落】\n" + "\n".join(paragraphs))
+    body_parts.extend(tables)
+    body_parts.extend(footers)
+    return _build_country_first_view(title=paragraphs[0] if paragraphs else "", body_text="\n\n".join(body_parts))
 
-        title = paragraphs[0] if paragraphs else ""
-        body_parts = []
-        if headers:
-            body_parts.extend(headers)
-        if paragraphs:
-            body_parts.append("【段落】\n" + "\n".join(paragraphs))
-        if tables:
-            body_parts.extend(tables)
-        if footers:
-            body_parts.extend(footers)
 
-        full_body = "\n\n".join(body_parts).strip()
-        if not full_body:
-            return f"{READ_ERROR} The Word document has no readable content."
-
-        return _build_country_first_view(title=title, body_text=full_body)
-
-    except Exception as e:
-        return f"{READ_ERROR} Could not read the Word document: {e}"
+def parse_docx_file(file_path: str) -> str:
+    try:
+        return read_docx_file(file_path, formatted=True)
+    except DocumentReadError as exc:
+        return f"{READ_ERROR} {exc}"
 
 
 def _normalize_dataframe(df: pd.DataFrame) -> pd.DataFrame:
@@ -211,13 +228,13 @@ def parse_xlsx_file(file_path: str) -> str:
 
         return "\n\n".join(parts) if parts else f"{READ_ERROR} The Excel workbook has no readable sheets."
 
-    except Exception as e:
-        return f"{READ_ERROR} Could not read the Excel workbook: {e}"
+    except Exception:
+        return f"{READ_ERROR} Could not read the Office document. Check the file and upload it again."
 
 
 def extract_all_text(file_path: str) -> str:
     if not os.path.exists(file_path):
-        return f"{READ_ERROR} File not found: {file_path}"
+        return f"{READ_ERROR} Could not read the source file. Check the file and upload it again."
 
     _, extension = os.path.splitext(file_path)
     extension = extension.lower()

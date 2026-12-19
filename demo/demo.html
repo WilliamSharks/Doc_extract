@@ -490,8 +490,7 @@
       padding: 12px 18px;
     }
 
-    .content-panel {
-      display: none;
+    .content-panel, #batchFeedback {
       margin-top: 24px;
       background: #fff;
       border: 1px solid rgba(0,0,0,0.06);
@@ -500,6 +499,7 @@
       box-shadow: 0 1px 2px rgba(0,0,0,0.02);
     }
 
+    .content-panel { display: none; }
     .content-panel.show { display: block; }
 
     .panel-title {
@@ -546,6 +546,31 @@
       flex-wrap: wrap;
       gap: 10px;
       margin-top: 14px;
+    }
+
+    #exportNotice {
+      margin-block: 12px;
+      padding: 12px 16px;
+      border: 1px solid #eab56b;
+      border-radius: 12px;
+      background: #fff8e8;
+      color: #783b0b;
+      white-space: pre-line;
+      overflow-wrap: anywhere;
+      max-height: 12rem;
+      overflow-y: auto;
+      line-height: 1.6;
+      font-size: 14px;
+    }
+
+    #batchFailures {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      max-height: 12rem;
+      overflow-y: auto;
+      color: #a33c21;
+      font-size: 14px;
+      line-height: 1.65;
     }
 
     .steps {
@@ -2605,6 +2630,7 @@
       </div>
 
       <div class="center">
+        <div id="exportNotice" role="alert" class="hidden"></div>
         <section class="hero">
           <h1 data-zh="文档智能提取平台">Smart Document Extraction</h1>
           <p id="heroText"></p>
@@ -2777,6 +2803,7 @@
                   </span>
                 </div>
               </div>
+              <button class="btn primary" id="proExportBtn" type="button" disabled data-zh="导出提取结果">Export extracted results</button>
             </div>
 
             <div class="trace-search-panel" aria-label="Search extracted data and locate the source" data-zh-aria-label="搜索提取数据并定位原文">
@@ -2946,6 +2973,15 @@
           </section>
         </div>
 
+        <section class="hidden" id="batchFeedback">
+          <div id="batchSummary" role="status"></div>
+          <div id="batchFailures"></div>
+          <div class="control-row hidden" id="batchActions">
+            <button class="btn primary" type="button" id="retryFailedBtn" data-zh="仅重试失败文件">Retry failed files only</button>
+            <button class="btn" type="button" id="exportSuccessfulBtn" data-zh="仅导出成功文件">Export successful files only</button>
+          </div>
+        </section>
+
         <div class="action-row" id="startActionRow">
           <button class="btn primary" id="startBtn" type="button" data-zh="开始提取">Start extraction</button>
         </div>
@@ -3020,6 +3056,19 @@
         "文件内容与 Office 文档类型不符": "The file contents do not match the Office document type.",
         "文件内容与 PDF 类型不符": "The file contents do not match the PDF format.",
         "文件内容与文本类型不符": "The file contents do not match the text format.",
+        "无法读取源文件，请检查文件后重新上传。": "Could not read the source file. Check the file and upload it again.",
+        "无法识别文本编码，请另存为 UTF-8 后重新上传。": "Could not decode the text file. Save it as UTF-8 and upload it again.",
+        "没有可读取的文字，请上传可以选中文字的文档。": "No readable text found. Upload a document with selectable text.",
+        "Word 文档中没有可读取的内容。": "The Word document has no readable content.",
+        "无法读取 Word 文档，请检查文件后重新上传。": "Could not read the Word document. Check the file and upload it again.",
+        "无法读取 Excel 工作簿，请检查文件后重新上传。": "Could not read the Excel workbook. Check the file and upload it again.",
+        "Excel 工作簿中没有可读取的数据行，请检查表头和数据后重新上传。": "No readable data rows found in the Excel workbook. Check the headers and data, then upload it again.",
+        "工作簿中合并的单元格过多，请取消大范围合并后重新上传。": "The Excel workbook contains too many merged cells. Unmerge large ranges and upload it again.",
+        "无法读取 PDF，请确认文件完好且未加密后重新上传。": "Could not read the PDF. Check that it is valid and not password-protected, then upload it again.",
+        "PDF 中没有可读取的文字或表格。扫描件请先进行文字识别（OCR），再重新上传。": "No readable text or tables found in the PDF. Run OCR on scanned pages and upload it again.",
+        "结果中只有预览数据，请重新解析并保存完整结果后再导出。": "The results contain only preview_rows. Parse the source file again and save all rows before exporting or filling a template.",
+        "无法生成原文预览。": "Could not generate the source preview.",
+        "无法定位原文。": "Could not locate the source.",
         "上传文件个数超出允许范围": "The number of uploaded files is outside the allowed range.",
         "任务不存在或已丢失": "Task not found.",
         "任务不存在或暂无结果": "Task not found or results not ready.",
@@ -3043,6 +3092,10 @@
         "DOCX 模板中未找到任何 {字段名} 占位符": "No {field} placeholders found in the DOCX template.",
         "模板仅支持 .xlsx 或 .docx 格式": "Select an .xlsx or .docx template.",
         "批量模板当前仅支持 .xlsx 格式": "Batch templates must be .xlsx files.",
+        "模板数据区包含合并单元格，请先取消合并再重试。": "The template has merged cells in the data area. Unmerge them and try again.",
+        "无法读取 Excel 模板，请检查文件后重新上传。": "Could not read the Excel template. Check the file and upload it again.",
+        "已保存的结果缺失或损坏，请重新提取此文件。": "The saved result is missing or damaged. Retry extraction for this file.",
+        "已保存的批次损坏，请重新保存结果后再导出。": "The saved batch is damaged. Save the results again before exporting.",
         "未生成任何可写入模板的行数据": "No rows were generated for the template.",
         "未提供任何任务 ID": "No task IDs provided.",
         "未找到任何有效的提取数据": "No valid extracted data found.",
@@ -3412,9 +3465,68 @@
   </script>
 
   <script>
+    function documentErrorText(message) {
+      return ui.text(String(message || "Unknown error"));
+    }
+
+    function exportSummaryMessage(summary) {
+      const { requested, exported, skipped, reasons, items } = summary;
+      if (!skipped) return null;
+      const labels = {
+        missing: ["任务不存在", "Task not found"],
+        not_ready: ["尚未完成", "Not ready"],
+        failed: ["提取失败", "Extraction failed"],
+        cancelled: ["已取消", "Cancelled"],
+        invalid_result: ["结果损坏", "Invalid result"],
+        empty_result: ["没有可导出数据", "No data to export"]
+      };
+      const names = currentTaskFilenames();
+      const zh = [`${exported ? "部分导出" : "未导出文件"}。共 ${requested} 个任务，已导出 ${exported} 个，跳过 ${skipped} 个。`];
+      const en = [`${exported ? "Partial export" : "Nothing exported"}. Exported ${exported} of ${requested} tasks. Skipped ${skipped}.`];
+      for (const [reason, count] of Object.entries(reasons)) {
+        const [cnLabel, enLabel] = labels[reason] || ["其他原因", "Other"];
+        const files = items.filter(item => item.reason === reason)
+          .map(item => names[item.index - 1] || "#" + item.index);
+        zh.push(`${cnLabel}（${count}） ${files.join("、")}`);
+        en.push(`${enLabel} (${count}) ${files.join(", ")}`);
+      }
+      if (skipped > items.length) {
+        zh.push(`仅列出前 ${items.length} 个跳过的任务，统计包含全部任务。`);
+        en.push(`Only the first ${items.length} skipped tasks are listed. Counts include every task.`);
+      }
+      return ui.msg(zh.join("\n"), en.join("\n"));
+    }
+
+    function showExportNotice(message) {
+      const notice = document.getElementById("exportNotice");
+      ui.set(notice, message || "");
+      notice.classList.toggle("hidden", !message);
+      if (message) notice.scrollIntoView?.({ block: "nearest" });
+    }
+
     async function downloadResult(url, run = null) {
       const response = await apiFetch(url);
-      if (!response.ok) throw ui.error(`下载失败（HTTP ${response.status}）`, `Download failed (HTTP ${response.status})`);
+      if (run && run !== activeRun) return;
+      const header = response.headers.get("X-A23-Export-Summary");
+      let warning = null;
+      if (header) {
+        try {
+          warning = exportSummaryMessage(JSON.parse(header));
+        } catch (_) {
+          warning = ui.msg("无法读取导出统计，请核对下载内容。", "Could not read the export summary. Check the downloaded file.");
+        }
+      }
+      if (!response.ok) {
+        const detail = (await response.json().catch(() => null))?.detail;
+        if (run && run !== activeRun) return;
+        if (warning) {
+          showExportNotice(warning);
+          throw ui.error(warning.zh, warning.en);
+        }
+        const message = typeof detail === "string" ? detail : detail?.message;
+        if (message) throw new Error(documentErrorText(message));
+        throw ui.error(`下载失败（HTTP ${response.status}）`, `Download failed (HTTP ${response.status})`);
+      }
       const disposition = response.headers.get("Content-Disposition") || "";
       const encoded = disposition.match(/filename\*=UTF-8''([^;]+)/i);
       const plain = disposition.match(/filename="([^"]+)"/i);
@@ -3422,6 +3534,7 @@
       anchor.download = encoded ? decodeURIComponent(encoded[1]) : plain ? plain[1] : "Extraction_Results";
       const blob = await response.blob();
       if (run && run !== activeRun) return;
+      if (header || (run && !url.includes("/download/"))) showExportNotice(warning);
       anchor.href = URL.createObjectURL(blob);
       document.body.appendChild(anchor);
       anchor.click();
@@ -3484,6 +3597,13 @@
     const simpleProgressStatus = document.getElementById("simpleProgressStatus");
     const simpleStopBtn = document.getElementById("simpleStopBtn");
     const simpleExportBtn = document.getElementById("simpleExportBtn");
+    const proExportBtn = document.getElementById("proExportBtn");
+    const batchFeedback = document.getElementById("batchFeedback");
+    const batchSummary = document.getElementById("batchSummary");
+    const batchFailures = document.getElementById("batchFailures");
+    const batchActions = document.getElementById("batchActions");
+    const retryFailedBtn = document.getElementById("retryFailedBtn");
+    const exportSuccessfulBtn = document.getElementById("exportSuccessfulBtn");
 
     const progressBar = document.getElementById("progressBar");
     const progressStatus = document.getElementById("progressStatus");
@@ -3696,10 +3816,6 @@
       return `${(bytes / 1024).toFixed(1)} KB`;
     }
 
-    function isSupportedSourceFile(file) {
-      return /\.(pdf|xlsx|xls|docx|txt|csv|json|md|html?)$/i.test(String(file && file.name || ""));
-    }
-
     function syncFileInput(fileInput, files) {
       const dt = new DataTransfer();
       files.forEach(file => dt.items.add(file));
@@ -3761,9 +3877,15 @@
       const incoming = Array.from(files || []);
       if (incoming.length === 0) return;
 
+      const accepted = refs.sourceInput.accept.split(",").map(ext => ext.trim().toLowerCase()).filter(Boolean);
+      const rejected = [];
       incoming.forEach(file => {
-        if (!isSupportedSourceFile(file)) {
-          alert(ui.choose(`暂不支持该文件类型：${file.name}`, `Unsupported file type: ${file.name}`));
+        if (!accepted.some(ext => file.name.toLowerCase().endsWith(ext))) {
+          rejected.push(ui.choose(`不支持此文件类型：${file.name}`, `Unsupported file type: ${file.name}`));
+          return;
+        }
+        if (file.size === 0) {
+          rejected.push(ui.choose(`文件为空：${file.name}`, `Empty file: ${file.name}`));
           return;
         }
         const exists = state[mode].sourceFiles.some(
@@ -3773,6 +3895,7 @@
       });
 
       renderSourceFiles(mode, refs);
+      if (rejected.length) alert(rejected.join("\n"));
     }
 
     function removeSourceFile(mode, refs, index) {
@@ -3826,6 +3949,17 @@
     }
 
     function bindStyle(mode, refs) {
+      function selectTemplate(file) {
+        try {
+          assertSupportedOutputTemplate(file);
+          if (file?.size === 0) throw ui.error(`模板为空：${file.name}`, `Empty template: ${file.name}`);
+          state[mode].styleFile = file || null;
+        } catch (error) {
+          alert(ui.text(ui.reason(error)));
+        }
+        renderStyleFile(mode, refs);
+      }
+
       refs.chooseStyle.addEventListener("click", (e) => {
         e.stopPropagation();
         refs.styleInput.click();
@@ -3850,14 +3984,12 @@
         e.preventDefault();
         refs.styleDrop.classList.remove("dragover");
         if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-          state[mode].styleFile = e.dataTransfer.files[0];
-          renderStyleFile(mode, refs);
+          selectTemplate(e.dataTransfer.files[0]);
         }
       });
 
       refs.styleInput.addEventListener("change", () => {
-        state[mode].styleFile = refs.styleInput.files[0] || null;
-        renderStyleFile(mode, refs);
+        selectTemplate(refs.styleInput.files[0]);
       });
 
       refs.styleList.addEventListener("click", (e) => {
@@ -3874,7 +4006,7 @@
         simpleModeBtn.classList.remove("active");
         proModeBtn.classList.add("active");
         document.getElementById("heroText").textContent = "";
-        showPanel("inputPanel");
+        showPanel(runState === "running" || runState === "paused" ? "progressPanel" : "inputPanel");
       } else {
         body.classList.remove("pro-mode");
         body.classList.add("simple-mode");
@@ -3882,6 +4014,10 @@
         proModeBtn.classList.remove("active");
         document.getElementById("heroText").textContent = "";
         if (startActionRow) startActionRow.style.display = "flex";
+        if (activeRun && runState !== "idle") {
+          simpleProgressPanel.classList.remove("hidden");
+          simpleProgressPanel.classList.add("show");
+        }
       }
       updateMenuAvailability();
     }
@@ -4904,6 +5040,12 @@
           const sourceApi = /\.xlsx$/i.test(filename) ? "/table/edit/source" : "/document/edit/source";
           const data = await apiJson(`${API_BASE}${sourceApi}?filename=${encodeURIComponent(filename)}`);
           if (run !== activeRun || sourceUrl !== currentDownloadUrl) return;
+          if (silent && docUndoStack.length) {
+            const message = ui.msg("已保留手动编辑。可从文档定位页导出原提取结果。", "Your edits were kept. Export the original results from Source lookup.");
+            setDocStatus(message);
+            setDocFlowStatus(message);
+            return;
+          }
           if (!data || typeof data.html !== "string") {
             throw new Error(ui.text("后端未返回可编辑表格"));
           }
@@ -5361,6 +5503,7 @@
 
 
     function resetProgressView() {
+      showExportNotice(null);
       progress = 0;
       runState = "idle";
       if (simpleProgressPanel) simpleProgressPanel.classList.add("hidden");
@@ -5368,11 +5511,14 @@
     }
 
     function refreshProgress() {
+      refreshBatchFeedback();
       const statusText =
         runState === "running" ? ui.msg(`进行中 ${progress}%`, `In progress ${progress}%`) :
         runState === "paused" ? ui.msg(`已暂停 ${progress}%`, `Paused ${progress}%`) :
         runState === "stopped" ? "已终止" :
         runState === "done" ? "已完成" :
+        runState === "error" && activeRun?.jobs?.some(taskSucceeded)
+          ? ui.msg("部分文件失败", "Some files failed") :
         runState === "error" ? "解析失败" :
         "未开始";
 
@@ -5409,25 +5555,63 @@
           const parsed = JSON.parse(text);
           if (parsed && typeof parsed.detail === "string") {
             message = parsed.detail;
+          } else if (parsed?.detail?.message) {
+            const { message: reason, file_index: index, submitted, summary } = parsed.detail;
+            message = summary ? ui.text(exportSummaryMessage(summary)) : documentErrorText(reason);
+            if (Number.isInteger(index) && index > 0 && submitted === 0) {
+              const file = options.body?.getAll?.("files")[index - 1];
+              const label = file?.name || "#" + index;
+              message = ui.choose(`${label} — ${message} 本次未提交任何文件，请修正或移除此文件后重试。`,
+                `${label} — ${message} No files were submitted. Fix or remove this file and retry.`);
+            }
           } else if (parsed && parsed.detail) {
             message = JSON.stringify(parsed.detail);
           }
         } catch (_) {}
-        throw new Error(message);
+        throw Object.assign(new Error(message), { status: res.status });
       }
       return res.json();
     }
 
+    function currentTaskFilenames() {
+      const names = new Map(activeRun?.jobs?.map(job => [job.task_id, job.file.name]));
+      return currentTaskIds.map(id => names.get(id) || "");
+    }
+
+    async function submitBatch(run, jobs) {
+      const form = new FormData();
+      for (const job of jobs) form.append("files", job.file);
+      for (const [key, value] of run.batchOptions) form.append(key, value);
+      const response = await apiJson(`${API_BASE}/llm/parse/batch`, { method: "POST", body: form });
+      if (run !== activeRun) return;
+
+      // The backend returns IDs in multipart order. Validate before replacing any slot.
+      const tasks = response?.tasks;
+      const submitted = new Set(jobs);
+      const preservedIds = run.jobs.filter(job => !submitted.has(job)).map(job => job.task_id);
+      if (!Array.isArray(tasks) || tasks.length !== jobs.length ||
+          tasks.some(item => typeof item?.task_id !== "string" || !item.task_id.trim()) ||
+          new Set([...preservedIds, ...tasks.map(item => item.task_id)]).size !== run.jobs.length) {
+        throw ui.error("服务未返回有效的批量任务编号。", "The server returned invalid batch task IDs.");
+      }
+      jobs.forEach((job, index) => {
+        job.task_id = tasks[index].task_id;
+        job.result = null;
+      });
+      currentTaskIds = run.jobs.map(job => job.task_id);
+      // A retry batch ID cannot identify the previously successful files.
+      currentBatchId = jobs.length === run.jobs.length ? response.batch_id || "" : "";
+    }
+
     async function startBackendFlow(mode, run) {
-      const files = state[mode].sourceFiles;
       const styleFile = freezeActiveOutputTemplate(mode);
       explainDocxSourceWithoutTemplate(mode);
       const prompt = getCurrentPrompt(mode) || "请根据用户要求从目标文件中提取信息并输出 JSON";
       currentBatchId = "";
 
-      if (files.length === 1) {
+      if (run.jobs.length === 1) {
         const uploadForm = new FormData();
-        uploadForm.append("file", files[0]);
+        uploadForm.append("file", run.jobs[0].file);
         const uploadRes = await apiJson(`${API_BASE}/upload`, {
           method: "POST",
           body: uploadForm
@@ -5448,27 +5632,16 @@
           method: "POST",
           body: parseForm
         });
-        if (run === activeRun) currentTaskIds = [uploadRes.task_id];
+        if (run === activeRun) {
+          run.jobs[0].task_id = uploadRes.task_id;
+          currentTaskIds = [uploadRes.task_id];
+        }
       } else {
-        const batchForm = new FormData();
-        files.forEach(file => batchForm.append("files", file));
-        appendLLMConfigToFormData(batchForm, mode);
-        batchForm.append("user_requirement", prompt);
-        if (styleFile) {
-          batchForm.append("template_file", styleFile);
-        }
-
-        const batchRes = await apiJson(`${API_BASE}/llm/parse/batch`, {
-          method: "POST",
-          body: batchForm
-        });
-
-        if (run !== activeRun) return;
-        if (!Array.isArray(batchRes?.tasks) || !batchRes.tasks.length || batchRes.tasks.some(item => !item?.task_id)) {
-          throw ui.error("服务未返回有效的批量任务编号。", "The server returned invalid batch task IDs.");
-        }
-        currentTaskIds = batchRes.tasks.map(item => item.task_id);
-        currentBatchId = batchRes.batch_id || "";
+        run.batchOptions = new FormData();
+        appendLLMConfigToFormData(run.batchOptions, mode);
+        run.batchOptions.append("user_requirement", prompt);
+        if (styleFile) run.batchOptions.append("template_file", styleFile);
+        await submitBatch(run, run.jobs);
       }
     }
 
@@ -8924,6 +9097,7 @@
       }
 
       simpleExportBtn.disabled = !hasTask || Boolean(activeRun?.exporting);
+      proExportBtn.disabled = simpleExportBtn.disabled;
       if (outputDownloadBtn) outputDownloadBtn.disabled = simpleExportBtn.disabled;
       if (outputOpenBtn) outputOpenBtn.disabled = !hasTask || !currentDownloadUrl;
       if (outputCopyLinkBtn) outputCopyLinkBtn.disabled = !hasTask || !currentDownloadUrl;
@@ -8939,7 +9113,7 @@
       run.exporting = true;
       try {
         updateOutputPanelState("正在生成下载链接...");
-        await buildDownloadUrl(activeOutputMode || currentMode(), format);
+        await buildDownloadUrl(activeOutputMode || currentMode(), format, false);
         if (run !== activeRun) return;
         if (!currentDownloadUrl) {
           alert(ui.text("当前没有可导出的结果。"));
@@ -8983,12 +9157,12 @@
       }
     }
 
-    async function buildDownloadUrl(mode, requestedFormat = "auto") {
+    async function buildDownloadUrl(mode, requestedFormat = "auto", loadPreview = true) {
       if (!hasExportableResults()) return;
       const run = activeRun;
       const requested = normalizeOutputFormat(requestedFormat);
       const resolvedFormat = resolveRequestedOutputFormat(requested);
-      const styleFile = activeOutputTemplateFile || state[mode].styleFile || null;
+      const styleFile = activeOutputTemplateFile;
       const outputTemplateKind = styleFile ? assertSupportedOutputTemplate(styleFile) : activeOutputTemplateKind;
       updateExportButtonByTemplate(styleFile, outputTemplateKind);
 
@@ -9007,6 +9181,7 @@
         const downloadUrl = res?.download_url ? `${API_BASE}${res.download_url}` : "";
         assertDownloadUrlMatchesTemplate(downloadUrl, outputTemplateKind, styleFile);
         currentDownloadUrl = downloadUrl;
+        showExportNotice(res.export_summary ? exportSummaryMessage(res.export_summary) : null);
       } else if (requested === "auto" && !styleFile && outputTemplateKind === "docx_default") {
         currentDownloadUrl = buildDirectExportUrl("docx");
       } else {
@@ -9018,10 +9193,105 @@
       updateOutputPanelState();
 
       const generatedFilename = parseDownloadFilename(currentDownloadUrl);
-      if (body.classList.contains("pro-mode") && generatedFilename && canLoadResultInDocEditor(generatedFilename)) {
+      if (loadPreview && body.classList.contains("pro-mode") && generatedFilename && canLoadResultInDocEditor(generatedFilename)) {
         await loadCurrentResultIntoDocEditor({ silent: true });
       }
     }
+
+    function taskSucceeded(job) {
+      return job.result?.status === "parsed" || job.result?.status === "completed";
+    }
+
+    function taskFailed(job) {
+      return job.result?.status === "error";
+    }
+
+    function taskFailureReason(result) {
+      if (result.readError) return ui.text(result.readError);
+      let details = result.details;
+      if (typeof details === "string") {
+        try { details = JSON.parse(details); } catch (_) { /* Plain text from older workers. */ }
+      }
+      const reason = details?.error || details?.message || (typeof details === "string" && details);
+      return documentErrorText(reason || result.message || "Unknown error");
+    }
+
+    function refreshBatchFeedback() {
+      const jobs = activeRun?.jobs || [];
+      const show = jobs.length > 1 && jobs.every(job => job.task_id) && runState !== "idle";
+      batchFeedback.classList.toggle("hidden", !show);
+      if (!show) {
+        ui.set(batchSummary, "");
+        batchFailures.textContent = "";
+        batchActions.classList.add("hidden");
+        retryFailedBtn.disabled = exportSuccessfulBtn.disabled = true;
+        return;
+      }
+      const failed = jobs.filter(taskFailed);
+      const count = jobs.filter(taskSucceeded).length;
+      const pending = jobs.length - count - failed.length;
+      const review = runState === "error" && !pending && failed.length > 0;
+      const scope = runState === "done" && failed.length > 0;
+      ui.set(batchSummary, scope
+        ? ui.msg(`仅导出成功的 ${count} 个文件，已排除 ${failed.length} 个失败文件。`, `Export includes only ${ui.count(count, "successful file")}. Failed files excluded: ${failed.length}.`)
+        : ui.msg(`共 ${jobs.length} 个文件，成功 ${count} 个，失败 ${failed.length} 个，待完成 ${pending} 个。`, `${ui.count(jobs.length, "file")} · ${count} succeeded · ${failed.length} failed · ${pending} pending`));
+      batchFailures.textContent = failed.map(job => `${job.file.name} — ${taskFailureReason(job.result)}`).join("\n");
+      batchActions.classList.toggle("hidden", !review);
+      retryFailedBtn.disabled = !review;
+      exportSuccessfulBtn.disabled = !review || !count;
+      exportSuccessfulBtn.classList.toggle("hidden", !count);
+      ui.set(exportSuccessfulBtn, ui.msg(`仅导出成功的 ${count} 个文件`, `Export only ${ui.count(count, "successful file")}`));
+    }
+
+    for (const id of ["languageSelect", "llmGatewayLanguageSelect"]) {
+      document.getElementById(id).addEventListener("change", refreshBatchFeedback);
+    }
+
+    retryFailedBtn.addEventListener("click", async () => {
+      if (runState !== "error" || retryFailedBtn.disabled || !activeRun?.batchOptions) return;
+      const run = { ...activeRun, timer: null, pauseVersion: 0 };
+      activeRun = run;
+      runState = "running";
+      progress = 0;
+      refreshProgress();
+      try {
+        // A failed GET does not mean parsing failed. Recheck its existing ID.
+        const failed = run.jobs.filter(job => taskFailed(job) && !job.result.readError);
+        if (failed.length) await submitBatch(run, failed);
+        if (run !== activeRun) return;
+        for (const job of run.jobs) {
+          if (job.result?.readError) job.result = null;
+        }
+        pollTasks(run.mode, run);
+      } catch (error) {
+        if (run !== activeRun) return;
+        runState = "error";
+        refreshProgress();
+        alert(ui.text(ui.failure("重试提交失败", "Could not retry failed files", error)));
+      }
+    });
+
+    function publishResults(run, jobs) {
+      currentTaskIds = jobs.map(job => job.task_id);
+      currentResults = jobs.map(({ task_id, result }) => ({ task_id, result }));
+      renderResults();
+      progress = 100;
+      runState = "done";
+      refreshProgress();
+      if (currentMode() === "pro") showPanel("tracePanel");
+    }
+
+    exportSuccessfulBtn.addEventListener("click", async () => {
+      if (runState !== "error" || exportSuccessfulBtn.disabled || !activeRun?.batchOptions) return;
+      const run = activeRun;
+      try {
+        currentBatchId = "";
+        publishResults(run, run.jobs.filter(taskSucceeded));
+        await handleOutputDownload("auto");
+      } catch (error) {
+        if (run === activeRun) alert(ui.text(ui.failure("导出失败", "Export failed", error)));
+      }
+    });
 
     function stopTracking() {
       if (runState !== "running" && runState !== "paused") return;
@@ -9034,7 +9304,7 @@
     }
 
     function pollTasks(mode, run) {
-      progress = 5;
+      progress = Math.max(5, Math.round(run.jobs.filter(taskSucceeded).length / run.jobs.length * 100));
       refreshProgress();
 
       let pending = false;
@@ -9046,63 +9316,50 @@
         const stale = () => run !== activeRun || pauseVersion !== run.pauseVersion;
 
         try {
-          const settled = await Promise.all(currentTaskIds.map(async (taskId) => {
-            const result = await apiJson(`${API_BASE}/task/${taskId}/result`);
-            return { task_id: taskId, result };
+          const results = await Promise.all(run.jobs.map(async job => {
+            if (job.result) return job.result;
+            try {
+              const result = await apiJson(`${API_BASE}/task/${encodeURIComponent(job.task_id)}/result`);
+              if (!["processing", "parsed", "completed", "error", "cancelled"].includes(result?.status)) {
+                throw ui.error("服务未返回有效的任务状态。", "The server returned an invalid task status.");
+              }
+              return result;
+            } catch (error) {
+              if (!run.batchOptions) throw error;
+              if (error.status === 404) return { status: "error", message: "Task not found." };
+              return { status: "error", readError: ui.failure("读取任务结果失败", "Could not read result", error) };
+            }
           }));
 
           if (stale()) return;
-          if (settled.some(item => item.result.status === "cancelled")) {
+          if (results.some(result => result.status === "cancelled")) {
             stopTracking();
             return;
           }
 
-          const total = settled.length;
-          let doneCount = 0;
-          let errorCount = 0;
-
-          settled.forEach(item => {
-            const status = item.result.status;
-            if (status === "parsed" || status === "completed") doneCount += 1;
-            if (status === "error") errorCount += 1;
+          // Cache only terminal responses, after the stale-response check.
+          results.forEach((result, index) => {
+            if (["parsed", "completed", "error"].includes(result.status)) run.jobs[index].result = result;
           });
-
-          if (errorCount > 0) {
+          const doneCount = run.jobs.filter(taskSucceeded).length;
+          const failed = run.jobs.filter(taskFailed);
+          const total = run.jobs.length;
+          progress = Math.max(10, Math.min(99, Math.round((doneCount / total) * 100)));
+          if (failed.length && doneCount + failed.length === total) {
             clearInterval(run.timer);
             runState = "error";
             refreshProgress();
-
-            const firstErrorItem = settled.find(item => item.result.status === "error");
-            let errMsg = "未知错误";
-
-            try {
-              const details = firstErrorItem?.result?.details;
-              if (typeof details === "string") {
-                const parsed = JSON.parse(details);
-                errMsg = parsed.error || details;
-              } else if (details && typeof details === "object") {
-                errMsg = details.error || JSON.stringify(details);
-              }
-            } catch (e) {
-              errMsg = firstErrorItem?.result?.details || "未知错误";
-            }
-
-            alert(ui.text(ui.failure("解析失败", "Parsing failed", errMsg)));
+            if (total === 1) alert(ui.text(ui.failure("解析失败", "Parsing failed", taskFailureReason(failed[0].result))));
+            else batchFeedback.scrollIntoView?.({ block: "nearest" });
             return;
           }
 
-          progress = Math.max(10, Math.min(99, Math.round((doneCount / total) * 100)));
           refreshProgress();
 
           if (doneCount === total) {
             clearInterval(run.timer);
-            currentResults = settled;
-            renderResults();
-            progress = 100;
-            runState = "done";
             run.exporting = true;
-            refreshProgress();
-            if (mode === "pro") showPanel("tracePanel");
+            publishResults(run, run.jobs);
             try {
               await buildDownloadUrl(mode);
               if (!stale() && mode === "pro") await retainSuccessfulHistoryFiles();
@@ -9263,8 +9520,12 @@
         alert(ui.text("请先提交文件。"));
         return;
       }
+      if (files.length > 1 && isDocxTemplateFile(state[mode].styleFile)) {
+        alert(ui.choose("批量填充仅支持 Excel 模板。请选择 .xlsx 模板，或移除模板后直接导出。", "Batch filling requires an Excel template. Select an .xlsx template or remove the template for direct export."));
+        return;
+      }
 
-      const run = { pauseVersion: 0 };
+      const run = { pauseVersion: 0, mode, jobs: files.map(file => ({ file, task_id: "", result: null })) };
       activeRun = run;
       try {
         extractionStarted = true;
@@ -9326,6 +9587,7 @@
     });
 
     simpleExportBtn.addEventListener("click", () => handleOutputDownload("auto"));
+    proExportBtn.addEventListener("click", () => handleOutputDownload("auto"));
 
     if (outputFormatSelect) {
       outputFormatSelect.addEventListener("change", () => setOutputFormat(outputFormatSelect.value));

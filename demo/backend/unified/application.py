@@ -94,11 +94,11 @@ def __dir__():
 
 # ==================== UNIFIED PUBLIC ROUTER ====================
 from fastapi import UploadFile, File, Form, Depends, BackgroundTasks, HTTPException, Body, Request, Response
-from backend.api_security import LOCAL_SESSION_COOKIE, LOCAL_SESSION_PATH, create_app
-from backend.database import BatchResult
+from backend.api_security import EXPORT_SUMMARY_HEADER, LOCAL_SESSION_COOKIE, LOCAL_SESSION_PATH, create_app
+from backend.database import BatchResult, create_parse_tasks
 from backend.file_storage import (
     download_history_file, history_dir as _history_base_dir, history_files, history_path,
-    is_raw_debug_file, safe_filename, stored_history_path,
+    is_raw_debug_file, safe_filename, store_sources, stored_history_path, validate_upload, TEMPLATE_TYPES,
 )
 from backend.local_config import PROJECT_ROOT, delete_model_settings, save_provider
 from backend.model_endpoint import model_http_client, validate_base_url
@@ -106,6 +106,7 @@ from backend.parser import DocumentReadError, read_text_file
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 from pathlib import Path
+from collections import Counter
 from copy import copy
 import os
 import ntpath
@@ -299,7 +300,10 @@ def _task_source_filename(task_id: str, db: Session) -> str:
 
 
 def _backend_for_single_parse(task_id: str, template_file: UploadFile | None, db: Session):
-    source_name = _task_source_filename(task_id, db)
+    return _backend_for_source(_task_source_filename(task_id, db), template_file)
+
+
+def _backend_for_source(source_name: str, template_file: UploadFile | None):
     if use_main_docx(template_file) or (is_docx(source_name) and not use_main_pdf(template_file)):
         return main_docx
     if use_main_pdf(template_file) or is_pdf(source_name):
@@ -308,12 +312,9 @@ def _backend_for_single_parse(task_id: str, template_file: UploadFile | None, db
 
 
 def _backend_for_batch_parse(files: list[UploadFile], template_file: UploadFile | None):
-    names = [str(getattr(file, "filename", "") or "") for file in (files or [])]
-    if use_main_docx(template_file) or (names and all(is_docx(name) for name in names) and not use_main_pdf(template_file)):
-        return main_docx
-    if use_main_pdf(template_file) or any(is_pdf(name) for name in names):
-        return _require_main_pdf()
-    return main_excel
+    """Return the common adapter, or None for a batch requiring multiple adapters."""
+    adapters = {_backend_for_source(file.filename, template_file) for file in files}
+    return next(iter(adapters)) if len(adapters) == 1 else None
 
 
 def normalize_label(text) -> str:
@@ -920,6 +921,19 @@ async def batch_parse_documents(
         api_key=api_key,
     )
     backend = _backend_for_batch_parse(files, template_file)
+    if backend is None:
+        # Keep upload validation and task creation atomic. Routing by source
+        # ensures retrying just one file uses the same parser as the first run.
+        engine = _a23_resolve_backend_engine(effective_model)
+        tasks = []
+        with store_sources(files, template_file) as (sources, shared_template_path):
+            create_parse_tasks(db, sources, "processing", result_json="")
+            for task_id, name, path in sources:
+                worker = _backend_for_source(name, template_file).background_parse_task
+                background_tasks.add_task(worker, task_id, path, engine, user_requirement, shared_template_path)
+                tasks.append({"task_id": task_id, "filename": name})
+        return {"message": f"Files received and queued for processing: {len(tasks)}.",
+                "batch_id": uuid.uuid4().hex[:12], "tasks": tasks}
     return await backend.batch_parse_documents(
         background_tasks=background_tasks,
         files=files,
@@ -1116,31 +1130,109 @@ async def export_docx(task_id: str, db: Session = Depends(main_excel.get_db)):
     )
 
 
+# Both export formats use XML. Only inspect text that will be written, not the
+# (potentially large) source document and trace metadata in the same record.
+_INVALID_OFFICE_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def _invalid_office_text(value) -> bool:
+    return isinstance(value, str) and _INVALID_OFFICE_TEXT.search(value) is not None
+
+
+def _export_task_data(task) -> tuple[dict | None, str]:
+    """Accept only complete, usable records. Never export stale results on retry."""
+    if task is None:
+        return None, "missing"
+    status = (task.status or "").lower()
+    if status not in {"parsed", "completed"}:
+        return None, {"error": "failed", "cancelled": "cancelled"}.get(status, "not_ready")
+    if not task.result_json:
+        return None, "empty_result"
+    try:
+        data = json.loads(task.result_json)
+    except (ValueError, TypeError, RecursionError):
+        return None, "invalid_result"
+    if not isinstance(data, dict) or _invalid_office_text(task.file_name or task.task_id):
+        return None, "invalid_result"
+
+    if data.get("mode") == "rows":
+        rows = data.get("rows")
+        if not rows and data.get("preview_rows"):
+            if not isinstance(data["preview_rows"], list):
+                return None, "invalid_result"
+            # Preview-only results must still block the entire export with 409.
+            main_excel.get_full_rows_or_error(data)
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            return None, "invalid_result"
+        columns = data.get("columns") or data.get("template_headers") or _docx_union_columns(rows)
+        if not isinstance(columns, list) or any(not isinstance(col, str) or _invalid_office_text(col) for col in columns):
+            return None, "invalid_result"
+        if not rows:
+            return None, "empty_result"
+        selected = set(columns)
+        if all(selected.isdisjoint(row) for row in rows):
+            return None, "invalid_result"
+        if any(_invalid_office_text(value) for row in rows for key, value in row.items() if key in selected):
+            return None, "invalid_result"
+    else:
+        fields = data.get("fields")
+        if not isinstance(fields, dict):
+            return None, "invalid_result"
+        if not fields:
+            return None, "empty_result"
+        for name, info in fields.items():
+            if isinstance(info, dict):
+                values = (info.get("value"), info.get("source_file"), info.get("quote"))
+            else:
+                values = (info,)
+            if _invalid_office_text(name) or any(map(_invalid_office_text, values)):
+                return None, "invalid_result"
+    return data, ""
+
+
+def _export_headers(summary: dict) -> dict:
+    return {EXPORT_SUMMARY_HEADER: json.dumps(summary, separators=(",", ":"))}
+
+
+def _batch_export_data(task_ids: str, db: Session) -> tuple[list[tuple[str, dict]], dict]:
+    ids = _normalize_task_ids_value(task_ids)
+    if not ids:
+        raise HTTPException(status_code=400, detail="No task IDs provided.")
+    model = main_excel.ParseTask
+    tasks = {task.task_id: task for task in db.query(model).filter(model.task_id.in_(ids))}
+    results = []
+    reasons = Counter()
+    items = []
+    for index, task_id in enumerate(ids, 1):
+        task = tasks.get(task_id)
+        data, reason = _export_task_data(task)
+        if reason:
+            reasons[reason] += 1
+            # Bound the header even for legacy clients with very large batches.
+            # Positions refer to the ordered, deduplicated input. No file names,
+            # raw errors or user-provided IDs are copied into HTTP headers.
+            if len(items) < 50:
+                items.append({"index": index, "reason": reason})
+        else:
+            results.append((task.file_name or task_id, data))
+
+    summary = {"requested": len(ids), "exported": len(results), "skipped": len(ids) - len(results),
+               "reasons": dict(reasons), "items": items}
+    if not results:
+        raise HTTPException(404, detail={"message": "No valid extracted data found.", "summary": summary},
+                            headers=_export_headers(summary))
+    return results, summary
+
+
 @app.get("/export/word/batch")
 @app.get("/export/docx/batch")
 async def export_docx_batch(task_ids: str, db: Session = Depends(main_excel.get_db)):
-    id_list = [item.strip() for item in str(task_ids or "").split(",") if item.strip()]
-    if not id_list:
-        raise HTTPException(status_code=400, detail="No task IDs provided.")
-
+    results, summary = _batch_export_data(task_ids, db)
     document = docx.Document()
-    found = 0
-    for task_id in id_list:
-        task = db.query(main_excel.ParseTask).filter(main_excel.ParseTask.task_id == task_id).first()
-        if not task or not task.result_json:
-            continue
-        try:
-            saved_data = json.loads(task.result_json)
-        except Exception:
-            saved_data = {}
-        title = getattr(task, "file_name", "") or task_id
-        if found > 0:
+    for index, (title, saved_data) in enumerate(results):
+        if index:
             document.add_page_break()
         _add_result_table_to_docx(document, saved_data, title=title)
-        found += 1
-
-    if found == 0:
-        raise HTTPException(status_code=404, detail="No valid extracted data found.")
 
     batch_id = uuid.uuid4().hex[:8]
     output_path = history_path(f"Batch_Export_{batch_id}.docx")
@@ -1148,22 +1240,16 @@ async def export_docx_batch(task_ids: str, db: Session = Depends(main_excel.get_
     return FileResponse(
         str(output_path),
         filename=output_path.name,
+        headers=_export_headers(summary),
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     )
 
 
 
-def _task_result_to_rows(saved_data: dict, task_name: str = "") -> tuple[list[str], list[dict]]:
-    if not isinstance(saved_data, dict):
-        return [], []
+def _task_result_to_rows(saved_data: dict) -> tuple[list[str], list[dict]]:
     if saved_data.get("mode") == "rows":
-        # A filter may legitimately produce zero rows. A preview without the
-        # full data must block the export, as it does for a single workbook.
-        rows = []
-        if saved_data.get("rows") or saved_data.get("preview_rows"):
-            rows = [row for row in main_excel.get_full_rows_or_error(saved_data) if isinstance(row, dict)]
-        columns = saved_data.get("columns") or _docx_union_columns(rows)
-        columns = [str(c).strip() for c in columns if str(c).strip()] or _docx_union_columns(rows)
+        rows = saved_data["rows"]
+        columns = saved_data.get("columns") or saved_data.get("template_headers") or _docx_union_columns(rows)
         return columns, rows
     fields = saved_data.get("fields", {})
     if isinstance(fields, dict) and fields:
@@ -1178,39 +1264,23 @@ def _task_result_to_rows(saved_data: dict, task_name: str = "") -> tuple[list[st
 
 
 def _export_task_ids_to_excel_response(task_ids: str, db: Session):
-    id_list = _normalize_task_ids_value(task_ids)
-    if not id_list:
-        raise HTTPException(status_code=400, detail="No task IDs provided.")
-
-    all_columns: list[str] = []
+    results, summary = _batch_export_data(task_ids, db)
+    all_columns = {}
     all_rows: list[dict] = []
-    for task_id in id_list:
-        task = db.query(main_excel.ParseTask).filter(main_excel.ParseTask.task_id == task_id).first()
-        if not task or not getattr(task, "result_json", None):
-            continue
-        try:
-            saved_data = json.loads(task.result_json)
-        except Exception:
-            continue
-        columns, rows = _task_result_to_rows(saved_data, getattr(task, "file_name", "") or task_id)
-        for col in columns:
-            if col not in all_columns:
-                all_columns.append(col)
+    for _, saved_data in results:
+        columns, rows = _task_result_to_rows(saved_data)
+        all_columns.update(dict.fromkeys(columns))
         for row in rows:
             all_rows.append({col: row.get(col, "") for col in columns})
 
-    if not all_rows:
-        raise HTTPException(status_code=404, detail="No valid extracted data found.")
-
-    if not all_columns:
-        all_columns = _docx_union_columns(all_rows)
-    df = pd.DataFrame([{col: row.get(col, "") for col in all_columns} for row in all_rows], columns=all_columns)
+    df = pd.DataFrame(all_rows, columns=list(all_columns), dtype=object)
     output_name = f"Batch_Export_{uuid.uuid4().hex[:8]}.xlsx"
     output_path = history_path(output_name)
     df.to_excel(output_path, index=False)
     return FileResponse(
         str(output_path),
         filename=output_name,
+        headers=_export_headers(summary),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 
@@ -2462,6 +2532,17 @@ async def batch_auto_fill_template(
     template_file: UploadFile = File(...),
     db: Session = Depends(main_excel.get_db)
 ):
+    validate_upload(template_file, TEMPLATE_TYPES)
     if use_main_docx(template_file):
-        return await main_docx.batch_auto_fill_template(task_ids=task_ids, template_file=template_file, db=db)
-    return await main_excel.batch_auto_fill_template(task_ids=task_ids, template_file=template_file, db=db)
+        raise HTTPException(400, "Batch templates must be .xlsx files.")
+    results, summary = _batch_export_data(task_ids, db)
+    payloads = [data for _, data in results]
+    # When any input has rows, the template writer uses row mode. Preserve
+    # field-only tasks by projecting them into the same sequence.
+    if any(item.get("mode") == "rows" for item in payloads):
+        for data in payloads:
+            if data.get("mode") != "rows":
+                columns, rows = _task_result_to_rows(data)
+                data.update(mode="rows", columns=columns, rows=rows)
+    result = main_excel.fill_batch_template(payloads, template_file)
+    return {**result, "export_summary": summary}

@@ -16,7 +16,7 @@ del _shared_name
 from fastapi import UploadFile as pdf_UploadFile, File as pdf_File, Form as pdf_Form, Depends as pdf_Depends, HTTPException as pdf_HTTPException, BackgroundTasks as pdf_BackgroundTasks
 from backend.api_security import create_app
 from backend import file_storage as storage
-from backend.parser import DocumentReadError, require_document_text
+from backend.parser import DocumentReadError
 from backend.llm_gateway import build_openai_client, public_task_result, redact_model_text, task_result_json
 from backend.model_endpoint import model_request_errors
 from fastapi.responses import FileResponse as pdf_FileResponse, Response as pdf_Response
@@ -54,74 +54,71 @@ def pdf_make_test_file_path(prefix: str, original_filename: str) -> str:
 def pdf_test_file_path(filename: str) -> str:
     return str(storage.history_path(filename))
 
-def pdf__read_file_for_langchain(file_path: str) -> str:
-    """Best-effort text extraction for fallback mode."""
-    ext = pdf_os.path.splitext(str(file_path))[1].lower()
-    if ext not in {'.docx', '.pdf'}:
-        return excel__read_file_for_langchain(file_path)
+pdf_READ_ERROR = 'Could not read the PDF. Check that it is valid and not password-protected, then upload it again.'
+
+
+def pdf__page_text(page) -> str:
+    """Retry without the layout heuristic when it fails or returns only spacing."""
+    for options in ({'layout': True}, {}):
+        try:
+            text = page.extract_text(**options) or ''
+        except Exception:
+            continue
+        if text.strip():
+            return text
+    return ''
+
+
+def pdf__page_content(page, page_idx: int, total_pages: int) -> str:
+    """Share readable content and original page numbers across both model passes."""
+    parts = []
+    text = pdf__page_text(page).strip()
+    if text:
+        parts.extend(['【文本】', text])
     try:
-        if ext == '.docx':
-            doc = pdf_docx.Document(file_path)
-            parts = [p.text for p in doc.paragraphs if str(p.text).strip()]
-            for table in doc.tables:
-                for row in table.rows:
-                    cells = [cell.text.strip() for cell in row.cells]
-                    if any(cells):
-                        parts.append(' | '.join(cells))
-            return require_document_text('\n'.join(parts))
-        if ext == '.pdf':
-            import pdfplumber
-            MAX_PDF_CHARS = 100000
-            chunks = ['【PDF解析说明】以下内容来自 pdfplumber 提取，[结构化表格]区域为精确行列数据，请以表格区域为准，忽略普通文本因排版错乱产生的重复数据。\n']
-            total_chars = 0
-            has_content = False
-            with pdfplumber.open(file_path) as pdf:
-                total_pages = len(pdf.pages)
-                chunks.append(f'【总页数：{total_pages}】\n')
-                for page_idx, page in enumerate(pdf.pages, start=1):
-                    if total_chars >= MAX_PDF_CHARS:
-                        chunks.append(f'\n[... 内容已截断，共 {total_pages} 页，已读取 {page_idx - 1} 页 ...]')
-                        break
-                    page_chunks: pdf_List[str] = []
-                    page_chunks.append(f'\n[--- 第 {page_idx} 页 / 共 {total_pages} 页 ---]')
-                    text_content = ''
-                    try:
-                        text_content = page.extract_text(layout=True) or page.extract_text() or ''
-                    except Exception:
-                        try:
-                            text_content = page.extract_text() or ''
-                        except Exception:
-                            pass
-                    if text_content and text_content.strip():
-                        has_content = True
-                        page_chunks.append('【文本】')
-                        page_chunks.append(text_content.strip())
-                    try:
-                        tables = page.extract_tables()
-                        if tables:
-                            page_chunks.append(f'\n--- [第 {page_idx} 页 结构化表格] ---')
-                            for table in tables:
-                                if not table:
-                                    continue
-                                for row in table:
-                                    cells = [str(c).strip() if c is not None else '' for c in row]
-                                    non_empty = [c for c in cells if c]
-                                    if non_empty:
-                                        has_content = True
-                                        page_chunks.append(' | '.join(cells))
-                            page_chunks.append('---')
-                    except Exception as e:
-                        pdf_logger.warning(f'PDF page {page_idx} table extraction failed: {e}')
-                    page_text = '\n'.join(page_chunks)
-                    total_chars += len(page_text)
-                    chunks.append(page_text)
-            if not has_content:
-                raise DocumentReadError('No readable text or tables found in the PDF. Run OCR on scanned pages and upload it again.')
-            return '\n'.join(chunks)
-    except DocumentReadError:
-        raise
-    except Exception as e:
-        raise DocumentReadError('Could not read the document. Check the file and upload it again.') from e
+        tables = page.extract_tables() or []
+    except Exception:
+        pdf_logger.debug('PDF table extraction failed on page %s.', page_idx)
+        tables = []
+    for table_idx, table in enumerate(tables, start=1):
+        lines = []
+        for row in table or []:
+            cells = [str(c).strip() if c is not None else '' for c in row or []]
+            if any(cells):
+                lines.append(' | '.join(cells))
+        if lines:
+            parts.append(f'--- [第 {page_idx} 页 结构化表格] [表格 {table_idx}] ---')
+            parts.extend(lines)
+            parts.append('---')
+    if not parts:
+        return ''
+    return '\n'.join([f'[--- 第 {page_idx} 页 / 共 {total_pages} 页 ---]', *parts])
+
+
+def pdf__read_file_for_langchain(file_path: str) -> str:
+    """Read document content without sending empty pages or extraction errors."""
+    if pdf_os.path.splitext(str(file_path))[1].lower() != '.pdf':
+        return excel__read_file_for_langchain(file_path)
+    import pdfplumber
+    chunks = []
+    total_chars = 0
+    try:
+        with pdfplumber.open(file_path) as pdf:
+            total_pages = len(pdf.pages)
+            for page_idx, page in enumerate(pdf.pages, start=1):
+                if total_chars >= 100000:
+                    chunks.append(f'[... 内容已截断，共 {total_pages} 页，已读取 {page_idx - 1} 页 ...]')
+                    break
+                content = pdf__page_content(page, page_idx, total_pages)
+                if content:
+                    chunks.append(content)
+                    total_chars += len(content)
+    except Exception as exc:
+        raise DocumentReadError(pdf_READ_ERROR) from exc
+    if not chunks:
+        raise DocumentReadError('No readable text or tables found in the PDF. Run OCR on scanned pages and upload it again.')
+    instruction = '【PDF解析说明】以下内容来自 pdfplumber 提取，[结构化表格]区域为精确行列数据，请以表格区域为准，忽略普通文本因排版错乱产生的重复数据。'
+    return '\n\n'.join([instruction, f'【总页数：{total_pages}】', *chunks])
 
 def pdf__llm_model_kwargs(engine_name: str) -> dict:
     from backend.llm_gateway import model_kwargs_from_engine
@@ -134,7 +131,7 @@ def pdf__analyze_document_with_openai_sdk(file_path: str, engine_name: str, user
     document_text = pdf__read_file_for_langchain(file_path)
     client, model_kwargs = build_openai_client(engine_name)
     with client, model_request_errors():
-        response = client.chat.completions.create(model=model_kwargs['model'], temperature=0, max_tokens=int(pdf_os.getenv('LLM_MAX_TOKENS', '4096')), messages=[{'role': 'system', 'content': '你是PDF文档结构化信息抽取助手。严格遵循用户要求，只输出最终的 JSON 结果，不要多余解释。'}, {'role': 'user', 'content': f'用户要求：\n{user_requirement}\n\n文件路径：{file_path}\n\n文档内容：\n{document_text[:120000]}'}])
+        response = client.chat.completions.create(model=model_kwargs['model'], temperature=0, max_tokens=int(pdf_os.getenv('LLM_MAX_TOKENS', '4096')), messages=[{'role': 'system', 'content': '你是PDF文档结构化信息抽取助手。严格遵循用户要求，只输出最终的 JSON 结果，不要多余解释。'}, {'role': 'user', 'content': f'用户要求：\n{user_requirement}\n\n文件名：{pdf_os.path.basename(file_path)}\n\n文档内容：\n{document_text[:120000]}'}])
     return redact_model_text(response.choices[0].message.content or '', model_kwargs)
 
 def pdf__is_primary_unsupported_error(raw: str) -> bool:
@@ -181,7 +178,7 @@ def pdf_analyze_document(file_path: str, engine: str='DeepSeek', user_requiremen
         raise
     except Exception as primary_err:
         primary_err_msg = str(primary_err)
-        pdf_logger.exception('Primary analyze_document failed, switching to openai-sdk fallback')
+        pdf_logger.debug('Switching to the OpenAI SDK parser (%s).', type(primary_err).__name__)
     try:
         return pdf__analyze_document_with_openai_sdk(file_path=file_path, engine_name=engine, user_requirement=user_requirement)
     except DocumentReadError:
@@ -549,7 +546,7 @@ def pdf_extract_pdf_rows(file_path: str, max_rows: int=None) -> dict:
                         header_row: pdf_List[str] = []
                         data_start = 0
                         for i, row in enumerate(table):
-                            cells = [str(c).strip() if c else '' for c in row]
+                            cells = [str(c).strip() if c is not None else '' for c in row or []]
                             non_empty = [c for c in cells if c]
                             if len(non_empty) >= 2:
                                 header_row = cells
@@ -564,14 +561,14 @@ def pdf_extract_pdf_rows(file_path: str, max_rows: int=None) -> dict:
                         for row in table[data_start:]:
                             if max_rows is not None and len(all_rows) >= max_rows:
                                 break
-                            cells = [str(c).strip() if c else '' for c in row]
+                            cells = [str(c).strip() if c is not None else '' for c in row or []]
                             row_dict = {h: v for h, v in zip(header_row, cells) if h}
                             if any((v for v in row_dict.values())):
                                 all_rows.append(row_dict)
                 except Exception:
                     continue
-    except Exception as e:
-        return {'mode': 'rows', 'columns': [], 'rows': [], 'source_file_type': 'pdf', 'error': str(e)}
+    except Exception:
+        return {'mode': 'rows', 'columns': [], 'rows': [], 'source_file_type': 'pdf', 'error': pdf_READ_ERROR}
     return {'mode': 'rows', 'columns': columns_order, 'rows': all_rows, 'source_file_type': 'pdf'}
 
 def pdf__trace_norm(value: pdf_Any) -> str:
@@ -611,11 +608,7 @@ def pdf_build_pdf_source_trace(file_path: str, filename: str) -> pdf_Dict[str, p
         for page_idx, page in enumerate(pdf.pages, start=1):
             page_obj: pdf_Dict[str, pdf_Any] = {'page': page_idx, 'text_blocks': [], 'tables': []}
             section_parts = [f'<section class="trace-source-sheet trace-source-pdf-page" data-source-page="{page_idx}">', f'<h3>Page {page_idx} of {total_pages}</h3>']
-            try:
-                raw_text = page.extract_text(layout=True) or page.extract_text() or ''
-            except Exception as exc:
-                raw_text = ''
-                pdf_logger.debug('PDF trace text extraction failed on page %s: %s', page_idx, exc)
+            raw_text = pdf__page_text(page)
             lines = []
             for line in str(raw_text or '').splitlines():
                 line = line.strip()
@@ -635,9 +628,9 @@ def pdf_build_pdf_source_trace(file_path: str, filename: str) -> pdf_Dict[str, p
                 section_parts.append('</div>')
             try:
                 tables = page.extract_tables() or []
-            except Exception as exc:
+            except Exception:
                 tables = []
-                pdf_logger.debug('PDF trace table extraction failed on page %s: %s', page_idx, exc)
+                pdf_logger.debug('PDF trace table extraction failed on page %s.', page_idx)
             for table_idx, table in enumerate(tables, start=1):
                 if not table:
                     continue
@@ -874,9 +867,9 @@ def pdf_attach_pdf_trace_to_result(result: pdf_Dict[str, pdf_Any], file_path: st
         result['source_document'] = bundle.get('source_document', {})
         result['trace_items'] = pdf_build_pdf_trace_items_for_result(result, source_trace, filename)
         result['pdf_trace_diagnostics'] = {'version': 'v6-text-table-provenance', 'enabled': True, 'page_count': source_trace.get('page_count', 0), 'trace_item_count': len(result.get('trace_items', []) or []), 'html_truncated': bool(source_trace.get('html_truncated'))}
-    except Exception as exc:
-        pdf_logger.exception('PDF trace build failed: %s', exc)
-        result.setdefault('pdf_trace_diagnostics', {'enabled': True, 'error': str(exc)[:800]})
+    except Exception:
+        pdf_logger.warning('Could not generate the PDF source preview.')
+        result.setdefault('pdf_trace_diagnostics', {'enabled': True, 'error': 'Could not generate the source preview.'})
     return result
 
 def pdf_extract_template_headers_from_pdf(template_path: str) -> pdf_Dict[str, pdf_Any]:
@@ -1564,29 +1557,9 @@ def pdf__extract_pdf_pages_for_completeness(file_path: str) -> pdf_List[pdf_Dict
     with pdfplumber.open(file_path) as pdf:
         total_pages = len(pdf.pages)
         for page_idx, page in enumerate(pdf.pages, start=1):
-            parts = [f'[--- 第 {page_idx} 页 / 共 {total_pages} 页 ---]']
-            try:
-                page_text = page.extract_text(layout=True) or page.extract_text() or ''
-            except Exception:
-                page_text = ''
-            if page_text.strip():
-                parts.append('【文本】')
-                parts.append(page_text.strip())
-            try:
-                tables = page.extract_tables() or []
-                if tables:
-                    parts.append(f'--- [第 {page_idx} 页 结构化表格] ---')
-                    for table_idx, table in enumerate(tables, start=1):
-                        parts.append(f'[表格 {table_idx}]')
-                        for row in table or []:
-                            cells = [str(c).strip() if c is not None else '' for c in row]
-                            if any(cells):
-                                parts.append(' | '.join(cells))
-                    parts.append('---')
-            except Exception as exc:
-                pdf_logger.debug('PDF completeness table extraction failed on page %s: %s', page_idx, exc)
-            pdf_text = '\n'.join(parts).strip()
-            pages.append({'page': page_idx, 'text': pdf_text, 'chars': len(pdf_text)})
+            content = pdf__page_content(page, page_idx, total_pages)
+            if content:
+                pages.append({'page': page_idx, 'text': content, 'chars': len(content)})
     return pages
 
 def pdf__build_pdf_completeness_chunks(pages: pdf_List[pdf_Dict[str, pdf_Any]]) -> pdf_List[pdf_Dict[str, pdf_Any]]:
@@ -1724,8 +1697,8 @@ def pdf_maybe_improve_pdf_completeness(file_path: str, filename: str, engine_nam
     try:
         pages = pdf__extract_pdf_pages_for_completeness(file_path)
         total_chars = sum((int(p.get('chars', 0) or 0) for p in pages))
-    except Exception as exc:
-        diagnostics['reason'] = f'page extraction failed: {exc}'
+    except Exception:
+        diagnostics['reason'] = 'page extraction failed'
         return current_result
     page_threshold = int(pdf_os.getenv('PDF_COMPLETENESS_PAGE_THRESHOLD', '2'))
     min_chars = int(pdf_os.getenv('PDF_COMPLETENESS_MIN_CHARS', '40000'))
@@ -1743,8 +1716,8 @@ def pdf_maybe_improve_pdf_completeness(file_path: str, filename: str, engine_nam
         valid_table_rows, rejected = pdf__validate_supplement_rows(table_rows, table_source_text, template_headers)
         diagnostics['rejected_rows'] += rejected
         supplement_rows.extend(valid_table_rows)
-    except Exception as exc:
-        diagnostics['aligned_table'] = {'error': str(exc)[:500]}
+    except Exception:
+        diagnostics['aligned_table'] = {'error': 'Table extraction failed.'}
     chunks = pdf__build_pdf_completeness_chunks(pages)
     diagnostics['chunk_count'] = len(chunks)
     if template_headers:
@@ -1770,8 +1743,8 @@ def pdf_maybe_improve_pdf_completeness(file_path: str, filename: str, engine_nam
             diagnostics['rejected_rows'] += rejected
             diagnostics['chunk_rows_valid'] += len(valid_rows)
             supplement_rows.extend(valid_rows)
-        except Exception as exc:
-            diagnostics['chunk_errors'].append({'chunk': idx, 'pages': chunk.get('pages', []), 'error': str(exc)[:500]})
+        except Exception:
+            diagnostics['chunk_errors'].append({'chunk': idx, 'pages': chunk.get('pages', []), 'error': 'Chunk extraction failed.'})
     if not supplement_rows:
         diagnostics['reason'] = 'no high-confidence supplement rows'
         return current_result
@@ -1926,8 +1899,8 @@ def pdf_background_parse_task(task_id: str, file_path: str, engine_name: str, us
         if ext == '.pdf' and isinstance(final_result, dict):
             try:
                 final_result = pdf_maybe_improve_pdf_completeness(file_path=file_path, filename=filename, engine_name=engine_name, base_requirement=user_requirement, template_headers=template_headers, template_header_to_standard=template_header_to_standard, current_result=final_result)
-            except Exception as completeness_err:
-                pdf_logger.exception('PDF completeness retry failed, keep base result: %s', completeness_err)
+            except Exception:
+                pdf_logger.warning('PDF completeness retry failed. Keeping the original result.')
         if ext == '.pdf' and isinstance(final_result, dict):
             final_result = pdf_attach_pdf_trace_to_result(final_result, file_path, filename)
         storage.write_debug_raw(task_id, final_result, engine_name)

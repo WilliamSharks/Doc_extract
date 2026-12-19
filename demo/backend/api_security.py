@@ -18,6 +18,7 @@ from backend.model_endpoint import InvalidModelConfig
 
 LOCAL_SESSION_PATH = '/auth/local-session'
 LOCAL_SESSION_COOKIE = 'a23_local_session'
+EXPORT_SUMMARY_HEADER = 'X-A23-Export-Summary'
 _LOCAL_AUTHORITY = re.compile(r'(localhost|127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?')
 
 
@@ -149,5 +150,5 @@ def create_app(*, title, local_sessions=False):
     app.add_middleware(CORSMiddleware, allow_origins=_origins(), allow_credentials=True,
                        allow_methods=['GET', 'HEAD', 'POST', 'DELETE', 'PUT', 'PATCH'],
                        allow_headers=['Authorization', 'X-A23-Token', 'Content-Type'],
-                       expose_headers=['Content-Disposition'])
+                       expose_headers=['Content-Disposition', EXPORT_SUMMARY_HEADER])
     return app

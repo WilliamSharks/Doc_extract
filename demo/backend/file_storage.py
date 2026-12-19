@@ -210,9 +210,18 @@ def store_sources(files, template=None):
             template_path = save_upload(template, 'batch_template_' + uuid.uuid4().hex[:8], PARSE_TEMPLATE_TYPES)
             rollback.callback(Path(template_path).unlink, missing_ok=True)
         sources = []
-        for upload in files:
+        for index, upload in enumerate(files, 1):
             task_id = uuid.uuid4().hex[:8]
-            path = save_upload(upload, task_id)
+            try:
+                path = save_upload(upload, task_id)
+            except HTTPException as exc:
+                if len(files) == 1:
+                    raise
+                # The ExitStack rolls back the whole submission. Identify the
+                # source by position even when its name failed validation.
+                raise HTTPException(exc.status_code, detail={
+                    'message': exc.detail, 'file_index': index, 'submitted': 0,
+                }) from exc
             rollback.callback(Path(path).unlink, missing_ok=True)
             sources.append((task_id, safe_filename(upload.filename), path))
         yield sources, template_path
