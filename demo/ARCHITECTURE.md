@@ -44,7 +44,7 @@ The shared application continues to provide endpoints for uploads, extraction, e
 
 ### Batch export feedback
 
-Saved Excel batches take precedence over the individual tasks. When combining individual results, Excel and Word downloads return a JSON summary in the CORS-exposed `X-A23-Export-Summary` header. Batch template filling returns it as `export_summary` in the response body. The summary counts tasks, regardless of how many rows they contain.
+Saved Excel batches take precedence when their task IDs match the requested batch. If a retry changed the IDs, the service uses the current individual results. When combining individual results, Excel and Word downloads return a JSON summary in the CORS-exposed `X-A23-Export-Summary` header. Batch template filling returns it as `export_summary` in the response body. The summary counts tasks, regardless of how many rows they contain.
 
 ```json
 {"requested":3,"exported":2,"skipped":1,"reasons":{"missing":1},"items":[{"index":2,"reason":"missing"}]}
@@ -56,7 +56,7 @@ A partial download returns HTTP 200. If every task is skipped, the server return
 
 ### Template filling
 
-The public `/autofill` endpoint accepts Excel and Word templates. `/autofill/batch` accepts Excel templates and retains task order. Both return a download URL and a `fill_summary`. The UI shows partial results when a record was skipped, a value was blocked, or some fields are missing.
+Both `/autofill` and `/autofill/batch` accept Excel and Word templates. The batch route processes tasks in request order and creates one output file. Both return a download URL and a `fill_summary`. The UI shows partial results when a record was skipped, a value was blocked, or some fields are missing.
 
 * `written_rows` and `skipped_rows` count written and omitted records. Blank records between valid rows do not consume a template row. `incomplete_rows` counts written records with missing values. `missing_fields` lists template targets that received no value.
 * `protected_cells` counts protected destinations. Word also reports `blocked_values` so an existing formula without an incoming value does not trigger a warning.
@@ -64,15 +64,25 @@ The public `/autofill` endpoint accepts Excel and Word templates. `/autofill/bat
 
 `backend/template_matching.py` prefers literal matches, then normalized text, then known bilingual synonyms. Each stage requires a unique pair. It preserves units and grouped headings and leaves ambiguous fields unmapped. Conflicting values for a shared Excel placeholder require separate exports or a detail table.
 
-Excel uses the first worksheet and searches its first 30 rows for headers. Formula and style extension starts with the first detail row. Moving totals or notes requires supported A1 references and a layout that can be shifted safely. For other layouts, reserve blank detail rows in advance. Word detects table headers within the first 60 rows and preserves run formatting and field codes. It limits input to 10,000 records and 200,000 cells, and applies separate 64 MiB limits to expanded template contents and new content.
+Excel preview returns ordinary worksheet names in `sheets` and the active selection in `sheet_name`. Preview and both fill routes accept an optional exact `sheet_name`, defaulting to the first worksheet. A blank cover sheet in a multi-sheet workbook still exposes the selector. Extraction hints use the first sheet. Header discovery searches the first 30 rows of the selected sheet. Formula and style extension starts with the first detail row. Moving totals updates supported A1 references across worksheets. Unsafe shifts, including affected defined names and unsupported dynamic or 3-D references, stop the fill. Reserve blank detail rows in advance for these layouts. The editor also receives the selected sheet name and blocks dimension changes when saving a selected sheet in a multi-sheet workbook.
+
+Word detects table headers within the first 60 rows and preserves run formatting and field codes. It limits input to 10,000 records and 200,000 cells, and applies separate 64 MiB limits to expanded template contents and new content. Batch filling tracks the original task for every record through filtering and table matching. Simple forms repeat the body with page breaks between written records. Repeated forms with unsafe sections, objects or header and footer fields are rejected before saving.
 
 ### Mapping preview and batch recovery
 
-`POST /autofill/preview` accepts a multipart `template_file` and either `task_id` or comma-separated `task_ids`. It uses the fill layout and returns field labels, match status, ambiguity candidates and the number of skipped tasks. It creates no download. The page waits for confirmation before filling. Both fill routes accept an optional `mapping` form field containing a JSON object such as `{"Recipient":"Customer","Notes":""}`. Each key is a template target. An empty source skips that target and omitted keys keep automatic matching.
+`POST /autofill/preview` accepts a multipart `template_file` and either `task_id` or comma-separated `task_ids`. The UI sends `batch=true` for Word batches so a single surviving task can still produce multiple form pages. Preview uses the fill layout and returns field labels, match status, ambiguity candidates and the number of skipped tasks. It creates no download. The page waits for confirmation before filling. Both fill routes accept an optional `mapping` form field containing a JSON object such as `{"Recipient":"Customer","Notes":""}`. Each key is a template target. An empty source skips that target and omitted keys keep automatic matching.
 
-Users can save one set of overrides per template format and target field set in browser local storage. Applying a rule checks that the selected sources still exist. No record values are saved in rules.
+Browser local storage groups named rules by template format and sorted target labels. Older unnamed rules load as the default. A portable JSON rule contains `version` (1), `format`, `targets`, `name`, and `choices` (target and source pairs). Import checks the 2 MiB size limit, schema, labels and duplicate bindings. Overwriting a different rule of the same name requires confirmation. Import and application are separate actions. No record values are saved in rules.
 
 After all batch IDs are assigned, the page keeps recovery metadata in tab session storage. After authentication it requests results by ID without resubmitting files or starting a download. Original files, instructions, credentials and result data are excluded from this record. A restored template must be selected again. The results table renders a page at a time, while exports still use all selected tasks.
+
+### Server batch history
+
+Multi-file submissions to `POST /llm/parse/batch` register a `parse_batches` row in the same transaction as the tasks. This table is created alongside the existing tables. It stores mode, template name, ordered IDs and original upload references. The retry instructions are kept separately from model credentials and cleared from the batch record once all tasks succeed or are cancelled. Task results and user-saved Excel aggregates have independent lifetimes.
+
+* Authenticated `GET /batches?limit=20&offset=0` lists batches newest first. `GET /batches/{batch_id}` returns the current tasks, file names, status and retry availability. The responses exclude prompts, paths, model settings and result bodies. The page reads each result from `/task/{task_id}/result`. Verifiable legacy aggregates can be reopened read-only.
+* `POST /batches/{batch_id}/retry` accepts failed `task_ids` and, when required, the original `template_file`. It validates the retained files against their upload slots, uses current server model settings, and atomically replaces only selected IDs. Concurrent claims against stale IDs fail. File names and paths supplied by the client cannot select a server source.
+* Closing the browser leaves background work running on the service. A server process crash can leave tasks in the processing state. Recovery does not restart those workers. History is shared within the authenticated service, with no per-user partition.
 
 ### Resource lifetime
 

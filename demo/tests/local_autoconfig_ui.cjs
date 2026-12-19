@@ -53,7 +53,7 @@ function model() {
 }
 
 async function openPage(url, { config = model(), bootstrap = true, cookies = true, savedStorage,
-                               savedSession, readTask, beforeGateway } = {}) {
+                               savedSession, readTask, readBatch, beforeGateway } = {}) {
   const elements = new Map();
   function field(id) {
     if (!elementIds.has(id)) return null;
@@ -99,6 +99,7 @@ async function openPage(url, { config = model(), bootstrap = true, cookies = tru
       return reply(401, { detail: 'A valid access token is required.' });
     }
     if (route === statusPath) return reply(200, { exists: !!config, model_ready: ready(), config });
+    if (readBatch && /^\/batches\/[^/]+$/.test(route)) return reply(200, await readBatch(route.split('/')[2]));
     if (readTask && /^\/task\/[^/]+\/result$/.test(route)) return reply(200, await readTask(route.split('/')[2]));
     if (route === '/llm/test') return reply(200, { ok: true });
     if (route === '/llm/config/save') {
@@ -261,7 +262,8 @@ async function extractionPage(mode = 'pro', savedStorage) {
     setInterval(callback) { timers.add(callback); return callback; },
     clearInterval(callback) { timers.delete(callback); },
     apiJson(url, { body } = {}) {
-      return new Promise((resolve, reject) => requests.push({ path: new URL(url).pathname, body, resolve, reject }));
+      const { pathname, searchParams } = new URL(url);
+      return new Promise((resolve, reject) => requests.push({ path: pathname, searchParams, body, resolve, reject }));
     },
     renderResults() { rendered.push(page.evaluate('currentTaskIds.join(",")')); },
     downloadResult(url) { downloads.push(new URL(url).pathname); }
@@ -313,10 +315,10 @@ async function savedBatch(mode = 'pro', template = false) {
   return p;
 }
 
-async function reloadBatch(savedSession, readTask, bootstrap = true) {
+async function reloadBatch(savedSession, readTask, bootstrap = true, readBatch) {
   const timers = new Set(), rendered = [], downloads = [], previews = [];
   const p = await openPage('http://localhost/', {
-    savedSession, readTask, bootstrap,
+    savedSession, readTask, bootstrap, readBatch,
     beforeGateway(scope) {
       scope.setInterval = callback => { timers.add(callback); return callback; };
       scope.clearInterval = callback => timers.delete(callback);
@@ -329,6 +331,167 @@ async function reloadBatch(savedSession, readTask, bootstrap = true) {
     for (const callback of timers) await callback();
   } };
 }
+
+const archivedBatch = {
+  batch_id: 'archived', mode: 'simple', recoverable: true, template_name: '', created_at: '2026-12-20T10:30:00Z',
+  tasks: [{task_id:'a', filename:'first&co.txt', status:'parsed', retryable:false},
+          {task_id:'b', filename:'second.txt', status:'error', retryable:true}]
+};
+
+async function openArchivedBatch(page, batch = archivedBatch) {
+  assert.equal(page.session.getItem(resumeKey), null);
+  await page.click('batchHistoryToggle');
+  assert.equal(page.requests[0].searchParams.get('offset'), '0');
+  await page.reply('/batches', {total:1,batches:[batch]});
+  assert.match(page.field('batchHistorySelect').innerHTML, /first&amp;co.txt/);
+  await page.click('batchHistoryRestore');
+  await page.reply('/batches/archived', batch);
+}
+
+test('fresh browser restores server history without a new upload, retries only failed IDs and preserves order', async () => {
+  const p = await extractionPage();
+  await openArchivedBatch(p);
+  await p.reply('/task/a/result', {status:'parsed', fields:{Amount:42}});
+  await p.reply('/task/b/result', {status:'error', message:'bad file'});
+  assert.equal(p.requests.length, 0);
+  assert.equal(p.field('retryFailedBtn').disabled, false);
+  assert.match(p.field('batchResumeStatus').textContent, /retained files/);
+  await p.click('retryFailedBtn');
+  assert.deepEqual([...p.requests[0].body.entries()], [['mode','simple'],['task_ids','b']]);
+  await p.click('retryFailedBtn');
+  assert.equal(p.requests.length, 1);
+  await p.reply('/batches/archived/retry', {...archivedBatch, tasks:[archivedBatch.tasks[0],
+    {...archivedBatch.tasks[1],task_id:'b2',status:'processing',retryable:false}]});
+  await p.reply('/task/b2/result', {status:'completed'});
+  assert.deepEqual(p.rendered, ['a,b2']);
+  assert.equal(p.evaluate('currentBatchId'), 'archived');
+  assert.equal(p.evaluate('currentResults[0].result.fields.Amount'), 42);
+  assert.equal(JSON.parse(p.session.getItem(resumeKey)).serverBatchId, 'archived');
+  assert.deepEqual(p.downloads, []);
+  assert.equal(p.requests.length, 0);
+});
+
+test('server history pages report counts, restore pending tasks and keep legacy batches read-only', async () => {
+  const p = await extractionPage();
+  await p.click('batchHistoryToggle');
+  await p.reply('/batches', {total:21,batches:[archivedBatch]});
+  assert.match(p.field('batchHistorySelect').innerHTML, /1 succeeded \/ 1 failed/);
+  p.select('languageSelect','zh');
+  assert.match(p.field('batchHistorySelect').innerHTML, /1 成功/);
+  await p.click('batchHistoryNext');
+  assert.equal(p.requests[0].searchParams.get('offset'), '20');
+  const old = {...archivedBatch, recoverable:false, tasks:[archivedBatch.tasks[0],
+    {...archivedBatch.tasks[1], status:'processing',retryable:false}]};
+  await p.reply('/batches', {total:21,batches:[old]});
+  assert.equal(p.field('batchHistoryNext').disabled, true);
+  assert.match(p.field('batchHistoryStatus').textContent, /旧批次/);
+  await p.click('batchHistoryRestore');
+  await p.reply('/batches/archived', old);
+  await p.reply('/task/a/result', {status:'parsed'});
+  await p.reply('/task/b/result', {status:'processing'});
+  assert.equal(p.evaluate('runState'), 'running');
+  p.poll();
+  await p.reply('/task/b/result', {status:'error'});
+  assert.ok(p.field('retryFailedBtn').disabled);
+  assert.match(p.field('batchResumeStatus').textContent, /重新选择失败文件.*second.txt/);
+  assert.deepEqual(p.downloads, []);
+});
+
+test('history retry with a Word template waits for that template and identifies missing originals by name', async () => {
+  const p = await extractionPage();
+  const missing = {task_id:'c',filename:'lost.pdf',status:'error',retryable:false};
+  const batch = {...archivedBatch, template_name:'guide.docx', tasks:[...archivedBatch.tasks,missing]};
+  await openArchivedBatch(p, batch);
+  await p.reply('/task/a/result', {status:'completed'});
+  await p.reply('/task/b/result', {status:'error'});
+  await p.reply('/task/c/result', {status:'error'});
+  assert.ok(p.field('retryFailedBtn').disabled);
+  assert.match(p.field('batchResumeStatus').textContent, /lost.pdf.*guide.docx/);
+  const input = p.field('resumeTemplateInput');
+  const form = new FormData();
+  form.append('file', new Blob(['Word template']), 'guide.docx');
+  input.files = [form.get('file')];
+  input.dispatchEvent(new Event('change'));
+  await tick();
+  assert.equal(p.field('retryFailedBtn').disabled, false);
+  await p.click('retryFailedBtn');
+  assert.equal(p.requests[0].body.get('task_ids'), 'b');
+  assert.equal(p.requests[0].body.get('template_file').name, 'guide.docx');
+  await p.reply('/batches/archived/retry', {...batch,tasks:[batch.tasks[0],
+    {...batch.tasks[1],task_id:'new',status:'processing'},missing]});
+  await p.reply('/task/new/result', {status:'completed'});
+  assert.ok(p.field('retryFailedBtn').disabled);
+  await p.click('exportSuccessfulBtn');
+  assert.equal(p.requests[0].body.get('task_ids'), 'a,new');
+  await p.reply('/autofill/preview', mappingFixture);
+  await p.click('mappingDownload');
+  await p.reply('/autofill/batch', {download_url:'/download/letters.docx'});
+  assert.deepEqual(p.downloads, ['/download/letters.docx']);
+  assert.equal(JSON.parse(p.session.getItem(resumeKey)).serverBatchId, 'archived');
+});
+
+test('tab recovery refreshes server IDs replaced during a retry in another browser', async () => {
+  const p = await extractionPage('simple');
+  p.evaluate('state.simple.sourceFiles.push({ name: "second.txt" })');
+  await p.click('startBtn');
+  await p.reply('/llm/parse/batch', archivedBatch);
+  const latest = {...archivedBatch, tasks:[archivedBatch.tasks[0], {...archivedBatch.tasks[1],
+    task_id:'replacement', status:'completed', retryable:false}]};
+  const restored = await reloadBatch(p.session, () => ({status:'completed'}), true, () => latest);
+  assert.deepEqual(restored.calls.map(call => call.route),
+    [sessionPath, statusPath, '/batches/archived', '/task/a/result', '/task/replacement/result']);
+  assert.deepEqual(restored.rendered, ['a,replacement']);
+  assert.deepEqual(restored.downloads, []);
+  assert.ok(restored.calls.every(call => call.method === 'GET'));
+});
+
+test('a PDF extraction guide in history does not prevent restoring another batch or require a PDF export', async () => {
+  const p = await extractionPage('simple');
+  const guide = {...archivedBatch, batch_id:'guided', template_name:'instructions.pdf'};
+  await p.click('batchHistoryToggle');
+  await p.reply('/batches', {total:2,batches:[archivedBatch,guide]});
+  p.select('batchHistorySelect','1');
+  await p.click('batchHistoryRestore');
+  await p.reply('/batches/guided', guide);
+  await p.reply('/task/a/result', {status:'parsed'});
+  await p.reply('/task/b/result', {status:'error'});
+  assert.match(p.field('batchResumeStatus').textContent, /instructions.pdf/);
+  assert.equal(p.field('retryFailedBtn').disabled, true);
+  await p.click('exportSuccessfulBtn');
+  assert.deepEqual(p.downloads, ['/export/excel']);
+});
+
+test('a successful subset of one file keeps batch Word form pagination', async () => {
+  const p = await extractionPage('simple');
+  p.evaluate('state.simple.sourceFiles.push({name:"two.docx"}); state.simple.styleFile = {name:"letter.docx"}');
+  await p.click('startBtn');
+  await p.reply('/llm/parse/batch', archivedBatch);
+  p.poll();
+  await p.reply('/task/a/result', { status:'parsed' });
+  await p.reply('/task/b/result', { status:'error' });
+  await p.click('exportSuccessfulBtn');
+  assert.equal(p.requests[0].body.get('batch'), 'true');
+  await p.reply('/autofill/preview', mappingFixture);
+  await p.click('mappingDownload');
+  assert.equal(p.requests[0].body.get('task_ids'), 'a');
+  await p.reply('/autofill/batch', {download_url:'/download/one.docx'});
+  assert.deepEqual(p.downloads, ['/download/one.docx']);
+});
+
+test('restoring a stale history selection never replaces an active extraction', async () => {
+  const p = await extractionPage('simple');
+  await p.click('batchHistoryToggle');
+  await p.reply('/batches', {total:1,batches:[archivedBatch]});
+  await p.click('batchHistoryRestore');
+  await p.click('startBtn');
+  await p.reply('/batches/archived', archivedBatch);
+  await p.reply('/upload', {task_id:'fresh'});
+  await p.reply('/llm/parse', {status:'processing'});
+  assert.equal(p.evaluate('currentTaskIds.join(",")'), 'fresh');
+  await p.click('batchHistoryRestore');
+  assert.equal(p.requests.length, 0);
+  assert.match(p.field('batchHistoryStatus').textContent, /stop tracking/);
+});
 
 test('reloading a batch restores progress and results through GETs only, keeping private contents out of storage', async () => {
   const p = await savedBatch('simple', true);
@@ -841,6 +1004,137 @@ test('batch template mappings support pagination and unavailable local storage',
   assert.equal(p.requests[0].body.get('task_ids'), 'a,b');
   await p.reply('/autofill/batch', { download_url: '/download/manual.xlsx' });
   assert.deepEqual(p.downloads, ['/download/manual.xlsx']);
+});
+
+test('Word batches preview first, retain manual choices for export retry and show partial results', async () => {
+  const p = await extractionPage('simple');
+  p.evaluate('state.simple.sourceFiles.push({name:"two.pdf"}); state.simple.styleFile = {name:"letter.docx"}');
+  await p.click('startBtn');
+  assert.equal(p.requests[0].body.get('mode'), 'simple');
+  await p.reply('/llm/parse/batch', { batch_id: 'words', recoverable: true, tasks: [{ task_id: 'a' }, { task_id: 'b' }] });
+  p.poll();
+  await p.reply('/task/a/result', { status: 'parsed' });
+  await p.reply('/task/b/result', { status: 'completed' });
+  assert.equal(p.requests[0].body.get('task_ids'), 'a,b');
+  await p.reply('/autofill/preview', mappingFixture);
+  chooseMapping(p, 3, 3);
+  await p.click('mappingDownload');
+  await p.reply('/autofill/batch', new Error('offline'));
+  assert.equal(p.evaluate('runState'), 'done');
+  await p.click('simpleExportBtn');
+  assert.equal(p.requests[0].body.get('task_ids'), 'a,b');
+  assert.equal(p.requests[0].body.get('sheet_name'), null);
+  assert.deepEqual(JSON.parse(p.requests[0].body.get('mapping')), {Owner:'Client'});
+  await p.reply('/autofill/batch', { download_url:'/download/letters.docx', fill_summary: { written_rows: 1, skipped_rows: 1 },
+    export_summary: { requested: 2, exported: 1, skipped: 1, reasons: { template_mismatch: 1 },
+      items: [{ index: 2, reason: 'template_mismatch' }] } });
+  assert.deepEqual(p.downloads, ['/download/letters.docx']);
+  assert.match(p.field('exportNotice').textContent, /Partial export.*two.pdf/s);
+  p.select('languageSelect', 'zh');
+  assert.match(p.field('exportNotice').textContent, /模板部分填充/);
+});
+
+test('sheet picker works on an empty cover and ignores late previews before export and editing', async () => {
+  const p = await reviewPage();
+  const sheets = ['Cover', 'First', 'Q1 & <Q2>'];
+  await p.reply('/autofill/preview', { sheets, sheet_name: sheets[0], targets: [], sources: [] });
+  assert.match(p.field('mappingMessage').textContent, /another worksheet/);
+  assert.match(p.field('mappingSheet').innerHTML, /&amp; &lt;Q2&gt;/);
+  p.select('mappingSheet', '1');
+  p.select('mappingSheet', '2');
+  assert.equal(p.requests[0].body.get('sheet_name'), sheets[1]);
+  await p.reply('/autofill/preview', { sheets, sheet_name:sheets[1], ...mappingFixture });
+  assert.equal(p.evaluate('mappingReview.loading'), true);
+  assert.equal(p.requests[0].body.get('sheet_name'), sheets[2]);
+  await p.reply('/autofill/preview', { sheets, sheet_name:sheets[2], ...mappingFixture });
+  await p.click('proModeBtn');
+  chooseMapping(p, 3, 3);
+  await p.click('mappingPreviewFilled');
+  assert.equal(p.requests[0].body.get('sheet_name'), sheets[2]);
+  await p.reply('/autofill', { download_url: '/download/report.xlsx' });
+  assert.equal(p.requests[0].searchParams.get('sheet_name'), sheets[2]);
+  await p.reply('/table/edit/source', { html:'<table><tr><td>selected</td></tr></table>' });
+  assert.equal(p.evaluate('currentDocumentEdit.sheetName'), sheets[2]);
+  p.select('mappingSheet', '1');
+  await p.reply('/autofill/preview', { sheets, sheet_name:sheets[1], ...mappingFixture });
+  assert.equal(p.evaluate('mappingReview.overrides.size'), 0);
+  assert.equal(p.evaluate('currentDownloadUrl'), '');
+  await p.click('mappingDownload');
+  assert.equal(p.requests[0].body.get('sheet_name'), sheets[1]);
+  await p.reply('/autofill', { download_url:'/download/first.xlsx' });
+  assert.deepEqual(p.downloads, ['/download/first.xlsx']);
+  assert.equal(p.evaluate('currentDocumentEdit.sourceFilename'), 'report.xlsx');
+});
+
+test('named rules export as data, import across browsers and never auto-apply or overwrite on conflict', async () => {
+  const p = await reviewPage();
+  await p.reply('/autofill/preview', mappingFixture);
+  p.type('mappingRuleName', '东区 <A>');
+  chooseMapping(p, 3, 3);
+  await p.click('mappingSave');
+  assert.match(p.field('mappingRules').innerHTML, /东区 &lt;A&gt;/);
+  p.type('mappingRuleName', 'West');
+  chooseMapping(p, 3, 4);
+  await p.click('mappingSave');
+  assert.equal(p.evaluate('mappingReview.rules.length'), 2);
+  p.select('mappingRules', '0');
+  const links = [];
+  let exported;
+  const scope = p.evaluate('window');
+  scope.URL = class extends URL {
+    static createObjectURL(blob) { exported = blob; return 'blob:local'; }
+    static revokeObjectURL() {}
+  };
+  scope.setTimeout = callback => callback();
+  p.document.createElement = () => ({ click() { links.push(this.download); }, remove() {} });
+  await p.click('mappingExport');
+  assert.match(links[0], /\.json$/);
+  const text = await exported.text();
+  const data = JSON.parse(text);
+  assert.deepEqual(data.choices, [['Owner','Client']]);
+  assert.equal(data.name, '东区 <A>');
+  for (const privateValue of [p.manualToken, p.modelKey, 'private value', 'in.txt', 'report.xlsx']) {
+    assert.ok(!text.includes(privateValue));
+  }
+
+  const other = await reviewPage();
+  await other.reply('/autofill/preview', mappingFixture);
+  async function importRule(blob) {
+    const input = other.field('mappingImportFile');
+    input.files = [blob];
+    input.dispatchEvent(new Event('change'));
+    await tick();
+  }
+  await importRule(exported);
+  assert.equal(other.evaluate('mappingReview.overrides.size'), 0);
+  assert.equal(other.field('mappingRuleName').value, data.name);
+  await other.click('mappingReuse');
+  assert.equal(other.evaluate('mappingReview.overrides.get("Owner")'), 'Client');
+  const before = other.local.getItem('a23.template-rules.v1');
+  for (const changes of [{ version: 2 }, { targets: ['different'] }, { choices: [['Owner','Missing']] },
+    { choices: [['Owner','Client'],['Owner','']] }, { format: 'docx' }, { choices: [['Owner','']] }]) {
+    await importRule(new Blob([JSON.stringify({ ...data, ...changes })]));
+    assert.equal(other.local.getItem('a23.template-rules.v1'), before);
+  }
+  assert.match(other.dialogs.pop(), /Replace/);
+  other.select('languageSelect', 'zh');
+  await importRule(new Blob(['{']));
+  assert.match(other.field('mappingMessage').textContent, /规则文件无效/);
+  assert.equal(other.requests.length, 0);
+});
+
+test('unnamed rules saved before naming still load alongside named rules', async () => {
+  const p = await reviewPage();
+  const schema = JSON.stringify(['xlsx', mappingFixture.targets.map(t => t.target).sort()]);
+  p.local.setItem('a23.template-rules.v1', JSON.stringify([{schema, choices:[['Owner','Client']]}]));
+  await p.reply('/autofill/preview', mappingFixture);
+  assert.match(p.field('mappingRules').innerHTML, /Default rule/);
+  await p.click('mappingReuse');
+  p.type('mappingRuleName', 'Named');
+  await p.click('mappingSave');
+  await p.click('mappingForget');
+  assert.match(p.field('mappingRules').innerHTML, /Default rule/);
+  assert.equal(p.evaluate('mappingReview.rules.length'), 1);
 });
 
 test('template export failure keeps completed results available for retry', async () => {

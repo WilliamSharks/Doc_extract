@@ -69,6 +69,191 @@ class WordTemplateTests(unittest.TestCase):
         result.raise_for_status()
         return Document(BytesIO(result.content)), info["fill_summary"]
 
+    def another_task(self, **payload):
+        other = self.client.post("/upload", files={"file": ("other.txt", b"other")}).json()["task_id"]
+        mode = "rows" if "rows" in payload else "fields"
+        self.client.post("/save", json={"task_id": other, "mode": mode, **payload}).raise_for_status()
+        return other
+
+    def batch(self, doc, ids, *, preview=False, mapping=None):
+        payload = {"task_ids": ",".join(ids)}
+        if mapping is not None:
+            payload["mapping"] = json.dumps(mapping)
+        data = doc if isinstance(doc, bytes) else template_bytes(doc)
+        return self.client.post("/autofill/preview" if preview else "/autofill/batch", data=payload,
+                                files={"template_file": ("批量模板.docx", data)})
+
+    def batch_result(self, doc, ids, mapping=None):
+        response = self.batch(doc, ids, mapping=mapping)
+        self.assertEqual(response.status_code, 200, response.text)
+        info = response.json()
+        download = self.client.get(info["download_url"])
+        download.raise_for_status()
+        return Document(BytesIO(download.content)), info
+
+    def test_batch_detail_preview_matches_mixed_records_and_reports_exact_skips(self):
+        self.save(rows=[{"姓名": "甲", "数量": 0}, None, {"姓名": "乙", "数量": 1}])
+        other = self.another_task(fields={"Name": {"value": "丙"}, "Qty": False})
+        unrelated = self.another_task(fields={"无关": "不可出现在预览中"})
+        ids = [self.task, "unknown", unrelated, other]
+        doc = Document()
+        table = table_with_headers(doc, "Name", "Qty", "公式", rows=3)
+        table.cell(1, 0).paragraphs[0].add_run().bold = True
+        add_formula(table.cell(1, 2), "=SUM(LEFT)")
+        table.cell(2, 0).merge(table.cell(2, 1)).text = "合计"
+        add_formula(table.cell(2, 2), "=SUM(ABOVE)")
+
+        before = set(self.root.iterdir())
+        preview = self.batch(doc, ids, preview=True)
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertEqual(preview.json()["format"], "docx")
+        self.assertEqual(preview.json()["skipped_tasks"], 1)
+        self.assertNotIn("不可出现在预览中", preview.text)
+        self.assertEqual([(t["target"], t["status"]) for t in preview.json()["targets"]],
+                         [("Name", "mixed"), ("Qty", "mixed")])
+        self.assertEqual(set(self.root.iterdir()), before)
+        result, info = self.batch_result(doc, ids)
+        self.assertEqual(info["export_summary"]["exported"], 2)
+        self.assertEqual(info["export_summary"]["items"],
+                         [{"index": 2, "reason": "missing"}, {"index": 3, "reason": "template_mismatch"}])
+        self.assertEqual(info["fill_summary"]["written_rows"], 3)
+        self.assertEqual(info["fill_summary"]["skipped_rows"], 2)
+        table = result.tables[0]
+        self.assertEqual([[c.text for c in r.cells] for r in table.rows[1:4]],
+                         [["甲", "0", ""], ["乙", "1", ""], ["丙", "False", ""]])
+        for i in (1, 2, 3):
+            self.assertTrue(table.cell(i, 0).paragraphs[0].runs[0].bold)
+            self.assertIn("SUM(LEFT)", table.cell(i, 2)._tc.xml)
+        self.assertEqual(table.cell(4, 0).text, "合计")
+        self.assertIn("SUM(ABOVE)", table.cell(4, 2)._tc.xml)
+
+    def test_batch_repeats_forms_on_separate_pages_without_sharing_prior_values(self):
+        self.save(fields={"来访者": "甲", "数量": 0, "开票": False})
+        other = self.another_task(rows=[{"来访者": "乙"}, {"来访者": "丙", "数量": 3}])
+        unrelated = self.another_task(fields={"其他": "不产生空页"})
+        ids = [self.task, unrelated, other]
+        doc = Document()
+        doc.sections[0].header.paragraphs[0].text = "登记处"
+        p = doc.add_paragraph()
+        p.add_run("{{ 姓").bold = True
+        p.add_run("名 }} / {开票}").italic = True
+        table = doc.add_table(rows=1, cols=2)
+        table.cell(0, 0).text = "计数"
+        table.cell(0, 1).paragraphs[0].add_run("{Qty}").underline = True
+        data = self.batch(doc, ids, preview=True).json()
+        self.assertEqual([item["target"] for item in data["targets"]], ["姓名", "开票", "Qty"])
+
+        result, info = self.batch_result(doc, ids, {"姓名": "来访者", "开票": ""})
+        self.assertEqual(result.sections[0].header.paragraphs[0].text, "登记处")
+        self.assertEqual(len(result.sections), 1)
+        self.assertEqual(len(result.element.xpath('.//w:br[@w:type="page"]')), 2)
+        forms = [p for p in result.paragraphs if p.text]
+        self.assertEqual([p.text for p in forms], ["甲 / {开票}", "乙 / {开票}", "丙 / {开票}"])
+        self.assertTrue(all(p.runs[0].bold and p.runs[1].italic for p in forms))
+        self.assertEqual([t.cell(0, 1).text for t in result.tables], ["0", "{Qty}", "3"])
+        self.assertTrue(all(t.cell(0, 1).paragraphs[0].runs[0].underline for t in result.tables))
+        self.assertEqual(info["export_summary"]["items"], [{"index": 2, "reason": "template_mismatch"}])
+        self.assertEqual(info["fill_summary"]["written_rows"], 3)
+        self.assertEqual(info["fill_summary"]["skipped_rows"], 1)
+        self.assertEqual(info["fill_summary"]["incomplete_rows"], 1)
+        self.assertEqual(info["fill_summary"]["missing_fields"], [])
+
+    def test_batch_preview_keeps_form_repetition_for_one_remaining_successful_task(self):
+        self.save(rows=[{"Name": "A"}, {"Name": "B"}])
+        doc = Document()
+        doc.add_paragraph("Hello {Name}")
+        preview = self.client.post("/autofill/preview", data={"batch": "true", "task_ids": self.task},
+                                   files={"template_file": ("letter.docx", template_bytes(doc))})
+        preview.raise_for_status()
+        self.assertEqual(preview.json()["targets"][0]["source"], "Name")
+        output, info = self.batch_result(doc, [self.task])
+        self.assertEqual([para.text for para in output.paragraphs if para.text], ["Hello A", "Hello B"])
+        self.assertEqual(info["fill_summary"]["written_rows"], 2)
+
+    def test_batch_zero_match_custom_retry_and_placeholder_details(self):
+        self.save(fields={"源列": "甲", "X": 0})
+        other = self.another_task(fields={"源列": "乙", "X": 2})
+        ids = [self.task, other]
+        doc = Document()
+        table = table_with_headers(doc, "成员", "数量")
+        table.cell(1, 1).text = "{数目}件"
+        before = set(self.root.iterdir())
+        info = self.batch(doc, ids, preview=True).json()
+        self.assertEqual([t["target"] for t in info["targets"]], ["成员", "数目"])
+        self.assertEqual(self.batch(doc, ids).status_code, 400)
+        self.assertEqual(self.batch(doc, ids, mapping={"不存在": "X"}).status_code, 400)
+        self.assertEqual(set(self.root.iterdir()), before)
+        mapping = {"成员": "源列", "数目": "X"}
+        result, info = self.batch_result(doc, ids, mapping)
+        self.assertEqual(len(result.tables), 1)
+        self.assertEqual([[c.text for c in row.cells] for row in result.tables[0].rows[1:]],
+                         [["甲", "0件"], ["乙", "2件"]])
+        before = set(self.root.iterdir())
+        with patch.object(word_template.os, "replace", side_effect=OSError("secret path")):
+            failed = self.batch(doc, ids, mapping=mapping)
+        self.assertEqual(failed.status_code, 500)
+        self.assertNotIn("secret path", failed.text)
+        self.assertEqual(set(self.root.iterdir()), before)
+        retry, new_info = self.batch_result(doc, ids, mapping)
+        self.assertNotEqual(new_info["download_url"], info["download_url"])
+        self.assertEqual(retry.tables[0].cell(2, 1).text, "2件")
+        self.assertEqual(self.client.get(info["download_url"]).status_code, 200)
+
+    def test_batch_grouped_identity_writes_report_the_correct_task_after_reordering(self):
+        self.save(rows=[{"城市": "北京市", "姓名": "甲", "数量": 5}])
+        unmatched = self.another_task(fields={"城市": "上海市", "姓名": "丙", "数量": 9})
+        second = self.another_task(fields={"城市": "上海市", "姓名": "乙", "数量": 2})
+        doc = Document()
+        for city, name in (("上海市", "乙"), ("北京市", "甲")):
+            doc.add_paragraph(city)
+            table = table_with_headers(doc, "Name", "Qty")
+            table.cell(1, 0).text = name
+        result, info = self.batch_result(doc, [self.task, unmatched, second])
+        self.assertEqual([table.cell(1, 1).text for table in result.tables], ["2", "5"])
+        self.assertEqual(info["export_summary"]["items"], [{"index": 2, "reason": "template_mismatch"}])
+        self.assertEqual(info["fill_summary"]["skipped_rows"], 1)
+
+    def test_batch_refuses_unsafe_forms_preview_only_and_aggregate_limits_before_writing(self):
+        self.save(fields={"姓名": "甲"})
+        other = self.another_task(fields={"姓名": "乙"})
+        ids = [self.task, other]
+        doc = Document()
+        doc.add_paragraph("{Name}")
+        doc.sections[0].header.paragraphs[0].text = "{姓名}"
+        before = set(self.root.iterdir())
+        for preview in (True, False):
+            response = self.batch(doc, ids, preview=preview)
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.json()["detail"], word_template.REPEAT_CONFLICT)
+            self.assertEqual(self.batch(b"bad", ids, preview=preview).status_code, 415)
+            with patch.object(word_template, "MAX_ROWS", 1):
+                self.assertEqual(self.batch(doc, ids, preview=preview).status_code, 413)
+        with SessionLocal() as db:
+            update_task(db, other, "parsed", '{"mode":"rows","preview_rows":[{"x":1}]}')
+        for preview in (True, False):
+            self.assertEqual(self.batch(doc, ids, preview=preview).status_code, 409)
+        self.assertEqual(set(self.root.iterdir()), before)
+
+    def test_batch_never_repeats_ambiguous_or_mixed_detail_tables_as_forms(self):
+        self.save(fields={"姓名": "甲"})
+        ids = [self.task, self.another_task(fields={"姓名": "乙"})]
+        before = set(self.root.iterdir())
+        for ambiguous in (False, True):
+            doc = Document()
+            table_with_headers(doc, "姓名").cell(1, 0).text = "{Name}"
+            if ambiguous:
+                table_with_headers(doc, "姓名").cell(1, 0).text = "{Name}"
+            else:
+                # Equal placeholder names in different locations are still
+                # separate destinations with different repetition semantics.
+                doc.add_paragraph("负责人 {Name}")
+            for preview in (True, False):
+                response = self.batch(doc, ids, preview=preview)
+                self.assertEqual(response.status_code, 400, response.text)
+                expected = word_template.NO_MATCH if ambiguous else word_template.REPEAT_CONFLICT
+                self.assertEqual(response.json()["detail"], expected)
+        self.assertEqual(set(self.root.iterdir()), before)
+
     def test_preview_form_and_override_split_tokens_without_writing_preview_or_values(self):
         self.save(fields={"原始抬头": {"value": "机密公司"}, "姓名": "隐藏姓名", "数量": 0, "签字标记": False})
         doc = Document()

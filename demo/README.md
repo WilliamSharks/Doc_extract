@@ -57,6 +57,26 @@ The default SQLite database is `A23_data.db` in the application root. To use a d
 export A23_DATABASE_URL=sqlite:///./your_data.db
 ```
 
+## Extract, review, and export
+
+- Select one or more `.xlsx`, `.docx`, `.pdf`, `.txt`, `.md`, `.csv`, `.json`, `.html`, or `.htm` files. Empty or unsupported selections are reported before submission. The service validates a batch before queuing any files. Damaged documents and PDFs without readable text require a new copy or a text layer.
+- During extraction, filter by file name or status to find failed items. When processing finishes, retry them or explicitly export the successful subset. Source lookup pages large result tables. Searching can locate a row on a different page. Exports use the full selected results.
+- Check partial export notices for skipped files and their reasons. Template fills also report omitted records, missing fields, and protected values. If an export fails, correct the mapping or template and retry the export from the completed results.
+
+### Templates and reusable rules
+
+Choose an Excel or Word template before starting a single file or a batch. Review the source and target labels before filling. The app distinguishes exact matches, normalized spelling, bilingual synonyms, sources that vary by row, ambiguous choices, and unmatched fields. Pick a source, skip a field, or restore automatic matching. Confirm with **Fill and download**. Professional mode also offers **Fill and preview**.
+
+- **Excel** uses the first worksheet by default. Select another worksheet in the mapping panel to refresh the preview before filling. Switching worksheets discards unsaved mappings. Extraction hints still use the first sheet, so include any additional fields in your instructions. Supported cross-sheet references are adjusted when totals move. If a formula cannot be safely adjusted, reserve blank detail rows in the template.
+- **Word** can fill a detail table in source order or repeat a simple form on a new page for each usable record in a batch. Use a single-section form with body placeholders for repeated pages. Complex layouts with embedded objects, variable headers or footers, or competing tables may need a simpler template.
+- **Save local rule** stores your manual choices under a name for the same template type and target labels. A blank name selects the default rule. Use **Export rule** to transfer the selected rule as JSON. In the other browser, preview a compatible template, choose **Import rule**, then **Apply local rule** and review the result. The file includes field names and your rule name, so check them before sharing. It contains no record values or credentials.
+
+### Recover a batch
+
+Refreshing a tab can resume tracking once the service has assigned task IDs. After closing the browser, reopen the app, select **Batch history**, choose a batch, then select **Restore batch**. Restoration reads existing task results without starting a new extraction or download. History is shared by authenticated clients of the same service. Clearing a tab record leaves the server history intact.
+
+The service keeps a batch index in its database. It retains extraction instructions for retry while failures remain. Retry uses retained originals, the saved instructions, and the current model settings. Reselect the original template when prompted. If a source was deleted or a legacy batch has no retry metadata, start a new extraction for the named files and supply your instructions again. Older saved batches can be listed when their task references are available. A service restart does not restart interrupted background work.
+
 ## Application structure
 
 | Path | Responsibility |
@@ -70,6 +90,8 @@ export A23_DATABASE_URL=sqlite:///./your_data.db
 | `backend/generic_regex_rule_library.py` | Local pattern matching rules |
 | `backend/learning/` | Reference examples, evidence alignment, and few-shot learning |
 | `backend/database.py` | SQLAlchemy data layer |
+| `backend/batch_history.py` | Ordered batch records, recovery, and retry checks |
+| `backend/template_matching.py`, `backend/excel_template.py`, `backend/word_template.py` | Field mapping and safe template filling |
 
 A valid access token or an established local session is required for `/upload`, `/llm/parse`, `/llm/parse/batch`, `/task/{task_id}/result`, `/save`, `/batch/save`, and the export, template filling, editing, Learning center, and model configuration routes. Older code can still access `main.excel_*`, `main.docx_*`, and `main.pdf_*`.
 
@@ -78,10 +100,11 @@ A valid access token or an established local session is required for `/upload`, 
 Run these commands from `demo/` in the source tree. The portable package omits the test suite and benchmark tools.
 
 ```bash
-python -m unittest discover -s tests -v
+python -B -W default -m unittest discover -s tests -v
+node tests/local_autoconfig_ui.cjs
 python tools/benchmark_core.py
 ```
 
 The tests do not call a live model. To exercise the full model workflow, install the dependencies in `requirements.txt` and configure a cloud API or a local model service.
 
-See [Architecture](ARCHITECTURE.md) and [Optimization notes](OPTIMIZATION_NOTES.md) for implementation details, performance measurements, and compatibility information.
+See `ARCHITECTURE.md` and `OPTIMIZATION_NOTES.md` beside `main.py` for implementation details, performance measurements, and compatibility information.

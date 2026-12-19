@@ -93,9 +93,10 @@ def __dir__():
     return sorted(globals())
 
 # ==================== UNIFIED PUBLIC ROUTER ====================
-from fastapi import UploadFile, File, Form, Depends, BackgroundTasks, HTTPException, Body, Request, Response
+from fastapi import UploadFile, File, Form, Depends, BackgroundTasks, HTTPException, Body, Request, Response, Query
+from backend import batch_history
 from backend.api_security import EXPORT_SUMMARY_HEADER, LOCAL_SESSION_COOKIE, LOCAL_SESSION_PATH, create_app
-from backend.database import BatchResult, create_parse_tasks
+from backend.database import BatchResult
 from backend.file_storage import (
     download_history_file, history_dir as _history_base_dir, history_files, history_path,
     is_raw_debug_file, safe_filename, store_sources, stored_history_path, validate_upload, TEMPLATE_TYPES,
@@ -312,10 +313,21 @@ def _backend_for_source(source_name: str, template_file: UploadFile | None):
     return main_excel
 
 
-def _backend_for_batch_parse(files: list[UploadFile], template_file: UploadFile | None):
-    """Return the common adapter, or None for a batch requiring multiple adapters."""
-    adapters = {_backend_for_source(file.filename, template_file) for file in files}
-    return next(iter(adapters)) if len(adapters) == 1 else None
+def _queue_batch(background_tasks, sources, template_file, template_path, engine, requirement):
+    # Mixed batches and retries must always use the same source-specific worker.
+    readers = main_docx.parse_background_tasks(background_tasks, template_path)
+    for task_id, name, path in sources:
+        worker = _backend_for_source(name, template_file).background_parse_task
+        readers.add_task(worker, task_id, path, engine, requirement, template_path)
+
+
+def _batch_requirement(requirement, names):
+    if a23_learning_service is not None:
+        try:
+            return a23_learning_service.enhance_requirement(requirement, source_name=" ".join(names))
+        except Exception:
+            pass
+    return requirement
 
 
 def normalize_label(text) -> str:
@@ -647,7 +659,7 @@ EXCEL_SOURCE_PREVIEW_ROWS = int(os.getenv("EXCEL_SOURCE_PREVIEW_ROWS", "0"))
 EXCEL_SOURCE_PREVIEW_COLS = int(os.getenv("EXCEL_SOURCE_PREVIEW_COLS", "0"))
 
 
-def _xlsx_to_editable_html_payload(file_path: Path) -> dict:
+def _xlsx_to_editable_html_payload(file_path: Path, sheet_name: str = "") -> dict:
     """Return editable XLSX HTML plus explicit preview metadata.
 
     The browser editor intentionally renders only a bounded slice by default,
@@ -656,9 +668,9 @@ def _xlsx_to_editable_html_payload(file_path: Path) -> dict:
     only a preview, so they can block saving that partial HTML as a full file.
     """
     # read_only=False is intentional: the preview/editor must preserve styles from the xlsx.
-    wb = openpyxl.load_workbook(str(file_path), data_only=True, read_only=False)
+    wb = openpyxl.load_workbook(str(file_path), data_only=not sheet_name, read_only=False)
     try:
-        ws = wb[wb.sheetnames[0]]
+        ws = _excel_backend._template_worksheet(wb, sheet_name)
         rows_html = []
         total_rows = ws.max_row or 0
         total_cols = ws.max_column or 0
@@ -676,7 +688,7 @@ def _xlsx_to_editable_html_payload(file_path: Path) -> dict:
                 style_attr = f' style="{style_text}"' if style_text else ""
                 tag = "td"
                 cells.append(f"<{tag}{style_attr}>{_html_escape(value_text)}</{tag}>")
-            if row_has_value:
+            if row_has_value or sheet_name:
                 rows_html.append(f"<tr>{''.join(cells)}</tr>")
 
         preview_limited = max_rows < total_rows or max_cols < total_cols
@@ -901,18 +913,10 @@ async def batch_parse_documents(
     llm_model: str = Form(""),
     base_url: str = Form(""),
     api_key: str = Form(""),
+    mode: str = Form("pro"),
     db: Session = Depends(main_excel.get_db),
 ):
-    # 批量模式不预读 UploadFile 流，避免影响原有上传；用文件名 + 用户要求检索通用标准样本。
-    if a23_learning_service is not None:
-        try:
-            _a23_batch_names = " ".join(str(getattr(_f, "filename", "") or "") for _f in (files or []))
-            user_requirement = a23_learning_service.enhance_requirement(
-                user_requirement,
-                source_name=_a23_batch_names,
-            )
-        except Exception:
-            pass
+    requirement = _batch_requirement(user_requirement, [file.filename or "" for file in files])
     effective_model = _route_effective_model(
         legacy_model=model,
         provider_type=provider_type,
@@ -921,30 +925,52 @@ async def batch_parse_documents(
         base_url=base_url,
         api_key=api_key,
     )
-    backend = _backend_for_batch_parse(files, template_file)
-    if backend is None:
-        # Keep upload validation and task creation atomic. Routing by source
-        # ensures retrying just one file uses the same parser as the first run.
-        engine = _a23_resolve_backend_engine(effective_model)
-        tasks = []
-        with store_sources(files, template_file) as (sources, shared_template_path):
-            # This group can include Word readers that cache spreadsheet headers.
-            readers = main_docx.parse_background_tasks(background_tasks, shared_template_path)
-            for task_id, name, path in sources:
-                worker = _backend_for_source(name, template_file).background_parse_task
-                readers.add_task(worker, task_id, path, engine, user_requirement, shared_template_path)
-                tasks.append({"task_id": task_id, "filename": name})
-            create_parse_tasks(db, sources, "processing", result_json="")
-        return {"message": f"Files received and queued for processing: {len(tasks)}.",
-                "batch_id": uuid.uuid4().hex[:12], "tasks": tasks}
-    return await backend.batch_parse_documents(
-        background_tasks=background_tasks,
-        files=files,
-        model=effective_model,
-        user_requirement=user_requirement,
-        template_file=template_file,
-        db=db,
-    )
+    if len(files) == 1:
+        backend = _backend_for_source(files[0].filename, template_file)
+        return await backend.batch_parse_documents(
+            background_tasks=background_tasks, files=files, model=effective_model,
+            user_requirement=requirement, template_file=template_file, db=db,
+        )
+    engine = _a23_resolve_backend_engine(effective_model)
+    with store_sources(files, template_file) as (sources, shared_template_path):
+        _queue_batch(background_tasks, sources, template_file, shared_template_path, engine, requirement)
+        # Save the original instructions only, never model configuration or extra learned context.
+        original = redact_model_text(user_requirement, model_kwargs_from_engine(engine))
+        batch_id = batch_history.register(
+            db, sources, "simple" if mode == "simple" else "pro",
+            safe_filename(template_file.filename) if template_file else "", original,
+        )
+    tasks = [{"task_id": task_id, "filename": name} for task_id, name, _ in sources]
+    background_tasks.add_task(batch_history.release_requirement, batch_id, [job["task_id"] for job in tasks])
+    return {"message": f"Files received and queued for processing: {len(tasks)}.",
+            "batch_id": batch_id, "tasks": tasks, "recoverable": True}
+
+
+@app.get("/batches")
+def list_parse_batches(response: Response, limit: int = Query(20, ge=1, le=100),
+                       offset: int = Query(0, ge=0), db: Session = Depends(main_excel.get_db)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return batch_history.page(db, limit, offset)
+
+
+@app.get("/batches/{batch_id}")
+def get_parse_batch(batch_id: str, response: Response, db: Session = Depends(main_excel.get_db)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return batch_history.detail(db, batch_id)
+
+
+@app.post("/batches/{batch_id}/retry")
+async def retry_parse_batch(batch_id: str, background_tasks: BackgroundTasks, task_ids: str = Form(""),
+                            mode: str = Form(""), template_file: UploadFile = File(None),
+                            db: Session = Depends(main_excel.get_db)):
+    mode = mode if mode in {"simple", "pro"} else ""
+    engine = _a23_resolve_backend_engine(_route_effective_model())
+    with batch_history.prepare_retry(db, batch_id, task_ids, mode, template_file) as retry:
+        sources, template_path, original, jobs = retry
+        requirement = _batch_requirement(original, [job["filename"] for job in jobs])
+        _queue_batch(background_tasks, sources, template_file, template_path, engine, requirement)
+    background_tasks.add_task(batch_history.release_requirement, batch_id, [job["task_id"] for job in jobs])
+    return batch_history.detail(db, batch_id)
 
 
 
@@ -1340,11 +1366,18 @@ async def export_excel_batch(
     if not resolved_batch_id and task_ids:
         resolved_batch_id = _find_batch_id_by_task_ids(db, task_ids)
     elif resolved_batch_id and task_ids:
-        # Parsing assigns an ID before /batch/save creates the aggregate.
-        # Only fall back for a missing record, never for errors exporting a saved one.
+        # An explicitly requested task set can contain replacements after a
+        # retry. Never serve an older aggregate for a different set of tasks.
         saved = db.get(BatchResult, resolved_batch_id)
         if saved is None:
             resolved_batch_id = ""
+        else:
+            try:
+                saved_ids = _normalize_task_ids_value(json.loads(saved.task_ids_json))
+            except (TypeError, ValueError, RecursionError):
+                saved_ids = []
+            if saved_ids != _normalize_task_ids_value(task_ids):
+                resolved_batch_id = ""
 
     if resolved_batch_id:
         return await main_excel.batch_export_excel(batch_id=resolved_batch_id, db=db)
@@ -1360,8 +1393,9 @@ async def export_excel_batch(
 class _FirstTableHTMLParser(HTMLParser):
     """Extract the first HTML table into values and inline cell styles."""
 
-    def __init__(self):
+    def __init__(self, *, keep_blank_rows=False):
         super().__init__(convert_charrefs=True)
+        self.keep_blank_rows = keep_blank_rows
         self.in_table = False
         self.done = False
         self.current_row = None
@@ -1414,7 +1448,7 @@ class _FirstTableHTMLParser(HTMLParser):
             self.current_cell_style = None
             return
         if tag == "tr" and self.current_row is not None:
-            if any(str(cell).strip() for cell in self.current_row):
+            if (self.keep_blank_rows and self.current_row) or any(str(cell).strip() for cell in self.current_row):
                 self.rows.append(self.current_row)
                 self.styles.append(self.current_row_styles or [])
             self.current_row = None
@@ -1425,8 +1459,8 @@ class _FirstTableHTMLParser(HTMLParser):
             self.done = True
 
 
-def _html_table_to_rows_and_styles(body_html: str) -> tuple[list[list[str]], list[list[dict]]]:
-    parser = _FirstTableHTMLParser()
+def _html_table_to_rows_and_styles(body_html: str, *, keep_blank_rows=False) -> tuple[list[list[str]], list[list[dict]]]:
+    parser = _FirstTableHTMLParser(keep_blank_rows=keep_blank_rows)
     parser.feed(str(body_html or ""))
     parser.close()
     rows = parser.rows
@@ -2109,19 +2143,18 @@ def _apply_inline_style_to_xlsx_cell(cell, style_text: str) -> None:
                 cell.fill = PatternFill(fill_type="solid", fgColor=fill_color)
 
 
-def _assert_not_saving_partial_xlsx_preview(body_html: str, source_filename: str = "") -> None:
+def _assert_not_saving_partial_xlsx_preview(rows, source_filename: str = "", sheet_name: str = "") -> None:
     """Prevent partial editor previews from overwriting/exporting as full XLSX files."""
     if not source_filename or not source_filename.lower().endswith(".xlsx"):
         return
 
     source_path = _resolve_history_file(source_filename)
-    rows = _html_table_to_rows(body_html)
     submitted_rows = len(rows)
     submitted_cols = max((len(row) for row in rows), default=0)
 
     wb = openpyxl.load_workbook(str(source_path), read_only=True, data_only=True)
     try:
-        ws = wb[wb.sheetnames[0]]
+        ws = _excel_backend._template_worksheet(wb, sheet_name)
         total_rows = ws.max_row or 0
         total_cols = ws.max_column or 0
     finally:
@@ -2150,24 +2183,25 @@ def _assert_not_saving_partial_xlsx_preview(body_html: str, source_filename: str
         )
 
 
-def _save_html_table_as_xlsx(body_html: str, source_filename: str = "") -> str:
-    _assert_not_saving_partial_xlsx_preview(body_html, source_filename)
-    rows, cell_styles = _html_table_to_rows_and_styles(body_html)
+def _save_html_table_as_xlsx(body_html: str, source_filename: str = "", sheet_name: str = "") -> str:
+    rows, cell_styles = _html_table_to_rows_and_styles(body_html, keep_blank_rows=bool(sheet_name))
+    _assert_not_saving_partial_xlsx_preview(rows, source_filename, sheet_name)
     source_path = None
     if source_filename:
         source_path = _resolve_history_file(source_filename)
 
     if source_path and source_path.suffix.lower() == ".xlsx":
         wb = openpyxl.load_workbook(str(source_path))
-        ws = wb[wb.sheetnames[0]]
     else:
         wb = openpyxl.Workbook()
-        ws = wb.active
 
     try:
+        ws = _excel_backend._template_worksheet(wb, sheet_name)
         target_rows = len(rows)
         target_cols = max((len(row) for row in rows), default=0)
 
+        if sheet_name and len(wb.worksheets) > 1 and (ws.max_row, ws.max_column) != (target_rows, target_cols):
+            raise HTTPException(409, "Keep the worksheet dimensions unchanged to preserve references between sheets.")
         if ws.max_row > target_rows:
             ws.delete_rows(target_rows + 1, ws.max_row - target_rows)
         if ws.max_column > target_cols:
@@ -2176,7 +2210,12 @@ def _save_html_table_as_xlsx(body_html: str, source_filename: str = "") -> str:
         for row_idx, row in enumerate(rows, start=1):
             for col_idx, value in enumerate(row, start=1):
                 cell = ws.cell(row=row_idx, column=col_idx)
-                cell.value = value
+                if sheet_name and (isinstance(cell, openpyxl.cell.cell.MergedCell) or cell.data_type == "f"):
+                    continue
+                if not sheet_name or value != _xlsx_cell_display_text(cell):
+                    cell.value = value
+                    if sheet_name and value.startswith("="):
+                        cell.data_type = "s"
                 try:
                     style_text = cell_styles[row_idx - 1][col_idx - 1].get("style", "")
                 except Exception:
@@ -2397,13 +2436,13 @@ def _save_html_table_as_docx(body_html: str, source_filename: str = "") -> str:
 
 
 @app.get("/table/edit/source")
-async def get_table_edit_source(filename: str):
+async def get_table_edit_source(filename: str, sheet_name: str = ""):
     """Load an Excel result file from test_files into the table editor."""
     target = _resolve_history_file(filename)
     ext = target.suffix.lower()
     if ext != ".xlsx":
         raise HTTPException(status_code=400, detail="The table editor only supports .xlsx results.")
-    payload = _xlsx_to_editable_html_payload(target)
+    payload = _xlsx_to_editable_html_payload(target, sheet_name)
     return {
         "filename": target.name,
         "file_type": "xlsx",
@@ -2482,7 +2521,7 @@ async def save_table_edit(payload: dict = Body(...)):
             "download_url": f"/download/{output_filename}",
         }
 
-    output_filename = _save_html_table_as_xlsx(body_html, source_filename)
+    output_filename = _save_html_table_as_xlsx(body_html, source_filename, str(payload.get("sheet_name") or ""))
     return {
         "message": "Edited table saved as an Excel workbook.",
         "filename": output_filename,
@@ -2491,7 +2530,7 @@ async def save_table_edit(payload: dict = Body(...)):
 
 
 @app.get("/document/edit/source")
-async def get_document_edit_source(filename: str):
+async def get_document_edit_source(filename: str, sheet_name: str = ""):
     """Load a generated result file from test_files into the document editor."""
     target = _resolve_history_file(filename)
     ext = target.suffix.lower()
@@ -2505,7 +2544,7 @@ async def get_document_edit_source(filename: str):
             "preview_limited": False,
         }
     elif ext == ".xlsx":
-        payload = _xlsx_to_editable_html_payload(target)
+        payload = _xlsx_to_editable_html_payload(target, sheet_name)
         return {
             "filename": target.name,
             "file_type": ext.lstrip("."),
@@ -2557,6 +2596,8 @@ def preview_template_mapping(
     template_file: UploadFile = File(...),
     task_ids: str = Form(""),
     task_id: str = Form(""),
+    sheet_name: str = Form(""),
+    batch: bool = Form(False),
     db: Session = Depends(main_excel.get_db),
 ):
     """Read the same records and template layout as filling, without writing a file."""
@@ -2566,18 +2607,17 @@ def preview_template_mapping(
         raise HTTPException(400, "No task IDs provided.")
     word = use_main_docx(template_file)
     skipped = 0
-    if word:
-        if len(ids) != 1:
-            raise HTTPException(400, "Batch templates must be .xlsx files.")
+    if word and len(ids) == 1 and not batch:
         preview = main_docx.preview_template(ids[0], template_file, db)
     else:
-        if len(ids) == 1:
+        if len(ids) == 1 and not batch:
             records = [main_excel.template_record(ids[0], db)]
         else:
             results, summary = _batch_export_data(",".join(ids), db)
             records = [data for _, _, data in results]
             skipped = summary["skipped"]
-        preview = main_excel.preview_template(records, template_file)
+        preview = (main_docx.preview_batch_template(records, template_file) if word else
+                   main_excel.preview_template(records, template_file, sheet_name=sheet_name))
     return {**preview, "format": "docx" if word else "xlsx", "skipped_tasks": skipped}
 
 
@@ -2586,13 +2626,14 @@ async def auto_fill_template(
     task_id: str = Form(...),
     template_file: UploadFile = File(...),
     mapping: str = Form(""),
+    sheet_name: str = Form(""),
     db: Session = Depends(main_excel.get_db)
 ):
     overrides = parse_mapping(mapping)
     if use_main_docx(template_file):
         return await main_docx.auto_fill_template(task_id=task_id, template_file=template_file, db=db, mapping=overrides)
     validate_upload(template_file, {".xlsx"})
-    return main_excel.fill_single_template(task_id, template_file, db, overrides)
+    return main_excel.fill_single_template(task_id, template_file, db, overrides, sheet_name=sheet_name)
 
 
 @app.post("/autofill/batch")
@@ -2600,14 +2641,17 @@ async def batch_auto_fill_template(
     task_ids: str = Form(...),
     template_file: UploadFile = File(...),
     mapping: str = Form(""),
+    sheet_name: str = Form(""),
     db: Session = Depends(main_excel.get_db)
 ):
     validate_upload(template_file, TEMPLATE_TYPES)
-    if use_main_docx(template_file):
-        raise HTTPException(400, "Batch templates must be .xlsx files.")
     results, summary = _batch_export_data(task_ids, db)
     payloads = [data for _, _, data in results]
-    result = main_excel.fill_batch_template(payloads, template_file, mapping=parse_mapping(mapping))
+    overrides = parse_mapping(mapping)
+    if use_main_docx(template_file):
+        result = main_docx.fill_batch_template(payloads, template_file, mapping=overrides)
+    else:
+        result = main_excel.fill_batch_template(payloads, template_file, mapping=overrides, sheet_name=sheet_name)
     unmatched = result.pop("skipped_tasks", [])
     if unmatched:
         summary["exported"] -= len(unmatched)

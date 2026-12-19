@@ -1655,12 +1655,23 @@ def excel_open_template_workbook(template_path):
         raise excel_HTTPException(400, 'Could not read the Excel template. Check the file and upload it again.') from exc
 
 
-def excel_extract_template_headers_from_workbook(template_path: str) -> excel_Dict[str, excel_Any]:
+def _template_worksheet(workbook, sheet_name):
+    """Use the first data sheet by default, regardless of the active Excel tab."""
+    sheets = workbook.worksheets
+    if not sheet_name:
+        return sheets[0]
+    for sheet in sheets:
+        if sheet.title == sheet_name:
+            return sheet
+    raise excel_HTTPException(400, 'The selected worksheet was not found in the Excel template. Select a worksheet and try again.')
+
+
+def excel_extract_template_headers_from_workbook(template_path: str, *, sheet_name='') -> excel_Dict[str, excel_Any]:
     from backend.excel_template import template_headers
 
     workbook = excel_open_template_workbook(template_path)
     try:
-        ws = workbook.worksheets[0]
+        ws = _template_worksheet(workbook, sheet_name)
         info = template_headers(ws)
         info['placeholder_names'], _ = excel_collect_placeholders_from_workbook(workbook, ws.title)
         return info
@@ -2343,14 +2354,17 @@ def _template_plan(ws, records):
     return groups, info, names, cells, form, sources, list(dict.fromkeys(targets))
 
 
-def excel_preview_template(records, template_file):
+def excel_preview_template(records, template_file, *, sheet_name=''):
     wb = excel_open_template_workbook(template_file.file)
     try:
-        groups, *_, sources, targets = _template_plan(wb.worksheets[0], records)
-        if not targets:
+        ws = _template_worksheet(wb, sheet_name)
+        sheets = [sheet.title for sheet in wb.worksheets]
+        groups, *_, sources, targets = _template_plan(ws, records)
+        # A cover sheet can be empty. Keep the sheet picker available in that case.
+        if not targets and len(sheets) == 1:
             raise excel_HTTPException(400, 'No placeholders or matching column headers found in the template.')
         rows = (row for _, group, _ in groups for row in group)
-        return mapping_preview(sources, targets, rows=rows)
+        return {**mapping_preview(sources, targets, rows=rows), 'sheets': sheets, 'sheet_name': ws.title}
     finally:
         wb.close()
 
@@ -2358,6 +2372,7 @@ def excel_preview_template(records, template_file):
 def _write_template_records(ws, records, engine_name, mapping=None):
     """Keep the record-to-task boundaries until the actual writes are known."""
     from bisect import bisect_right
+    from backend.excel_template import sheet_uses_formulas
 
     groups, info, names, cells, form, sources, targets = _template_plan(ws, records)
     if mapping:
@@ -2387,7 +2402,7 @@ def _write_template_records(ws, records, engine_name, mapping=None):
     if form:
         filled = _fill_form(names, cells, rows)
     else:
-        if any(cell.data_type == 'f' for cell in ws._cells.values()):
+        if sheet_uses_formulas(ws):
             restore_measures(rows, headers)
         filled = excel_fill_rows_into_template_by_ai_mapping(
             ws, rows, headers, info['row_index'], engine_name, column_indices=[columns_by_header[h] for h in headers])
@@ -2409,10 +2424,11 @@ def _write_template_records(ws, records, engine_name, mapping=None):
     return filled
 
 
-def excel_autofill_excel_flex(template_path: str, output_path: str, payload: dict, engine_name: str, *, mapping=None) -> dict:
+def excel_autofill_excel_flex(template_path: str, output_path: str, payload: dict, engine_name: str,
+                              *, mapping=None, sheet_name='') -> dict:
     wb = excel_open_template_workbook(template_path)
     try:
-        ws = wb.worksheets[0]
+        ws = _template_worksheet(wb, sheet_name)
         records = payload['records'] if payload.get('mode') == 'batch' else [payload]
         diagnostics = _write_template_records(ws, records, engine_name, mapping)
         diagnostics['formatting'] = excel_apply_table_format_instructions_to_workbook(
@@ -2852,20 +2868,23 @@ def excel_template_record(task_id, db):
     return data
 
 
-def excel_fill_single_template(task_id, template_file, db, mapping=None):
-    return _save_filled_template(excel_template_record(task_id, db), template_file, task_id, mapping=mapping)
+def excel_fill_single_template(task_id, template_file, db, mapping=None, *, sheet_name=''):
+    return _save_filled_template(excel_template_record(task_id, db), template_file, task_id,
+                                 mapping=mapping, sheet_name=sheet_name)
 
 
-def _save_filled_template(payload, template_file, task_id='', *, mapping=None):
+def _save_filled_template(payload, template_file, task_id='', *, mapping=None, sheet_name=''):
     name = storage.safe_filename(template_file.filename)
     token = excel_uuid.uuid4().hex[:12]
     filename = f'{task_id}_Filled_{token}_{name}' if task_id else f'Combined_Results_{token}_{name}'
     output = str(storage.history_path(filename))
     storage.validate_upload(template_file, {'.xlsx'})
-    result = excel_autofill_excel_flex(template_file.file, output, payload, engine_name='DeepSeek', mapping=mapping)
+    result = excel_autofill_excel_flex(template_file.file, output, payload, engine_name='DeepSeek',
+                                       mapping=mapping, sheet_name=sheet_name)
     summary = {key: result.get(key, 0) for key in ('written_rows', 'skipped_rows', 'incomplete_rows', 'protected_cells')}
     summary['missing_fields'] = result.get('missing_fields', [])
-    response = {'message': 'Template filled successfully.', 'download_url': f'/download/{filename}', 'fill_summary': summary}
+    response = {'message': 'Template filled successfully.', 'download_url': f'/download/{filename}',
+                'sheet_name': result['target_sheet_name'], 'fill_summary': summary}
     if not task_id:
         response['skipped_tasks'] = result['skipped_tasks']
     return response
@@ -2885,10 +2904,10 @@ async def excel_batch_auto_fill_template(task_ids: str=excel_Form(...), template
     return excel_fill_batch_template(task_results, template_file)
 
 
-def excel_fill_batch_template(task_results: list[dict], template_file: excel_UploadFile, *, mapping=None):
+def excel_fill_batch_template(task_results: list[dict], template_file: excel_UploadFile, *, mapping=None, sheet_name=''):
     payload = {'mode': 'batch', 'records': task_results,
                'user_requirement': '\n'.join(dict.fromkeys(str(item.get('user_requirement') or '') for item in task_results))}
-    return _save_filled_template(payload, template_file, mapping=mapping)
+    return _save_filled_template(payload, template_file, mapping=mapping, sheet_name=sheet_name)
 
 @excel_app.get('/favicon.ico')
 async def excel_favicon():

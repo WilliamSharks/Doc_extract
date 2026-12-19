@@ -31,6 +31,8 @@ NO_MATCH = "No matching fields or writable rows were found in the Word template.
 SAVE_ERROR = "The filled Word document could not be saved. Check disk space and try again."
 MERGE_CONFLICT = "The template has merged cells in the data area. Unmerge them and try again."
 FORMULA_CONFLICT = "The template contains a formula that cannot be extended safely. Check the formulas and try again."
+REPEAT_CONFLICT = ("This Word form cannot be repeated safely. Use a single-section form with body "
+                   "placeholders or a detail table.")
 _INVALID_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 _TOKEN = re.compile(r"\$?(?:(\{\{)|\{)([^{}\r\n]+)(?(1)\}\}|\})")
 _BRACES = str.maketrans("｛｝", "{}")
@@ -41,10 +43,10 @@ _TOTAL = re.compile(
 _CELL_REFERENCE = re.compile(r"\b[A-Z]{1,3}\$?[1-9]\d*\b", re.I)
 
 
-def read_data(raw, full_rows, apply_filters):
+def read_data(raw, full_rows, apply_filters, *, allow_empty=False):
     """Reject invalid saved payloads before opening or writing a template."""
     try:
-        data = json.loads(raw)
+        data = raw if isinstance(raw, dict) else json.loads(raw)
         if not isinstance(data, dict) or data.get("mode", "fields") not in ("rows", "fields"):
             raise ValueError
         rows_mode = data.get("mode") == "rows"
@@ -63,6 +65,10 @@ def read_data(raw, full_rows, apply_filters):
             rows = [{k: v["value"] if isinstance(v, dict) else v for k, v in fields.items()}]
         if len(rows) > MAX_ROWS or sum(len(row) for row in rows) > MAX_CELLS:
             raise HTTPException(413, LIMIT)
+        # Batch payloads are already decoded. Do not change the task's values
+        # when unwrapping nested fields for a preview or an export retry.
+        if isinstance(raw, dict) and rows_mode:
+            rows = [dict(row) for row in rows]
         for row in rows:
             if not isinstance(row, dict):
                 raise ValueError
@@ -76,11 +82,31 @@ def read_data(raw, full_rows, apply_filters):
         count = len(rows)
         if rows_mode:
             rows, _ = apply_filters(rows, data.get("user_requirement", ""))
-        if not any(not is_blank(value) for row in rows for value in row.values()):
+        if not allow_empty and not any(not is_blank(value) for row in rows for value in row.values()):
             raise HTTPException(404, "No data available for export.")
         return rows_mode, rows, count
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
         raise HTTPException(409, INVALID_DATA) from None
+
+
+def batch_rows(records, full_rows, apply_filters):
+    """Keep the owner of every filtered row, including blanks and unmatched records."""
+    rows, owners = [], []
+    count = cells = omitted = 0
+    for index, data in enumerate(records):
+        _, group, total = read_data(data, full_rows, apply_filters, allow_empty=True)
+        count += total
+        cells += sum(len(row) for row in group)
+        if count > MAX_ROWS or cells > MAX_CELLS:
+            raise HTTPException(413, LIMIT)
+        skipped = data.get("template_skipped_rows")
+        if isinstance(skipped, int) and skipped > 0:
+            omitted += skipped
+        rows.extend(group)
+        owners.extend([index] * len(group))
+    if not any(not is_blank(v) for row in rows for v in row.values()):
+        raise HTTPException(404, "No data available for export.")
+    return rows, owners, count + omitted
 
 
 def load_template(source):
@@ -158,10 +184,11 @@ def _tokens(text):
     return _TOKEN.finditer(text.translate(_BRACES))
 
 
-def _paragraphs(doc):
+def _paragraphs(doc, *, shared_only=False):
     # Visiting each XML paragraph once also covers nested tables and merged cells.
-    parts = [doc.part] + [rel.target_part for rel in doc.part.rels.values()
-                          if rel.reltype in (RT.HEADER, RT.FOOTER) and not rel.is_external]
+    parts = [] if shared_only else [doc.part]
+    parts.extend(rel.target_part for rel in doc.part.rels.values()
+                 if rel.reltype in (RT.HEADER, RT.FOOTER) and not rel.is_external)
     for part in parts:
         for p in part.element.iter(qn("w:p")):
             yield Paragraph(p, part)
@@ -171,9 +198,11 @@ def _protected_paragraph(paragraph, text):
     return _protected(paragraph._p) or text.lstrip().startswith(("=", "＝"))
 
 
-def field_targets(doc):
+def field_targets(doc, *, shared_only=False, exclude_tables=()):
     names = {}
-    for paragraph in _paragraphs(doc):
+    for paragraph in _paragraphs(doc, shared_only=shared_only):
+        if exclude_tables and any(table in exclude_tables for table in paragraph._p.iterancestors(qn("w:tbl"))):
+            continue
         text = "".join(run.text for run in paragraph.runs)
         if ("{" in text or "｛" in text) and not _protected_paragraph(paragraph, text):
             for match in _tokens(text):
@@ -229,6 +258,54 @@ def fill_fields(doc, flat_data, stats):
         replace_text_in_paragraph(paragraph, flat_data, stats)
     stats.rows = int(stats.hits > 0)
     stats.incomplete = int(bool(stats.expected.keys() - stats.filled))
+
+
+def check_repeatable(doc, rows):
+    """Repeated forms share headers, footers, relationships and one final section."""
+    if len(rows) < 2:
+        return
+    body = doc.element.body
+    if (field_targets(doc, shared_only=True)
+            or body.xpath(".//w:pPr/w:sectPr|.//w:drawing|.//w:object|.//w:pict|.//w:bookmarkStart"
+                          "|.//w:commentReference|.//w:footnoteReference|.//w:endnoteReference|.//w:sdt")):
+        raise HTTPException(400, REPEAT_CONFLICT)
+    if (len(body.xml.encode("utf-8")) * len(rows) > MAX_BYTES
+            or len(body.xpath(".//w:tc")) * len(rows) > MAX_CELLS):
+        raise HTTPException(413, LIMIT)
+
+
+def fill_forms(doc, rows, stats):
+    """Repeat a clean body for every contributing record. Never reuse filled XML."""
+    if len(rows) == 1:
+        fill_fields(doc, rows[0], stats)
+        return [0] if stats.hits else []
+    body = doc.element.body
+    prototype = deepcopy(body)
+    for section in prototype.xpath("./w:sectPr"):
+        prototype.remove(section)
+    body.clear_content()  # retains the original section and static header/footer links
+    prototype_bytes = len(prototype.xml.encode("utf-8"))
+    written = []
+    for index, record in enumerate(rows):
+        page = deepcopy(prototype)
+        before, misses = stats.hits, stats.misses
+        for p in page.iter(qn("w:p")):
+            replace_text_in_paragraph(Paragraph(p, doc.part), record, stats)
+        if stats.hits == before:
+            continue
+        stats.reserve(prototype_bytes)
+        if written:
+            doc.add_page_break()
+            for p in page.iter(qn("w:p")):
+                # These optional IDs must not collide with the previous page.
+                p.attrib.pop(qn("w14:paraId"), None)
+                p.attrib.pop(qn("w14:textId"), None)
+        for child in list(page):
+            body.insert_element_before(child, "w:sectPr")
+        written.append(index)
+        stats.rows += 1
+        stats.incomplete += int(stats.misses > misses)
+    return written
 
 
 def _cells(row):
@@ -351,7 +428,8 @@ def detect_best_target(doc, rows_data, *, allow_unmatched=False):
     if choices and (len(choices) == 1 or choices[0]["score"] != choices[1]["score"]
                     or choices[0]["mode"] != choices[1]["mode"]):
         best = choices[0]
-    return dict(best, field_names=fields, table_count=len(doc.tables))
+    return dict(best, field_names=fields, table_count=len(doc.tables),
+                ambiguous=bool(choices and best["table_index"] is None))
 
 
 def table_targets(table, target):
@@ -443,11 +521,10 @@ def write_rows(table, target, rows, stats):
 
     # Never reorder a template with pre-filled identifiers or append unrelated data.
     if identity_rows:
-        _fill_identities(identity_rows, target, rows, stats)
-        return
+        return _fill_identities(identity_rows, target, rows, stats)
     if not existing:
         if first < len(original) and not _is_total(original[first]):
-            return
+            return []
         blank = table.add_row()
         original[first - 1]._tr.addnext(blank._tr)
         existing = [blank]
@@ -459,7 +536,8 @@ def write_rows(table, target, rows, stats):
     next_index = 0
     previous = None
     prototype_size = len(prototype.xml.encode("utf-8"))
-    for record in rows:
+    written = []
+    for index, record in enumerate(rows):
         if not any(not is_blank(value) for value in record.values()):
             continue
         if next_index < len(existing):
@@ -478,21 +556,25 @@ def write_rows(table, target, rows, stats):
             stats.reserve(prototype_size)
             previous._tr.addnext(row._tr)
         previous = row
+        written.append(index)
         next_index += 1
+    return written
 
 
 def _fill_identities(identity_rows, target, rows, stats):
     keys = tuple(identity_rows[0][1])
     if any(tuple(labels) != keys for _, labels in identity_rows):
-        return
+        return []
 
     def identity(record):
         return tuple(str(record.get(k, "")).strip().casefold() for k in keys)
 
     destinations = Counter(identity(labels) for _, labels in identity_rows)
     counts = Counter(identity(record) for record in rows)
-    unique = {identity(record): record for record in rows if counts[identity(record)] == 1}
+    unique = {identity(record): i for i, record in enumerate(rows) if counts[identity(record)] == 1}
+    written = []
     for row, labels in identity_rows:
         key = identity(labels)
-        if destinations[key] == 1 and key in unique:
-            _fill_row(row, target, unique[key], stats)
+        if destinations[key] == 1 and key in unique and _fill_row(row, target, rows[unique[key]], stats):
+            written.append(unique[key])
+    return written

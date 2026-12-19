@@ -28,7 +28,7 @@ class BatchExportTests(unittest.TestCase):
                                                    side_effect=AssertionError("Unexpected model request")))
         self.addCleanup(transport.assert_not_called)
 
-    def parse_workbooks(self):
+    def parse_workbooks(self, template=None):
         files = []
         for name, metric, city, value in (("one.xlsx", "收入", "武汉", 12), ("two.xlsx", "增幅", "北京", 0)):
             workbook = Workbook()
@@ -38,12 +38,37 @@ class BatchExportTests(unittest.TestCase):
             workbook.save(content)
             workbook.close()
             files.append(("files", (name, content.getvalue())))
+        if template:
+            files.append(("template_file", template))
         response = self.client.post("/llm/parse/batch", files=files)
         response.raise_for_status()
         batch = response.json()
         task_ids = [task["task_id"] for task in batch["tasks"]]
         self.assertEqual(len(task_ids), 2)
         return batch["batch_id"], task_ids
+
+    def test_new_client_restores_real_workbook_batch_and_fills_word_without_reparsing(self):
+        form = Document()
+        form.add_paragraph("Office: {City}")
+        buffer = BytesIO()
+        form.save(buffer)
+        template = ("letters.docx", buffer.getvalue())
+        batch_id, ids = self.parse_workbooks(template)
+        with api_client(load_test_app().app) as other:
+            batch = other.get("/batches/" + batch_id).json()
+            self.assertEqual(batch["template_name"], template[0])
+            self.assertEqual([job["task_id"] for job in batch["tasks"]], ids)
+            self.assertTrue(all(job["status"] in ("parsed", "completed") for job in batch["tasks"]))
+            form_data = {"task_ids": ",".join(ids), "batch": "true"}
+            files = {"template_file": template}
+            preview = other.post("/autofill/preview", data=form_data, files=files)
+            preview.raise_for_status()
+            self.assertEqual(preview.json()["targets"][0]["source"], "城市")
+            response = other.post("/autofill/batch", data=form_data, files=files)
+            response.raise_for_status()
+            self.assertEqual(response.json()["export_summary"]["exported"], 2)
+            document = Document(BytesIO(other.get(response.json()["download_url"]).content))
+            self.assertEqual([p.text for p in document.paragraphs if p.text], ["Office: 武汉", "Office: 北京"])
 
     def export_rows(self, params):
         response = self.client.get("/export/excel/batch", params=params)
@@ -262,6 +287,38 @@ class BatchExportTests(unittest.TestCase):
         book = load_workbook(BytesIO(result.content))
         self.addCleanup(book.close)
         return book.active
+
+    def test_editor_loads_and_saves_the_selected_sheet_without_flattening_formulas(self):
+        book = Workbook()
+        book.active.title = "Summary"
+        book.active["A1"] = "='Order items'!B3"
+        items = book.create_sheet("Order items")
+        items.append(["Name", "Qty", "From summary"])
+        items.append([None, None, None])
+        items.append(["Apple", 2, "=Summary!A1"])
+        items.merge_cells("A4:B4")
+        items["A4"] = "Footer"
+        book.save(Path(os.environ["HISTORY_FILE_DIR"]) / "multi.xlsx")
+        book.close()
+        params = {"filename": "multi.xlsx", "sheet_name": "Order items"}
+        response = self.client.get("/table/edit/source", params=params)
+        response.raise_for_status()
+        data = response.json()
+        self.assertEqual(data["sheet_name"], "Order items")
+        self.assertIn("=Summary!A1", data["html"])
+        self.assertIn("Apple", data["html"])
+        payload = {"source_filename": "multi.xlsx", "sheet_name": "Order items",
+                   "html": data["html"].replace("Apple", "Orange")}
+        updated = self.read_filled(self.client.post("/table/edit/save", json=payload)).parent
+        self.assertEqual(updated["Summary"]["A1"].value, "='Order items'!B3")
+        self.assertEqual(updated["Order items"]["A3"].value, "Orange")
+        self.assertEqual(updated["Order items"]["B3"].value, 2)
+        self.assertEqual(updated["Order items"]["C3"].value, "=Summary!A1")
+        self.assertIn("A4:B4", updated["Order items"].merged_cells)
+        payload["html"] = "<table><tr><td>oops</td></tr></table>"
+        self.assertEqual(self.client.post("/table/edit/save", json=payload).status_code, 409)
+        params["sheet_name"] = "missing"
+        self.assertEqual(self.client.get("/table/edit/source", params=params).status_code, 400)
 
     def test_template_summary_tracks_actual_rows_and_original_task_positions(self):
         rows = [{"城市": "A", "数量": 0}, {}, None, {"城市": "B", "数量": None}, {"Not a match": 12}]

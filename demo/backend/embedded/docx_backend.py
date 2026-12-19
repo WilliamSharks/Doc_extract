@@ -1632,8 +1632,11 @@ def docx__table_layout(doc, rows, *, grouped=None, allow_unmatched=False):
 
 
 def docx__write_tables(tables, rows, stats):
+    written = []
     for table, target, indices in tables:
-        word_template.write_rows(table, target, [rows[i] for i in indices], stats)
+        local = word_template.write_rows(table, target, [rows[i] for i in indices], stats)
+        written.extend(indices[i] for i in local)
+    return written
 
 
 def docx__fill_template_rows(doc, rows, stats, *, grouped=None):
@@ -2295,15 +2298,40 @@ def docx__prepare_word_template(task_id, template_file, db, *, allow_unmatched):
     rows_mode, rows, count = word_template.read_data(
         task.result_json, docx_get_full_rows_or_error, docx_apply_requirement_filters)
     doc = word_template.load_template(template_file.file)
+    tables, targets = docx__word_layout(doc, rows, allow_unmatched=allow_unmatched,
+                                        form=not rows_mode or (len(rows) == 1 and not doc.tables))
+    return doc, rows, count, tables, targets
+
+
+def docx__word_layout(doc, rows, *, allow_unmatched, form=False, batch=False):
+    """Choose the same physical destinations for preview and actual writing."""
     try:
-        if not rows_mode or (len(rows) == 1 and not doc.tables):
-            targets = word_template.field_targets(doc)
-            if targets:
-                return doc, rows, count, None, targets
-        _, tables = docx__table_layout(doc, rows, allow_unmatched=allow_unmatched)
+        names = word_template.field_targets(doc) if form or batch else []
+        if form and names:
+            return None, names
+        selection, tables = docx__table_layout(doc, rows, allow_unmatched=allow_unmatched)
         targets = list(dict.fromkeys(name for table, target, _ in tables
                                     for name in word_template.table_targets(table, target)))
-        return doc, rows, count, tables, targets
+        if batch and names:
+            # A rejected group or tied table must not fall back to a form
+            # that writes every record into every section of the document.
+            if not tables and (selection.get('group_field') or selection.get('ambiguous')):
+                raise docx_HTTPException(400, word_template.NO_MATCH)
+            # A placeholder row below table headings repeats in the table. A
+            # standalone form repeats its whole body, including label/value tables.
+            detail = selection.get('group_field') or any(
+                target['mode'] == 'placeholder_row' and target['header_row_index'] > 0
+                for _, target, _ in tables)
+            if detail:
+                if (set(names) - docx__placeholder_names(tables, targets)
+                        or word_template.field_targets(doc, exclude_tables={table._tbl for table, _, _ in tables})):
+                    raise docx_HTTPException(400, word_template.REPEAT_CONFLICT)
+            else:
+                if any(t['mode'] == 'header' and t['score'] for _, t, _ in tables):
+                    raise docx_HTTPException(400, word_template.REPEAT_CONFLICT)
+                word_template.check_repeatable(doc, rows)
+                return None, names
+        return tables, targets
     except (ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError, RecursionError):
         raise docx_HTTPException(422, word_template.UNREADABLE) from None
 
@@ -2316,10 +2344,39 @@ def docx__placeholder_names(tables, targets):
 
 def docx_preview_template(task_id, template_file, db):
     _, rows, _, tables, targets = docx__prepare_word_template(task_id, template_file, db, allow_unmatched=True)
+    return docx__word_preview(rows, tables, targets)
+
+
+def docx__word_preview(rows, tables, targets):
     if not targets:
         raise docx_HTTPException(400, word_template.NO_MATCH)
     sources = list(dict.fromkeys(key for row in rows for key in row))
-    return template_matching.mapping_preview(sources, targets, placeholders=docx__placeholder_names(tables, targets))
+    return template_matching.mapping_preview(sources, targets, rows=rows,
+                                             placeholders=docx__placeholder_names(tables, targets))
+
+
+def docx__prepare_word_batch(records, template_file):
+    storage.validate_upload(template_file, {'.docx'})
+    rows, owners, count = word_template.batch_rows(
+        records, docx_get_full_rows_or_error, docx_apply_requirement_filters)
+    doc = word_template.load_template(template_file.file)
+    tables, targets = docx__word_layout(doc, rows, allow_unmatched=True, batch=True)
+    return doc, rows, owners, count, tables, targets
+
+
+def docx_preview_batch_template(records, template_file):
+    _, rows, _, _, tables, targets = docx__prepare_word_batch(records, template_file)
+    return docx__word_preview(rows, tables, targets)
+
+
+def docx_fill_batch_template(records, template_file, *, mapping=None):
+    doc, rows, owners, count, tables, targets = docx__prepare_word_batch(records, template_file)
+    name = storage.safe_filename(template_file.filename)
+    filename = f'Combined_Results_{docx_uuid.uuid4().hex[:12]}_{name}'
+    result, written = docx__write_word_template(doc, rows, count, tables, targets, mapping, filename)
+    used = {owners[index] for index in written}
+    result['skipped_tasks'] = [index for index in range(len(records)) if index not in used]
+    return result
 
 
 @docx_app.post('/autofill')
@@ -2335,23 +2392,28 @@ async def docx_auto_fill_template(task_id, template_file, db, *, mapping: dict[s
         return _excel_shared.excel_fill_single_template(task_id, template_file, db, mapping=mapping)
     doc, rows, count, tables, targets = docx__prepare_word_template(
         task_id, template_file, db, allow_unmatched=bool(mapping))
+    filename = f'{task_id}_Filled_{docx_uuid.uuid4().hex[:8]}_{name}'
+    result, _ = docx__write_word_template(doc, rows, count, tables, targets, mapping, filename)
+    return result
+
+
+def docx__write_word_template(doc, rows, count, tables, targets, mapping, output_filename):
     stats = word_template.FillStats(overrides=mapping or {})
     if mapping:
         rows = template_matching.apply_mapping(rows, targets, mapping,
                                                placeholders=docx__placeholder_names(tables, targets))
     try:
         if tables is None:
-            word_template.fill_fields(doc, rows[0], stats)
+            written = word_template.fill_forms(doc, rows, stats)
         else:
-            docx__write_tables(tables, rows, stats)
+            written = docx__write_tables(tables, rows, stats)
     except (ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError, RecursionError):
         raise docx_HTTPException(422, word_template.UNREADABLE) from None
     if not stats.hits:
         raise docx_HTTPException(400, word_template.NO_MATCH)
-    output_filename = f'{task_id}_Filled_{docx_uuid.uuid4().hex[:8]}_{name}'
     word_template.save_template(doc, storage.history_path(output_filename))
     return {'message': 'Template filled successfully.', 'download_url': f'/download/{output_filename}',
-            'fill_summary': stats.summary(count)}
+            'fill_summary': stats.summary(count)}, written
 
 @docx_app.post('/autofill/batch')
 async def docx_batch_auto_fill_template(task_ids: str=docx_Form(...), template_file: docx_UploadFile=docx_File(...), db: docx_Session=docx_Depends(docx_get_db)):

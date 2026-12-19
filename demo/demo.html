@@ -536,6 +536,13 @@
       color: var(--sub);
     }
     #batchResumeStatus { flex: 1 1 320px; overflow-wrap: anywhere; }
+    #batchHistory { margin: 10px auto 16px; width: 100%; text-align: left; }
+    #batchHistory .history-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    #batchHistory .btn { font-size: 13px; padding: 8px 12px; }
+    #batchHistoryDetails { padding: 12px; margin-top: 8px; border-radius: 12px; border: 1px solid var(--line); }
+    #batchHistoryDetails label, #batchHistoryStatus { color: var(--sub); }
+    #batchHistorySelect { flex: 1 1 280px; }
+    #batchHistoryStatus { margin: 8px 0 0; overflow-wrap: anywhere; }
 
     .bar {
       width: 100%;
@@ -579,11 +586,12 @@
     #mappingPanel table { min-width: 460px; width: 100%; table-layout: fixed; font-size: 14px; }
     #mappingPanel th, #mappingPanel td { text-align: left; padding: 9px; overflow-wrap: anywhere; }
     #mappingPanel th { position: sticky; top: 0; background: #f6f8f8; z-index: 1; }
-    #mappingPanel select, #mappingSearch {
+    #mappingPanel select, #mappingPanel input:not([type="checkbox"]), #batchHistorySelect {
       width: 100%; min-width: 0; border: 1px solid #cdd6d5; border-radius: 8px;
       padding: 8px; font: inherit; background: #fff; color: var(--text);
     }
-    #mappingSearch { max-width: 240px; font-size: 14px; }
+    #mappingSearch, #mappingRuleName, #mappingPanel .mapping-line select { max-width: 240px; font-size: 14px; }
+    #mappingPanel label, #batchHistory { font-size: 14px; }
     #mappingPanel .mapping-tag { color: #10614d; font-size: 13px; font-weight: 600; }
     #mappingPanel .mapping-review { background: #fff9ec; }
     #mappingPanel .mapping-review .mapping-tag, #mappingMessage { color: #864905; }
@@ -2711,6 +2719,11 @@
             <span class="mapping-meta" id="mappingFile"></span>
             <button class="btn mapping-end hidden" type="button" id="mappingRetry" data-zh="重新预览">Retry preview</button>
           </div>
+          <div id="mappingSheetRow" class="mapping-line hidden">
+            <label for="mappingSheet" data-zh="填充工作表">Worksheet to fill</label>
+            <select id="mappingSheet"></select>
+            <span class="mapping-meta" data-zh="切换工作表将重新匹配，未保存的选择会清除。">Changing sheets resets unsaved mappings.</span>
+          </div>
           <div id="mappingMessage" role="status"></div>
           <div id="mappingEditor" class="hidden">
             <div class="mapping-meta" id="mappingSummary" role="status"></div>
@@ -2734,11 +2747,22 @@
               <span id="mappingPage" class="mapping-meta"></span>
               <button type="button" class="btn" id="mappingNext" data-zh="下一页">Next</button>
             </div>
-            <p class="mapping-meta" data-zh="未匹配或有歧义的字段会留空。保存规则只会在本浏览器记录模板字段名和手动选择。">Unmatched or ambiguous fields stay blank. Saved rules keep only template labels and your choices in this browser.</p>
+            <p class="mapping-meta" data-zh="未匹配或有歧义的字段会留空。规则仅包含名称、模板类型、字段名和手动选择，不含记录值。">Unmatched or ambiguous fields stay blank. Rules contain a name, template format, field labels and manual choices. Record values are excluded.</p>
             <div class="mapping-line mapping-actions">
+              <label for="mappingRuleName" data-zh="规则名称">Rule name</label>
+              <input id="mappingRuleName" type="text" maxlength="80" placeholder="Default rule" data-zh-placeholder="默认规则">
               <button type="button" class="btn" id="mappingSave" data-zh="保存本地规则">Save local rule</button>
+              <input id="mappingImportFile" type="file" accept=".json,application/json" hidden>
+              <button type="button" class="btn" id="mappingImport" data-zh="导入规则">Import rule</button>
+            </div>
+            <div class="mapping-line">
+              <label for="mappingRules" data-zh="本地规则">Local rules</label>
+              <select id="mappingRules"></select>
               <button type="button" class="btn" id="mappingReuse" data-zh="应用本地规则">Apply local rule</button>
+              <button type="button" class="btn" id="mappingExport" data-zh="导出规则">Export rule</button>
               <button type="button" class="btn" id="mappingForget" data-zh="删除本地规则">Delete local rule</button>
+            </div>
+            <div class="mapping-line">
               <button type="button" class="btn mapping-end" id="mappingPreviewFilled" data-zh="填充并预览">Fill and preview</button>
               <button type="button" class="btn primary" id="mappingDownload" data-zh="填充并下载">Fill and download</button>
             </div>
@@ -2749,11 +2773,26 @@
           <p id="heroText"></p>
         </section>
 
+        <section id="batchHistory">
+          <button class="btn" type="button" id="batchHistoryToggle" aria-expanded="false" aria-controls="batchHistoryDetails" data-zh="历史批次">Batch history</button>
+          <div id="batchHistoryDetails" class="hidden">
+            <div class="history-actions">
+              <label for="batchHistorySelect" data-zh="本机服务保留的批次">Batches on this server</label>
+              <select id="batchHistorySelect"></select>
+              <button class="btn primary" type="button" id="batchHistoryRestore" data-zh="恢复批次">Restore batch</button>
+              <button class="btn" type="button" id="batchHistoryRefresh" data-zh="刷新">Refresh</button>
+              <button class="btn" type="button" id="batchHistoryPrev" data-zh="上一页">Previous</button>
+              <span id="batchHistoryPage"></span>
+              <button class="btn" type="button" id="batchHistoryNext" data-zh="下一页">Next</button>
+            </div>
+            <p role="status" id="batchHistoryStatus"></p>
+          </div>
+        </section>
         <div class="hidden" id="batchResumePanel">
           <span id="batchResumeStatus" role="status"></span>
-          <input type="file" id="resumeTemplateInput" accept=".xlsx" hidden>
+          <input type="file" id="resumeTemplateInput" accept=".xlsx,.docx,.pdf" hidden>
           <button class="btn hidden" id="resumeTemplateBtn" type="button" data-zh="重新选择模板">Reselect template</button>
-          <button class="btn" id="clearBatchResumeBtn" type="button" data-zh="清除恢复记录">Clear recovery record</button>
+          <button class="btn" id="clearBatchResumeBtn" type="button" data-zh="清除此标签页的记录">Clear tab record</button>
         </div>
 
         <div id="simpleHome" class="simple-only">
@@ -3203,6 +3242,7 @@
         "无法定位原文。": "Could not locate the source.",
         "上传文件个数超出允许范围": "The number of uploaded files is outside the allowed range.",
         "任务不存在或已丢失": "Task not found.",
+        "任务已取消。": "Task cancelled.",
         "任务不存在或暂无结果": "Task not found or results not ready.",
         "任务不存在或暂无可导出数据": "Task not found or no data available for export.",
         "用户已终止任务": "Task stopped by the user.",
@@ -3224,7 +3264,16 @@
         "当前 DOCX 模板仅支持字段模式，不支持行表格模式": "This DOCX template requires field data. Row data is unsupported.",
         "DOCX 模板中未找到任何 {字段名} 占位符": "No {field} placeholders found in the DOCX template.",
         "模板仅支持 .xlsx 或 .docx 格式": "Select an .xlsx or .docx template.",
-        "批量模板当前仅支持 .xlsx 格式": "Batch templates must be .xlsx files.",
+        "Excel 模板中没有所选工作表，请重新选择。": "The selected worksheet was not found in the Excel template. Select a worksheet and try again.",
+        "为保留跨表引用，请保持原工作表的行列数不变。": "Keep the worksheet dimensions unchanged to preserve references between sheets.",
+        "找不到该批次。": "Batch not found.",
+        "此批次仅支持查看。": "This batch is read-only.",
+        "请选择需要重试的失败任务。": "Select failed tasks to retry.",
+        "批次已更新，请刷新历史批次列表。": "The batch has changed. Refresh the batch history.",
+        "只能重试失败的任务。": "Only failed tasks can be retried.",
+        "服务端原文件已不可用，请重新选择失败文件。": "The source file is unavailable. Select the failed file again.",
+        "重试前请重新选择原模板。": "Reselect the original template before retrying.",
+        "此 Word 表单无法安全重复填充。请使用正文带占位符的单节表单或明细表。": "This Word form cannot be repeated safely. Use a single-section form with body placeholders or a detail table.",
         "模板数据区包含合并单元格，请先取消合并再重试。": "The template has merged cells in the data area. Unmerge them and try again.",
         "无法读取 Excel 模板，请检查文件后重新上传。": "Could not read the Excel template. Check the file and upload it again.",
         "Excel 模板超过 1,048,576 行上限，请减少记录后重试。": "The Excel template exceeds the 1,048,576-row limit. Reduce the number of rows and try again.",
@@ -4579,6 +4628,9 @@
     }
 
     function refreshDocumentEditState() {
+      // Keep an open editor tied to the workbook and worksheet it loaded.
+      // A subsequent direct download may belong to a different sheet.
+      if (currentDocumentEdit.loaded && currentDocumentEdit.sheetName) return;
       const filename = parseDownloadFilename(currentDownloadUrl);
       if (currentDownloadUrl) currentDocumentEdit.sourceDownloadUrl = currentDownloadUrl;
       if (filename) currentDocumentEdit.sourceFilename = filename;
@@ -5214,6 +5266,7 @@
     async function loadCurrentResultIntoDocEditor(options = {}) {
       const run = activeRun;
       const sourceUrl = currentDownloadUrl;
+      const sheetName = mappingReview?.filledUrl === sourceUrl ? mappingReview.sheetName || "" : "";
       const silent = Boolean(options && options.silent);
       const filename = parseDownloadFilename(currentDownloadUrl);
       if (!currentDownloadUrl) {
@@ -5232,7 +5285,9 @@
         let sourceMeta = { previewLimited: false, previewRows: 0, totalRows: 0, previewCols: 0, totalCols: 0 };
         if (filename) {
           const sourceApi = /\.xlsx$/i.test(filename) ? "/table/edit/source" : "/document/edit/source";
-          const data = await apiJson(`${API_BASE}${sourceApi}?filename=${encodeURIComponent(filename)}`);
+          const query = new URLSearchParams({filename});
+          if (sheetName) query.set("sheet_name", sheetName);
+          const data = await apiJson(`${API_BASE}${sourceApi}?${query}`);
           if (run !== activeRun || sourceUrl !== currentDownloadUrl) return;
           if (silent && docUndoStack.length) {
             const message = ui.msg("已保留手动编辑。可从文档定位页导出原提取结果。", "Your edits were kept. Export the original results from Source lookup.");
@@ -5260,6 +5315,7 @@
         clearDocUndoStack();
         currentDocumentEdit = {
           sourceFilename: filename,
+          sheetName,
           sourceDownloadUrl: currentDownloadUrl,
           savedFilename: "",
           savedDownloadUrl: "",
@@ -5665,6 +5721,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             source_filename: currentDocumentEdit.sourceFilename,
+            sheet_name: currentDocumentEdit.sheetName || "",
             html: editorHtmlForSubmission(),
             task_ids: currentTaskIds,
             batch_id: currentBatchId,
@@ -5706,13 +5763,134 @@
       if (!record || !["pro", "simple"].includes(record.mode) || typeof record.paused !== "boolean" ||
           !Number.isInteger(record.progress) || record.progress < 0 || record.progress > 100 ||
           (record.batchId !== "" && !validId(record.batchId)) ||
-          (record.templateName !== "" && !(validName(record.templateName) && /\.xlsx$/i.test(record.templateName))) ||
+          (record.serverBatchId !== undefined && !validId(record.serverBatchId)) ||
+          (record.templateName !== "" && !(validName(record.templateName) && /\.(xlsx|docx|pdf)$/i.test(record.templateName))) ||
           !Array.isArray(record.jobs) || record.jobs.length < 2 ||
           !record.jobs.every(job => validId(job?.task_id) && validName(job.name))) return false;
       const ids = new Set(record.jobs.map(job => job.task_id));
       return ids.size === record.jobs.length && (!record.approved || (
         Array.isArray(record.approved) && record.approved.length > 0 &&
         record.approved.length < ids.size && record.approved.every(id => ids.has(id))));
+    }
+
+    function batchRecordFromServer(batch, prior = null) {
+      const jobs = batch.tasks.map(task => ({
+        task_id: task.task_id, name: task.filename,
+        unavailable: ["missing", "cancelled"].includes(task.status) || (task.status === "error" && !task.retryable)
+      }));
+      const unchanged = prior && prior.jobs.length === jobs.length &&
+        jobs.every((job, i) => job.task_id === prior.jobs[i].task_id);
+      const approved = unchanged ? prior.approved : null;
+      const record = {
+        mode: prior?.mode || batch.mode, paused: prior?.paused || false,
+        progress: unchanged ? prior.progress : 0, batchId: approved ? "" : batch.batch_id,
+        serverBatchId: batch.recoverable === true ? batch.batch_id : undefined,
+        templateName: batch.template_name || "", jobs, approved
+      };
+      if (!validBatchRecord(record) || (prior && prior.serverBatchId !== batch.batch_id)) {
+        throw ui.error("批次信息无效，请刷新列表。", "Invalid batch data. Refresh the list.");
+      }
+      return record;
+    }
+
+    const historyControl = id => document.getElementById("batchHistory" + id);
+    const batchList = { limit: 20, offset: 0, total: 0, batches: [], selected: 0, busy: false, open: false };
+
+    function renderBatchHistory() {
+      const { limit, offset, total, batches, selected, busy } = batchList;
+      const selector = historyControl("Select");
+      selector.innerHTML = batches.map((batch, index) => {
+        const time = new Date(batch.created_at).toLocaleString(ui.choose("zh-CN", "en-US"));
+        const done = batch.tasks.filter(t => ["completed", "parsed"].includes(t.status)).length;
+        const failed = batch.tasks.filter(t => ["missing", "error", "cancelled"].includes(t.status)).length;
+        const pending = batch.tasks.length - done - failed;
+        const label = time + " · " + batch.tasks[0].filename + " · " +
+          ui.choose(done + " 成功 / " + failed + " 失败 / " + pending + " 待完成",
+            done + " succeeded / " + failed + " failed / " + pending + " pending");
+        return '<option value="' + index + '">' + escapeHtml(label) + '</option>';
+      }).join("");
+      selector.value = String(selected);
+      selector.disabled = busy || !batches.length;
+      historyControl("Restore").disabled = busy || !batches.length;
+      historyControl("Refresh").disabled = busy;
+      historyControl("Prev").disabled = busy || offset === 0;
+      historyControl("Next").disabled = busy || offset + limit >= total;
+      historyControl("Page").textContent = total ? (Math.floor(offset / limit) + 1) + " / " + Math.ceil(total / limit) : "";
+      const batch = batches[selected];
+      if (busy) {
+        ui.set(historyControl("Status"), ui.msg("正在读取批次…", "Loading batches…"));
+      } else if (batch) {
+        const label = batch.batch_id + " · " + batch.tasks.map(task => task.filename).join(", ");
+        ui.set(historyControl("Status"), !batch.recoverable
+          ? ui.msg("旧批次仅支持查看和导出。" + label, "Older batch. View and export only. " + label)
+          : ui.msg("恢复仅查询已有任务，重试需手动确认。" + label, "Restore checks existing tasks. Retries are manual. " + label));
+      } else {
+        ui.set(historyControl("Status"), ui.msg("本页没有可恢复的批次。", "No recoverable batches on this page."));
+      }
+    }
+
+    async function loadBatchHistory(offset = 0, restore = false) {
+      if (batchList.busy) return;
+      const status = historyControl("Status");
+      const previous = activeRun;
+      const busyRun = () => ["running", "paused"].includes(runState) || activeRun?.exporting;
+      if (restore) {
+        if (!batchList.batches.length) return;
+        if (busyRun()) {
+          ui.set(status, ui.msg("请先等待当前批次完成或停止跟踪，再恢复其他批次。",
+            "Wait for this batch to finish or stop tracking it before restoring another."));
+          return;
+        }
+        if ((docUndoStack.length || mappingReview?.overrides.size) && !confirm(ui.choose(
+          "恢复其他批次会清除当前编辑和手动映射。继续吗？", "Restoring a batch clears current edits and manual mappings. Continue?"))) return;
+      }
+      batchList.busy = true;
+      renderBatchHistory();
+      let failure;
+      try {
+        if (restore) {
+          const id = batchList.batches[batchList.selected].batch_id;
+          const batch = await apiJson(API_BASE + "/batches/" + encodeURIComponent(id));
+          if (previous !== activeRun || busyRun() || !batchList.open) return;
+          if (batch.batch_id !== id) throw ui.error("批次信息不一致，请刷新列表。", "Batch changed. Refresh the list.");
+          restoreBatchRecord(batchRecordFromServer(batch));
+          toggleBatchHistory(false);
+        } else {
+          const data = await apiJson(API_BASE + "/batches?limit=" + batchList.limit + "&offset=" + offset);
+          if (!Array.isArray(data.batches) || !Number.isInteger(data.total)) throw new Error("Invalid batch data.");
+          data.batches.forEach(batch => batchRecordFromServer(batch));
+          Object.assign(batchList, { batches: data.batches, total: data.total, offset, selected: 0 });
+        }
+      } catch (error) {
+        failure = ui.failure("批次读取失败", "Could not load batch history", error);
+      } finally {
+        batchList.busy = false;
+        renderBatchHistory();
+        if (failure) ui.set(status, failure);
+      }
+    }
+
+    function toggleBatchHistory(open) {
+      batchList.open = open;
+      historyControl("Toggle").setAttribute("aria-expanded", String(open));
+      historyControl("Details").classList.toggle("hidden", !open);
+      if (open) return loadBatchHistory();
+    }
+
+    historyControl("Toggle").addEventListener("click", () => toggleBatchHistory(!batchList.open));
+    historyControl("Restore").addEventListener("click", () => loadBatchHistory(0, true));
+    historyControl("Refresh").addEventListener("click", () => loadBatchHistory());
+    historyControl("Prev").addEventListener("click", () => loadBatchHistory(batchList.offset - batchList.limit));
+    historyControl("Next").addEventListener("click", () => loadBatchHistory(batchList.offset + batchList.limit));
+    historyControl("Select").addEventListener("change", () => {
+      batchList.selected = Number(historyControl("Select").value);
+      renderBatchHistory();
+    });
+    for (const id of ["languageSelect", "llmGatewayLanguageSelect"]) {
+      document.getElementById(id).addEventListener("change", () => {
+        if (batchList.open) renderBatchHistory();
+        if (activeRun) updateBatchRecord();
+      });
     }
 
     function forgetBatchRecord() {
@@ -5724,9 +5902,20 @@
       }
     }
 
+    function needsOutputTemplate(run) {
+      return run.restored && run.templateName && !run.guideOnly && !activeOutputTemplateFile;
+    }
+
+    function canRetryJob(run, job) {
+      if (!taskFailed(job)) return false;
+      if (job.result.readError || !run.restored) return true;
+      return Boolean(run.serverBatchId && !job.unavailable && !needsOutputTemplate(run) &&
+        (!run.guideOnly || run.guideFile));
+    }
+
     function updateBatchRecord() {
       const run = activeRun;
-      const ready = run?.mode && run.jobs.length > 1 && run.jobs.every(job => job.task_id);
+      const ready = runState !== "idle" && run?.mode && run.jobs.length > 1 && run.jobs.every(job => job.task_id);
       batchResumePanel.classList.toggle("hidden", !ready);
       if (!ready) return;
       if (!run.skipResume) {
@@ -5738,6 +5927,7 @@
           jobs: run.jobs.map(job => ({ task_id: job.task_id, name: jobFilename(job) })),
           approved: run.approved || null
         };
+        if (run.serverBatchId) record.serverBatchId = run.serverBatchId;
         const encoded = JSON.stringify(record);
         if (encoded !== run.lastRecord) {
           try {
@@ -5753,8 +5943,16 @@
       const messages = [];
       if (run.restored) {
         messages.push(ui.msg("已在本标签页恢复批次。", "Batch restored in this tab."));
-        if (run.jobs.some(job => taskFailed(job) && !job.result.readError)) {
-          messages.push(ui.msg("未保存原文件和指令。如需重新提取，请重新选择失败文件并填写要求。", "To retry extraction, select the failed files and enter your instructions again."));
+        const failed = run.jobs.filter(job => taskFailed(job) && !job.result.readError);
+        const missing = failed.filter(job => !run.serverBatchId || job.unavailable);
+        if (failed.length > missing.length) {
+          messages.push(ui.msg("点击重试可复用服务端保留的原文件和提取要求，使用当前模型配置。",
+            "Retry uses the retained files and instructions with the current model settings."));
+        }
+        if (missing.length) {
+          const names = missing.map(jobFilename).join(", ");
+          messages.push(ui.msg("以下文件无法在服务端重试，请重新选择失败文件并填写要求后新建任务：" + names,
+            "Server retry is unavailable. Start a new extraction with the instructions and these files: " + names));
         }
       }
       if (run.skipResume === "cleared") {
@@ -5764,9 +5962,10 @@
       } else if (!run.restored) {
         messages.push(ui.msg("刷新本标签页后可恢复批次。仅记录任务编号、文件名和进度等信息。", "You can refresh this tab to recover the batch. Only task IDs, file names and progress details are saved."));
       }
-      const needsTemplate = run.restored && run.templateName && !activeOutputTemplateFile;
+      const needsTemplate = needsOutputTemplate(run) || (run.guideOnly && !run.guideFile && run.serverBatchId &&
+        run.jobs.some(job => taskFailed(job) && !job.unavailable && !job.result.readError));
       if (needsTemplate) {
-        messages.push(ui.msg(`导出前请重新选择原模板“${run.templateName}”。`, `Reselect the original template “${run.templateName}” before export.`));
+        messages.push(ui.msg(`重试或填充前请重新选择原模板“${run.templateName}”。`, `Reselect the original template “${run.templateName}” before retrying or filling.`));
       }
       ui.set(batchResumeStatus, ui.msg(messages.map(m => m.zh).join(""), messages.map(m => m.en).join(" ")));
       clearBatchResumeBtn.classList.toggle("hidden", Boolean(run.skipResume));
@@ -5790,13 +5989,19 @@
         alert(ui.choose(`请选择非空的原模板“${run.templateName}”。`, `Choose the nonempty original template “${run.templateName}”.`));
         return;
       }
+      if (run.guideOnly) {
+        run.guideFile = file;
+        refreshProgress();
+        return;
+      }
       activeOutputTemplateFile = file;
       activeOutputTemplateKind = assertSupportedOutputTemplate(file);
+      updateExportButtonByTemplate(file);
       refreshProgress();
       if (hasExportableResults()) await previewTemplateMapping();
     });
 
-    function restoreBatchAfterLogin() {
+    async function restoreBatchAfterLogin() {
       if (activeRun || body.classList.contains("llm-gateway-active")) return;
       let encoded;
       try { encoded = sessionStorage.getItem(batchResumeKey); } catch (_) { return; }
@@ -5810,21 +6015,39 @@
         ui.set(batchResumeStatus, ui.msg("批次恢复记录无效，请重新提交文件。", "The batch recovery record is invalid. Submit the files again."));
         return;
       }
+      if (record.serverBatchId) {
+        try {
+          const detail = await apiJson(API_BASE + "/batches/" + encodeURIComponent(record.serverBatchId));
+          record = batchRecordFromServer(detail, record);
+        } catch (_) {
+          // Individual task results may outlive the server's batch metadata.
+          delete record.serverBatchId;
+        }
+        if (activeRun) return;
+      }
+      restoreBatchRecord(record);
+    }
+
+    function restoreBatchRecord(record) {
       const run = {
         mode: record.mode, restored: true, pauseVersion: 0,
-        jobs: record.jobs.map(({ task_id, name }) => ({ task_id, name, file: null, result: null })),
-        templateName: record.templateName, approved: record.approved
+        jobs: record.jobs.map(({ task_id, name, unavailable }) => ({ task_id, name, unavailable, file: null, result: null })),
+        serverBatchId: record.serverBatchId,
+        templateName: record.templateName, approved: record.approved,
+        // The API also accepts a PDF guide for extraction only.
+        guideOnly: /\.pdf$/i.test(record.templateName)
       };
       activeRun = run;
-      extractionStarted = true;
+      resetRunResults(run.mode);
       runState = record.paused ? "paused" : "running";
       progress = Math.min(99, record.progress);
       currentBatchId = record.batchId;
       currentTaskIds = run.jobs.map(job => job.task_id);
       activeOutputMode = run.mode;
-      activeOutputTemplateKind = run.templateName ? "xlsx" :
+      activeOutputTemplateKind = run.templateName && !run.guideOnly ? getOutputTemplateKind({name: run.templateName}) :
         run.jobs.some(job => /\.docx$/i.test(job.name)) ? "docx_default" : "auto_xlsx";
       updateExportButtonByTemplate(null, activeOutputTemplateKind);
+      setOutputFormat("auto");
       setMode(run.mode);
       pollTasks(run.mode, run);
     }
@@ -5929,6 +6152,34 @@
       currentTaskIds = run.jobs.map(job => job.task_id);
       // A retry batch ID cannot identify the previously successful files.
       currentBatchId = jobs.length === run.jobs.length ? response.batch_id || "" : "";
+      run.serverBatchId = response.recoverable && currentBatchId ? currentBatchId : undefined;
+    }
+
+    async function retryStoredFiles(run, failed) {
+      const form = new FormData();
+      form.append("mode", currentMode());
+      form.append("task_ids", failed.map(job => job.task_id).join(","));
+      const template = run.guideFile || activeOutputTemplateFile;
+      if (template) form.append("template_file", template);
+      const result = await apiJson(API_BASE + "/batches/" + encodeURIComponent(run.serverBatchId) + "/retry",
+        { method: "POST", body: form });
+      if (run !== activeRun) return;
+      const record = batchRecordFromServer(result);
+      const selected = new Set(failed);
+      if (record.serverBatchId !== run.serverBatchId || record.jobs.length !== run.jobs.length ||
+          record.jobs.some((job, i) => selected.has(run.jobs[i]) === (job.task_id === run.jobs[i].task_id))) {
+        throw ui.error("批次已更新，请刷新历史批次列表。", "The batch has changed. Refresh the batch history.");
+      }
+      run.jobs.forEach((job, i) => {
+        if (selected.has(job)) {
+          job.task_id = record.jobs[i].task_id;
+          job.result = null;
+          job.unavailable = false;
+        }
+      });
+      currentTaskIds = run.jobs.map(job => job.task_id);
+      currentBatchId = run.serverBatchId;
+      run.retryRequested = true;
     }
 
     async function startBackendFlow(mode, run) {
@@ -5967,6 +6218,7 @@
         }
       } else {
         run.batchOptions = new FormData();
+        run.batchOptions.append("mode", mode);
         appendLLMConfigToFormData(run.batchOptions, mode);
         run.batchOptions.append("user_requirement", prompt);
         if (styleFile) run.batchOptions.append("template_file", styleFile);
@@ -9409,6 +9661,10 @@
       mappingUI("Panel").classList.add("hidden");
       mappingUI("Editor").classList.add("hidden");
       mappingUI("Retry").classList.add("hidden");
+      mappingUI("SheetRow").classList.add("hidden");
+      mappingUI("Sheet").innerHTML = "";
+      mappingUI("Rules").innerHTML = "";
+      mappingUI("RuleName").value = "";
       mappingUI("Rows").innerHTML = "";
       mappingUI("Search").value = "";
       mappingUI("ReviewOnly").checked = false;
@@ -9420,45 +9676,118 @@
         review.ids === currentTaskIds.join(",") && hasExportableResults();
     }
 
+    const validRuleName = name => typeof name === "string" && name.length <= 80 && !/[\x00-\x1f\x7f]/.test(name);
+
+    function validRuleChoices(choices) {
+      if (!Array.isArray(choices) || !choices.length || !choices.every(pair =>
+          Array.isArray(pair) && pair.length === 2 && pair.every(v => typeof v === "string"))) return false;
+      const bound = choices.map(pair => pair[1]).filter(Boolean);
+      return new Set(choices.map(pair => pair[0])).size === choices.length && new Set(bound).size === bound.length;
+    }
+
     function localMappingRules() {
       const rules = JSON.parse(localStorage.getItem(mappingRuleKey) || "[]");
       if (!Array.isArray(rules)) throw new Error();
-      return rules.filter(rule => typeof rule?.schema === "string" && Array.isArray(rule.choices) &&
-        rule.choices.every(pair => Array.isArray(pair) && pair.length === 2 && pair.every(v => typeof v === "string")));
+      // Rules created before naming was introduced are the default rule.
+      return rules.map(rule => ({ name: rule?.name ?? "", schema: rule?.schema, choices: rule?.choices }))
+        .filter(rule => validRuleName(rule.name) && typeof rule.schema === "string" && validRuleChoices(rule.choices));
     }
 
-    function manageMappingRule(action) {
+    function selectMappingRules(view, rules, name = "") {
+      view.rules = rules.filter(rule => rule.schema === view.schema);
+      view.saved = Boolean(view.rules.length);
+      view.selected = Math.max(0, view.rules.findIndex(rule => rule.name === name));
+      mappingUI("RuleName").value = view.rules[view.selected]?.name || "";
+    }
+
+    function compatibleChoices(view, choices) {
+      return validRuleChoices(choices) && choices.every(([target, source]) =>
+        view.targetSet.has(target) && (!source || view.sourceSet.has(source)));
+    }
+
+    function downloadMappingRule(rule) {
+      const [format, targets] = JSON.parse(rule.schema);
+      const data = { version: 1, format, targets, name: rule.name, choices: rule.choices };
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const link = document.createElement("a");
+      link.download = "mapping-" + (rule.name || format).replace(/[\\/:*?"<>|]/g, "_") + ".json";
+      link.href = URL.createObjectURL(blob);
+      document.body.appendChild(link);
+      try { link.click(); }
+      finally {
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      }
+    }
+
+    function manageMappingRule(action, imported = null) {
       const view = mappingReview;
       if (!mappingIsCurrent(view) || !view.targets || view.run.exporting) return;
       const message = mappingUI("Message");
       try {
         const rules = localMappingRules();
-        const saved = rules.find(rule => rule.schema === view.schema);
-        const others = rules.filter(rule => rule.schema !== view.schema);
+        const selected = view.rules[view.selected];
+        const saved = rules.find(rule => rule.schema === view.schema && rule.name === selected?.name);
         if (action === "reuse") {
-          if (!saved || saved.choices.some(([target, source]) =>
-            !view.targetSet.has(target) || (source && !view.sourceSet.has(source)))) {
+          if (!saved || !compatibleChoices(view, saved.choices)) {
             ui.set(message, ui.msg("规则中的字段与本次结果不一致，未应用。", "The saved rule no longer matches these fields. No changes were made."));
             return;
           }
           view.overrides = new Map(saved.choices);
           invalidateMappedDownload(view);
           ui.set(message, ui.msg("已应用本地规则，请核对后填充。", "Local rule applied. Review before filling."));
-        } else if (action === "save") {
-          if (!view.overrides.size || view.conflicts) return;
-          localStorage.setItem(mappingRuleKey, JSON.stringify([...others, { schema: view.schema, choices: [...view.overrides] }]));
-          view.saved = true;
-          ui.set(message, ui.msg("规则已保存。相同类型和目标字段的模板可复用。", "Rule saved for templates with the same format and target fields."));
-        } else {
+        } else if (action === "export" && saved) {
+          downloadMappingRule(saved);
+          ui.set(message, ui.msg("已导出所选规则。", "Selected rule exported."));
+        } else if (action === "save" || action === "import") {
+          if (action === "save" && (!view.overrides.size || view.conflicts)) return;
+          const name = (imported?.name ?? mappingUI("RuleName").value).trim();
+          if (!validRuleName(name)) {
+            ui.set(message, ui.msg("规则名最多 80 个字符，不能包含控制字符。", "Use up to 80 characters without control characters."));
+            return;
+          }
+          const choices = imported?.choices ?? [...view.overrides];
+          const previous = rules.find(rule => rule.schema === view.schema && rule.name === name);
+          if (previous && JSON.stringify(previous.choices) !== JSON.stringify(choices) &&
+              !confirm(ui.choose("同名规则已存在。是否覆盖该规则？", "A rule with this name exists. Replace it?"))) return;
+          const updated = [...rules.filter(rule => rule !== previous), { schema: view.schema, name, choices }];
+          localStorage.setItem(mappingRuleKey, JSON.stringify(updated));
+          selectMappingRules(view, updated, name);
+          ui.set(message, imported
+            ? ui.msg("已导入规则。点击“应用本地规则”核对映射。", "Rule imported. Select Apply local rule to review it.")
+            : ui.msg("规则已保存。相同类型和目标字段的模板可复用。", "Rule saved for templates with the same format and target fields."));
+        } else if (action === "forget" && saved) {
+          const others = rules.filter(rule => rule !== saved);
           if (others.length) localStorage.setItem(mappingRuleKey, JSON.stringify(others));
           else localStorage.removeItem(mappingRuleKey);
-          view.saved = false;
+          selectMappingRules(view, others);
           ui.set(message, ui.msg("已删除本地规则，本次选择仍保留。", "Local rule deleted. Current choices are unchanged."));
         }
         view.page = 0;
         renderTemplateMapping();
       } catch (_) {
         ui.set(message, ui.msg("无法访问本地规则。仍可手动调整并下载。", "Local rules are unavailable. You can still adjust and download."));
+      }
+    }
+
+    async function importMappingRule(file) {
+      const view = mappingReview;
+      if (!file || !mappingIsCurrent(view) || !view.targets || view.run.exporting) return;
+      try {
+        if (!file.size || file.size > 2 * 1024 * 1024) throw new Error();
+        const data = JSON.parse(await file.text());
+        if (mappingReview !== view || !mappingIsCurrent(view) || view.run.exporting) return;
+        if (data?.version !== 1 || !validRuleName(data.name) || !Array.isArray(data.targets) ||
+            !data.targets.every(t => typeof t === "string") || !validRuleChoices(data.choices)) throw new Error();
+        if (JSON.stringify([data.format, data.targets.sort()]) !== view.schema || !compatibleChoices(view, data.choices)) {
+          ui.set(mappingUI("Message"), ui.msg("模板类型、目标字段或来源字段不兼容，未导入。",
+            "The template format, target fields or source fields do not match. Nothing was imported."));
+          return;
+        }
+        manageMappingRule("import", data);
+      } catch (_) {
+        if (mappingReview === view) ui.set(mappingUI("Message"), ui.msg(
+          "规则文件无效。请选择本应用导出的 JSON 文件，最大 2 MiB。", "Invalid rule. Select a JSON file exported by this app, up to 2 MiB."));
       }
     }
 
@@ -9539,7 +9868,12 @@
       mappingUI("Prev").disabled = view.page === 0;
       mappingUI("Next").disabled = view.page + 1 >= pages;
       ui.set(mappingUI("Page"), ui.msg(`第 ${view.page + 1} / ${pages} 页`, `Page ${view.page + 1} of ${pages}`));
-      mappingUI("Reuse").disabled = mappingUI("Forget").disabled = busy || !view.saved;
+      mappingUI("Rules").innerHTML = view.rules.map((rule, i) =>
+        '<option value="' + i + '">' + escapeHtml(rule.name || ui.choose("默认规则", "Default rule")) + '</option>'
+      ).join("") || '<option value="">' + ui.choose("暂无本地规则", "No saved rules") + '</option>';
+      mappingUI("Rules").value = view.saved ? String(view.selected) : "";
+      for (const id of ["Rules", "Reuse", "Forget", "Export"]) mappingUI(id).disabled = busy || !view.saved;
+      for (const id of ["Import", "RuleName", "Sheet"]) mappingUI(id).disabled = busy;
       mappingUI("Reset").disabled = busy || !view.overrides.size;
       mappingUI("Save").disabled = busy || !view.overrides.size || Boolean(view.conflicts);
       mappingUI("Download").disabled = mappingUI("PreviewFilled").disabled = busy || Boolean(view.conflicts);
@@ -9568,22 +9902,43 @@
       renderTemplateMapping();
     }
 
-    async function previewTemplateMapping() {
+    async function previewTemplateMapping(sheetName = "") {
       const file = activeOutputTemplateFile;
       if (!hasExportableResults() || !file || !activeRun) return false;
+      if (mappingIsCurrent()) invalidateMappedDownload(mappingReview);
+      const priorSheets = mappingIsCurrent() ? mappingReview.sheets : null;
       resetTemplateMapping();
-      const view = { run: activeRun, file, ids: currentTaskIds.join(","), page: 0, overrides: new Map(), loading: true };
+      const view = { run: activeRun, file, ids: currentTaskIds.join(","), page: 0, overrides: new Map(),
+        sheetName, sheets: priorSheets, loading: true };
       mappingReview = view;
+      function showSheetPicker() {
+        if (!view.sheets || view.sheets.length < 2) return;
+        mappingUI("Sheet").innerHTML = view.sheets.map((name, i) =>
+          '<option value="' + i + '">' + escapeHtml(name) + '</option>').join("");
+        mappingUI("Sheet").value = String(view.sheets.indexOf(view.sheetName));
+        mappingUI("Sheet").disabled = Boolean(view.run.exporting);
+        mappingUI("SheetRow").classList.remove("hidden");
+      }
+      showSheetPicker();
       mappingUI("Panel").classList.remove("hidden");
       ui.set(mappingUI("File"), ui.msg(file.name, file.name));
       ui.set(mappingUI("Message"), ui.msg("正在读取模板字段…", "Reading template fields…"));
       const form = new FormData();
       form.append("task_ids", view.ids);
       form.append("template_file", file);
+      if (sheetName) form.append("sheet_name", sheetName);
+      if (activeRun.jobs.length > 1 && isDocxTemplateFile(file)) form.append("batch", "true");
       try {
         const data = await apiJson(API_BASE + "/autofill/preview", { method: "POST", body: form });
         if (mappingReview !== view || !mappingIsCurrent(view)) return false;
+        if (Array.isArray(data?.sheets) && data.sheets.includes(data.sheet_name)) {
+          view.sheets = data.sheets;
+          view.sheetName = data.sheet_name;
+          showSheetPicker();
+        }
         if (!Array.isArray(data?.sources) || !Array.isArray(data.targets) || !data.targets.length) {
+          if (view.sheets?.length > 1) throw ui.error("此工作表没有可填字段，请选择其他工作表。",
+            "This worksheet has no writable fields. Choose another worksheet.");
           throw ui.error("模板中没有可填字段。", "The template has no writable fields.");
         }
         view.loading = false;
@@ -9593,7 +9948,7 @@
         view.skippedTasks = data.skipped_tasks || 0;
         view.targetSet = new Set(data.targets.map(item => item.target));
         view.schema = JSON.stringify([getOutputTemplateKind(file), [...view.targetSet].sort()]);
-        try { view.saved = localMappingRules().some(rule => rule.schema === view.schema); } catch (_) { view.saved = false; }
+        try { selectMappingRules(view, localMappingRules()); } catch (_) { selectMappingRules(view, []); }
         ui.set(mappingUI("Message"), view.saved
           ? ui.msg("找到同类模板的本地规则，可点击“应用本地规则”后核对。", "A saved rule is available. Apply it to review your choices.")
           : ui.msg("请先核对映射，再填充模板。", "Review the mappings before filling the template."));
@@ -9614,9 +9969,25 @@
     mappingUI("Rows").addEventListener("change", event => {
       if (event.target.dataset.mapIndex !== undefined) changeMappingSelection(Number(event.target.dataset.mapIndex), event.target.value);
     });
-    for (const action of ["Save", "Reuse", "Forget"]) {
+    for (const action of ["Save", "Reuse", "Forget", "Export"]) {
       mappingUI(action).addEventListener("click", () => manageMappingRule(action.toLowerCase()));
     }
+    mappingUI("Rules").addEventListener("change", () => {
+      const index = Number(mappingUI("Rules").value);
+      if (!mappingReview?.rules?.[index]) return;
+      mappingReview.selected = index;
+      mappingUI("RuleName").value = mappingReview.rules[index].name;
+    });
+    mappingUI("Import").addEventListener("click", () => mappingUI("ImportFile").click());
+    mappingUI("ImportFile").addEventListener("change", () => {
+      const file = mappingUI("ImportFile").files[0];
+      mappingUI("ImportFile").value = "";
+      return importMappingRule(file);
+    });
+    mappingUI("Sheet").addEventListener("change", () => {
+      const name = mappingReview?.sheets?.[Number(mappingUI("Sheet").value)];
+      if (name && mappingIsCurrent() && !activeRun.exporting) return previewTemplateMapping(name);
+    });
     for (const [name, event] of [["Search", "input"], ["ReviewOnly", "change"]]) {
       mappingUI(name).addEventListener(event, () => {
         if (!mappingReview) return;
@@ -9642,7 +10013,7 @@
       ui.set(mappingUI("Message"), "");
       renderTemplateMapping();
     });
-    mappingUI("Retry").addEventListener("click", previewTemplateMapping);
+    mappingUI("Retry").addEventListener("click", () => previewTemplateMapping(mappingReview?.sheetName));
     mappingUI("Download").addEventListener("click", () => handleOutputDownload("auto"));
     mappingUI("PreviewFilled").addEventListener("click", () => handleOutputDownload("auto", true));
 
@@ -9739,6 +10110,7 @@
       }
 
       simpleExportBtn.disabled = !hasTask || Boolean(activeRun?.exporting);
+      mappingUI("Sheet").disabled = Boolean(activeRun?.exporting);
       if (hasTask && mappingReview?.targets && mappingReview.busy !== Boolean(activeRun?.exporting)) {
         renderTemplateMapping();
       }
@@ -9755,7 +10127,7 @@
     async function handleOutputDownload(format = currentOutputFormat, previewOnly = false) {
       const run = activeRun;
       if (!hasExportableResults() || !run || run.exporting) return;
-      if (run.restored && run.templateName && !activeOutputTemplateFile) {
+      if (needsOutputTemplate(run)) {
         alert(ui.choose(`请先重新选择原模板“${run.templateName}”。`, `Reselect the original template “${run.templateName}” first.`));
         resumeTemplateBtn.scrollIntoView?.({ block: "nearest" });
         return;
@@ -9763,7 +10135,7 @@
       const useTemplate = activeOutputTemplateFile && isTemplateCompatibleWithFormat(activeOutputTemplateFile, format);
       if (useTemplate) {
         if (!mappingIsCurrent() || !mappingReview.targets) {
-          if (!mappingIsCurrent() || !mappingReview.loading) await previewTemplateMapping();
+          if (!mappingIsCurrent() || !mappingReview.loading) await previewTemplateMapping(mappingReview?.sheetName);
           return;
         }
         if (mappingReview.conflicts) {
@@ -9846,9 +10218,10 @@
           return;
         }
         const form = new FormData();
-        const batch = currentTaskIds.length > 1;
+        const batch = currentTaskIds.length > 1 || (run.jobs.length > 1 && isDocxTemplateFile(styleFile));
         form.append(batch ? "task_ids" : "task_id", currentTaskIds.join(","));
         form.append("template_file", styleFile);
+        if (mappingReview?.sheetName) form.append("sheet_name", mappingReview.sheetName);
         if (mappingReview?.overrides.size) {
           form.append("mapping", JSON.stringify(Object.fromEntries(mappingReview.overrides)));
         }
@@ -9949,8 +10322,12 @@
       batchProgress.value = count + failed.length;
       filterBatchFiles();
       batchActions.classList.toggle("hidden", !review);
-      retryFailedBtn.disabled = !review || Boolean(activeRun.restored && failed.some(job => !job.result.readError));
-      exportSuccessfulBtn.disabled = !review || !count || Boolean(activeRun.restored && activeRun.templateName && !activeOutputTemplateFile);
+      const retryable = failed.filter(job => canRetryJob(activeRun, job));
+      retryFailedBtn.disabled = !review || !retryable.length;
+      ui.set(retryFailedBtn, retryable.length && retryable.length < failed.length
+        ? ui.msg(`重试可恢复的 ${retryable.length} 项`, `Retry ${retryable.length} available`)
+        : ui.msg("重试失败文件", "Retry failed files"));
+      exportSuccessfulBtn.disabled = !review || !count || Boolean(needsOutputTemplate(activeRun));
       exportSuccessfulBtn.classList.toggle("hidden", !count);
       ui.set(exportSuccessfulBtn, ui.msg(`仅导出成功的 ${count} 个文件`, `Export only ${ui.count(count, "successful file")}`));
     }
@@ -9961,8 +10338,7 @@
 
     retryFailedBtn.addEventListener("click", async () => {
       if (runState !== "error" || retryFailedBtn.disabled || !activeRun) return;
-      const failed = activeRun.jobs.filter(job => taskFailed(job) && !job.result.readError);
-      if (failed.length && (!activeRun.batchOptions || failed.some(job => !job.file))) return;
+      const failed = activeRun.jobs.filter(job => canRetryJob(activeRun, job) && !job.result.readError);
       const run = { ...activeRun, timer: null, pauseVersion: 0 };
       activeRun = run;
       runState = "running";
@@ -9970,7 +10346,10 @@
       refreshProgress();
       try {
         // A failed GET does not mean parsing failed. Recheck its existing ID.
-        if (failed.length) await submitBatch(run, failed);
+        if (failed.length) {
+          if (run.serverBatchId && !failed.some(job => job.unavailable)) await retryStoredFiles(run, failed);
+          else await submitBatch(run, failed);
+        }
         if (run !== activeRun) return;
         for (const job of run.jobs) {
           if (job.result?.readError) job.result = null;
@@ -9978,6 +10357,9 @@
         pollTasks(run.mode, run);
       } catch (error) {
         if (run !== activeRun) return;
+        if (run.serverBatchId && error.message === "The source file is unavailable. Select the failed file again.") {
+          failed.forEach(job => { job.unavailable = true; });
+        }
         runState = "error";
         refreshProgress();
         alert(ui.text(ui.failure("重试提交失败", "Could not retry failed files", error)));
@@ -10038,10 +10420,11 @@
               if (!["processing", "parsed", "completed", "error", "cancelled"].includes(result?.status)) {
                 throw ui.error("服务未返回有效的任务状态。", "The server returned an invalid task status.");
               }
+              if (run.restored && result.status === "cancelled") return { status: "error", unavailable: true, message: "Task cancelled." };
               return result;
             } catch (error) {
               if (run.jobs.length === 1) throw error;
-              if (error.status === 404) return { status: "error", message: "Task not found." };
+              if (error.status === 404) return { status: "error", unavailable: true, message: "Task not found." };
               return { status: "error", readError: ui.failure("读取任务结果失败", "Could not read result", error) };
             }
           }));
@@ -10055,6 +10438,7 @@
           // Cache only terminal responses, after the stale-response check.
           results.forEach((result, index) => {
             if (["parsed", "completed", "error"].includes(result.status)) run.jobs[index].result = result;
+            if (result.unavailable) run.jobs[index].unavailable = true;
           });
           const doneCount = run.jobs.filter(taskSucceeded).length;
           const failed = run.jobs.filter(taskFailed);
@@ -10084,7 +10468,10 @@
             clearInterval(run.timer);
             run.exporting = !run.restored;
             publishResults(run, run.jobs);
-            if (run.restored) return;
+            if (run.restored) {
+              if (run.retryRequested && activeOutputTemplateFile) await previewTemplateMapping();
+              return;
+            }
             try {
               await buildDownloadUrl(mode);
               if (!stale() && mode === "pro") await retainSuccessfulHistoryFiles();
@@ -10239,6 +10626,29 @@
       });
     });
 
+    function resetRunResults(mode) {
+      resetTemplateMapping();
+      extractionStarted = true;
+      resetProgressView();
+      currentTaskIds = [];
+      currentBatchId = "";
+      currentResults = [];
+      currentDownloadUrl = "";
+      activeOutputTemplateFile = null;
+      activeOutputTemplateKind = "auto_xlsx";
+      activeOutputMode = mode;
+      setOutputFormat("xlsx");
+      resetDocEditorForNewResult("新任务已开始，等待生成结果表格。");
+      currentResultMode = "fields";
+      currentRowColumns = [];
+      currentRowData = [];
+      currentSourceFile = "";
+      currentSourceColumns = [];
+      currentSourceHeaderMap = {};
+      renderTraceLocator();
+      updateMenuAvailability();
+    }
+
     startBtn.addEventListener("click", async () => {
       if (startBtn.disabled) return;
       const mode = currentMode();
@@ -10247,35 +10657,12 @@
         alert(ui.text("请先提交文件。"));
         return;
       }
-      if (files.length > 1 && isDocxTemplateFile(state[mode].styleFile)) {
-        alert(ui.choose("批量填充仅支持 Excel 模板。请选择 .xlsx 模板，或移除模板后直接导出。", "Batch filling requires an Excel template. Select an .xlsx template or remove the template for direct export."));
-        return;
-      }
 
       const run = { pauseVersion: 0, mode, jobs: files.map(file => ({ file, task_id: "", result: null })) };
       forgetBatchRecord();
       activeRun = run;
       try {
-        resetTemplateMapping();
-        extractionStarted = true;
-        updateMenuAvailability();
-        resetProgressView();
-        currentTaskIds = [];
-        currentBatchId = "";
-        currentResults = [];
-        currentDownloadUrl = "";
-        activeOutputTemplateFile = null;
-        activeOutputTemplateKind = "auto_xlsx";
-        activeOutputMode = mode;
-        setOutputFormat("xlsx");
-        resetDocEditorForNewResult("新任务已开始，等待生成结果表格。");
-        currentResultMode = "fields";
-        currentRowColumns = [];
-        currentRowData = [];
-        currentSourceFile = "";
-        currentSourceColumns = [];
-        currentSourceHeaderMap = {};
-        renderTraceLocator();
+        resetRunResults(mode);
 
         if (mode === "pro") {
           showPanel("progressPanel");

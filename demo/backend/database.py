@@ -52,6 +52,18 @@ class ParseTask(Base):
     created_at = Column(DateTime, default=_naive_utc_now)
 
 
+class ParseBatch(Base):
+    """The current ordered task IDs are independent of any user-edited export."""
+    __tablename__ = "parse_batches"
+
+    batch_id = Column(String(64), primary_key=True)
+    jobs_json = Column(Text, nullable=False)
+    mode = Column(String(16), nullable=False)
+    template_name = Column(String, nullable=False)
+    requirement = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=_naive_utc_now, index=True)
+
+
 class BatchResult(Base):
     __tablename__ = "batch_results"
 
@@ -83,10 +95,15 @@ def write_with_retry(db, write):
             time.sleep(0.05 * (2 ** attempt))
 
 
-def create_parse_tasks(db, sources, status, result_json=None):
+def insert_parse_tasks(db, sources, status, result_json=None):
+    """Insert within the caller's transaction so a batch and its jobs commit together."""
     rows = [dict(task_id=task_id, file_name=name, file_path=path, status=status, result_json=result_json)
             for task_id, name, path in sources]
-    write_with_retry(db, lambda: db.execute(insert(ParseTask), rows))
+    db.execute(insert(ParseTask), rows)
+
+
+def create_parse_tasks(db, sources, status, result_json=None):
+    write_with_retry(db, lambda: insert_parse_tasks(db, sources, status, result_json))
 
 
 def update_task(db, task_id, status, result_json=None, *, unless_cancelled=False):
