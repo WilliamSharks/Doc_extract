@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from backend import storage_cleanup
 from backend.file_storage import SOURCE_TYPES, copy_upload, validate_upload
 
 from fastapi import APIRouter, UploadFile, File, Form, Body, HTTPException
@@ -32,7 +33,7 @@ def _public_sample(item: dict, include_text: bool = False, include_all_provenanc
 
 def _save_upload_temp(upload: UploadFile, allowed) -> Path:
     suffix = Path(validate_upload(upload, allowed)).suffix
-    temp = NamedTemporaryFile(prefix="a23_learning_", suffix=suffix, delete=False)
+    temp = NamedTemporaryFile(dir=storage_cleanup.temp_dir(), prefix="a23_learning_", suffix=suffix, delete=False)
     temp_path = Path(temp.name)
     try:
         with temp:
@@ -108,17 +109,18 @@ async def create_learning_sample(
     try:
         source_tmp = _save_upload_temp(source_file, SOURCE_TYPES)
         target_tmp = _save_upload_temp(target_file, {".docx", ".xlsx", ".csv", ".json"})
-        sample = learning_service.create_sample_from_paths(
-            source_tmp,
-            target_tmp,
-            source_name=source_file.filename or source_tmp.name,
-            target_name=target_file.filename or target_tmp.name,
-            sample_name=sample_name,
-            task_type=task_type,
-            schema_name=schema_name,
-            note=note,
-            status=status,
-        )
+        with storage_cleanup.active_temps(source_tmp, target_tmp):
+            sample = learning_service.create_sample_from_paths(
+                source_tmp,
+                target_tmp,
+                source_name=source_file.filename or source_tmp.name,
+                target_name=target_file.filename or target_tmp.name,
+                sample_name=sample_name,
+                task_type=task_type,
+                schema_name=schema_name,
+                note=note,
+                status=status,
+            )
         return _public_sample(sample, include_text=False, include_all_provenance=True)
     except HTTPException:
         raise

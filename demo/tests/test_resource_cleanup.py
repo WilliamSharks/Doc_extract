@@ -146,6 +146,50 @@ class ResourceCleanupTests(unittest.TestCase):
             worker.assert_called_once()
             self.assertFalse(Path(worker.call_args.args[-1]).exists())
 
+    def test_registered_batch_sources_survive_reads_and_both_legacy_delete_routes(self):
+        from backend.embedded import excel_backend
+        files = [('files', ('one.txt', b'North')), ('files', ('two.txt', b'South'))]
+        with api_client(self.main.app) as client, patch.object(
+                excel_backend, 'excel_analyze_document', return_value='[{"city":"North"}]'):
+            batch = client.post('/llm/parse/batch', files=files).json()
+            for entry in batch['tasks']:
+                task_id = entry['task_id']
+                source = Path(self.task(task_id).file_path)
+                self.assertEqual(client.get(f'/task/{task_id}/result').json()['status'], 'parsed')
+                self.assertEqual(client.delete('/test_file/' + source.name).status_code, 409)
+                self.assertEqual(client.post('/test_file/delete', json={'name': source.name}).status_code, 409)
+                self.assertTrue(source.is_file())
+            self.assertEqual(client.post('/test_file/clear').json()['deleted'], 0)
+            self.assertEqual(client.post('/test_file/delete', json={}).status_code, 400)
+            self.assertEqual(client.get('/storage/preview').json()['usage']['uploads']['count'], 2)
+
+    def test_learning_temp_files_are_private_counted_and_released_even_on_failure(self):
+        from backend.learning.router import learning_service
+        from backend import storage_cleanup
+
+        snapshots = []
+
+        def read_sample(source, target, **kwargs):
+            for path in (source, target):
+                os.utime(path, (1_000_000, 1_000_000))
+            with database.SessionLocal() as db:
+                snapshots.append(storage_cleanup.preview(db))
+            raise ValueError('sample failure')
+
+        files = {'source_file': ('source.txt', b'North'), 'target_file': ('target.csv', b'City,North')}
+        with api_client(self.main.app) as client, patch.object(
+                learning_service, 'create_sample_from_paths', side_effect=read_sample) as reader:
+            response = client.post('/learning/samples', files=files)
+            reader.assert_called_once()
+            for path in reader.call_args.args:
+                self.assertEqual(path.parent, self.history / '.a23-temp')
+            self.assertEqual(len(snapshots), 1)
+            self.assertEqual(snapshots[0]['usage']['temporary']['count'], 2)
+            self.assertEqual(snapshots[0]['candidates'], [])
+            self.assertEqual(response.status_code, 500)
+            self.assertEqual(client.get('/storage/preview').json()['usage']['temporary']['count'], 0)
+            self.assertEqual(client.get('/test_file').json()['count'], 0)
+
     @staticmethod
     def _xlsx():
         from openpyxl import Workbook

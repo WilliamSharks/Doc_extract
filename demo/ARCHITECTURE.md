@@ -50,7 +50,7 @@ Saved Excel batches take precedence when their task IDs match the requested batc
 {"requested":3,"exported":2,"skipped":1,"reasons":{"missing":1},"items":[{"index":2,"reason":"missing"}]}
 ```
 
-The server trims and deduplicates IDs in request order. Indexes start at 1 in that list. The first 50 skipped tasks are listed individually. Counts cover all skips, grouped by `missing`, `not_ready`, `failed`, `interrupted`, `cancelled`, `invalid_result`, or `empty_result`. The UI resolves file names locally.
+The server trims and deduplicates IDs in request order. Indexes start at 1 in that list. The first 50 skipped tasks are listed individually. Counts cover all skips, grouped by `missing`, `not_ready`, `failed`, `interrupted`, `timed_out`, `cancelled`, `invalid_result`, or `empty_result`. The UI resolves file names locally.
 
 A partial download returns HTTP 200. If every task is skipped, the server returns HTTP 404 with `detail.summary` and creates no file. A preview-only result blocks the entire export with HTTP 409 so users can regenerate the full data.
 
@@ -84,12 +84,20 @@ After all batch IDs are assigned, the page keeps recovery metadata in tab sessio
 
 ### Server batch history
 
-Multi-file submissions to `POST /llm/parse/batch` register a `parse_batches` row in the same transaction as the tasks. It stores mode, template name, the optional worksheet choice in the first job, ordered IDs and original upload references. The retry instructions are kept separately from model credentials and cleared from the batch record once all tasks succeed or are cancelled. Task results and user-saved Excel aggregates have independent lifetimes.
+Multi-file submissions to `POST /llm/parse/batch` register a `parse_batches` row in the same transaction as the tasks. It stores mode, template name, the optional worksheet choice in the first job, ordered IDs and original upload references. The retry instructions are kept separately from model credentials and cleared from the batch record once all tasks succeed. Task results and user-saved Excel aggregates have independent lifetimes.
 
 * Authenticated `GET /batches?limit=20&offset=0` lists batches newest first. `GET /batches/{batch_id}` returns the current tasks, file names, status, retry availability, `sheet_name` and `can_remove`. The responses exclude prompts, paths, model settings and result bodies. The page reads each result from `/task/{task_id}/result`. Verifiable legacy aggregates can be reopened read-only.
-* `POST /batches/{batch_id}/retry` accepts failed or interrupted `task_ids` and, when required, the original `template_file`. The stored worksheet is reused. A changed selection or missing sheet fails before replacing IDs. The service validates retained files against their upload slots, uses current server model settings, and atomically replaces only selected IDs. Concurrent claims against stale IDs fail. File names and paths supplied by the client cannot select a server source.
+* `POST /batches/{batch_id}/retry` accepts `task_ids` in the `error`, `interrupted`, `timed_out` or `cancelled` state and, when required, the original `template_file`. The stored worksheet is reused. A changed selection or missing sheet fails before replacing IDs. The service validates retained files against their upload slots, uses current server model settings, and atomically replaces only selected IDs. Concurrent claims against stale IDs fail. File names and paths supplied by the client cannot select a server source.
 * History is shared by authenticated clients. `DELETE /batches/{batch_id}` removes a modern batch's recovery index after rechecking the current IDs and states. Active batches and legacy aggregates return HTTP 409. An exclusion marker remains if an existing saved aggregate would otherwise reappear as a legacy entry.
-* Startup and batch completion enforce `A23_BATCH_HISTORY_LIMIT` (positive integer, default 100). Only modern batches whose tasks are all parsed, completed or cancelled count toward the limit, newest by creation time first. Neither manual nor automatic index cleanup deletes source files, task results or saved aggregates.
+* Startup and batch completion enforce `A23_BATCH_HISTORY_LIMIT` (positive integer, default 100). Only modern batches whose tasks are all parsed or completed count toward the limit, newest by creation time first. Neither manual nor automatic index cleanup deletes source files, task results or saved aggregates.
+
+### Timeouts and cancellation
+
+`backend/file_storage.py` supervises each parser after its turn in the background queue starts. The monotonic deadline uses `A23_TASK_TIMEOUT_SECONDS` (default 1800, finite positive seconds). Waiting for an earlier document does not consume the next document's budget. A timeout marks the task `timed_out`. The monitor moves on to the next file. There is no automatic retry.
+
+`POST /task/{task_id}/cancel` can change an uploaded or processing task to `cancelled`. The monitor skips a cancelled queued task. The UI sends explicit cancellation requests only for unfinished IDs and checks the actual results again in case a task finished concurrently. Pausing and stopping tracking affect the browser only. Individual retry uploads the file under a fresh ID. Submitting an already processed ID to `/llm/parse` returns HTTP 409.
+
+Parser checkpoints and model chunk scheduling check cancellation and the deadline. Terminal changes clear the task's ownership record. Conditional database writes prevent late workers from replacing terminal results. Manual `/save` accepts only uploaded, parsed or completed tasks. A blocked third-party operation may still run and incur charges. Its thread retains one of 16 process-local parsing slots until it exits. When all slots are busy a new attempt fails with a retryable error.
 
 ### Interrupted workers
 
@@ -99,4 +107,14 @@ The unified FastAPI lifespan probes these locks at startup. It holds abandoned s
 
 ### Resource lifetime
 
-The request owns its temporary parse template until the last background reader returns. Cleanup also runs on exceptions. Failed and cancelled source uploads remain available for retry. Workbook filling reads the upload stream directly. Individual-task Excel aggregation writes one worksheet row at a time and releases temporary XML on failure. Saved Excel batches retain their existing formatting path.
+The request owns its temporary parse template until its queue finishes, including cancellations and exceptions. A late reader can retry releasing a template that was still locked. Workbook filling reads the upload stream directly. Individual-task Excel aggregation writes one worksheet row at a time and releases temporary XML on failure. Saved Excel batches retain their existing formatting path.
+
+### Storage inventory and cleanup
+
+* Authenticated `GET /storage/preview` returns counts and bytes for uploads, temporary files, history outputs and other files. It lists eligible basenames and sizes and issues a single-use token. The process keeps at most 32 previews for up to five minutes. A restart, another worker process, expiration or reuse can invalidate a token. The client then requests a new preview.
+* `backend/storage_cleanup.py` examines only the configured history directory and its private `.a23-temp` directory. Learning center uploads use that directory, register active paths and remove them on exit. The inventory skips links, reparse points and files with multiple hard links. It never walks the system temporary directory. Unknown files are excluded from preview cleanup.
+* Orphaned temporary files require 24 hours of age. Other recognized, unreferenced files require 30 days. For uploaded or unsuccessful tasks the source and task must both meet the 30-day threshold. Active processing, worker claims, batch indexes, saved aggregates and legacy Word summary references take precedence over age. The check follows replacement task IDs to the original upload. Unreadable reference indexes block cleanup.
+* `POST /storage/cleanup` accepts only `{"token":"…"}`. It rechecks the directory, current references, age, identity, size and timestamps before unlinking. The SQLite write reservation serializes this check with task registration. The response includes `deleted`, `bytes`, `skipped` and `failed`. A stale token returns HTTP 409. No path supplied by a client is used for preview cleanup.
+* Explicit single-file deletion and the legacy history clear routes retain their separate semantics and apply reference checks. A protected single file returns HTTP 409. An unsubmitted, standalone upload can be discarded explicitly. Successful standalone parses can release unreferenced uploads immediately. Reading a result preserves sources still referenced by a batch or summary.
+
+The regression suite includes a real HTTP smoke test using Uvicorn on an ephemeral loopback port and the served page's session and request scripts in Node. It uses mock data and exercises no live model or external script.

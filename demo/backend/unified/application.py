@@ -94,12 +94,12 @@ def __dir__():
 
 # ==================== UNIFIED PUBLIC ROUTER ====================
 from fastapi import UploadFile, File, Form, Depends, BackgroundTasks, HTTPException, Body, Request, Response, Query
-from backend import batch_history
+from backend import batch_history, storage_cleanup
 from backend.api_security import EXPORT_SUMMARY_HEADER, LOCAL_SESSION_COOKIE, LOCAL_SESSION_PATH, create_app
 from backend.database import BatchResult
 from backend.file_storage import (
     download_history_file, history_dir as _history_base_dir, history_files, history_path,
-    is_raw_debug_file, safe_filename, store_sources, stored_history_path, validate_upload, queue_parse, TEMPLATE_TYPES,
+    safe_filename, store_sources, stored_history_path, validate_upload, queue_parse, TEMPLATE_TYPES,
 )
 from backend.local_config import PROJECT_ROOT, delete_model_settings, save_provider
 from backend.model_endpoint import model_http_client, validate_base_url
@@ -786,48 +786,38 @@ async def list_test_files():
     }
 
 
+@app.get("/storage/preview")
+def preview_storage(response: Response, db: Session = Depends(main_excel.get_db)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return storage_cleanup.preview(db)
+
+
+@app.post("/storage/cleanup")
+def clean_storage(payload: dict = Body(...), db: Session = Depends(main_excel.get_db)):
+    # The server owns candidate selection. Never treat a client value as a path.
+    if set(payload) != {"token"} or not isinstance(payload["token"], str):
+        raise HTTPException(400, "Provide only the cleanup preview token.")
+    return storage_cleanup.cleanup(db, payload["token"])
+
+
 @app.delete("/test_file/{filename}")
-async def delete_test_file(filename: str):
-    target = _resolve_history_file(filename)
-    target.unlink()
-    return {"message": "File deleted from history.", "filename": filename, "deleted": 1}
+def delete_test_file(filename: str, db: Session = Depends(main_excel.get_db)):
+    return storage_cleanup.delete_history(db, filename)
 
 
 @app.post("/test_file/delete")
-async def delete_test_file_fallback(payload: dict = Body(...)):
+def delete_test_file_fallback(payload: dict = Body(...), db: Session = Depends(main_excel.get_db)):
     filename = payload.get("filename") or payload.get("name") or payload.get("file_name")
-    return await delete_test_file(filename=filename)
+    if not isinstance(filename, str) or not filename:
+        raise HTTPException(400, "Invalid file name.")
+    return delete_test_file(filename=filename, db=db)
 
 
 @app.delete("/test_file")
 @app.delete("/test_file/")
-async def clear_test_files():
-    deleted = []
-    failed = []
-
-    for item in history_files(include_raw=True):
-        try:
-            item.unlink()
-            if not is_raw_debug_file(item.name):
-                deleted.append(item.name)
-        except Exception as exc:
-            if is_raw_debug_file(item.name):
-                failed.append({"error": "Could not remove old debug files."})
-            else:
-                failed.append({"name": item.name, "error": str(exc)})
-
-    if failed:
-        raise HTTPException(
-            status_code=500,
-            detail={"message": "Some files could not be deleted from history.", "deleted": deleted, "failed": failed},
-        )
-
-    return {"message": "All files deleted from history.", "deleted": len(deleted), "files": deleted}
-
-
 @app.post("/test_file/clear")
-async def clear_test_files_fallback():
-    return await clear_test_files()
+def clear_test_files(db: Session = Depends(main_excel.get_db)):
+    return storage_cleanup.delete_history(db)
 
 
 
@@ -1216,7 +1206,9 @@ def _export_task_data(task) -> tuple[dict | None, str]:
         return None, "missing"
     status = (task.status or "").lower()
     if status not in {"parsed", "completed"}:
-        return None, {"error": "failed", "cancelled": "cancelled", "interrupted": "interrupted"}.get(status, "not_ready")
+        if status in {"cancelled", "interrupted", "timed_out"}:
+            return None, status
+        return None, "failed" if status == "error" else "not_ready"
     if not task.result_json:
         return None, "empty_result"
     try:

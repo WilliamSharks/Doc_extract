@@ -21,9 +21,9 @@ from backend.file_storage import (
 _ID = re.compile(r'[a-zA-Z0-9_-]{1,64}')
 _CHANGED = 'The batch has changed. Refresh the batch history.'
 _UNAVAILABLE = 'The source file is unavailable. Select the failed file again.'
-_FINISHED = ('parsed', 'completed', 'cancelled')
+_FINISHED = ('parsed', 'completed')
 _RUNNING = ('processing', 'uploaded')
-_RETRYABLE = ('error', 'interrupted')
+_RETRYABLE = ('error', 'interrupted', 'timed_out', 'cancelled')
 _REMOVED = 'removed'
 
 

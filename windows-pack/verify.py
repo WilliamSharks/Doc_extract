@@ -31,7 +31,7 @@ ROOT_FILES = ('.env.example', '.gitignore', 'main.py', 'demo.html', 'llm_gateway
               'requirements.txt', 'README.md', 'ARCHITECTURE.md', 'OPTIMIZATION_NOTES.md')
 MODULES = '''__init__ api_security batch_history data_writer database file_storage generic_date_normalizer
 generic_regex_rule_library llm_controller llm_gateway local_config model_endpoint parser
-template_matching excel_template word_template
+template_matching excel_template word_template storage_cleanup
 embedded/__init__ embedded/docx_backend embedded/excel_backend embedded/pdf_backend
 learning/__init__ learning/router learning/service unified/__init__ unified/application'''.split()
 PRODUCT_FILES = (*ROOT_FILES, *(f'backend/{m}.py' for m in MODULES), 'learning_data/README.txt')

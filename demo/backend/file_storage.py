@@ -1,12 +1,17 @@
 """Validate uploaded documents and confine history operations to one directory."""
 from contextlib import contextmanager, ExitStack
+from contextvars import ContextVar, copy_context
+import json
 import logging
+import math
 import os
 import ntpath
 from pathlib import Path, PureWindowsPath
 import re
 import uuid
 from tempfile import mkstemp
+import threading
+import time
 from zipfile import BadZipFile, ZipFile
 
 from fastapi import BackgroundTasks, HTTPException
@@ -200,10 +205,99 @@ def save_upload(upload, prefix, allowed=SOURCE_TYPES):
     return save_upload_at(upload, filename, allowed)
 
 
+TASK_TIMEOUT_MESSAGE = 'Task timed out. Retry extraction.'
+current_parse = ContextVar('current_parse', default=None)
+# A blocking SDK call cannot safely be killed. Keep its slot until it really
+# exits, even when the request has already moved on to the next document.
+_parse_slots = threading.BoundedSemaphore(16)
+
+
+def task_timeout_seconds():
+    try:
+        seconds = float(os.getenv('A23_TASK_TIMEOUT_SECONDS', '1800'))
+    except ValueError:
+        return 1800.0
+    return seconds if math.isfinite(seconds) and seconds > 0 else 1800.0
+
+
+class _ParseRun:
+    def __init__(self, task_id):
+        self.task_id = task_id
+        self.stop = threading.Event()
+        self.deadline = time.monotonic() + task_timeout_seconds()
+
+    def stopped(self):
+        return self.stop.is_set() or time.monotonic() >= self.deadline
+
+
+def ensure_parse_active():
+    """Chunk workers inherit this context, including the shared stop event."""
+    run = current_parse.get()
+    if run:
+        from backend.database import task_processing
+        if run.stopped() or not task_processing(run.task_id):
+            raise TimeoutError('Parsing has stopped.')
+
+
+def _watch_parse(worker, args, options, late_cleanup):
+    from backend.database import SessionLocal, task_processing, update_task
+    task_id = args[0]
+
+    def fail(status, message):
+        with SessionLocal() as db:
+            payload = json.dumps({'code': status, 'error': message})
+            update_task(db, task_id, status, payload, unless_cancelled=True)
+
+    if not task_processing(task_id):
+        return  # Cancelled while another file was running.
+    slots = _parse_slots
+    if not slots.acquire(blocking=False):
+        fail('error', 'Too many active parsing tasks. Retry later.')
+        return
+
+    run = _ParseRun(task_id)
+    done = threading.Event()
+
+    def execute():
+        current_parse.set(run)
+        try:
+            if not run.stopped() and task_processing(task_id):
+                worker(*args, **options)
+        except Exception:
+            fail('error', 'The parser stopped unexpectedly. Retry extraction.')
+        finally:
+            try:
+                if run.stopped() and late_cleanup:
+                    late_cleanup()
+            finally:
+                slots.release()
+                done.set()
+
+    try:
+        threading.Thread(target=copy_context().run, args=(execute,), daemon=True, name='a23-parse').start()
+    except RuntimeError:
+        slots.release()
+        fail('error', 'Could not start the parser. Retry later.')
+        return
+    # Keep the ASGI background queue moving on cancellation or timeout. The
+    # worker itself retains the copied model configuration and stop signal.
+    while not run.stopped():
+        if done.wait(min(0.2, max(0, run.deadline - time.monotonic()))):
+            if not run.stopped():
+                return
+            break
+        if not task_processing(task_id):
+            run.stop.set()
+            return
+    run.stop.set()
+    fail('timed_out', TASK_TIMEOUT_MESSAGE)
+
+
 def queue_parse(readers, worker, task_id, source, engine, requirement, template_path, sheet_name=""):
     """Bind the sheet to this request, retaining the original worker call for other inputs."""
     options = {"sheet_name": sheet_name} if sheet_name else {}
-    readers.add_task(worker, task_id, source, engine, requirement, template_path, **options)
+    args = (task_id, source, engine, requirement, template_path)
+    readers.add_task(_watch_parse, worker, args, options, getattr(readers, 'late_cleanup', None))
 
 
 def parse_background_tasks(background_tasks, template_path, release_template):
@@ -211,11 +305,21 @@ def parse_background_tasks(background_tasks, template_path, release_template):
     if not template_path:
         return background_tasks
     readers = BackgroundTasks()
+    released = threading.Event()
+
+    # A Windows reader may have held the template open at the deadline.
+    # Retry only after the entire request has released its shared template.
+    def late_cleanup():
+        if released.is_set():
+            release_template(template_path)
+
+    readers.late_cleanup = late_cleanup
 
     async def run_readers():
         try:
             await readers()
         finally:
+            released.set()
             # A separate trailing background task would be skipped on an exception.
             # On Windows the remover may need to wait for a file lock to clear.
             if not await run_in_threadpool(release_template, template_path):

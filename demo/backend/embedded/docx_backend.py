@@ -65,6 +65,7 @@ def docx__analyze_document_with_langchain(file_path: str, engine_name: str, user
         llm = ChatOpenAI(model=model_kwargs['model'], base_url=base_url, api_key=model_kwargs['api_key'], temperature=0,
                          http_client=client, timeout=model_request_timeout(), max_retries=MODEL_MAX_RETRIES)
         chain = prompt | llm
+        storage.ensure_parse_active()
         response = chain.invoke({'user_requirement': user_requirement, 'filename': docx_os.path.basename(file_path), 'document_text': document_text[:120000]})
     return redact_model_text(str(getattr(response, 'content', response)), model_kwargs)
 
@@ -74,6 +75,7 @@ def docx_analyze_document(file_path: str, engine: str='DeepSeek', user_requireme
     except TimeoutError:
         raise
     except Exception as primary_err:
+        storage.ensure_parse_active()
         docx_logger.debug('Switching to the LangChain parser (%s).', type(primary_err).__name__)
         try:
             return docx__analyze_document_with_langchain(file_path=file_path, engine_name=engine, user_requirement=user_requirement)
@@ -2021,6 +2023,7 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
             return
         task = db.query(docx_ParseTask).filter(docx_ParseTask.task_id == task_id).first()
         filename = task.file_name if task else 'Unknown file'
+        db.rollback()  # Release the read connection before opening documents or waiting on a model.
         ext = docx_os.path.splitext(file_path)[1].lower()
         template_headers: docx_List[str] = []
         template_header_to_standard: docx_Dict[str, str] = {}
@@ -2148,9 +2151,9 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
         if docx_is_task_cancelled(db, task_id):
             return
         final_result['parse_validation'] = validation
-        storage.write_debug_raw(task_id, final_result, engine_name)
         saved = update_task(db, task_id, 'parsed', task_result_json(final_result, engine_name), unless_cancelled=True)
         if saved:
+            storage.write_debug_raw(task_id, final_result, engine_name)
             docx_cleanup_uploaded_files_for_task(task_id, file_path=file_path)
     except Exception as exc:
         db.rollback()
@@ -2179,7 +2182,8 @@ async def docx_parse_document(background_tasks: docx_BackgroundTasks, task_id: s
     try:
         readers = docx_parse_background_tasks(background_tasks, template_path, sheet_name)
         storage.queue_parse(readers, docx_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path, sheet_name)
-        update_task(db, task_id, 'processing')
+        if not update_task(db, task_id, 'processing', only_uploaded=True):
+            raise docx_HTTPException(409, 'This task has already been submitted. Upload the file again to retry.')
     except Exception:
         docx_safe_remove_file(template_path)
         raise
@@ -2192,6 +2196,9 @@ async def docx_get_task_result(task_id: str, db: docx_Session=docx_Depends(docx_
         raise docx_HTTPException(status_code=404, detail='Task not found.')
     if task.status in ['uploaded', 'processing']:
         return {'status': 'processing', 'message': 'The model is processing the document. Please wait...'}
+    elif task.status == 'timed_out':
+        return {'status': task.status, 'message': storage.TASK_TIMEOUT_MESSAGE,
+                'details': public_task_result(task.result_json, error=True)}
     elif task.status in ('error', 'interrupted'):
         message = 'The service stopped before processing finished. Retry extraction.' if task.status == 'interrupted' else 'Parsing failed'
         return {'status': task.status, 'message': message, 'details': public_task_result(task.result_json, error=True)}
@@ -2220,7 +2227,8 @@ async def docx_save_result(data: dict, db: docx_Session=docx_Depends(docx_get_db
         final_data = {'mode': 'rows', 'columns': data.get('columns', []), 'rows': data.get('rows', []), 'source_file': data.get('source_file', task.file_name), 'source_columns': data.get('source_columns', []), 'user_requirement': data.get('user_requirement', ''), 'format_instructions': data.get('format_instructions') or docx_parse_table_format_instructions(data.get('user_requirement', ''))}
     else:
         final_data = {'mode': 'fields', 'fields': data.get('fields', {}), 'user_requirement': data.get('user_requirement', ''), 'format_instructions': data.get('format_instructions') or docx_parse_table_format_instructions(data.get('user_requirement', ''))}
-    update_task(db, task_id, 'completed', docx_json.dumps(final_data, ensure_ascii=False))
+    if not update_task(db, task_id, 'completed', docx_json.dumps(final_data, ensure_ascii=False)):
+        raise docx_HTTPException(409, 'The current task status does not allow saving results.')
     return {'message': 'Results saved.'}
 
 @docx_app.post('/save/batch')

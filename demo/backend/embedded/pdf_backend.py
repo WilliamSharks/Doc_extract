@@ -132,6 +132,7 @@ def pdf__analyze_document_with_openai_sdk(file_path: str, engine_name: str, user
     document_text = pdf__read_file_for_langchain(file_path)
     client, model_kwargs = build_openai_client(engine_name)
     with client, model_request_errors():
+        storage.ensure_parse_active()
         response = client.chat.completions.create(model=model_kwargs['model'], temperature=0, max_tokens=int(pdf_os.getenv('LLM_MAX_TOKENS', '4096')), messages=[{'role': 'system', 'content': '你是PDF文档结构化信息抽取助手。严格遵循用户要求，只输出最终的 JSON 结果，不要多余解释。'}, {'role': 'user', 'content': f'用户要求：\n{user_requirement}\n\n文件名：{pdf_os.path.basename(file_path)}\n\n文档内容：\n{document_text[:120000]}'}])
     return redact_model_text(response.choices[0].message.content or '', model_kwargs)
 
@@ -391,6 +392,7 @@ def pdf_llm_json_from_prompt(engine_name: str, prompt: str) -> pdf_JsonType:
     """
     client, model_kwargs = build_openai_client(engine_name)
     with client, model_request_errors():
+        storage.ensure_parse_active()
         response = client.chat.completions.create(model=model_kwargs['model'], temperature=0, max_tokens=int(pdf_os.getenv('LLM_HELPER_MAX_TOKENS', '2048')), messages=[{'role': 'system', 'content': '你是结构化 JSON 助手。只输出合法 JSON，不要 Markdown 或解释。'}, {'role': 'user', 'content': prompt}])
     return pdf_parse_llm_json(redact_model_text(response.choices[0].message.content or '', model_kwargs))
 
@@ -1587,6 +1589,7 @@ def pdf__analyze_pdf_text_chunk_with_openai_sdk(chunk_text: str, engine_name: st
     client, model_kwargs = build_openai_client(engine_name)
     page_text = '、'.join((str(p) for p in pages or []))
     with client, model_request_errors():
+        storage.ensure_parse_active()
         response = client.chat.completions.create(model=model_kwargs['model'], temperature=0, max_tokens=int(pdf_os.getenv('LLM_COMPLETENESS_MAX_TOKENS', pdf_os.getenv('LLM_MAX_TOKENS', '8192'))), messages=[{'role': 'system', 'content': '你是PDF分块结构化信息抽取助手。只抽取当前分块中真实出现的数据。必须完整逐行提取，不要只给示例，不要概括，不要合并多行。只输出可被 json.loads 解析的 JSON 数组，不要 Markdown，不要解释。'}, {'role': 'user', 'content': f'当前分块页码：{page_text}\n\n抽取要求：\n{user_requirement}\n\n【补漏规则】\n1. 只提取当前分块里明文出现的数据；不要猜测跨页上下文。\n2. 表格中每个数据行都要作为一条 JSON 记录输出。\n3. 如果当前分块没有符合要求的数据，返回 []。\n4. 每条记录至少填写能在原文中找到的字段；找不到的字段填空字符串。\n\n当前分块内容：\n{chunk_text[:90000]}'}])
     return redact_model_text(response.choices[0].message.content or '', model_kwargs)
 
@@ -1729,6 +1732,7 @@ def pdf_maybe_improve_pdf_completeness(file_path: str, filename: str, engine_nam
         chunk_req = pdf_build_enhanced_requirement(base_requirement + '\n【补漏要求】当前只处理 PDF 的一部分页面。请逐行提取这一部分中所有符合要求的记录；不要总结；不要合并多行；没有数据返回 []。')
     max_chunks = int(pdf_os.getenv('PDF_COMPLETENESS_MAX_CHUNKS', '80'))
     for idx, chunk in enumerate(chunks[:max_chunks], start=1):
+        storage.ensure_parse_active()
         try:
             raw = pdf__analyze_pdf_text_chunk_with_openai_sdk(chunk_text=chunk.get('text', ''), engine_name=engine_name, user_requirement=chunk_req, pages=chunk.get('pages', []))
             parsed = pdf_parse_llm_json(raw)
@@ -1787,6 +1791,7 @@ def pdf_background_parse_task(task_id: str, file_path: str, engine_name: str, us
             return
         task = db.query(pdf_ParseTask).filter(pdf_ParseTask.task_id == task_id).first()
         filename = task.file_name if task else pdf_os.path.basename(file_path)
+        db.rollback()  # Release the read connection before opening documents or waiting on a model.
         ext = pdf_os.path.splitext(file_path)[1].lower()
         template_headers: pdf_List[str] = []
         template_header_to_standard: pdf_Dict[str, str] = {}
@@ -1907,8 +1912,8 @@ def pdf_background_parse_task(task_id: str, file_path: str, engine_name: str, us
                 pdf_logger.warning('PDF completeness retry failed. Keeping the original result.')
         if ext == '.pdf' and isinstance(final_result, dict):
             final_result = pdf_attach_pdf_trace_to_result(final_result, file_path, filename)
-        storage.write_debug_raw(task_id, final_result, engine_name)
         if update_task(db, task_id, 'parsed', task_result_json(final_result, engine_name), unless_cancelled=True):
+            storage.write_debug_raw(task_id, final_result, engine_name)
             excel_cleanup_uploaded_files_for_task(task_id, file_path=file_path)
     except Exception as exc:
         db.rollback()
@@ -1938,7 +1943,8 @@ async def pdf_parse_document(background_tasks: pdf_BackgroundTasks, task_id: str
     try:
         readers = storage.parse_background_tasks(background_tasks, template_path, pdf_safe_remove_file)
         storage.queue_parse(readers, pdf_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path, sheet_name)
-        update_task(db, task_id, 'processing')
+        if not update_task(db, task_id, 'processing', only_uploaded=True):
+            raise pdf_HTTPException(409, 'This task has already been submitted. Upload the file again to retry.')
     except Exception:
         pdf_safe_remove_file(template_path)
         raise
@@ -1964,6 +1970,9 @@ async def pdf_get_task_result(task_id: str, db: pdf_Session=pdf_Depends(pdf_get_
         raise pdf_HTTPException(status_code=404, detail='Task not found.')
     if task.status in ['uploaded', 'processing']:
         return {'status': 'processing', 'message': 'The model is processing the document. Please wait...'}
+    elif task.status == 'timed_out':
+        return {'status': task.status, 'message': storage.TASK_TIMEOUT_MESSAGE,
+                'details': public_task_result(task.result_json, error=True)}
     elif task.status in ('error', 'interrupted'):
         message = 'The service stopped before processing finished. Retry extraction.' if task.status == 'interrupted' else 'Parsing failed'
         return {'status': task.status, 'message': message, 'details': public_task_result(task.result_json, error=True)}
@@ -1989,7 +1998,8 @@ async def pdf_save_result(data: dict, db: pdf_Session=pdf_Depends(pdf_get_db)):
         for key in ['source_file', 'source_document', 'source_trace', 'trace_items']:
             if key in data:
                 final_data[key] = data.get(key)
-    update_task(db, task_id, 'completed', pdf_json.dumps(final_data, ensure_ascii=False))
+    if not update_task(db, task_id, 'completed', pdf_json.dumps(final_data, ensure_ascii=False)):
+        raise pdf_HTTPException(409, 'The current task status does not allow saving results.')
     return {'message': 'Results saved.'}
 
 @pdf_app.post('/save/batch')

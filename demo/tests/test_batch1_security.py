@@ -345,6 +345,7 @@ class SecurityRegressionTests(unittest.TestCase):
                                                             ('one.txt', '原文列', '北京')])
 
     def test_batch_pdf_template_then_save_and_export(self):
+        from backend import database
         from openpyxl import load_workbook
         from docx import Document
         from backend.embedded import pdf_backend
@@ -356,6 +357,9 @@ class SecurityRegressionTests(unittest.TestCase):
             template = Path(template_path)
             self.assertEqual(template.read_bytes(), b"%PDF-1.4\n%%EOF")
             templates.append(template)
+            # A user edit follows the parser's terminal write, never an in-flight job.
+            with database.SessionLocal() as db:
+                database.update_task(db, task_id, "parsed", '{"mode":"rows","rows":[{"项目":"初稿"}]}')
 
         with patch.object(pdf_backend, "pdf_background_parse_task", side_effect=read_template) as background:
             result = self.client.post("/llm/parse/batch", files=data)

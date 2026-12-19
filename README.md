@@ -57,10 +57,22 @@ The default SQLite database is `A23_data.db` in the application root. To use a d
 export A23_DATABASE_URL=sqlite:///./your_data.db
 ```
 
+### Review storage and clean up old files
+
+In Professional mode open **File history**. The page shows file counts and sizes for uploads, temporary files, history outputs and other files. It covers the managed history folder and its private `.a23-temp` folder for Learning center uploads. It excludes the system temp directory, database, separate debug logs and learning library.
+
+1. Choose **Refresh cleanup preview** to see the eligible file names, sizes and total reclaimable space. Viewing the list makes no deletions.
+2. Check the list and choose **Clean up listed files**. Confirm only if you no longer need the files. The service checks the references and file identities again, then reports how many files it deleted, skipped or could not remove.
+3. Refresh the preview if it expires or if the service restarts. Each preview is valid once for five minutes on the process that created it.
+
+Cleanup covers recognized orphaned temporary files at least 24 hours old and unreferenced uploads and outputs at least 30 days old. Unfinished uploads and failed, cancelled, interrupted or timed-out sources must also have an old task record before they can expire. Files used by running tasks, retained batches or saved summaries are protected. Unknown files, links and subdirectories outside the managed locations are left alone. Removing a recovery entry can make its files eligible for a future cleanup.
+
 ## Extract, review, and export
 
 - Select one or more `.xlsx`, `.docx`, `.pdf`, `.txt`, `.md`, `.csv`, `.json`, `.html`, or `.htm` files. Empty or unsupported selections are reported before submission. The service validates a batch before queuing any files. Damaged documents and PDFs without readable text require a new copy or a text layer.
-- During extraction, filter by file name or status to find failed items. When processing finishes, retry them or explicitly export the successful subset. Source lookup pages large result tables. Searching can locate a row on a different page. Exports use the full selected results.
+- During extraction, filter by file name or status. **Pause** suspends polling. **Stop tracking** ends tracking in the current tab. Neither stops submitted work. Once task IDs are available, choose **Cancel unfinished tasks** to request cancellation on the server. Completed results remain available. A model request already in progress may finish and incur charges.
+- Each file has a processing timeout of 1,800 seconds by default, starting when its worker begins. Set `A23_TASK_TIMEOUT_SECONDS` to a finite positive number of seconds to change it. Cancelled and timed-out tasks are never retried automatically. For a single file, **Upload again and retry** starts a fresh task. For batches, review the unsuccessful files before retrying or explicitly exporting just the successful subset.
+- Source lookup pages large result tables. Searching can locate a row on a different page. Exports use the full selected results.
 - Check partial export notices for skipped files and their reasons. Template fills also report omitted records, missing fields, and protected values. If an export fails, correct the mapping or template and retry the export from the completed results.
 
 ### Templates and reusable rules
@@ -76,11 +88,13 @@ Choose an Excel or Word template before starting a single file or a batch. Revie
 
 Refreshing a tab can resume tracking once the service has assigned task IDs. After closing the browser, reopen the app, select **Batch history**, choose a batch, then select **Restore batch**. Restoration reads existing task results without starting a new extraction or download. History is shared by authenticated clients of the same service. Clearing a tab record leaves the server history intact.
 
-On startup, a service using a local SQLite file checks for unfinished work left by processes that exited. It marks those tasks **Interrupted**. It never resubmits them automatically. Restore the batch, use **Interrupted only** to inspect affected files, then select **Retry failed files** to retry eligible failures and interruptions together. Successful files keep their place. Older tasks without a process record have a 24-hour grace period. Automatic detection requires local file locking.
+On startup, a service using a local SQLite file checks for unfinished work left by processes that exited. It marks those tasks **Interrupted**. Older tasks without a process record have a 24-hour grace period. Automatic detection requires local file locking.
+
+Restore the batch and inspect **Interrupted only**, **Timed out only** or **Cancelled only**. The retry button submits all eligible unsuccessful files together, regardless of the active filter. Successful files keep their place. Restoration alone never resubmits a file.
 
 Retry uses retained originals, saved extraction instructions and current model settings. Reselect the original template when prompted, including the original sheet for Excel. If a source was deleted or a legacy batch has no retry metadata, start a new extraction for the named files and supply your instructions again. Older saved batches with verifiable task references are read-only.
 
-The service keeps the newest 100 finished batch entries by default. Set `A23_BATCH_HISTORY_LIMIT` to a positive integer to change this limit. Running, failed and interrupted batches are protected from automatic cleanup. **Remove from history** clears a non-running batch's recovery and retry information for everyone using the service after confirmation. Both cleanup methods keep uploaded files, task results and saved exports. Manage disk space separately.
+The service keeps the newest 100 fully successful batch entries by default. Set `A23_BATCH_HISTORY_LIMIT` to a positive integer to change this limit. Batches with pending or unsuccessful tasks remain recoverable. **Remove from history** clears a non-running batch's recovery and retry information for everyone using the service after confirmation. Index cleanup keeps files, task results and saved exports. Use the separate storage preview to reclaim disk space.
 
 ## Application structure
 
@@ -96,6 +110,7 @@ The service keeps the newest 100 finished batch entries by default. Set `A23_BAT
 | `backend/learning/` | Reference examples, evidence alignment, and few-shot learning |
 | `backend/database.py` | SQLAlchemy data layer |
 | `backend/batch_history.py` | Ordered batch records, retention, recovery, and retry checks |
+| `backend/file_storage.py`, `backend/storage_cleanup.py` | Uploads, worker timeouts, storage inventory and cleanup with reference checks |
 | `backend/template_matching.py`, `backend/excel_template.py`, `backend/word_template.py` | Field mapping and safe template filling |
 
 A valid access token or an established local session is required for `/upload`, `/llm/parse`, `/llm/parse/batch`, `/task/{task_id}/result`, `/save`, `/batch/save`, and the export, template filling, editing, Learning center, and model configuration routes. Older code can still access `main.excel_*`, `main.docx_*`, and `main.pdf_*`.
@@ -110,6 +125,6 @@ node tests/local_autoconfig_ui.cjs
 python tools/benchmark_core.py
 ```
 
-The tests do not call a live model. To exercise the full model workflow, install the dependencies in `requirements.txt` and configure a cloud API or a local model service.
+With Node.js installed, the suite also starts a temporary HTTP server on a random loopback port and runs the served page's session and API code to check uploads, cancellation and cleanup. This test uses an isolated database and temporary files. It does not render a browser or call a live model. To exercise the full model workflow, install the dependencies in `requirements.txt` and configure a cloud API or a local model service.
 
 See `ARCHITECTURE.md` and `OPTIMIZATION_NOTES.md` beside `main.py` for implementation details, performance measurements, and compatibility information.

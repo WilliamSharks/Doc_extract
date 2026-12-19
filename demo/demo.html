@@ -1468,6 +1468,24 @@
       gap: 10px;
     }
 
+    .storage-review {
+      padding: 14px;
+      margin-bottom: 18px;
+      border: 1px solid var(--line);
+      border-radius: 14px;
+    }
+    .storage-review pre {
+      font: inherit;
+      font-size: 13px;
+      line-height: 1.7;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      max-height: 210px;
+      overflow-y: auto;
+    }
+    #storageUsage { color: var(--sub); margin: 0 0 8px; }
+    #storageResult { margin-top: 8px; font-size: 14px; }
+
     .history-file-row,
     .history-empty {
       border: 1px solid var(--line-soft);
@@ -2862,7 +2880,8 @@
           </div>
 
           <div class="control-row">
-            <button class="btn" id="simpleStopBtn" type="button" data-zh="终止">Stop</button>
+            <button class="btn" id="simpleStopBtn" type="button" data-zh="停止跟踪">Stop tracking</button>
+            <button class="btn danger" id="simpleCancelBtn" type="button" disabled data-zh="取消未完成任务">Cancel unfinished tasks</button>
             <button class="btn hidden" id="simpleExportBtn" type="button" data-zh="导出文件">Export file</button>
           </div>
         </section>
@@ -2936,7 +2955,8 @@
 
             <div class="control-row">
               <button class="btn" id="pauseResumeBtn" type="button" data-zh="暂停">Pause</button>
-              <button class="btn" id="stopBtn" type="button" data-zh="终止">Stop</button>
+              <button class="btn" id="stopBtn" type="button" data-zh="停止跟踪">Stop tracking</button>
+              <button class="btn danger" id="cancelBtn" type="button" disabled data-zh="取消未完成任务">Cancel unfinished tasks</button>
             </div>
 
             <div class="steps">
@@ -3133,14 +3153,21 @@
           <section class="content-panel" id="historyPanel">
             <div class="history-toolbar">
               <div>
-                <div class="panel-title" style="margin-bottom: 4px;" data-zh="删除历史文件">Delete past files</div>
-                <div class="history-status" id="historyStatus" data-zh="点击刷新后读取 test_file 文件目录。">Click Refresh to load files from test_file.</div>
+                <div class="panel-title" style="margin-bottom: 4px;" data-zh="文件与存储空间">Files and storage</div>
               </div>
               <div class="history-actions">
-                <button class="btn" id="refreshHistoryBtn" type="button" data-zh="刷新目录">Refresh</button>
-                <button class="btn danger" id="deleteAllHistoryBtn" type="button" data-zh="一键删除">Delete all</button>
+                <button class="btn" id="refreshHistoryBtn" type="button" data-zh="刷新并预览清理">Refresh cleanup preview</button>
               </div>
             </div>
+            <div class="storage-review">
+              <pre id="storageUsage"></pre>
+              <div id="storagePolicy" class="history-status"></div>
+              <div id="storageSummary" role="status"></div>
+              <pre id="storageCandidates" tabindex="0" aria-label="Cleanup candidates" data-zh-aria-label="待清理文件"></pre>
+              <button class="btn danger" id="storageConfirmBtn" type="button" disabled data-zh="清理预览中的文件">Clean up listed files</button>
+              <div id="storageResult" role="status"></div>
+            </div>
+            <div class="history-status" id="historyStatus" role="status"></div>
             <div class="history-file-list" id="historyFileList">
               <div class="history-empty" data-zh="尚未加载历史文件。">File history has not been loaded yet.</div>
             </div>
@@ -3153,8 +3180,10 @@
           <div class="batch-filters">
             <select id="batchStatusFilter" aria-label="Filter files by status" data-zh-aria-label="按文件状态筛选">
               <option value="all" data-zh="全部文件">All files</option>
-              <option value="failed" data-zh="失败或中断">Failed or interrupted</option>
+              <option value="failed" data-zh="全部未成功项">All unsuccessful</option>
               <option value="interrupted" data-zh="仅中断">Interrupted only</option>
+              <option value="timed_out" data-zh="仅超时">Timed out only</option>
+              <option value="cancelled" data-zh="仅取消">Cancelled only</option>
               <option value="pending" data-zh="待完成">Pending</option>
               <option value="succeeded" data-zh="已成功">Succeeded</option>
             </select>
@@ -3259,6 +3288,16 @@
         "上传文件个数超出允许范围": "The number of uploaded files is outside the allowed range.",
         "任务不存在或已丢失": "Task not found.",
         "任务已取消。": "Task cancelled.",
+        "任务超时，请手动重试提取。": "Task timed out. Retry extraction.",
+        "正在处理的任务过多，请稍后重试。": "Too many active parsing tasks. Retry later.",
+        "解析器意外停止，请重试提取。": "The parser stopped unexpectedly. Retry extraction.",
+        "无法启动解析器，请稍后重试。": "Could not start the parser. Retry later.",
+        "任务已提交。请重新上传文件后重试。": "This task has already been submitted. Upload the file again to retry.",
+        "当前任务状态不允许保存结果。": "The current task status does not allow saving results.",
+        "无法安全检查存储目录，已停止操作。": "The storage directory cannot be checked safely.",
+        "无法删除历史文件。": "The history file could not be deleted.",
+        "文件仍在使用或被已保存的结果引用，无法删除。": "This file is still in use or referenced by saved results.",
+        "清理预览已过期或无效，请重新预览。": "The cleanup preview expired or is invalid. Preview the files again.",
         "任务不存在或暂无结果": "Task not found or results not ready.",
         "任务不存在或暂无可导出数据": "Task not found or no data available for export.",
         "用户已终止任务": "Task stopped by the user.",
@@ -3342,11 +3381,6 @@
         "继续": "Resume",
         "任务已终止。": "Task stopped.",
         "未知错误": "Unknown error",
-        "正在读取 test_file 文件目录...": "Loading files from test_file…",
-        "读取失败：后端需要提供 GET /test_file 接口，返回文件名和大小。": "Could not load files. GET /test_file must return file names and sizes.",
-        "删除失败": "Could not delete the file.",
-        "一键删除失败": "Could not delete all files.",
-        "正在删除全部历史文件...": "Deleting all past files…",
         "当前没有可导出的结果。": "No results are available to export.",
         "暂无可打开的输出文件。": "No output file is available to open.",
         "暂无可复制的下载链接。": "No download link is available to copy.",
@@ -3697,6 +3731,7 @@
         not_ready: ["尚未完成", "Not ready"],
         failed: ["提取失败", "Extraction failed"],
         interrupted: ["任务中断", "Interrupted"],
+        timed_out: ["任务超时", "Timed out"],
         cancelled: ["已取消", "Cancelled"],
         invalid_result: ["结果损坏", "Invalid result"],
         template_mismatch: ["没有匹配的可写字段", "No matching writable fields"],
@@ -3801,6 +3836,7 @@
     const startBtn = document.getElementById("startBtn");
     const pauseResumeBtn = document.getElementById("pauseResumeBtn");
     const stopBtn = document.getElementById("stopBtn");
+    const cancelButtons = ["cancelBtn", "simpleCancelBtn"].map(id => document.getElementById(id));
 
     const progressPanel = document.getElementById("progressPanel");
     const tracePanel = document.getElementById("tracePanel");
@@ -3828,7 +3864,7 @@
     const historyStatus = document.getElementById("historyStatus");
     const historyFileList = document.getElementById("historyFileList");
     const refreshHistoryBtn = document.getElementById("refreshHistoryBtn");
-    const deleteAllHistoryBtn = document.getElementById("deleteAllHistoryBtn");
+    const storageConfirmBtn = document.getElementById("storageConfirmBtn");
 
     const docEditor = document.getElementById("docEditor");
     const docTitleBtn = document.getElementById("docTitleBtn");
@@ -4431,7 +4467,7 @@
       if (target) target.classList.add("show");
 
       if (panelId === "historyPanel") {
-        loadHistoryFiles();
+        refreshStorage();
       }
       if (panelId === "previewPanel") {
         if (pendingResultPreview && !currentDocumentEdit.loaded) pendingResultPreview();
@@ -5867,8 +5903,7 @@
     function batchRecordFromServer(batch, prior = null) {
       const jobs = batch.tasks.map(task => ({
         task_id: task.task_id, name: task.filename,
-        unavailable: ["missing", "cancelled"].includes(task.status) ||
-          (["error", "interrupted"].includes(task.status) && !task.retryable)
+        unavailable: task.status === "missing" || (isFailedStatus(task.status) && !task.retryable)
       }));
       const unchanged = prior && prior.jobs.length === jobs.length &&
         jobs.every((job, i) => job.task_id === prior.jobs[i].task_id);
@@ -5895,13 +5930,13 @@
       selector.innerHTML = batches.map((batch, index) => {
         const time = new Date(batch.created_at).toLocaleString(ui.choose("zh-CN", "en-US"));
         const done = batch.tasks.filter(t => ["completed", "parsed"].includes(t.status)).length;
-        const failed = batch.tasks.filter(t => ["missing", "error", "cancelled"].includes(t.status)).length;
-        const interrupted = batch.tasks.filter(t => t.status === "interrupted").length;
-        const pending = batch.tasks.length - done - failed - interrupted;
+        const failed = batch.tasks.filter(t => ["missing", "error"].includes(t.status)).length;
+        const extra = stoppedCounts(batch.tasks);
+        const pending = batch.tasks.length - done - failed - extra.total;
         const label = time + " · " + batch.tasks[0].filename + " · " +
           ui.choose(done + " 成功 / " + failed + " 失败 / " + pending + " 待完成",
             done + " succeeded / " + failed + " failed / " + pending + " pending") +
-          (interrupted ? ui.choose(" / " + interrupted + " 中断", " / " + interrupted + " interrupted") : "");
+          ui.choose(extra.zh, extra.en);
         return '<option value="' + index + '">' + escapeHtml(label) + '</option>';
       }).join("");
       selector.value = String(selected);
@@ -6208,8 +6243,12 @@
       const statusText =
         runState === "running" ? ui.msg(`进行中 ${progress}%`, `In progress ${progress}%`) :
         runState === "paused" ? ui.msg(`已暂停 ${progress}%`, `Paused ${progress}%`) :
-        runState === "stopped" ? "已终止" :
+        runState === "stopped" ? ui.msg("已停止跟踪", "Tracking stopped") :
         runState === "done" ? "已完成" :
+        runState === "error" && activeRun?.jobs?.some(job => job.result?.status === "timed_out")
+          ? ui.msg("有任务超时", "Tasks timed out") :
+        runState === "error" && activeRun?.jobs?.some(job => job.result?.status === "cancelled")
+          ? ui.msg("有任务已取消", "Tasks cancelled") :
         runState === "error" && activeRun?.jobs?.some(job => job.result?.status === "interrupted")
           ? ui.msg("有任务中断", "Tasks interrupted") :
         runState === "error" && activeRun?.jobs?.some(taskSucceeded)
@@ -6222,6 +6261,13 @@
       pauseResumeBtn.disabled = !active || progress === 0;
       ui.set(pauseResumeBtn, runState === "paused" ? "继续" : "暂停");
       stopBtn.disabled = simpleStopBtn.disabled = !active;
+      for (const button of cancelButtons) {
+        button.disabled = !active || !activeRun?.timer || activeRun.cancelling ||
+          !activeRun.jobs.some(job => job.task_id && !job.result);
+        ui.set(button, activeRun?.cancelling ? ui.msg("正在取消…", "Cancelling…") :
+          ui.msg("取消未完成任务", "Cancel unfinished tasks"));
+      }
+      if (activeRun?.cancelling) pauseResumeBtn.disabled = true;
 
       progressBar.style.width = `${progress}%`;
       ui.set(progressStatus, statusText);
@@ -6336,42 +6382,32 @@
       const prompt = getCurrentPrompt(mode) || "请根据用户要求从目标文件中提取信息并输出 JSON";
       currentBatchId = "";
 
-      if (run.jobs.length === 1) {
-        const uploadForm = new FormData();
-        uploadForm.append("file", run.jobs[0].file);
-        const uploadRes = await apiJson(`${API_BASE}/upload`, {
-          method: "POST",
-          body: uploadForm
-        });
+      run.batchOptions = new FormData();
+      if (run.jobs.length > 1) run.batchOptions.append("mode", mode);
+      appendLLMConfigToFormData(run.batchOptions, mode);
+      run.batchOptions.append("user_requirement", prompt);
+      if (styleFile) run.batchOptions.append("template_file", styleFile);
+      if (run.sheetName) run.batchOptions.append("sheet_name", run.sheetName);
+      if (run.jobs.length === 1) await submitSingle(run);
+      else await submitBatch(run, run.jobs);
+    }
 
-        if (run !== activeRun) return;
-        if (!uploadRes?.task_id) throw ui.error("服务未返回任务编号。", "The server returned no task ID.");
+    async function submitSingle(run) {
+      const job = run.jobs[0];
+      const uploadForm = new FormData();
+      uploadForm.append("file", job.file);
+      const uploaded = await apiJson(API_BASE + "/upload", { method: "POST", body: uploadForm });
+      if (run !== activeRun) return;
+      if (!uploaded?.task_id) throw ui.error("服务未返回任务编号。", "The server returned no task ID.");
 
-        const parseForm = new FormData();
-        parseForm.append("task_id", uploadRes.task_id);
-        appendLLMConfigToFormData(parseForm, mode);
-        parseForm.append("user_requirement", prompt);
-        if (styleFile) {
-          parseForm.append("template_file", styleFile);
-          if (run.sheetName) parseForm.append("sheet_name", run.sheetName);
-        }
-
-        await apiJson(`${API_BASE}/llm/parse`, {
-          method: "POST",
-          body: parseForm
-        });
-        if (run === activeRun) {
-          run.jobs[0].task_id = uploadRes.task_id;
-          currentTaskIds = [uploadRes.task_id];
-        }
-      } else {
-        run.batchOptions = new FormData();
-        run.batchOptions.append("mode", mode);
-        appendLLMConfigToFormData(run.batchOptions, mode);
-        run.batchOptions.append("user_requirement", prompt);
-        if (styleFile) run.batchOptions.append("template_file", styleFile);
-        if (run.sheetName) run.batchOptions.append("sheet_name", run.sheetName);
-        await submitBatch(run, run.jobs);
+      const form = new FormData();
+      form.append("task_id", uploaded.task_id);
+      for (const [key, value] of run.batchOptions) form.append(key, value);
+      await apiJson(API_BASE + "/llm/parse", { method: "POST", body: form });
+      if (run === activeRun) {
+        job.task_id = uploaded.task_id;
+        job.result = null;
+        currentTaskIds = [uploaded.task_id];
       }
     }
 
@@ -6470,7 +6506,7 @@
     async function loadHistoryFiles() {
       if (!historyStatus || !historyFileList) return;
 
-      ui.set(historyStatus, "正在读取 test_file 文件目录...");
+      ui.set(historyStatus, ui.msg("正在读取文件列表…", "Loading files…"));
       historyFileList.innerHTML = `<div class="history-empty" data-zh="加载中...">Loading…</div>`;
       ui.bind(historyFileList);
 
@@ -6480,9 +6516,8 @@
         renderHistoryFiles(files);
         ui.set(historyStatus, ui.msg(`共 ${files.length} 个历史文件。`, `${ui.count(files.length, "file")} in history.`));
       } catch (error) {
-        ui.set(historyStatus, "读取失败：后端需要提供 GET /test_file 接口，返回文件名和大小。");
-        historyFileList.innerHTML = `<div class="history-empty"></div>`;
-        ui.set(historyFileList.firstElementChild, error.message);
+        ui.set(historyStatus, ui.failure("读取文件失败", "Could not load files", error));
+        historyFileList.innerHTML = "";
       }
     }
 
@@ -6492,80 +6527,104 @@
       catch (err) { alert(ui.text(ui.reason(err))); }
     }
 
-    function getCurrentDownloadHistoryFiles() {
-      if (!currentDownloadUrl) return [];
-      const marker = "/download/";
-      const markerIndex = currentDownloadUrl.indexOf(marker);
-      if (markerIndex < 0) return [];
-      const rawName = currentDownloadUrl.slice(markerIndex + marker.length).split(/[?#]/)[0];
-      if (!rawName) return [];
+
+    const storageField = name => document.getElementById("storage" + name);
+    let cleanupPlan = null;
+    let storageBusy = false;
+
+    function setStorageBusy(busy) {
+      storageBusy = busy;
+      refreshHistoryBtn.disabled = busy;
+      storageConfirmBtn.disabled = busy || !cleanupPlan?.count;
+    }
+
+    async function previewStorage() {
+      cleanupPlan = null;
+      ui.set(storageField("Summary"), ui.msg("正在统计文件占用…", "Measuring storage…"));
+      for (const field of ["Candidates", "Usage", "Policy"]) ui.set(storageField(field), "");
       try {
-        return [decodeURIComponent(rawName)];
+        const plan = await apiJson(API_BASE + "/storage/preview", { cache: "no-store" });
+        const categories = [
+          ["uploads", "上传文件", "Uploads"], ["temporary", "临时文件", "Temporary files"],
+          ["history", "历史产物", "History outputs"], ["other", "其他文件", "Other files"]
+        ];
+        const valid = n => Number.isSafeInteger(n) && n >= 0;
+        if (!categories.every(([key]) => valid(plan?.usage?.[key]?.bytes) && valid(plan.usage[key].count)) ||
+            !valid(plan.protected) || !valid(plan.temporary_hours) || !valid(plan.retention_days) ||
+            !Array.isArray(plan.candidates) || plan.count !== plan.candidates.length ||
+            !plan.candidates.every(item => typeof item?.name === "string" && valid(item.bytes)) ||
+            !valid(plan.bytes) || plan.bytes !== plan.candidates.reduce((sum, item) => sum + item.bytes, 0) ||
+            (plan.count && (typeof plan.token !== "string" || !plan.token))) {
+          throw ui.error("预览不完整，请刷新。", "Incomplete preview. Refresh and try again.");
+        }
+        const line = (label, value) => label + " (" + value.count + ")  " + formatHistorySize(value.bytes);
+        const usage = index => categories.map(row => line(row[index], plan.usage[row[0]])).join("\n");
+        const total = categories.reduce((sum, [key]) => sum + plan.usage[key].bytes, 0);
+        ui.set(storageField("Usage"), ui.msg("共 " + formatHistorySize(total) + "\n" + usage(1),
+          "Total " + formatHistorySize(total) + "\n" + usage(2)));
+        ui.set(storageField("Policy"), ui.msg(
+          `仅清理超过 ${plan.temporary_hours} 小时的孤立临时文件和超过 ${plan.retention_days} 天的未引用文件。运行中任务、历史批次和已保存汇总使用的文件受保护。`,
+          `Only orphaned temporary files older than ${plan.temporary_hours} hours and unreferenced files older than ${plan.retention_days} days are eligible. Active tasks, batch history and saved summaries are protected.`));
+        ui.set(storageField("Summary"), ui.msg(
+          `可清理 ${plan.count} 个文件，${formatHistorySize(plan.bytes)}。已保护 ${plan.protected} 个文件。`,
+          `Eligible for cleanup: ${ui.count(plan.count, "file")} · ${formatHistorySize(plan.bytes)}. Protected: ${plan.protected}.`));
+        const candidates = plan.candidates.map(item => item.name + " · " + formatHistorySize(item.bytes)).join("\n");
+        ui.set(storageField("Candidates"), ui.msg(candidates, candidates));
+        cleanupPlan = plan;
       } catch (error) {
-        return [rawName];
+        ui.set(storageField("Summary"), ui.failure("无法生成清理预览", "Could not preview cleanup", error));
       }
     }
 
-    async function retainSuccessfulHistoryFiles() {
-
-      return true;
+    async function refreshStorage() {
+      if (storageBusy) return;
+      setStorageBusy(true);
+      ui.set(storageField("Result"), "");
+      try {
+        await Promise.all([loadHistoryFiles(), previewStorage()]);
+      } finally {
+        setStorageBusy(false);
+      }
     }
 
-    async function deleteHistoryFileRequest(fileName) {
-      const encodedName = encodeURIComponent(fileName);
-      const firstRes = await apiFetch(`${API_BASE}/test_file/${encodedName}`, { method: "DELETE" });
-      if (firstRes.ok) return true;
-
-      const firstError = await firstRes.text();
-      const fallbackRes = await apiFetch(`${API_BASE}/test_file/delete`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ filename: fileName, name: fileName })
-      });
-
-      if (!fallbackRes.ok) {
-        throw new Error((await fallbackRes.text()) || firstError || ui.text("删除失败"));
+    async function applyStorageCleanup() {
+      const plan = cleanupPlan;
+      if (storageBusy || !plan?.count) return;
+      const size = formatHistorySize(plan.bytes);
+      if (!confirm(ui.choose(`永久删除上方列出的 ${plan.count} 个文件（${size}）？此操作无法撤销。`,
+          `Permanently delete the ${ui.count(plan.count, "file")} listed above (${size})? This cannot be undone.`))) return;
+      cleanupPlan = null;
+      setStorageBusy(true);
+      ui.set(storageField("Result"), ui.msg("正在重新核查引用并清理…", "Rechecking references and cleaning up…"));
+      try {
+        const result = await apiJson(API_BASE + "/storage/cleanup", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({token: plan.token})
+        });
+        ui.set(storageField("Result"), ui.msg(
+          `已清理 ${result.deleted} 个文件，释放 ${formatHistorySize(result.bytes)}。跳过 ${result.skipped} 个，失败 ${result.failed} 个。`,
+          `Deleted ${ui.count(result.deleted, "file")}, freed ${formatHistorySize(result.bytes)}. Skipped ${result.skipped}. Failed ${result.failed}.`));
+        await Promise.all([loadHistoryFiles(), previewStorage()]);
+      } catch (error) {
+        ui.set(storageField("Result"), ui.failure("清理未完成，请刷新预览", "Cleanup incomplete. Refresh the preview", error));
+      } finally {
+        setStorageBusy(false);
       }
-
-      return true;
-    }
-
-    async function deleteAllHistoryFilesRequest() {
-      const firstRes = await apiFetch(`${API_BASE}/test_file`, { method: "DELETE" });
-      if (firstRes.ok) return true;
-
-      const firstError = await firstRes.text();
-      const fallbackRes = await apiFetch(`${API_BASE}/test_file/clear`, { method: "POST" });
-
-      if (!fallbackRes.ok) {
-        throw new Error((await fallbackRes.text()) || firstError || ui.text("一键删除失败"));
-      }
-
-      return true;
     }
 
     async function deleteHistoryFile(fileName) {
-      if (!fileName) return;
-      if (!confirm(ui.choose(`确定删除 test_file/${fileName}？`, `Delete test_file/${fileName}?`))) return;
-
+      if (!fileName || storageBusy) return;
+      if (!confirm(ui.choose(`永久删除历史文件“${fileName}”？`, `Permanently delete “${fileName}” from file history?`))) return;
+      setStorageBusy(true);
       ui.set(historyStatus, ui.msg(`正在删除 ${fileName}...`, `Deleting ${fileName}…`));
       try {
-        await deleteHistoryFileRequest(fileName);
-        await loadHistoryFiles();
+        await apiJson(API_BASE + "/test_file/" + encodeURIComponent(fileName), { method: "DELETE" });
+        ui.set(storageField("Result"), "");
+        await Promise.all([loadHistoryFiles(), previewStorage()]);
       } catch (error) {
-        ui.set(historyStatus, ui.msg(`删除失败：${error.message}`, `Could not delete file: ${ui.english(error.message)}`));
-      }
-    }
-
-    async function deleteAllHistoryFiles() {
-      if (!confirm(ui.choose("确定删除 test_file 目录下的全部历史文件？", "Delete all files in test_file?"))) return;
-
-      ui.set(historyStatus, "正在删除全部历史文件...");
-      try {
-        await deleteAllHistoryFilesRequest();
-        await loadHistoryFiles();
-      } catch (error) {
-        ui.set(historyStatus, ui.msg(`一键删除失败：${error.message}`, `Could not delete all files: ${ui.english(error.message)}`));
+        ui.set(historyStatus, ui.failure("删除失败", "Could not delete file", error));
+      } finally {
+        setStorageBusy(false);
       }
     }
 
@@ -10404,11 +10463,33 @@
       return job.result?.status === "parsed" || job.result?.status === "completed";
     }
 
+    const stoppedLabels = {
+      interrupted: ["中断", "interrupted"], timed_out: ["超时", "timed out"], cancelled: ["取消", "cancelled"]
+    };
+
+    function stoppedCounts(tasks) {
+      const result = { total: 0, zh: "", en: "" };
+      for (const [status, [zh, en]] of Object.entries(stoppedLabels)) {
+        const count = tasks.filter(task => task?.status === status).length;
+        if (!count) continue;
+        result.total += count;
+        result.zh += "，" + zh + " " + count + " 个";
+        result.en += " · " + count + " " + en;
+      }
+      return result;
+    }
+
+    function isFailedStatus(status) {
+      return status === "error" || Object.hasOwn(stoppedLabels, status);
+    }
+
     function taskFailed(job) {
-      return job.result?.status === "error" || job.result?.status === "interrupted";
+      return isFailedStatus(job.result?.status);
     }
 
     function taskFailureReason(result) {
+      if (result.status === "timed_out") return ui.text("Task timed out. Retry extraction.");
+      if (result.status === "cancelled") return ui.choose("已按请求取消。", "Cancelled by request.");
       if (result.status === "interrupted") return ui.choose("服务在处理完成前停止，任务已中断。请重试提取。",
         "The service stopped before processing finished. Retry extraction.");
       if (result.readError) return ui.text(result.readError);
@@ -10427,19 +10508,21 @@
       const lines = [];
       for (const job of jobs) {
         const status = taskFailed(job) ? "failed" : taskSucceeded(job) ? "succeeded" : "pending";
-        const interrupted = job.result?.status === "interrupted";
-        if (selected === "interrupted" ? !interrupted : selected !== "all" && selected !== status) continue;
+        const outcome = job.result?.status;
+        if (selected !== "all" && selected !== status && selected !== outcome) continue;
         const name = jobFilename(job);
         const reason = status === "failed" ? taskFailureReason(job.result) : "";
         if (query && !(name + " " + reason).toLowerCase().includes(query)) continue;
-        const label = interrupted ? ui.choose("已中断", "Interrupted")
+        const label = outcome === "interrupted" ? ui.choose("已中断", "Interrupted")
+          : outcome === "timed_out" ? ui.choose("已超时", "Timed out")
+          : outcome === "cancelled" ? ui.choose("已取消", "Cancelled")
           : status === "failed" ? ui.choose("失败", "Failed")
           : status === "succeeded" ? ui.choose("成功", "Succeeded")
           : job.task_id ? ui.choose("待完成", "Pending") : ui.choose("等待提交", "Queued");
         lines.push(`${name} — ${label}${reason ? " · " + reason : ""}`);
       }
       ui.set(batchMatchCount, ui.msg(`显示 ${lines.length} / ${jobs.length} 个文件`, `Showing ${lines.length} of ${jobs.length} files`));
-      batchFailures.classList.toggle("failed", ["failed", "interrupted"].includes(selected) && lines.length > 0);
+      batchFailures.classList.toggle("failed", (selected === "failed" || isFailedStatus(selected)) && lines.length > 0);
       const text = lines.join("\n") || ui.choose("没有符合条件的文件。", "No files match these filters.");
       if (batchFailures.textContent !== text) batchFailures.textContent = text;
     }
@@ -10449,7 +10532,8 @@
 
     function refreshBatchFeedback() {
       const jobs = activeRun?.jobs || [];
-      const show = jobs.length > 1 && runState !== "idle" && runState !== "stopped"
+      const retrySingle = jobs.length === 1 && runState === "error" && taskFailed(jobs[0]) && jobs[0].file;
+      const show = (jobs.length > 1 || retrySingle) && runState !== "idle" && runState !== "stopped"
         && (runState !== "error" || jobs.some(job => job.task_id));
       batchFeedback.classList.toggle("hidden", !show);
       if (!show) {
@@ -10464,22 +10548,20 @@
         return;
       }
       const failed = jobs.filter(taskFailed);
-      const interrupted = failed.filter(job => job.result.status === "interrupted").length;
-      const failureCount = failed.length - interrupted;
-      const interruptionZh = interrupted ? "，中断 " + interrupted + " 个" : "";
-      const interruptionEn = interrupted ? " · " + interrupted + " interrupted" : "";
+      const extra = stoppedCounts(failed.map(job => job.result));
+      const failureCount = failed.length - extra.total;
       const count = jobs.filter(taskSucceeded).length;
       const pending = jobs.length - count - failed.length;
       const review = runState === "error" && !pending && failed.length > 0;
       const scope = runState === "done" && failed.length > 0;
       if (scope) {
-        ui.set(batchSummary, interrupted
-          ? ui.msg(`仅导出成功的 ${count} 个文件，已排除失败 ${failureCount} 个${interruptionZh}。`,
-              `Export includes only ${ui.count(count, "successful file")}. Excluded: ${failureCount} failed${interruptionEn}.`)
+        ui.set(batchSummary, extra.total
+          ? ui.msg(`仅导出成功的 ${count} 个文件，已排除失败 ${failureCount} 个${extra.zh}。`,
+              `Export includes only ${ui.count(count, "successful file")}. Excluded: ${failureCount} failed${extra.en}.`)
           : ui.msg(`仅导出成功的 ${count} 个文件，已排除 ${failed.length} 个失败文件。`, `Export includes only ${ui.count(count, "successful file")}. Failed files excluded: ${failed.length}.`));
       } else {
-        ui.set(batchSummary, ui.msg(`共 ${jobs.length} 个文件，成功 ${count} 个，失败 ${failureCount} 个${interruptionZh}，待完成 ${pending} 个。`,
-          `${ui.count(jobs.length, "file")} · ${count} succeeded · ${failureCount} failed${interruptionEn} · ${pending} pending`));
+        ui.set(batchSummary, ui.msg(`共 ${jobs.length} 个文件，成功 ${count} 个，失败 ${failureCount} 个${extra.zh}，待完成 ${pending} 个。`,
+          `${ui.count(jobs.length, "file")} · ${count} succeeded · ${failureCount} failed${extra.en} · ${pending} pending`));
       }
       batchProgress.max = jobs.length;
       batchProgress.value = count + failed.length;
@@ -10487,7 +10569,8 @@
       batchActions.classList.toggle("hidden", !review);
       const retryable = failed.filter(job => canRetryJob(activeRun, job));
       retryFailedBtn.disabled = !review || !retryable.length;
-      ui.set(retryFailedBtn, retryable.length && retryable.length < failed.length
+      ui.set(retryFailedBtn, retrySingle ? ui.msg("重新上传并提取", "Upload again and retry") :
+        retryable.length && (extra.total || retryable.length < failed.length)
         ? ui.msg(`重试可恢复的 ${retryable.length} 项`, `Retry ${retryable.length} available`)
         : ui.msg("重试失败文件", "Retry failed files"));
       exportSuccessfulBtn.disabled = !review || !count || Boolean(needsOutputTemplate(activeRun));
@@ -10510,7 +10593,8 @@
       try {
         // A failed GET does not mean parsing failed. Recheck its existing ID.
         if (failed.length) {
-          if (run.serverBatchId && !failed.some(job => job.unavailable)) await retryStoredFiles(run, failed);
+          if (run.jobs.length === 1) await submitSingle(run);
+          else if (run.serverBatchId && !failed.some(job => job.unavailable)) await retryStoredFiles(run, failed);
           else await submitBatch(run, failed);
         }
         if (run !== activeRun) return;
@@ -10560,12 +10644,37 @@
       runState = "stopped";
       progress = 0;
       refreshProgress();
-      updateOutputPanelState("任务已终止。");
+      updateOutputPanelState(ui.msg("已停止跟踪，已提交的任务可能仍在运行。", "Tracking stopped. Submitted tasks may still be running."));
     }
 
-    function pollTasks(mode, run) {
-      progress = Math.max(5, run.restored ? progress : 0, Math.round(run.jobs.filter(taskSucceeded).length / run.jobs.length * 100));
+    async function cancelPendingTasks() {
+      const previous = activeRun;
+      if (!previous?.timer || previous.cancelling || !["running", "paused"].includes(runState)) return;
+      const pending = previous.jobs.filter(job => job.task_id && !job.result);
+      if (!pending.length || !confirm(ui.choose(
+        `取消 ${pending.length} 个未完成的任务？已完成的结果会保留，已发送的模型请求可能仍会计费。`,
+        `Cancel ${ui.count(pending.length, "unfinished task")}? Finished results will be kept. Model calls already sent may still incur charges.`))) return;
+
+      // Invalidate in-flight result reads. The server decides whether completion won a race.
+      clearInterval(previous.timer);
+      const run = { ...previous, timer: null, cancelling: true };
+      activeRun = run;
       refreshProgress();
+      const replies = await Promise.allSettled(pending.map(job =>
+        apiJson(API_BASE + "/task/" + encodeURIComponent(job.task_id) + "/cancel", {method: "POST"})));
+      if (run !== activeRun) return;
+      run.cancelling = false;
+      runState = "running";
+      if (replies.some(reply => reply.status === "rejected")) {
+        alert(ui.choose("部分取消请求未确认，正在重新查询任务状态。", "Some cancellations were not confirmed. Checking task status again."));
+      }
+      pollTasks(run.mode, run, true);
+    }
+
+    for (const button of cancelButtons) button.addEventListener("click", cancelPendingTasks);
+
+    function pollTasks(mode, run, immediate = false) {
+      progress = Math.max(5, run.restored ? progress : 0, Math.round(run.jobs.filter(taskSucceeded).length / run.jobs.length * 100));
 
       let pending = false;
       async function checkResults() {
@@ -10580,10 +10689,9 @@
             if (job.result) return job.result;
             try {
               const result = await apiJson(`${API_BASE}/task/${encodeURIComponent(job.task_id)}/result`);
-              if (!["processing", "parsed", "completed", "error", "interrupted", "cancelled"].includes(result?.status)) {
+              if (!["processing", "parsed", "completed"].includes(result?.status) && !isFailedStatus(result?.status)) {
                 throw ui.error("服务未返回有效的任务状态。", "The server returned an invalid task status.");
               }
-              if (run.restored && result.status === "cancelled") return { status: "error", unavailable: true, message: "Task cancelled." };
               return result;
             } catch (error) {
               if (run.jobs.length === 1) throw error;
@@ -10593,14 +10701,9 @@
           }));
 
           if (stale()) return;
-          if (results.some(result => result.status === "cancelled")) {
-            stopTracking();
-            return;
-          }
-
           // Cache only terminal responses, after the stale-response check.
           results.forEach((result, index) => {
-            if (["parsed", "completed", "error", "interrupted"].includes(result.status)) run.jobs[index].result = result;
+            if (result.status !== "processing") run.jobs[index].result = result;
             if (result.unavailable) run.jobs[index].unavailable = true;
           });
           const doneCount = run.jobs.filter(taskSucceeded).length;
@@ -10620,7 +10723,7 @@
             }
             runState = "error";
             refreshProgress();
-            if (total === 1) alert(ui.text(ui.failure("解析失败", "Parsing failed", taskFailureReason(failed[0].result))));
+            if (total === 1 && failed[0].result.status === "error") alert(ui.text(ui.failure("解析失败", "Parsing failed", taskFailureReason(failed[0].result))));
             else batchFeedback.scrollIntoView?.({ block: "nearest" });
             return;
           }
@@ -10637,7 +10740,6 @@
             }
             try {
               await buildDownloadUrl(mode);
-              if (!stale() && mode === "pro") await retainSuccessfulHistoryFiles();
             } catch (error) {
               if (!stale()) {
                 const message = ui.failure("提取已完成，但导出失败", "Extraction complete. Export failed", error);
@@ -10659,7 +10761,8 @@
         }
       }
       run.timer = setInterval(checkResults, 1500);
-      if (run.restored) void checkResults();
+      refreshProgress();
+      if (run.restored || immediate) void checkResults();
     }
 
     document.querySelectorAll("[data-doc-cmd]").forEach(btn => {
@@ -10898,13 +11001,8 @@
       outputRefreshBtn.addEventListener("click", () => updateOutputPanelState("输出状态已刷新。"));
     }
 
-    if (refreshHistoryBtn) {
-      refreshHistoryBtn.addEventListener("click", loadHistoryFiles);
-    }
-
-    if (deleteAllHistoryBtn) {
-      deleteAllHistoryBtn.addEventListener("click", deleteAllHistoryFiles);
-    }
+    refreshHistoryBtn.addEventListener("click", refreshStorage);
+    storageConfirmBtn.addEventListener("click", applyStorageCleanup);
 
     if (historyFileList) {
       historyFileList.addEventListener("click", (e) => {

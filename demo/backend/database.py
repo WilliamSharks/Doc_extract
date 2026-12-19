@@ -230,15 +230,35 @@ def create_parse_tasks(db, sources, status, result_json=None):
     write_with_retry(db, lambda: insert_parse_tasks(db, sources, status, result_json))
 
 
-def update_task(db, task_id, status, result_json=None, *, unless_cancelled=False):
+def task_processing(task_id):
+    with SessionLocal() as db:
+        return db.scalar(select(ParseTask.status).where(ParseTask.task_id == task_id)) == 'processing'
+
+
+def update_task(db, task_id, status, result_json=None, *, unless_cancelled=False, only_uploaded=False):
+    from backend.file_storage import current_parse
+    run = current_parse.get()
     stmt = update(ParseTask).where(ParseTask.task_id == task_id).values(status=status)
     if result_json is not None:
         stmt = stmt.values(result_json=result_json)
-    if unless_cancelled:
-        stmt = stmt.where(ParseTask.status.is_distinct_from("cancelled"))
+    if only_uploaded:
+        # A task ID is single-use. Retrying a batch assigns fresh IDs.
+        stmt = stmt.where(ParseTask.status == 'uploaded')
+    if status == 'completed' and not run:
+        # Manual edits can replace a finished result or populate an upload.
+        # Keep this in the UPDATE so a late save cannot undo cancellation.
+        stmt = stmt.where(ParseTask.status.in_(('uploaded', 'parsed', 'completed')))
+    if unless_cancelled or run:
+        stmt = stmt.where(ParseTask.status == 'processing')
 
     def write():
+        if run and run.stopped():
+            return 0
         changed = db.execute(stmt).rowcount
+        if run and run.stopped():
+            # A SQLite writer may have blocked across the deadline.
+            db.rollback()
+            return 0
         if changed:
             db.execute(delete(ParseTaskOwner).where(ParseTaskOwner.task_id == task_id))
             if status == 'processing':
@@ -256,7 +276,7 @@ def cancel_parse_task(db, task_id) -> tuple[str | None, bool]:
     result = json.dumps({"cancelled": True, "message": "Task stopped by the user."}, ensure_ascii=False)
     stmt = (
         update(ParseTask)
-        .where(ParseTask.task_id == task_id, status.not_in(("parsed", "completed", "cancelled")))
+        .where(ParseTask.task_id == task_id, status.in_(("uploaded", "processing")))
         .values(status="cancelled", result_json=result)
     )
 

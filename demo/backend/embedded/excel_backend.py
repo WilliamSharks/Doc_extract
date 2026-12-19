@@ -88,6 +88,7 @@ def excel__analyze_document_with_langchain(file_path: str, engine_name: str, use
         llm = ChatOpenAI(model=model_kwargs['model'], base_url=base_url, api_key=model_kwargs['api_key'], temperature=0,
                          http_client=client, timeout=model_request_timeout(), max_retries=MODEL_MAX_RETRIES)
         chain = prompt | llm
+        storage.ensure_parse_active()
         response = chain.invoke({'user_requirement': user_requirement, 'filename': excel_os.path.basename(file_path), 'document_text': document_text[:120000]})
     return redact_model_text(str(getattr(response, 'content', response)), model_kwargs)
 
@@ -97,6 +98,7 @@ def excel_analyze_document(file_path: str, engine: str='DeepSeek', user_requirem
     except TimeoutError:
         raise
     except Exception as primary_err:
+        storage.ensure_parse_active()
         excel_logger.debug('Switching to the LangChain parser (%s).', type(primary_err).__name__)
         try:
             return excel__analyze_document_with_langchain(file_path=file_path, engine_name=engine, user_requirement=user_requirement)
@@ -1193,12 +1195,16 @@ excel_JsonType = excel_Union[dict, list]
 excel_CANCELLED_STATUS = 'cancelled'
 
 def excel_is_task_cancelled(db: excel_Session, task_id: str) -> bool:
+    run = storage.current_parse.get()
     try:
-        db.expire_all()
-        task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
-        return bool(task and str(task.status or '').lower() == excel_CANCELLED_STATUS)
-    except Exception:
-        return False
+        if run and run.stopped():
+            return True
+        status = db.query(excel_ParseTask.status).filter(excel_ParseTask.task_id == task_id).scalar()
+        return status != 'processing' if run else status in ('cancelled', 'timed_out', 'interrupted')
+    finally:
+        # Do not keep a pooled connection pinned while a model request runs.
+        if run:
+            db.rollback()
 
 @excel_app.post('/task/{task_id}/cancel')
 async def excel_cancel_task(task_id: str, db: excel_Session=excel_Depends(excel_get_db)):
@@ -1825,80 +1831,20 @@ def excel__safe_history_path(file_path: str) -> str:
         return ''
 
 def excel_cleanup_uploaded_files_for_task(task_id: str, file_path: str='', template_path: str='') -> excel_Dict[str, excel_Any]:
-    """Delete user-uploaded working files after successful extraction.
+    """The background reader owns its template. Release only safe, unreferenced sources."""
+    from backend.storage_cleanup import release_source
+    return release_source(task_id, file_path)
 
-    This intentionally keeps generated/downloadable files such as:
-    - {task_id}_Filled_*.xlsx / .docx
-    - Smart_Extraction_Results_*.xlsx
-    - Batch_Export_*.xlsx
-    - Combined_Results_*.xlsx
-    """
-    safe_task_id = str(task_id or '').strip()
-    deleted: excel_List[str] = []
-    skipped: excel_List[str] = []
-
-    def _delete_one(path: str):
-        safe_path = excel__safe_history_path(path)
-        if not safe_path:
-            return
-        name = excel_os.path.basename(safe_path)
-        if not excel_os.path.exists(safe_path):
-            return
-        if storage.is_raw_debug_file(name):
-            excel_safe_remove_file(safe_path)
-            return
-        if excel__history_generated_file_name(name):
-            skipped.append(name)
-            return
-        if excel_safe_remove_file(safe_path):
-            deleted.append(name)
-        else:
-            skipped.append(name)
-    _delete_one(file_path)
-    if template_path and (not excel_os.path.basename(str(template_path)).startswith('batch_template_')):
-        _delete_one(template_path)
-    if safe_task_id:
-        # The request owns its exact template. Never sweep another reader's files.
-        _delete_one(f'{safe_task_id}_raw_llm.txt')
-    return {'deleted': deleted, 'skipped': skipped}
 
 def excel_cleanup_uploaded_files_by_task_id(task_id: str, db: excel_Session=None) -> excel_Dict[str, excel_Any]:
-    task = None
-    if db is not None:
-        try:
-            task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
-        except Exception:
-            task = None
-    return excel_cleanup_uploaded_files_for_task(task_id=task_id, file_path=getattr(task, 'file_path', '') if task else '', template_path='')
+    task = db.get(excel_ParseTask, task_id) if db is not None else None
+    return excel_cleanup_uploaded_files_for_task(task_id, file_path=task.file_path if task else '')
+
 
 def excel_retain_success_history_files(db: excel_Session=None) -> excel_Dict[str, excel_Any]:
-    """Compatibility endpoint helper used by the professional history panel.
-
-    It removes uploaded/temporary files for successful tasks, while preserving
-    generated result files for the download button.
-    """
-    task_ids: excel_List[str] = []
-    if db is not None:
-        try:
-            tasks = db.query(excel_ParseTask).filter(excel_ParseTask.status.in_(['parsed', 'completed'])).all()
-            task_ids = [str(t.task_id) for t in tasks if getattr(t, 'task_id', '')]
-        except Exception:
-            task_ids = []
-    deleted: excel_List[str] = []
-    skipped: excel_List[str] = []
-    for task_id in task_ids:
-        result = excel_cleanup_uploaded_files_by_task_id(task_id, db=db)
-        deleted.extend(result.get('deleted', []))
-        skipped.extend(result.get('skipped', []))
-    try:
-        for path in storage.history_files(include_raw=True):
-            if storage.is_raw_debug_file(path.name):
-                excel_safe_remove_file(path)
-    except Exception:
-        pass
-    deleted = list(dict.fromkeys(deleted))
-    skipped = list(dict.fromkeys(skipped))
-    return {'message': 'Uploaded files removed. Generated results kept.', 'deleted': deleted, 'skipped': skipped}
+    """Keep compatibility cleanup subject to the same source protection checks."""
+    from backend.storage_cleanup import retain_success
+    return retain_success(db)
 
 def excel_unique_non_empty(items: excel_List[str]) -> excel_List[str]:
     out: excel_List[str] = []
@@ -2558,6 +2504,7 @@ def excel_background_parse_task(task_id: str, file_path: str, engine_name: str, 
             return
         task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
         filename = task.file_name if task else 'Unknown file'
+        db.rollback()  # Release the read connection before opening documents or waiting on a model.
         ext = excel_os.path.splitext(file_path)[1].lower()
         template_headers: excel_List[str] = []
         template_header_to_standard: excel_Dict[str, str] = {}
@@ -2719,9 +2666,9 @@ def excel_background_parse_task(task_id: str, file_path: str, engine_name: str, 
             excel_attach_trace_bundle_to_result(final_result, file_path, filename)
             final_result['user_requirement'] = user_requirement
             final_result['format_instructions'] = excel_parse_table_format_instructions(user_requirement)
-        storage.write_debug_raw(task_id, final_result, engine_name)
         saved = update_task(db, task_id, 'parsed', task_result_json(final_result, engine_name), unless_cancelled=True)
         if saved:
+            storage.write_debug_raw(task_id, final_result, engine_name)
             excel_cleanup_uploaded_files_for_task(task_id, file_path=file_path)
     except Exception as exc:
         db.rollback()
@@ -2744,7 +2691,8 @@ async def excel_parse_document(background_tasks: excel_BackgroundTasks, task_id:
     try:
         readers = storage.parse_background_tasks(background_tasks, template_path, excel_safe_remove_file)
         storage.queue_parse(readers, excel_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path, sheet_name)
-        update_task(db, task_id, 'processing')
+        if not update_task(db, task_id, 'processing', only_uploaded=True):
+            raise excel_HTTPException(409, 'This task has already been submitted. Upload the file again to retry.')
     except Exception:
         excel_safe_remove_file(template_path)
         raise
@@ -2757,6 +2705,9 @@ async def excel_get_task_result(task_id: str, db: excel_Session=excel_Depends(ex
         raise excel_HTTPException(status_code=404, detail='Task not found.')
     if task.status in ['uploaded', 'processing']:
         return {'status': 'processing', 'message': 'The model is processing the document. Please wait...'}
+    elif task.status == 'timed_out':
+        return {'status': task.status, 'message': storage.TASK_TIMEOUT_MESSAGE,
+                'details': public_task_result(task.result_json, error=True)}
     elif task.status in ('error', 'interrupted'):
         message = 'The service stopped before processing finished. Retry extraction.' if task.status == 'interrupted' else 'Parsing failed'
         return {'status': task.status, 'message': message, 'details': public_task_result(task.result_json, error=True)}
@@ -2793,7 +2744,8 @@ async def excel_save_result(data: dict, db: excel_Session=excel_Depends(excel_ge
         final_data = {'mode': 'rows', 'columns': data.get('columns', []), 'rows': data.get('rows', []), 'source_file': data.get('source_file', task.file_name), 'source_columns': data.get('source_columns', []), 'user_requirement': data.get('user_requirement', ''), 'format_instructions': data.get('format_instructions') or excel_parse_table_format_instructions(data.get('user_requirement', ''))}
     else:
         final_data = {'mode': 'fields', 'fields': data.get('fields', {}), 'user_requirement': data.get('user_requirement', ''), 'format_instructions': data.get('format_instructions') or excel_parse_table_format_instructions(data.get('user_requirement', ''))}
-    update_task(db, task_id, 'completed', excel_json.dumps(final_data, ensure_ascii=False))
+    if not update_task(db, task_id, 'completed', excel_json.dumps(final_data, ensure_ascii=False)):
+        raise excel_HTTPException(409, 'The current task status does not allow saving results.')
     return {'message': 'Results saved.'}
 
 @excel_app.post('/save/batch')

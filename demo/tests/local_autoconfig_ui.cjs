@@ -231,8 +231,8 @@ test('switching languages preserves running progress, user content and extracted
   assert.equal(page.field('progressStatus').textContent, 'In progress 42%');
   assert.equal(page.field('step3').textContent, 'Processing');
   assert.match(page.field('promptInputPro').placeholder, /^Example:/);
-  await page.click('deleteAllHistoryBtn');
-  assert.equal(page.dialogs.pop(), 'Delete all files in test_file?');
+  await page.evaluate('deleteHistoryFile("保存.pdf")');
+  assert.equal(page.dialogs.pop(), 'Permanently delete “保存.pdf” from file history?');
   page.select('languageSelect', 'zh');
   assert.equal(page.field('progressStatus').textContent, '进行中 42%');
   assert.equal(page.field('step3').textContent, '处理中');
@@ -243,8 +243,8 @@ test('switching languages preserves running progress, user content and extracted
   assert.equal(page.evaluate('buildCurrentResultEditorHtml()'), results);
   page.evaluate('progress = 75; refreshProgress();');
   assert.equal(page.field('step4').textContent, '处理中');
-  await page.click('deleteAllHistoryBtn');
-  assert.equal(page.dialogs.pop(), '确定删除 test_file 目录下的全部历史文件？');
+  await page.evaluate('deleteHistoryFile("保存.pdf")');
+  assert.equal(page.dialogs.pop(), '永久删除历史文件“保存.pdf”？');
   page.select('languageSelect', 'en');
   assert.equal(page.field('progressStatus').textContent, 'In progress 75%');
   assert.equal(page.field('step4').textContent, 'Processing');
@@ -495,6 +495,164 @@ test('removing a history entry needs confirmation, protects active batches and k
   assert.ok(p.field('retryFailedBtn').disabled);
   assert.equal(p.evaluate('activeRun.jobs[0].result.status'), 'parsed');
   assert.doesNotMatch(p.field('batchHistoryStatus').textContent, /archived/);
+});
+
+function cleanupFixture(files = [{name:'old<&>.xlsx', kind:'history', bytes:2048}]) {
+  const bytes = files.reduce((sum, item) => sum + item.bytes, 0);
+  return {token:'single-use', candidates:files, count:files.length, bytes, protected:1, retention_days:30, temporary_hours:24,
+    usage:{uploads:{count:1,bytes:1024}, history:{count:files.length,bytes},
+           temporary:{count:1,bytes:512}, other:{count:0,bytes:0}}};
+}
+
+async function showCleanup(p, fixture = cleanupFixture()) {
+  await p.click('refreshHistoryBtn');
+  assert.ok(p.field('storageConfirmBtn').disabled);
+  await p.reply('/test_file', {files:[]});
+  await p.reply('/storage/preview', fixture);
+}
+
+test('storage cleanup confirms the visible snapshot, submits only its token and refreshes counts', async () => {
+  const p = await extractionPage();
+  await showCleanup(p);
+  assert.match(p.field('storageUsage').textContent, /Total 3.5 KB[\s\S]*Uploads \(1\)[\s\S]*Temporary files \(1\)/);
+  assert.equal(p.field('storageCandidates').textContent, 'old<&>.xlsx · 2.0 KB');
+  assert.ok(!p.field('storageConfirmBtn').disabled);
+  await p.click('storageConfirmBtn');
+  assert.match(p.dialogs.pop(), /Permanently delete.*1 file.*2.0 KB/);
+  assert.equal(p.requests.length, 0);
+  p.select('languageSelect', 'zh');
+  assert.match(p.field('storagePolicy').textContent, /24 小时.*30 天/);
+  assert.match(p.field('storageCandidates').textContent, /old<&>/);
+  p.evaluate('window').confirm = () => true;
+  await p.click('storageConfirmBtn');
+  await p.click('storageConfirmBtn');
+  assert.equal(p.requests.length, 1);
+  assert.equal(p.requests[0].method, 'POST');
+  assert.deepEqual(JSON.parse(p.requests[0].body), {token:'single-use'});
+  await p.reply('/storage/cleanup', {deleted:0,bytes:0,skipped:1,failed:0});
+  await p.reply('/test_file', {files:[]});
+  await p.reply('/storage/preview', cleanupFixture([]));
+  assert.match(p.field('storageResult').textContent, /已清理 0 个.*跳过 1 个/);
+  assert.equal(p.field('storageCandidates').textContent, '');
+  assert.ok(p.field('storageConfirmBtn').disabled);
+  await p.click('storageConfirmBtn');
+  assert.equal(p.requests.length, 0);
+});
+
+test('cleanup blocks incomplete previews, used tokens and protected single-file deletes without a fallback', async () => {
+  const p = await extractionPage();
+  p.evaluate('window').confirm = () => true;
+  await showCleanup(p, {...cleanupFixture(),count:2});
+  assert.ok(p.field('storageConfirmBtn').disabled);
+  assert.match(p.field('storageSummary').textContent, /Incomplete preview/);
+  await showCleanup(p);
+  await p.click('storageConfirmBtn');
+  await p.reply('/storage/cleanup', new Error('The cleanup preview expired or is invalid. Preview the files again.'));
+  assert.ok(p.field('storageConfirmBtn').disabled);
+  await p.click('storageConfirmBtn');
+  assert.equal(p.requests.length, 0);
+  p.select('languageSelect', 'zh');
+  assert.match(p.field('storageResult').textContent, /预览已过期/);
+  const deletion = p.evaluate('deleteHistoryFile("saved.txt")');
+  await p.reply('/test_file/saved.txt', new Error('This file is still in use or referenced by saved results.'));
+  await deletion;
+  assert.match(p.field('historyStatus').textContent, /引用/);
+  assert.equal(p.requests.length, 0);
+});
+
+test('cancelling a paused run targets only unfinished tasks, invalidates stale reads and preserves order on retry', async () => {
+  const p = await extractionPage();
+  p.evaluate('state.pro.sourceFiles = [{name:"first.txt"},{name:"second.txt"}]');
+  await p.click('startBtn');
+  await p.reply('/llm/parse/batch', archivedBatch);
+  p.poll();
+  await p.reply('/task/a/result', {status:'parsed',fields:{keep:true}});
+  await p.reply('/task/b/result', {status:'processing'});
+  p.poll();
+  await p.click('pauseResumeBtn');
+  await p.click('cancelBtn');
+  assert.match(p.dialogs.pop(), /Cancel 1 unfinished task.*charges/);
+  assert.equal(p.requests.length, 1);
+  p.evaluate('window').confirm = () => true;
+  await p.click('cancelBtn');
+  await p.click('cancelBtn');
+  assert.equal(p.requests.length, 2);
+  await p.reply('/task/b/result', {status:'parsed'});
+  assert.deepEqual(p.rendered, []);
+  assert.equal(p.requests[0].method, 'POST');
+  await p.reply('/task/b/cancel', {status:'cancelled'});
+  await p.reply('/task/b/result', {status:'cancelled'});
+  assert.equal(p.timers.size, 0);
+  p.select('batchStatusFilter', 'cancelled');
+  assert.match(p.field('batchFailures').textContent, /second.txt.*Cancelled/);
+  assert.doesNotMatch(p.field('batchFailures').textContent, /first.txt/);
+  assert.equal(p.requests.length, 0);
+  await p.click('retryFailedBtn');
+  assert.equal(p.requests[0].body.get('task_ids'), 'b');
+  await p.reply('/batches/archived/retry', {...archivedBatch, tasks:[archivedBatch.tasks[0],
+    {...archivedBatch.tasks[1], task_id:'b2',status:'processing'}]});
+  p.poll();
+  await p.reply('/task/b2/result', {status:'parsed'});
+  assert.deepEqual(p.rendered, ['a,b2']);
+  assert.equal(p.evaluate('currentResults[0].result.fields.keep'), true);
+});
+
+test('an unconfirmed cancellation rechecks the original task and accepts completion without retrying', async () => {
+  const p = await extractionPage('simple');
+  await p.start('late');
+  p.evaluate('window').confirm = () => true;
+  await p.click('simpleCancelBtn');
+  await p.reply('/task/late/cancel', new Error('offline'));
+  assert.match(p.dialogs.pop(), /not confirmed/);
+  await p.reply('/task/late/result', {status:'completed'});
+  assert.deepEqual(p.rendered, ['late']);
+  assert.equal(p.requests.length, 0);
+  assert.equal(p.timers.size, 0);
+});
+
+test('a single timeout stops polling until manual upload with the same prompt and a fresh ID', async () => {
+  const p = await extractionPage('simple');
+  p.type('promptInputSimple', 'initial instructions');
+  await p.start('old');
+  p.poll();
+  await p.reply('/task/old/result', {status:'timed_out'});
+  assert.equal(p.timers.size, 0);
+  assert.equal(p.requests.length, 0);
+  assert.match(p.field('batchSummary').textContent, /1 timed out/);
+  p.select('languageSelect', 'zh');
+  assert.match(p.field('batchFailures').textContent, /已超时.*手动重试/);
+  p.type('promptInputSimple', 'new instructions');
+  await p.click('retryFailedBtn');
+  await p.click('retryFailedBtn');
+  assert.equal(p.requests.length, 1);
+  await p.reply('/upload', {task_id:'fresh'});
+  assert.equal(p.requests[0].body.get('user_requirement'), 'initial instructions');
+  assert.equal(p.requests[0].body.get('task_id'), 'fresh');
+  await p.reply('/llm/parse', {status:'processing'});
+  p.poll();
+  await p.reply('/task/fresh/result', {status:'completed'});
+  assert.deepEqual(p.rendered, ['fresh']);
+});
+
+test('history recovers timeouts and cancellations, and retries available IDs only on request', async () => {
+  const p = await extractionPage();
+  const batch = {...archivedBatch, tasks:[
+    {...archivedBatch.tasks[0], status:'timed_out',retryable:true},
+    {...archivedBatch.tasks[1], status:'cancelled',retryable:true},
+    {task_id:'c',filename:'missing.pdf',status:'cancelled',retryable:false}
+  ]};
+  await openArchivedBatch(p, batch);
+  assert.match(p.field('batchHistorySelect').innerHTML, /0 pending.*1 timed out.*2 cancelled/);
+  for (const t of batch.tasks) await p.reply('/task/' + t.task_id + '/result', {status:t.status});
+  assert.equal(p.requests.length, 0);
+  assert.match(p.field('batchResumeStatus').textContent, /missing.pdf/);
+  p.select('batchStatusFilter', 'timed_out');
+  assert.match(p.field('batchFailures').textContent, /first&co.txt.*Timed out/);
+  assert.doesNotMatch(p.field('batchFailures').textContent, /missing.pdf/);
+  await p.click('retryFailedBtn');
+  assert.equal(p.requests[0].body.get('task_ids'), 'a,b');
+  await p.reply('/batches/archived/retry', new Error('busy'));
+  assert.ok(!p.field('retryFailedBtn').disabled);
 });
 
 test('fresh browser restores server history without a new upload, retries only failed IDs and preserves order', async () => {
@@ -770,7 +928,7 @@ test('stopping during upload prevents parsing and duplicate starts', async () =>
   await p.reply('/upload', { task_id: 'old' });
   assert.equal(p.requests.length, 0);
   assert.equal(p.timers.size, 0);
-  assert.equal(p.field('progressStatus').textContent, 'Stopped');
+  assert.equal(p.field('progressStatus').textContent, 'Tracking stopped');
   assert.ok(!p.field('startBtn').disabled && p.field('simpleExportBtn').disabled);
 });
 
@@ -804,7 +962,7 @@ test('polling cannot overlap or apply stale responses after pause, stop and rest
   assert.ok(p.field('stopBtn').disabled && !p.field('startBtn').disabled);
 });
 
-test('cancelled batches stop and partial batches only export after explicit selection', async () => {
+test('cancelled files keep successful results and partial batches only export after explicit selection', async () => {
   const p = await extractionPage('simple');
   p.select('languageSelect', 'zh');
   p.evaluate('state.simple.sourceFiles.push({ name: "two.txt" })');
@@ -815,8 +973,10 @@ test('cancelled batches stop and partial batches only export after explicit sele
     await p.reply('/task/a/result', { status: 'parsed' });
     await p.reply('/task/b/result', { status, details: { error: 'bad file' } });
     assert.equal(p.timers.size, 0);
-    assert.equal(p.field('simpleProgressStatus').textContent, status === 'cancelled' ? '已终止' : '部分文件失败');
-    assert.equal(p.field('batchFeedback').classes.has('hidden'), status === 'cancelled');
+    assert.equal(p.field('simpleProgressStatus').textContent, status === 'cancelled' ? '有任务已取消' : '部分文件失败');
+    assert.ok(!p.field('batchFeedback').classes.has('hidden'));
+    assert.ok(!p.field('retryFailedBtn').disabled);
+    assert.equal(p.evaluate('activeRun.jobs[0].result.status'), 'parsed');
     assert.ok(p.field('simpleExportBtn').disabled);
     await p.click('simpleExportBtn');
     assert.deepEqual(p.downloads, []);
@@ -840,7 +1000,8 @@ test('cancelled batches stop and partial batches only export after explicit sele
   p.poll();
   await p.reply('/task/single/result', { status: 'error', details: { error: 'bad file' } });
   assert.deepEqual(p.dialogs, ['解析失败：bad file']);
-  assert.ok(p.field('retryFailedBtn').disabled);
+  assert.ok(!p.field('retryFailedBtn').disabled);
+  assert.equal(p.field('retryFailedBtn').textContent, '重新上传并提取');
 });
 
 test('batch retry preserves order, template and instructions without resubmitting completed files', async () => {
@@ -922,7 +1083,7 @@ test('a failed retry submission remains retryable and stopping ignores a late re
   await p.click('simpleStopBtn');
   await p.reply('/llm/parse/batch', { tasks: [{ task_id: 'b2' }] });
   assert.equal(p.timers.size, 0);
-  assert.equal(p.field('progressStatus').textContent, 'Stopped');
+  assert.equal(p.field('progressStatus').textContent, 'Tracking stopped');
   assert.deepEqual(p.rendered, []);
 });
 

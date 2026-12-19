@@ -7,6 +7,7 @@ from contextvars import copy_context
 from time import monotonic
 from typing import Any, Dict, List, Tuple, Union
 
+from backend.file_storage import ensure_parse_active
 from backend.llm_gateway import (
     build_openai_client,
     model_kwargs_from_engine,
@@ -715,6 +716,7 @@ def _extract_one_chunk(chunk_text: str, user_requirement: str, engine: str) -> s
 """.strip()
 
     with client, model_request_errors():
+        ensure_parse_active()
         response = client.chat.completions.create(
             model=actual_model,
             messages=[
@@ -776,6 +778,7 @@ def analyze_document(file_path, engine="DeepSeek", user_requirement="请提取�
     try:
         while next_chunk < len(chunks) or pending:
             while next_chunk < len(chunks) and len(pending) < PARA_REQUEST_WORKERS:
+                ensure_parse_active()
                 deadline = monotonic() + chunk_timeout
                 future = executor.submit(copy_context().run, _extract_one_chunk, chunks[next_chunk], user_requirement, engine)
                 pending[future] = (next_chunk, deadline)
@@ -783,6 +786,7 @@ def analyze_document(file_path, engine="DeepSeek", user_requirement="请提取�
             oldest = next(iter(pending))
             first_deadline = pending[oldest][1]
             ready, _ = wait(pending, timeout=max(0, first_deadline - monotonic()), return_when=FIRST_COMPLETED)
+            ensure_parse_active()
             if monotonic() >= first_deadline:
                 ready.add(oldest)
             for future in ready:
