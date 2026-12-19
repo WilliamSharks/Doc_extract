@@ -53,3 +53,19 @@ Saved Excel batches take precedence over the individual tasks. When combining in
 The server trims and deduplicates IDs in request order. Indexes start at 1 in that list. The first 50 skipped tasks are listed individually. Counts cover all skips, grouped by `missing`, `not_ready`, `failed`, `cancelled`, `invalid_result`, or `empty_result`. The UI resolves file names locally.
 
 A partial download returns HTTP 200. If every task is skipped, the server returns HTTP 404 with `detail.summary` and creates no file. A preview-only result blocks the entire export with HTTP 409 so users can regenerate the full data.
+
+### Template filling
+
+The public `/autofill` endpoint accepts Excel and Word templates. `/autofill/batch` accepts Excel templates and retains task order. Both return a download URL and a `fill_summary`. The UI shows partial results when a record was skipped, a value was blocked, or some fields are missing.
+
+* `written_rows` and `skipped_rows` count written and omitted records. Blank records between valid rows do not consume a template row. `incomplete_rows` counts written records with missing values. `missing_fields` lists template targets that received no value.
+* `protected_cells` counts protected destinations. Word also reports `blocked_values` so an existing formula without an incoming value does not trigger a warning.
+* `export_summary` still counts tasks. In a partial batch, `template_mismatch` identifies a task with no written records. If nothing matches the template, filling fails with HTTP 400 without producing a download.
+
+`backend/template_matching.py` prefers literal matches, then normalized text, then known bilingual synonyms. Each stage requires a unique pair. It preserves units and grouped headings and leaves ambiguous fields unmapped. Conflicting values for a shared Excel placeholder require separate exports or a detail table.
+
+Excel uses the first worksheet and searches its first 30 rows for headers. Formula and style extension starts with the first detail row. Moving totals or notes requires supported A1 references and a layout that can be shifted safely. For other layouts, reserve blank detail rows in advance. Word detects table headers within the first 60 rows and preserves run formatting and field codes. It limits input to 10,000 records and 200,000 cells, and applies separate 64 MiB limits to expanded template contents and new content.
+
+### Resource lifetime
+
+The request owns its temporary parse template until the last background reader returns. Cleanup also runs on exceptions. Failed and cancelled source uploads remain available for retry. Workbook filling reads the upload stream directly. Individual-task Excel aggregation writes one worksheet row at a time and releases temporary XML on failure. Saved Excel batches retain their existing formatting path.

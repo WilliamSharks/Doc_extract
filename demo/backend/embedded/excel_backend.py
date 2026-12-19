@@ -5,6 +5,7 @@ from backend.llm_gateway import resolve_backend_engine as _a23_resolve_backend_e
 from fastapi import UploadFile as excel_UploadFile, File as excel_File, Form as excel_Form, Depends as excel_Depends, HTTPException as excel_HTTPException, BackgroundTasks as excel_BackgroundTasks
 from backend.api_security import create_app
 from backend import file_storage as storage
+from backend.template_matching import align_rows, detail_rows, is_blank, match_headers, restore_measures
 from backend.parser import (
     DocumentReadError, TEXT_EXTENSIONS, read_docx_file, read_text_file, require_document_text, word_row_values,
 )
@@ -1318,57 +1319,9 @@ def excel_semantic_bucket(label: str) -> str:
         return 'value'
     return ''
 
-def excel_smart_match_labels(candidate_labels: excel_List[str], target_labels: excel_List[str], engine_name: str) -> excel_Dict[str, str]:
-    left = [str(x).strip() for x in candidate_labels if str(x).strip()]
-    right = [str(x).strip() for x in target_labels if str(x).strip()]
-    if not left or not right:
-        return {}
-    result: excel_Dict[str, str] = {}
-    used_right = set()
-
-    def _score_pair(src: str, tgt: str) -> int:
-        ns = excel_normalize_label(src)
-        nt = excel_normalize_label(tgt)
-        if not ns or not nt:
-            return -10 ** 9
-        if excel_is_conflicting_label_match(src, tgt):
-            return -10 ** 6
-        score = 0
-        if ns == nt:
-            score += 1000
-        if ns in nt or nt in ns:
-            score += 300 - abs(len(ns) - len(nt))
-        overlap = len(set(excel_re.findall('[A-Za-z0-9一-鿿]+', src)) & set(excel_re.findall('[A-Za-z0-9一-鿿]+', tgt)))
-        score += overlap * 30
-        if excel_semantic_bucket(src) and excel_semantic_bucket(src) == excel_semantic_bucket(tgt):
-            score += 40
-        return score
-    for l in left:
-        best = ''
-        best_score = -10 ** 9
-        for r in right:
-            if r in used_right:
-                continue
-            score = _score_pair(l, r)
-            if score > best_score:
-                best_score = score
-                best = r
-        if best and best_score >= 300:
-            result[l] = best
-            used_right.add(best)
-    remaining_left = [l for l in left if l not in result]
-    remaining_right = [r for r in right if r not in used_right]
-    if remaining_left and remaining_right:
-        try:
-            ai_map = excel_classify_labels_by_ai(remaining_left, remaining_right, engine_name)
-            for l in remaining_left:
-                v = ai_map.get(l, '')
-                if v in remaining_right and (not excel_is_conflicting_label_match(l, v)):
-                    result[l] = v
-                    used_right.add(v)
-        except Exception:
-            pass
-    return result
+def excel_smart_match_labels(candidate_labels, target_labels, engine_name):
+    """Legacy signature. Never guess a destination from a substring or column order."""
+    return match_headers(candidate_labels, target_labels)
 
 def excel_classify_labels_by_ai(candidate_labels: excel_List[str], target_labels: excel_List[str], engine_name: str) -> excel_Dict[str, str]:
     left = [str(x).strip() for x in candidate_labels if str(x).strip()]
@@ -1682,80 +1635,98 @@ def excel_detect_field_mode(parsed_data: excel_JsonType, filename: str) -> dict:
             formatted_fields[safe_key] = {'value': str(value_obj)[:5000], 'quote': '', 'source_file': filename}
     return {'mode': 'fields', 'fields': formatted_fields}
 
-def excel_extract_template_headers_from_workbook(template_path: str) -> excel_Dict[str, excel_Any]:
-    wb = excel_openpyxl.load_workbook(template_path, data_only=True, read_only=True)
+def excel_open_template_workbook(template_path):
+    """Check merge sizes before openpyxl materializes every cell in every sheet."""
+    from contextlib import closing, nullcontext
+
     try:
-        ws = wb[wb.sheetnames[0]]
-        best_row_index = None
-        best_headers: excel_List[str] = []
-        best_score = 0
-        for row_idx in range(1, min(ws.max_row, 30) + 1):
-            headers = []
-            non_empty = 0
-            for col_idx in range(1, ws.max_column + 1):
-                val = ws.cell(row=row_idx, column=col_idx).value
-                excel_text = str(val).strip() if val is not None else ''
-                headers.append(excel_text)
-                if excel_text:
-                    non_empty += 1
-            if non_empty >= 2 and non_empty > best_score:
-                best_row_index = row_idx
-                best_score = non_empty
-                best_headers = [h for h in headers if h]
-        return {'row_index': best_row_index, 'headers': best_headers}
+        source = nullcontext(template_path) if hasattr(template_path, 'read') else open(template_path, 'rb')
+        with source as stream:
+            with closing(excel_openpyxl.load_workbook(stream, read_only=True)) as check:
+                if not check.worksheets:
+                    raise ValueError('Template has no worksheets')
+                for sheet in check.worksheets:
+                    excel__source_merges(sheet)
+            stream.seek(0)
+            return excel_openpyxl.load_workbook(stream, data_only=False)
+    except DocumentReadError as exc:
+        raise excel_HTTPException(413, str(exc)) from exc
+    except Exception as exc:
+        raise excel_HTTPException(400, 'Could not read the Excel template. Check the file and upload it again.') from exc
+
+
+def excel_extract_template_headers_from_workbook(template_path: str) -> excel_Dict[str, excel_Any]:
+    from backend.excel_template import template_headers
+
+    workbook = excel_open_template_workbook(template_path)
+    try:
+        ws = workbook.worksheets[0]
+        info = template_headers(ws)
+        info['placeholder_names'], _ = excel_collect_placeholders_from_workbook(workbook, ws.title)
+        return info
     finally:
-        wb.close()
+        workbook.close()
 
-def excel_collect_placeholders_from_workbook(wb) -> excel_Tuple[excel_List[str], excel_List[excel_Tuple[excel_Any, str]]]:
-    pattern = excel_re.compile('\\{([^{}]+)\\}')
-    placeholder_names: excel_List[str] = []
-    cell_hits: excel_List[excel_Tuple[excel_Any, str]] = []
-    for sheet_name in wb.sheetnames:
-        ws = wb[sheet_name]
-        for row in ws.iter_rows():
-            for cell in row:
-                if cell.value and isinstance(cell.value, str):
-                    hits = pattern.findall(cell.value)
-                    if hits:
-                        cell_hits.append((cell, cell.value))
-                        placeholder_names.extend([str(x).strip() for x in hits if str(x).strip()])
-    deduped = list(dict.fromkeys(placeholder_names))
-    return (deduped, cell_hits)
+_EXCEL_PLACEHOLDER = excel_re.compile(r'\$?(?:\{\{\s*([^{}]+?)\s*\}\}|\{([^{}]+)\})')
+_EXCEL_BRACES = str.maketrans('｛｝', '{}')
 
-def excel_replace_placeholders_in_workbook(wb, flat_data: dict, engine_name: str, target_sheet_name: str='') -> excel_Dict[str, excel_Any]:
-    replaced = 0
-    pattern = excel_re.compile('\\{([^{}]+)\\}')
-    if target_sheet_name:
-        sheet_names = [target_sheet_name] if target_sheet_name in wb.sheetnames else []
-    else:
-        sheet_names = wb.sheetnames[:1]
-    placeholder_names: excel_List[str] = []
-    cell_hits: excel_List[excel_Tuple[excel_Any, str]] = []
-    for sheet_name in sheet_names:
-        ws = wb[sheet_name]
-        for row in ws.iter_rows():
-            for cell in row:
-                if cell.value and isinstance(cell.value, str):
-                    hits = pattern.findall(cell.value)
-                    if hits:
-                        cell_hits.append((cell, cell.value))
-                        placeholder_names.extend([str(x).strip() for x in hits if str(x).strip()])
-    placeholder_names = list(dict.fromkeys(placeholder_names))
-    field_keys = [str(k).strip() for k in flat_data.keys() if str(k).strip()]
-    ai_map = excel_classify_labels_by_ai(placeholder_names, field_keys, engine_name)
-    for cell, original in cell_hits:
 
-        def repl(match):
-            raw_name = str(match.group(1)).strip()
-            real_key = ai_map.get(raw_name, '')
-            if real_key:
-                return str(flat_data.get(real_key, ''))
-            return match.group(0)
-        new_text = pattern.sub(repl, original)
-        if new_text != original:
-            cell.value = new_text
-            replaced += 1
-    return {'placeholder_hits': replaced, 'placeholder_names': placeholder_names, 'placeholder_map': ai_map, 'target_sheet_name': sheet_names[0] if sheet_names else ''}
+def _placeholder_name(match):
+    return (match[1] or match[2]).strip()
+
+
+def excel_collect_placeholders_from_workbook(wb, target_sheet_name=''):
+    names, cells = {}, []
+    sheets = [wb[target_sheet_name]] if target_sheet_name else wb.worksheets
+    for sheet in sheets:
+        # iter_rows() creates a dense rectangle even for a sparse template.
+        for cell in sheet._cells.values():
+            if cell.data_type != 's' or not isinstance(cell.value, str):
+                continue
+            text = cell.value.translate(_EXCEL_BRACES)
+            hits = [_placeholder_name(m) for m in _EXCEL_PLACEHOLDER.finditer(text)]
+            if hits:
+                cells.append((cell, text))
+                names.update(dict.fromkeys(name for name in hits if name))
+    return list(names), cells
+
+
+def _fill_form(names, cells, rows):
+    from backend.excel_template import write_value
+
+    values = {}
+    written = []
+    incomplete = 0
+    for i, row in enumerate(align_rows(rows, names)):
+        if not row:
+            continue
+        for key, value in row.items():
+            if key in values and values[key] != value:
+                raise excel_HTTPException(400, 'Several records supply different values for the same placeholder. Use a detail table or export each file separately.')
+            values[key] = value
+        incomplete += len(row) < len(names)
+        written.append(i)
+
+    def replace(match):
+        return values.get(_placeholder_name(match), match[0])
+
+    hits = 0
+    for cell, original in cells:
+        text = _EXCEL_PLACEHOLDER.sub(replace, original)
+        if text != original:
+            write_value(cell, text)
+            hits += 1
+    return {'placeholder_hits': hits, 'placeholder_names': names,
+            'missing_fields': [name for name in names if name not in values],
+            'written_indices': written, 'written_rows': len(written), 'incomplete_rows': incomplete,
+            'skipped_rows': len(rows) - len(written), 'protected_cells': 0}
+
+
+def excel_replace_placeholders_in_workbook(wb, flat_data, engine_name, target_sheet_name=''):
+    sheet = target_sheet_name or wb.worksheets[0].title
+    names, cells = excel_collect_placeholders_from_workbook(wb, sheet)
+    return {**_fill_form(names, cells, [flat_data]), 'placeholder_map': match_headers(names, flat_data),
+            'target_sheet_name': sheet}
 
 def excel_row_to_text_features(row_data: excel_Dict[str, excel_Any]) -> excel_List[str]:
     texts: excel_List[str] = []
@@ -1859,12 +1830,8 @@ def excel_cleanup_uploaded_files_for_task(task_id: str, file_path: str='', templ
     if template_path and (not excel_os.path.basename(str(template_path)).startswith('batch_template_')):
         _delete_one(template_path)
     if safe_task_id:
-        try:
-            for path in storage.history_files(include_raw=True):
-                if path.name.startswith(f'template_{safe_task_id}_') or path.name == f'{safe_task_id}_raw_llm.txt':
-                    _delete_one(str(path))
-        except Exception:
-            pass
+        # The request owns its exact template. Never sweep another reader's files.
+        _delete_one(f'{safe_task_id}_raw_llm.txt')
     return {'deleted': deleted, 'skipped': skipped}
 
 def excel_cleanup_uploaded_files_by_task_id(task_id: str, db: excel_Session=None) -> excel_Dict[str, excel_Any]:
@@ -1899,11 +1866,6 @@ def excel_retain_success_history_files(db: excel_Session=None) -> excel_Dict[str
         for path in storage.history_files(include_raw=True):
             if storage.is_raw_debug_file(path.name):
                 excel_safe_remove_file(path)
-                continue
-            if excel__history_generated_file_name(path.name):
-                continue
-            if path.name.startswith(('template_', 'batch_template_')) and excel_safe_remove_file(path):
-                deleted.append(path.name)
     except Exception:
         pass
     deleted = list(dict.fromkeys(deleted))
@@ -2201,47 +2163,27 @@ def excel_is_mapping_conflicted(candidate_label: str, template_label: str) -> bo
         return True
     return False
 
-def excel_coerce_rows_to_template(rows_data: excel_List[excel_Dict[str, excel_Any]], template_headers: excel_List[str]) -> excel_List[excel_Dict[str, str]]:
-    out: excel_List[excel_Dict[str, str]] = []
-    for item in rows_data or []:
-        if not isinstance(item, dict):
-            continue
-        normalized_key_map = {excel_normalize_label(k): k for k in item.keys()}
-        row = {}
-        for header in template_headers:
-            raw_key = normalized_key_map.get(excel_normalize_label(header), header)
-            value_obj = item.get(raw_key, '')
-            if isinstance(value_obj, dict):
-                row[header] = str(value_obj.get('value', '')).strip()
-            else:
-                row[header] = str(value_obj).strip() if value_obj is not None else ''
-        if any((str(v).strip() for v in row.values())):
-            out.append(row)
-    return out
+def excel_coerce_rows_to_template(rows_data, template_headers):
+    return [{header: row.get(header, '') for header in template_headers}
+            for row in align_rows(rows_data, template_headers) if row]
 
 def excel_coerce_parsed_template_result_to_rows(parsed_data: excel_JsonType, template_headers: excel_List[str], filename: str, engine_name: str='DeepSeek') -> excel_Dict[str, excel_Any]:
     if isinstance(parsed_data, list):
         rows = excel_coerce_rows_to_template(parsed_data, template_headers)
-        return {'mode': 'rows', 'columns': template_headers, 'rows': rows, 'source_file': filename}
+        return {'mode': 'rows', 'columns': template_headers, 'rows': rows, 'source_file': filename,
+                'template_skipped_rows': len(parsed_data) - len(rows)}
     if isinstance(parsed_data, dict):
         for key in ['data', 'rows', 'items', 'records']:
             candidate = parsed_data.get(key)
             if isinstance(candidate, list):
                 rows = excel_coerce_rows_to_template(candidate, template_headers)
                 if rows:
-                    return {'mode': 'rows', 'columns': template_headers, 'rows': rows, 'source_file': filename}
-        candidate_keys = [str(k).strip() for k in parsed_data.keys() if str(k).strip()]
-        normalized_key_map = {excel_normalize_label(k): k for k in candidate_keys}
-        template_to_candidate = excel_smart_match_labels(template_headers, candidate_keys, engine_name)
+                    return {'mode': 'rows', 'columns': template_headers, 'rows': rows, 'source_file': filename,
+                            'template_skipped_rows': len(candidate) - len(rows)}
+        template_to_candidate = match_headers(template_headers, parsed_data)
         fields: excel_Dict[str, excel_Dict[str, str]] = {}
         for header in template_headers:
-            obj = parsed_data.get(header)
-            if obj is None:
-                matched_key = normalized_key_map.get(excel_normalize_label(header), '')
-                if not matched_key:
-                    matched_key = template_to_candidate.get(header, '')
-                if matched_key:
-                    obj = parsed_data.get(matched_key)
+            obj = parsed_data.get(template_to_candidate.get(header))
             if isinstance(obj, dict):
                 value_text = str(obj.get('value', '')).strip()
                 quote_text = str(obj.get('quote', '')).strip()
@@ -2259,88 +2201,36 @@ def excel_coerce_parsed_template_result_to_rows(parsed_data: excel_JsonType, tem
         return {'mode': 'fields', 'fields': fields, 'source_file': filename, 'expanded_from_fields': True, 'header_mapping': template_to_candidate}
     return {'mode': 'rows', 'columns': template_headers, 'rows': [], 'source_file': filename}
 
-def excel_ai_map_labels_to_template(candidate_labels: excel_List[str], template_fields: excel_List[str], engine_name: str) -> excel_Dict[str, str]:
-    left = [str(x).strip() for x in candidate_labels if str(x).strip()]
-    right = [str(x).strip() for x in template_fields if str(x).strip()]
-    if not left or not right:
-        return {}
-    result: excel_Dict[str, str] = {}
-    used_right = set()
-    right_norm_map = {excel_normalize_label(r): r for r in right}
-    for l in left:
-        nl = excel_normalize_label(l)
-        exact = right_norm_map.get(nl, '')
-        if exact and (not excel_is_mapping_conflicted(l, exact)):
-            result[l] = exact
-            used_right.add(exact)
-    for l in left:
-        if l in result:
-            continue
-        nl = excel_normalize_label(l)
-        matched = ''
-        for r in right:
-            if r in used_right:
-                continue
-            nr = excel_normalize_label(r)
-            if not nr:
-                continue
-            if (nl in nr or nr in nl) and (not excel_is_mapping_conflicted(l, r)):
-                matched = r
-                break
-        if matched:
-            result[l] = matched
-            used_right.add(matched)
-    remaining_left = [l for l in left if l not in result]
-    remaining_right = [r for r in right if r not in used_right]
-    if remaining_left and remaining_right:
-        ai_map = excel_classify_labels_by_ai(remaining_left, remaining_right, engine_name)
-        for l in remaining_left:
-            v = str(ai_map.get(l, '')).strip()
-            if v in remaining_right and (not excel_is_mapping_conflicted(l, v)):
-                result[l] = v
-                used_right.add(v)
-    for l in left:
-        result.setdefault(l, '')
-    return result
-
-def excel__template_source_labels(rows, columns, template_headers):
-    aliases = {
-        label: legacy for label, legacy in [('Source sheet', '来源工作表'), ('Source page', '来源页码')]
-        if label in columns and legacy in template_headers and legacy not in columns and label not in template_headers
-    }
-    if not aliases:
-        return rows, columns
-    return (
-        [{aliases.get(key, key): value for key, value in row.items()} for row in rows],
-        [aliases.get(column, column) for column in columns],
-    )
+def excel_ai_map_labels_to_template(candidate_labels, template_fields, engine_name):
+    matched = match_headers(candidate_labels, template_fields)
+    return {label: matched.get(label, '') for label in candidate_labels}
 
 def excel_normalize_rows_for_template(rows: excel_List[excel_Dict[str, excel_Any]], columns: excel_List[str], template_fields: excel_List[str], engine_name: str) -> excel_Dict[str, excel_Any]:
     diagnostics: excel_Dict[str, excel_Any] = {'table_type': 'unknown', 'structure': {}, 'source_to_template_map': {}, 'metric_to_template_map': {}, 'source_columns': [str(c).strip() for c in columns if str(c).strip()]}
     if not rows:
         return {'normalized_rows': [], 'diagnostics': diagnostics}
-    rows, columns = excel__template_source_labels(rows, columns, template_fields)
-    structure = excel_ai_detect_row_structure(columns, rows, engine_name)
+    # A metric/value table can be pivoted when the template requests the
+    # individual metrics. Otherwise retain the original detail rows.
+    pair = match_headers(['Metric', 'Value'], columns)
+    pivot = len(pair) == 2 and not match_headers(pair.values(), template_fields)
+    structure = {'table_type': 'wide'}
+    if pivot:
+        structure = {'table_type': 'long', 'dimension_fields': [c for c in columns if c not in pair.values()],
+                     'metric_name_field': pair['Metric'], 'metric_value_field': pair['Value']}
     diagnostics['structure'] = structure
     table_type = structure.get('table_type', 'wide')
     diagnostics['table_type'] = table_type
     if table_type == 'wide':
         source_to_template_map = excel_ai_map_labels_to_template(columns, template_fields, engine_name)
         diagnostics['source_to_template_map'] = source_to_template_map
-        normalized_rows: excel_List[excel_Dict[str, excel_Any]] = []
-        for row in rows:
-            item = {field: '' for field in template_fields}
-            for src_col, tpl_field in source_to_template_map.items():
-                if tpl_field:
-                    item[tpl_field] = str(row.get(src_col, '')).strip()
-            normalized_rows.append(item)
+        normalized_rows = list(align_rows(rows, template_fields))
         return {'normalized_rows': normalized_rows, 'diagnostics': diagnostics}
     dimension_fields = [str(x).strip() for x in structure.get('dimension_fields', []) if str(x).strip()]
     metric_name_field = str(structure.get('metric_name_field', '')).strip()
     metric_value_field = str(structure.get('metric_value_field', '')).strip()
     dim_to_template_map = excel_ai_map_labels_to_template(dimension_fields, template_fields, engine_name)
     diagnostics['source_to_template_map'] = dim_to_template_map
-    metric_candidates = list({str(r.get(metric_name_field, '')).strip() for r in rows if metric_name_field and str(r.get(metric_name_field, '')).strip()})
+    metric_candidates = list(dict.fromkeys(str(r[metric_name_field]).strip() for r in rows if not is_blank(r.get(metric_name_field))))
     metric_to_template_map = excel_ai_map_labels_to_template(metric_candidates, template_fields, engine_name)
     diagnostics['metric_to_template_map'] = metric_to_template_map
     grouped: excel_Dict[excel_Tuple[excel_Any, ...], excel_Dict[str, excel_Any]] = {}
@@ -2349,17 +2239,19 @@ def excel_normalize_rows_for_template(rows: excel_List[excel_Dict[str, excel_Any
         row_counter += 1
         dim_key_values = [str(row.get(dim, '')).strip() for dim in dimension_fields]
         group_key = tuple(dim_key_values) if dim_key_values else (f'__row_{row_counter}',)
-        if group_key not in grouped:
-            grouped[group_key] = {field: '' for field in template_fields}
-            for dim in dimension_fields:
-                tpl_field = dim_to_template_map.get(dim, '')
-                if tpl_field:
-                    grouped[group_key][tpl_field] = str(row.get(dim, '')).strip()
         metric_name = str(row.get(metric_name_field, '')).strip() if metric_name_field else ''
-        metric_value = str(row.get(metric_value_field, '')).strip() if metric_value_field else ''
         tpl_metric_field = metric_to_template_map.get(metric_name, '')
-        if tpl_metric_field and metric_value:
-            grouped[group_key][tpl_metric_field] = metric_value
+        if not tpl_metric_field or is_blank(row.get(metric_value_field)):
+            diagnostics['skipped_rows'] = diagnostics.get('skipped_rows', 0) + 1
+            continue
+        if group_key not in grouped:
+            grouped[group_key] = {dest: str(row[src]).strip() for src, dest in dim_to_template_map.items()
+                                  if dest and not is_blank(row.get(src))}
+        metric_value = str(row[metric_value_field]).strip()
+        previous = grouped[group_key].get(tpl_metric_field)
+        if previous is not None and previous != metric_value:
+            raise excel_HTTPException(400, 'Conflicting values for the same template field. Check duplicate records and try again.')
+        grouped[group_key][tpl_metric_field] = metric_value
     return {'normalized_rows': list(grouped.values()), 'diagnostics': diagnostics}
 
 def excel_prepare_rows_for_template(rows_data: excel_List[excel_Dict[str, excel_Any]], template_headers: excel_List[str], engine_name: str) -> excel_Tuple[excel_List[excel_Dict[str, excel_Any]], excel_Dict[str, excel_Any]]:
@@ -2370,172 +2262,134 @@ def excel_prepare_rows_for_template(rows_data: excel_List[excel_Dict[str, excel_
     diagnostics['pivoted_row_count'] = len(normalized.get('normalized_rows', []))
     return (normalized.get('normalized_rows', []), diagnostics)
 
-def excel_fill_rows_into_template_by_ai_mapping(ws, rows_data: excel_List[excel_Dict[str, excel_Any]], template_headers: excel_List[str], template_header_row_index: int, engine_name: str) -> excel_Dict[str, excel_Any]:
-    if not rows_data or not template_headers or (not template_header_row_index):
-        return {'header_hits': 0, 'row_matches': [], 'template_header_map': {}}
-    header_to_col: excel_Dict[str, int] = {}
-    for col_idx in range(1, ws.max_column + 1):
-        val = ws.cell(row=template_header_row_index, column=col_idx).value
-        excel_text = str(val).strip() if val is not None else ''
-        if excel_text:
-            header_to_col[excel_text] = col_idx
-    row_columns = excel_union_row_columns(rows_data)
-    global_match_map = excel_smart_match_labels(template_headers, row_columns, engine_name)
-    write_count = 0
-    row_matches = []
-    aggregate_map: excel_Dict[str, str] = {}
-    for offset, row_data in enumerate(rows_data, start=1):
-        target_row = template_header_row_index + offset
-        row_hit = 0
-        row_map: excel_Dict[str, str] = {}
-        for template_header in template_headers:
-            if template_header not in header_to_col:
-                continue
-            matched_candidate = ''
-            if template_header in row_data:
-                matched_candidate = template_header
-            else:
-                for rk in row_data.keys():
-                    if excel_normalize_label(rk) == excel_normalize_label(template_header):
-                        matched_candidate = rk
-                        break
-                if not matched_candidate:
-                    mapped = global_match_map.get(template_header, '')
-                    if mapped and mapped in row_data:
-                        matched_candidate = mapped
-            if not matched_candidate:
-                continue
-            value = row_data.get(matched_candidate, '')
-            if str(value).strip() == '':
-                continue
-            target = ws.cell(row=target_row, column=header_to_col[template_header])
-            if isinstance(target, excel_openpyxl.cell.cell.MergedCell):
-                raise excel_HTTPException(400, 'The template has merged cells in the data area. Unmerge them and try again.')
-            target.value = value
-            row_hit += 1
-            row_map[template_header] = matched_candidate
-            aggregate_map[template_header] = matched_candidate
-        write_count += row_hit
-        row_matches.append({'target_row': target_row, 'mapping': row_map, 'hits': row_hit})
-    return {'header_hits': write_count, 'row_matches': row_matches, 'template_header_map': aggregate_map}
+def excel_fill_rows_into_template_by_ai_mapping(ws, rows_data: excel_List[excel_Dict[str, excel_Any]], template_headers: excel_List[str], template_header_row_index: int, engine_name: str, column_indices=None) -> excel_Dict[str, excel_Any]:
+    from backend.excel_template import fill_rows
+
+    return fill_rows(ws, rows_data, template_headers, template_header_row_index, column_indices)
+
 
 def excel_fill_fields_by_header_row(ws, flat_data: excel_Dict[str, excel_Any], engine_name: str) -> excel_Dict[str, excel_Any]:
-    field_keys = [str(k).strip() for k in flat_data.keys() if str(k).strip() and str(flat_data.get(k, '')).strip() not in ['', 'None']]
-    if not field_keys:
-        return {'header_hits': 0, 'header_row_index': None, 'header_mapping': {}}
-    best_row_idx = None
-    best_mapping: excel_Dict[str, str] = {}
-    best_score = 0
-    for row_idx in range(1, min(ws.max_row, 30) + 1):
-        headers = []
-        for col_idx in range(1, ws.max_column + 1):
-            val = ws.cell(row=row_idx, column=col_idx).value
-            excel_text = str(val).strip() if val is not None else ''
-            if excel_text:
-                headers.append(excel_text)
-        if len(headers) < 2:
-            continue
-        ai_map = excel_classify_labels_by_ai(headers, field_keys, engine_name)
-        score = sum((1 for _, v in ai_map.items() if v))
-        if score > best_score:
-            best_score = score
-            best_row_idx = row_idx
-            best_mapping = ai_map
-    if not best_row_idx or best_score == 0:
-        return {'header_hits': 0, 'header_row_index': None, 'header_mapping': {}}
-    write_count = 0
-    for col_idx in range(1, ws.max_column + 1):
-        val = ws.cell(row=best_row_idx, column=col_idx).value
-        header = str(val).strip() if val is not None else ''
-        if not header:
-            continue
-        matched_key = best_mapping.get(header, '')
-        if not matched_key:
-            continue
-        ws.cell(row=best_row_idx + 1, column=col_idx).value = flat_data.get(matched_key, '')
-        write_count += 1
-    return {'header_hits': write_count, 'header_row_index': best_row_idx, 'header_mapping': best_mapping}
+    from backend.excel_template import fill_rows, template_headers
+
+    layout = template_headers(ws, sources=flat_data)
+    result = fill_rows(ws, [flat_data], layout['headers'], layout['row_index'], layout['column_indices'])
+    result['header_row_index'] = layout['row_index']
+    result['header_mapping'] = result['template_header_map']
+    return result
+
+def _template_rows(item):
+    if item.get('mode') == 'rows':
+        rows = detail_rows(item.get('rows', []))
+        if rows is None:
+            raise excel_HTTPException(409, 'The saved result is missing or damaged. Retry extraction for this file.')
+        if not rows:
+            if item.get('preview_rows'):
+                excel_get_full_rows_or_error(item)
+            raise excel_HTTPException(404, 'No data available for export.')
+        return rows
+    fields = item.get('flat_data', item.get('fields'))
+    if not isinstance(fields, dict):
+        raise excel_HTTPException(409, 'The saved result is missing or damaged. Retry extraction for this file.')
+    return [fields]
+
+
+def _write_template_records(ws, records, engine_name):
+    """Keep the record-to-task boundaries until the actual writes are known."""
+    from bisect import bisect_right
+    from backend.excel_template import template_headers
+
+    sources = {}
+    groups = []
+    for item in records:
+        source = _template_rows(item)
+        labels = item.get('columns') or excel_union_row_columns(source)
+        if not isinstance(labels, list) or not all(isinstance(label, str) for label in labels):
+            raise excel_HTTPException(409, 'The saved result is missing or damaged. Retry extraction for this file.')
+        sources.update(dict.fromkeys(labels))
+        groups.append((item, source, labels))
+    info = template_headers(ws, sources)
+    headers = info['headers']
+    names, cells = excel_collect_placeholders_from_workbook(ws.parent, ws.title)
+    rows, ends = [], []
+    omitted = 0
+    # Scalar forms have one destination per placeholder. Detail tables have
+    # one destination per row, including batches made up only of field tasks.
+    has_detail = bool(match_headers(headers, sources))
+    mixed = bool(names and has_detail and all(cell.row < info['row_index'] for cell, _ in cells))
+    form = bool(names) and not mixed
+    for item, source, columns in groups:
+        skipped = item.get('template_skipped_rows', 0)
+        if isinstance(skipped, int) and skipped > 0:
+            omitted += skipped
+        if form:
+            rows.extend(source)
+        else:
+            result = excel_normalize_rows_for_template(source, columns, headers, engine_name)
+            rows.extend(result['normalized_rows'])
+            omitted += result['diagnostics'].get('skipped_rows', 0)
+        ends.append(len(rows))
+
+    if form:
+        filled = _fill_form(names, cells, rows)
+    else:
+        if any(cell.data_type == 'f' for cell in ws._cells.values()):
+            restore_measures(rows, headers)
+        filled = excel_fill_rows_into_template_by_ai_mapping(
+            ws, rows, headers, info['row_index'], engine_name, column_indices=info['column_indices'])
+    if not filled.get('header_hits') and not filled.get('placeholder_hits'):
+        raise excel_HTTPException(400, 'No placeholders or matching column headers found in the template.')
+
+    used = {bisect_right(ends, index) for index in filled.pop('written_indices')}
+    if mixed:
+        # Only contributing tasks can supply common fields above the detail
+        # table. Conflicting customers or dates must not overwrite each other.
+        fixed = _fill_form(names, cells, [row for i in sorted(used) for row in groups[i][1]])
+        filled['placeholder_hits'] = fixed['placeholder_hits']
+        filled['missing_fields'].extend(fixed['missing_fields'])
+    filled['skipped_tasks'] = [i for i in range(len(records)) if i not in used]
+    filled['skipped_rows'] += omitted
+    filled.update(template_headers=headers, template_header_row_index=info['row_index'], target_sheet_name=ws.title)
+    filled.setdefault('header_hits', 0)
+    filled.setdefault('placeholder_hits', 0)
+    return filled
+
 
 def excel_autofill_excel_flex(template_path: str, output_path: str, payload: dict, engine_name: str) -> dict:
-    wb = excel_openpyxl.load_workbook(template_path)
+    wb = excel_open_template_workbook(template_path)
     try:
-        diagnostics: excel_Dict[str, excel_Any] = {'mode': payload.get('mode'), 'placeholder_hits': 0, 'header_hits': 0, 'template_headers': [], 'template_header_row_index': None, 'placeholder_names': [], 'placeholder_map': {}, 'header_mapping': {}, 'row_matches': [], 'preprocess': {}}
-        target_sheet_name = wb.sheetnames[0] if wb.sheetnames else ''
-        diagnostics['target_sheet_name'] = target_sheet_name
-        if payload.get('mode') == 'rows':
-            template_info = excel_extract_template_headers_from_workbook(template_path)
-            template_headers = template_info.get('headers', [])
-            diagnostics['template_headers'] = template_headers
-            diagnostics['template_header_row_index'] = template_info.get('row_index')
-            payload_columns = [str(x).strip() for x in payload.get('columns', []) if str(x).strip()]
-            payload_rows = payload.get('rows', [])
-            if payload_columns and template_headers and ([excel_normalize_label(x) for x in payload_columns] == [excel_normalize_label(x) for x in template_headers]):
-                prepared_rows = [{h: str((row or {}).get(h, '')).strip() for h in template_headers} for row in payload_rows if isinstance(row, dict)]
-                diagnostics['preprocess'] = {'preprocess_applied': False, 'reason': 'payload already aligned to template headers'}
-            else:
-                prepared_rows, preprocess_info = excel_prepare_rows_for_template(rows_data=payload_rows, template_headers=template_headers, engine_name=engine_name)
-                diagnostics['preprocess'] = preprocess_info
-            if target_sheet_name:
-                ws = wb[target_sheet_name]
-                fill_result = excel_fill_rows_into_template_by_ai_mapping(ws=ws, rows_data=prepared_rows, template_headers=template_headers, template_header_row_index=template_info.get('row_index'), engine_name=engine_name)
-                diagnostics['header_hits'] += fill_result.get('header_hits', 0)
-                diagnostics['row_matches'].extend(fill_result.get('row_matches', []))
-                diagnostics['header_mapping'].update(fill_result.get('template_header_map', {}))
-        else:
-            flat_data = payload.get('flat_data', {})
-            placeholder_result = excel_replace_placeholders_in_workbook(wb, flat_data, engine_name, target_sheet_name=target_sheet_name)
-            diagnostics['placeholder_hits'] = placeholder_result.get('placeholder_hits', 0)
-            diagnostics['placeholder_names'] = placeholder_result.get('placeholder_names', [])
-            diagnostics['placeholder_map'] = placeholder_result.get('placeholder_map', {})
-            if diagnostics['placeholder_hits'] == 0 and target_sheet_name:
-                ws = wb[target_sheet_name]
-                fill_result = excel_fill_fields_by_header_row(ws, flat_data, engine_name)
-                diagnostics['header_hits'] += fill_result.get('header_hits', 0)
-                diagnostics['template_header_row_index'] = fill_result.get('header_row_index')
-                diagnostics['header_mapping'].update(fill_result.get('header_mapping', {}))
-        format_result = excel_apply_table_format_instructions_to_workbook(wb, user_requirement=str(payload.get('user_requirement', '') or ''), format_config=payload.get('format_instructions') if isinstance(payload, dict) else None, header_row_index=diagnostics.get('template_header_row_index'), sheet_name=diagnostics.get('target_sheet_name', ''))
-        diagnostics['formatting'] = format_result
-        wb.save(output_path)
+        ws = wb.worksheets[0]
+        records = payload['records'] if payload.get('mode') == 'batch' else [payload]
+        diagnostics = _write_template_records(ws, records, engine_name)
+        diagnostics['formatting'] = excel_apply_table_format_instructions_to_workbook(
+            wb, user_requirement=str(payload.get('user_requirement') or ''),
+            format_config=payload.get('format_instructions'), header_row_index=diagnostics['template_header_row_index'],
+            sheet_name=ws.title)
+        try:
+            wb.save(output_path)
+        except Exception as exc:
+            excel_safe_remove_file(output_path)
+            raise excel_HTTPException(500, 'The filled workbook could not be saved. Check disk space and try again.') from exc
         return diagnostics
     finally:
         wb.close()
 
-def excel_parse_excel_with_llm(excel_payload: excel_Dict[str, excel_Any], filename: str, engine_name: str, user_requirement: str, template_headers: excel_List[str], template_header_to_standard: excel_Dict[str, str]) -> excel_Dict[str, excel_Any]:
-    """Programmatic full-row Excel parser with optional template-column mapping.
-
-    Large Excel files should not be round-tripped through an LLM as one huge
-    JSON response; that is the common cause of partial output.  This function
-    keeps the full extracted `rows` in Python and only uses deterministic label
-    matching to shape the output.
-    """
-    rows = [x for x in excel_payload.get('rows', []) or [] if isinstance(x, dict)]
-    columns = excel_payload.get('columns', []) or excel_union_row_columns(rows)
+def excel_parse_excel_with_llm(excel_payload, filename, engine_name, user_requirement, template_headers, template_header_to_standard):
+    """Project the source in order, without sending workbook rows to a model."""
+    rows = [row for row in excel_payload.get('rows', []) if isinstance(row, dict)]
+    columns = excel_payload.get('columns') or excel_union_row_columns(rows)
+    result = {'mode': 'rows', 'columns': columns, 'rows': rows}
     if template_headers:
-        rows, columns = excel__template_source_labels(rows, columns, template_headers)
-        header_map = excel_smart_match_labels(template_headers, columns, engine_name)
-        normalized_rows: excel_List[excel_Dict[str, excel_Any]] = []
-        for row in rows:
-            normalized: excel_Dict[str, excel_Any] = {}
-            for tpl in template_headers:
-                matched = ''
-                if tpl in row:
-                    matched = tpl
-                else:
-                    for src_col in columns:
-                        if excel_normalize_label(src_col) == excel_normalize_label(tpl):
-                            matched = src_col
-                            break
-                    if not matched:
-                        mapped = header_map.get(tpl, '')
-                        if mapped:
-                            matched = mapped
-                normalized[tpl] = row.get(matched, '') if matched else ''
-            if any((str(v).strip() for v in normalized.values())):
-                normalized_rows.append(normalized)
-        payload = {'mode': 'rows', 'columns': template_headers, 'rows': normalized_rows if normalized_rows else rows, 'template_headers': template_headers, 'template_header_map': header_map}
-        return excel__refresh_rows_metadata(payload)
-    payload = {'mode': 'rows', 'columns': columns, 'rows': rows}
-    return excel__refresh_rows_metadata(payload)
+        mapping = match_headers(template_headers, columns)
+        result.update(template_headers=template_headers, template_header_map=mapping)
+        metric_pair = match_headers(['Metric', 'Value'], columns)
+        if len(metric_pair) == 2 and not match_headers(metric_pair.values(), template_headers):
+            return excel__refresh_rows_metadata(result)
+        aligned = excel_coerce_rows_to_template(rows, template_headers)
+        # Keep the original schema for partial matches. The writer will then
+        # report the records it actually skipped, even after a template retry.
+        if aligned and len(aligned) == len(rows):
+            result.update(columns=template_headers, rows=aligned)
+    return excel__refresh_rows_metadata(result)
 
 @excel_app.post('/upload')
 async def excel_upload_file(file: excel_UploadFile=excel_File(...), db: excel_Session=excel_Depends(excel_get_db)):
@@ -2550,8 +2404,9 @@ async def excel_batch_parse_documents(background_tasks: excel_BackgroundTasks, f
     batch_id = str(excel_uuid.uuid4())[:12]
     response_tasks = []
     with storage.store_sources(files, template_file) as (sources, shared_template_path):
+        readers = storage.parse_background_tasks(background_tasks, shared_template_path, excel_safe_remove_file)
         for task_id, name, path in sources:
-            background_tasks.add_task(excel_background_parse_task, task_id, path, engine_name, user_requirement, shared_template_path)
+            readers.add_task(excel_background_parse_task, task_id, path, engine_name, user_requirement, shared_template_path)
             response_tasks.append({'task_id': task_id, 'filename': name})
         create_parse_tasks(db, sources, 'processing', result_json='')
     return {'message': f'Files received and queued for processing: {len(files)}.', 'batch_id': batch_id, 'tasks': response_tasks}
@@ -2626,18 +2481,16 @@ def excel_background_parse_task(task_id: str, file_path: str, engine_name: str, 
                 template_info = excel_extract_template_headers_from_workbook(template_path)
                 if excel_is_task_cancelled(db, task_id):
                     return
-                template_headers = excel_unique_non_empty(template_info.get('headers', []) or [])
+                template_headers = excel_unique_non_empty(template_info.get('headers', []) + template_info.get('placeholder_names', []))
                 template_row_index = template_info.get('row_index')
-                if template_headers:
+                if template_headers and ext != '.xlsx':
                     if excel_is_task_cancelled(db, task_id):
                         return
                     _, template_header_to_standard = excel_classify_template_headers_by_ai(template_headers, engine_name)
                     if excel_is_task_cancelled(db, task_id):
                         return
-            except Exception:
-                template_headers = []
-                template_header_to_standard = {}
-                template_row_index = None
+            except excel_HTTPException as exc:
+                raise DocumentReadError(str(exc.detail)) from exc
         if ext == '.xlsx':
             if excel_is_task_cancelled(db, task_id):
                 return
@@ -2654,86 +2507,19 @@ def excel_background_parse_task(task_id: str, file_path: str, engine_name: str, 
             excel_payload['rows'] = filtered_rows
             excel__refresh_rows_metadata(excel_payload)
             excel_payload['date_filter'] = date_filter_info
-            should_use_llm_for_excel = bool(str(user_requirement or '').strip()) or bool(template_headers)
-            if should_use_llm_for_excel and excel_payload.get('rows'):
-                llm_error = ''
-                try:
-                    if excel_is_task_cancelled(db, task_id):
-                        return
-                    llm_result = excel_parse_excel_with_llm(excel_payload=excel_payload, filename=filename, engine_name=engine_name, user_requirement=user_requirement, template_headers=template_headers, template_header_to_standard=template_header_to_standard)
-                    if excel_is_task_cancelled(db, task_id):
-                        return
-                except Exception as e:
-                    if excel_is_task_cancelled(db, task_id):
-                        return
-                    llm_result = {}
-                    llm_error = str(e)
-                llm_rows: excel_List[excel_Dict[str, excel_Any]] = []
-                if isinstance(llm_result, dict) and llm_result.get('mode') == 'rows':
-                    llm_rows = [row for row in llm_result.get('rows', []) if isinstance(row, dict)]
-                elif isinstance(llm_result, dict) and llm_result.get('mode') == 'fields':
-                    llm_rows = [row for row in llm_result.get('preview_rows', []) if isinstance(row, dict)]
-                if template_headers and llm_rows:
-                    if excel_is_task_cancelled(db, task_id):
-                        return
-                    ordered_rows = excel_sort_rows_by_source_order(llm_rows, excel_payload.get('rows', []), template_headers)
-                    if excel_is_task_cancelled(db, task_id):
-                        return
-                    llm_result['mode'] = 'rows'
-                    llm_result['columns'] = template_headers
-                    llm_result['rows'] = ordered_rows
-                    llm_result['preprocess'] = dict(llm_result.get('preprocess', {}) or {})
-                    llm_result['preprocess']['llm_applied'] = True
-                    llm_result['preprocess']['output_order'] = template_headers
-                elif template_headers and excel_payload.get('rows'):
-                    if excel_is_task_cancelled(db, task_id):
-                        return
-                    normalized_rows, preprocess_diag = excel_prepare_rows_for_template(excel_payload.get('rows', []), template_headers, engine_name)
-                    if excel_is_task_cancelled(db, task_id):
-                        return
-                    if excel_is_task_cancelled(db, task_id):
-                        return
-                    normalized_rows = excel_sort_rows_by_source_order(normalized_rows, excel_payload.get('rows', []), template_headers)
-                    if excel_is_task_cancelled(db, task_id):
-                        return
-                    preprocess_diag['llm_applied'] = False
-                    if llm_error:
-                        preprocess_diag['llm_error'] = llm_error
-                    preprocess_diag['output_order'] = template_headers
-                    llm_result = {'mode': 'rows', 'columns': template_headers, 'rows': normalized_rows, 'preprocess': preprocess_diag}
-                else:
-                    excel_payload['rows'] = excel_reorder_rows_by_headers(excel_payload.get('rows', []), excel_payload.get('columns', []))
-                    llm_result = excel_payload
-                llm_result['source_columns'] = excel_payload.get('columns', [])
-                llm_result['date_filter'] = excel_payload.get('date_filter', {})
-                llm_result['source_file'] = filename
-                llm_result['excel_header_row_index'] = excel_payload.get('header_row_index')
-                if template_headers:
-                    llm_result['template_headers'] = template_headers
-                    llm_result['template_header_row_index'] = template_row_index
-                    llm_result['template_header_to_standard'] = template_header_to_standard
-                final_result = llm_result
-            elif template_headers and excel_payload.get('rows'):
+            final_result = excel_payload
+            if template_headers and filtered_rows:
                 if excel_is_task_cancelled(db, task_id):
                     return
-                normalized_rows, preprocess_diag = excel_prepare_rows_for_template(excel_payload.get('rows', []), template_headers, engine_name)
+                # Source rows are already in workbook order. Sorting by a
+                # non-unique value can regroup distinct, repeated records.
+                aligned = excel_parse_excel_with_llm(excel_payload, filename, engine_name, user_requirement,
+                                                     template_headers, template_header_to_standard)
+                final_result.update(aligned, template_header_row_index=template_row_index,
+                                    template_header_to_standard=template_header_to_standard,
+                                    excel_header_row_index=excel_payload.get('header_row_index'))
                 if excel_is_task_cancelled(db, task_id):
                     return
-                if excel_is_task_cancelled(db, task_id):
-                    return
-                normalized_rows = excel_sort_rows_by_source_order(normalized_rows, excel_payload.get('rows', []), template_headers)
-                if excel_is_task_cancelled(db, task_id):
-                    return
-                preprocess_diag['output_order'] = template_headers
-                final_result = {'mode': 'rows', 'columns': template_headers, 'rows': normalized_rows, 'source_file': filename, 'source_columns': excel_payload.get('columns', []), 'template_headers': template_headers, 'template_header_row_index': template_row_index, 'template_header_to_standard': template_header_to_standard, 'preprocess': preprocess_diag, 'date_filter': excel_payload.get('date_filter', {})}
-            else:
-                excel_payload['rows'] = excel_reorder_rows_by_headers(excel_payload.get('rows', []), excel_payload.get('columns', []))
-                final_result = excel_payload
-                final_result['date_filter'] = excel_payload.get('date_filter', {})
-                if template_headers:
-                    final_result['template_headers'] = template_headers
-                    final_result['template_header_row_index'] = template_row_index
-                    final_result['template_header_to_standard'] = template_header_to_standard
         else:
             enhanced_req = excel_build_template_guided_requirement(user_requirement=user_requirement, template_headers=template_headers, template_header_to_standard=template_header_to_standard)
             if excel_is_task_cancelled(db, task_id):
@@ -2848,7 +2634,7 @@ def excel_background_parse_task(task_id: str, file_path: str, engine_name: str, 
         storage.write_debug_raw(task_id, final_result, engine_name)
         saved = update_task(db, task_id, 'parsed', task_result_json(final_result, engine_name), unless_cancelled=True)
         if saved:
-            excel_cleanup_uploaded_files_for_task(task_id, file_path=file_path, template_path=template_path)
+            excel_cleanup_uploaded_files_for_task(task_id, file_path=file_path)
     except Exception as exc:
         db.rollback()
         error = {'error': task_error_message(exc, engine_name), 'error_stage': 'background_parse'}
@@ -2868,11 +2654,12 @@ async def excel_parse_document(background_tasks: excel_BackgroundTasks, task_id:
         prefix = f'template_{task_id}_{excel_uuid.uuid4().hex[:8]}'
         template_path = storage.save_upload(template_file, prefix, storage.PARSE_TEMPLATE_TYPES)
     try:
+        readers = storage.parse_background_tasks(background_tasks, template_path, excel_safe_remove_file)
+        readers.add_task(excel_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path)
         update_task(db, task_id, 'processing')
     except Exception:
         excel_safe_remove_file(template_path)
         raise
-    background_tasks.add_task(excel_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path)
     return {'message': 'Task queued for processing.', 'task_id': task_id, 'status': 'processing'}
 
 @excel_app.get('/task/{task_id}/result')
@@ -2989,58 +2776,36 @@ async def excel_batch_export_excel(batch_id: str, db: excel_Session=excel_Depend
 
 @excel_app.post('/autofill')
 async def excel_auto_fill_template(task_id: str=excel_Form(...), template_file: excel_UploadFile=excel_File(...), db: excel_Session=excel_Depends(excel_get_db)):
-    task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
+    storage.validate_upload(template_file, storage.TEMPLATE_TYPES)
+    if template_file.filename.lower().endswith('.docx'):
+        from .docx_backend import docx_auto_fill_template
+        return await docx_auto_fill_template(task_id=task_id, template_file=template_file, db=db)
+    task = db.get(excel_ParseTask, task_id)
     if not task or not task.result_json:
-        raise excel_HTTPException(status_code=404, detail='Task not found or results not ready.')
-    saved_data = excel_json.loads(task.result_json)
-    name = storage.safe_filename(template_file.filename)
-    prefix = f'temp_{task_id}_{excel_uuid.uuid4().hex[:8]}'
-    user_template_path = storage.save_upload(template_file, prefix, storage.TEMPLATE_TYPES)
+        raise excel_HTTPException(404, 'Task not found or results not ready.')
     try:
-        ext = excel_os.path.splitext(name)[1].lower()
-        output_filename = f'{task_id}_Filled_{name}'
-        output_path = str(storage.history_path(output_filename))
-        if ext == '.xlsx':
-            if saved_data.get('mode') == 'rows':
-                rows_data = excel_get_full_rows_or_error(saved_data)
-                fill_payload = dict(saved_data)
-                fill_payload['rows'] = rows_data
-                fill_result = excel_autofill_excel_flex(user_template_path, output_path, fill_payload, engine_name='DeepSeek')
-            else:
-                fields = saved_data.get('fields', {})
-                flat_data = {k: v.get('value', '') if isinstance(v, dict) else v for k, v in fields.items()}
-                fill_result = excel_autofill_excel_flex(user_template_path, output_path, {'mode': 'fields', 'flat_data': flat_data, 'user_requirement': saved_data.get('user_requirement', ''), 'format_instructions': saved_data.get('format_instructions')}, engine_name='DeepSeek')
-            if fill_result['placeholder_hits'] == 0 and fill_result['header_hits'] == 0:
-                raise excel_HTTPException(status_code=400, detail={'message': 'No placeholders or matching column headers found in the template.', 'diagnostics': fill_result})
-        elif ext == '.docx':
-            if saved_data.get('mode') == 'rows':
-                raise excel_HTTPException(status_code=400, detail='This DOCX template requires field data. Row data is unsupported.')
-            fields = saved_data.get('fields', {})
-            flat_data = {k: v.get('value', '') if isinstance(v, dict) else v for k, v in fields.items()}
-            doc = excel_docx.Document(user_template_path)
-            replace_hits = 0
-            for para in doc.paragraphs:
-                for key, val in flat_data.items():
-                    placeholder = f'{{{key}}}'
-                    if placeholder in para.text:
-                        para.text = para.text.replace(placeholder, str(val))
-                        replace_hits += 1
-            for table in doc.tables:
-                for row in table.rows:
-                    for cell in row.cells:
-                        for key, val in flat_data.items():
-                            placeholder = f'{{{key}}}'
-                            if placeholder in cell.text:
-                                cell.text = cell.text.replace(placeholder, str(val))
-                                replace_hits += 1
-            if replace_hits == 0:
-                raise excel_HTTPException(status_code=400, detail='No {field} placeholders found in the DOCX template.')
-            doc.save(output_path)
-        else:
-            raise excel_HTTPException(status_code=400, detail='Select an .xlsx or .docx template.')
-    finally:
-        excel_safe_remove_file(user_template_path)
-    return {'message': 'Template filled successfully.', 'download_url': f'/download/{output_filename}'}
+        data = excel_json.loads(task.result_json)
+    except (ValueError, TypeError, RecursionError):
+        data = None
+    if (task.status not in {'parsed', 'completed'} or not isinstance(data, dict)
+            or data.get('mode', 'fields') not in ('fields', 'rows')):
+        raise excel_HTTPException(409, 'The saved result is missing or damaged. Retry extraction for this file.')
+    return _save_filled_template(data, template_file, task_id)
+
+
+def _save_filled_template(payload, template_file, task_id=''):
+    name = storage.safe_filename(template_file.filename)
+    token = excel_uuid.uuid4().hex[:12]
+    filename = f'{task_id}_Filled_{token}_{name}' if task_id else f'Combined_Results_{token}_{name}'
+    output = str(storage.history_path(filename))
+    storage.validate_upload(template_file, {'.xlsx'})
+    result = excel_autofill_excel_flex(template_file.file, output, payload, engine_name='DeepSeek')
+    summary = {key: result.get(key, 0) for key in ('written_rows', 'skipped_rows', 'incomplete_rows', 'protected_cells')}
+    summary['missing_fields'] = result.get('missing_fields', [])
+    response = {'message': 'Template filled successfully.', 'download_url': f'/download/{filename}', 'fill_summary': summary}
+    if not task_id:
+        response['skipped_tasks'] = result['skipped_tasks']
+    return response
 
 @excel_app.post('/autofill/batch')
 async def excel_batch_auto_fill_template(task_ids: str=excel_Form(...), template_file: excel_UploadFile=excel_File(...), db: excel_Session=excel_Depends(excel_get_db)):
@@ -3058,50 +2823,9 @@ async def excel_batch_auto_fill_template(task_ids: str=excel_Form(...), template
 
 
 def excel_fill_batch_template(task_results: list[dict], template_file: excel_UploadFile):
-    batch_task_id = str(excel_uuid.uuid4())[:8]
-    clean_template_name = storage.safe_filename(template_file.filename)
-    output_filename = f'Combined_Results_{batch_task_id}_{clean_template_name}'
-    output_path = str(storage.history_path(output_filename))
-    user_template_path = storage.save_upload(template_file, f'batch_{batch_task_id}', {'.xlsx'})
-    try:
-        _, ext = excel_os.path.splitext(clean_template_name)
-        ext = ext.lower()
-        if ext != '.xlsx':
-            raise excel_HTTPException(status_code=400, detail='Batch templates must be .xlsx files.')
-        try:
-            template_info = excel_extract_template_headers_from_workbook(user_template_path)
-        except Exception as exc:
-            raise excel_HTTPException(400, 'Could not read the Excel template. Check the file and upload it again.') from exc
-        template_fields = template_info.get('headers', [])
-        if any((item.get('mode') == 'rows' for item in task_results)):
-            merged_rows: excel_List[excel_Dict[str, excel_Any]] = []
-            preprocess_diagnostics: excel_List[excel_Dict[str, excel_Any]] = []
-            for item in task_results:
-                if item.get('mode') != 'rows':
-                    continue
-                source_rows = item.get('rows', [])
-                source_columns = item.get('columns', []) or excel_union_row_columns(source_rows)
-                normalized = excel_normalize_rows_for_template(rows=source_rows, columns=source_columns, template_fields=template_fields, engine_name='DeepSeek')
-                merged_rows.extend(normalized.get('normalized_rows', []))
-                preprocess_diagnostics.append(normalized.get('diagnostics', {}))
-            if not merged_rows:
-                raise excel_HTTPException(status_code=400, detail={'message': 'No rows were generated for the template.', 'template_fields': template_fields, 'preprocess': preprocess_diagnostics})
-            fill_result = excel_autofill_excel_flex(user_template_path, output_path, {'mode': 'rows', 'rows': merged_rows, 'columns': template_fields, 'user_requirement': '\n'.join((str(item.get('user_requirement', '') or '') for item in task_results)), 'format_instructions': excel_parse_table_format_instructions('\n'.join((str(item.get('user_requirement', '') or '') for item in task_results)))}, engine_name='DeepSeek')
-            fill_result['preprocess'] = preprocess_diagnostics
-        else:
-            merged_flat_data = {}
-            for item in task_results:
-                fields = item.get('fields', {})
-                for k, v in fields.items():
-                    val = v.get('value', '') if isinstance(v, dict) else v
-                    if val is not None and str(val).strip() not in ['', 'None']:
-                        merged_flat_data[k] = val
-            fill_result = excel_autofill_excel_flex(user_template_path, output_path, {'mode': 'fields', 'flat_data': merged_flat_data, 'user_requirement': '\n'.join((str(item.get('user_requirement', '') or '') for item in task_results)), 'format_instructions': excel_parse_table_format_instructions('\n'.join((str(item.get('user_requirement', '') or '') for item in task_results)))}, engine_name='DeepSeek')
-        if fill_result.get('placeholder_hits', 0) == 0 and fill_result.get('header_hits', 0) == 0:
-            raise excel_HTTPException(status_code=400, detail={'message': 'No placeholders or matching column headers found in the template.', 'diagnostics': fill_result, 'template_fields': template_fields})
-    finally:
-        excel_safe_remove_file(user_template_path)
-    return {'message': 'Results combined and template filled successfully.', 'download_url': f'/download/{output_filename}'}
+    payload = {'mode': 'batch', 'records': task_results,
+               'user_requirement': '\n'.join(dict.fromkeys(str(item.get('user_requirement') or '') for item in task_results))}
+    return _save_filled_template(payload, template_file)
 
 @excel_app.get('/favicon.ico')
 async def excel_favicon():

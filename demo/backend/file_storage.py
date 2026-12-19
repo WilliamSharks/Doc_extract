@@ -9,8 +9,9 @@ import uuid
 from tempfile import mkstemp
 from zipfile import BadZipFile, ZipFile
 
-from fastapi import HTTPException
+from fastapi import BackgroundTasks, HTTPException
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 
 from backend.local_config import PROJECT_ROOT
 
@@ -197,6 +198,25 @@ def save_upload_at(upload_file, destination, allowed=SOURCE_TYPES):
 def save_upload(upload, prefix, allowed=SOURCE_TYPES):
     filename = f'{safe_filename(prefix)}_{safe_filename(upload.filename)}'
     return save_upload_at(upload, filename, allowed)
+
+
+def parse_background_tasks(background_tasks, template_path, release_template):
+    """Keep one request's template until all of its background readers finish."""
+    if not template_path:
+        return background_tasks
+    readers = BackgroundTasks()
+
+    async def run_readers():
+        try:
+            await readers()
+        finally:
+            # A separate trailing background task would be skipped on an exception.
+            # On Windows the remover may need to wait for a file lock to clear.
+            if not await run_in_threadpool(release_template, template_path):
+                logging.getLogger(__name__).warning('Could not remove a temporary parsing template.')
+
+    background_tasks.add_task(run_readers)
+    return readers
 
 
 @contextmanager

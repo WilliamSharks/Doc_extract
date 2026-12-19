@@ -103,6 +103,7 @@ from backend.file_storage import (
 from backend.local_config import PROJECT_ROOT, delete_model_settings, save_provider
 from backend.model_endpoint import model_http_client, validate_base_url
 from backend.parser import DocumentReadError, read_text_file
+from backend.template_matching import detail_rows
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 from pathlib import Path
@@ -118,7 +119,7 @@ import httpx
 from html.parser import HTMLParser
 import openpyxl
 import docx
-import pandas as pd
+from backend.excel_template import MAX_ROW, ROW_LIMIT, write_value
 
 app = create_app(title="Smart Document Extraction", local_sessions=True)
 
@@ -927,11 +928,13 @@ async def batch_parse_documents(
         engine = _a23_resolve_backend_engine(effective_model)
         tasks = []
         with store_sources(files, template_file) as (sources, shared_template_path):
-            create_parse_tasks(db, sources, "processing", result_json="")
+            # This group can include Word readers that cache spreadsheet headers.
+            readers = main_docx.parse_background_tasks(background_tasks, shared_template_path)
             for task_id, name, path in sources:
                 worker = _backend_for_source(name, template_file).background_parse_task
-                background_tasks.add_task(worker, task_id, path, engine, user_requirement, shared_template_path)
+                readers.add_task(worker, task_id, path, engine, user_requirement, shared_template_path)
                 tasks.append({"task_id": task_id, "filename": name})
+            create_parse_tasks(db, sources, "processing", result_json="")
         return {"message": f"Files received and queued for processing: {len(tasks)}.",
                 "batch_id": uuid.uuid4().hex[:12], "tasks": tasks}
     return await backend.batch_parse_documents(
@@ -1162,8 +1165,10 @@ def _export_task_data(task) -> tuple[dict | None, str]:
                 return None, "invalid_result"
             # Preview-only results must still block the entire export with 409.
             main_excel.get_full_rows_or_error(data)
-        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        rows = detail_rows(rows)
+        if rows is None:
             return None, "invalid_result"
+        data['rows'] = rows
         columns = data.get("columns") or data.get("template_headers") or _docx_union_columns(rows)
         if not isinstance(columns, list) or any(not isinstance(col, str) or _invalid_office_text(col) for col in columns):
             return None, "invalid_result"
@@ -1187,25 +1192,27 @@ def _export_task_data(task) -> tuple[dict | None, str]:
                 values = (info,)
             if _invalid_office_text(name) or any(map(_invalid_office_text, values)):
                 return None, "invalid_result"
-    return data, ""
+    # Drop preview copies, source HTML and trace metadata before reading the next task.
+    keys = ('mode', 'rows', 'columns', 'template_headers', 'fields', 'user_requirement', 'template_skipped_rows')
+    return {key: data[key] for key in keys if key in data}, ""
 
 
 def _export_headers(summary: dict) -> dict:
     return {EXPORT_SUMMARY_HEADER: json.dumps(summary, separators=(",", ":"))}
 
 
-def _batch_export_data(task_ids: str, db: Session) -> tuple[list[tuple[str, dict]], dict]:
+def _batch_export_data(task_ids: str, db: Session) -> tuple[list[tuple[int, str, dict]], dict]:
     ids = _normalize_task_ids_value(task_ids)
     if not ids:
         raise HTTPException(status_code=400, detail="No task IDs provided.")
     model = main_excel.ParseTask
-    tasks = {task.task_id: task for task in db.query(model).filter(model.task_id.in_(ids))}
+    query = db.query(model).filter(model.task_id.in_(ids)).yield_per(8)
+    tasks = {task.task_id: (task.file_name, *_export_task_data(task)) for task in query}
     results = []
     reasons = Counter()
     items = []
     for index, task_id in enumerate(ids, 1):
-        task = tasks.get(task_id)
-        data, reason = _export_task_data(task)
+        name, data, reason = tasks.get(task_id, (None, None, 'missing'))
         if reason:
             reasons[reason] += 1
             # Bound the header even for legacy clients with very large batches.
@@ -1214,7 +1221,7 @@ def _batch_export_data(task_ids: str, db: Session) -> tuple[list[tuple[str, dict
             if len(items) < 50:
                 items.append({"index": index, "reason": reason})
         else:
-            results.append((task.file_name or task_id, data))
+            results.append((index, name or task_id, data))
 
     summary = {"requested": len(ids), "exported": len(results), "skipped": len(ids) - len(results),
                "reasons": dict(reasons), "items": items}
@@ -1229,7 +1236,7 @@ def _batch_export_data(task_ids: str, db: Session) -> tuple[list[tuple[str, dict
 async def export_docx_batch(task_ids: str, db: Session = Depends(main_excel.get_db)):
     results, summary = _batch_export_data(task_ids, db)
     document = docx.Document()
-    for index, (title, saved_data) in enumerate(results):
+    for index, (_, title, saved_data) in enumerate(results):
         if index:
             document.add_page_break()
         _add_result_table_to_docx(document, saved_data, title=title)
@@ -1265,18 +1272,48 @@ def _task_result_to_rows(saved_data: dict) -> tuple[list[str], list[dict]]:
 
 def _export_task_ids_to_excel_response(task_ids: str, db: Session):
     results, summary = _batch_export_data(task_ids, db)
-    all_columns = {}
-    all_rows: list[dict] = []
-    for _, saved_data in results:
-        columns, rows = _task_result_to_rows(saved_data)
-        all_columns.update(dict.fromkeys(columns))
-        for row in rows:
-            all_rows.append({col: row.get(col, "") for col in columns})
-
-    df = pd.DataFrame(all_rows, columns=list(all_columns), dtype=object)
+    tables = [_task_result_to_rows(data) for _, _, data in results]
+    columns = list(dict.fromkeys(col for labels, _ in tables for col in labels))
+    if len(columns) > 16384:
+        raise HTTPException(400, 'The Excel export exceeds the 16,384-column limit. Select fewer fields.')
+    if sum(len(rows) for _, rows in tables) >= MAX_ROW:
+        raise HTTPException(400, ROW_LIMIT)
     output_name = f"Batch_Export_{uuid.uuid4().hex[:8]}.xlsx"
     output_path = history_path(output_name)
-    df.to_excel(output_path, index=False)
+    # Stream each row straight into the worksheet. Do not retain a second list
+    # of dense rows or materialize a DataFrame for sparse, mixed-schema batches.
+    workbook = openpyxl.Workbook(write_only=True)
+    sheet = workbook.create_sheet('Sheet1')
+
+    def cell(value):
+        if value is None or value == "":
+            return None
+        result = openpyxl.cell.WriteOnlyCell(sheet)
+        write_value(result, str(value) if isinstance(value, (list, dict)) else value)
+        return result
+
+    try:
+        sheet.append([cell(col) for col in columns])
+        for labels, rows in tables:
+            selected = set(labels)
+            for row in rows:
+                line = [cell(row.get(col)) if col in selected else None for col in columns]
+                # Write-only sheets omit dimensions. Anchor the last column so
+                # streaming readers keep trailing blanks in mixed schemas.
+                if line[-1] is None:
+                    line[-1] = openpyxl.cell.WriteOnlyCell(sheet, value="")
+                sheet.append(line)
+        workbook.save(output_path)
+    except Exception:
+        output_path.unlink(missing_ok=True)
+        raise
+    finally:
+        workbook.close()
+        # On failed writes openpyxl leaves the worksheet XML until process exit.
+        if not sheet.closed:
+            sheet.close()
+        if sheet._writer and Path(sheet._writer.out).exists():
+            sheet._writer.cleanup()
     return FileResponse(
         str(output_path),
         filename=output_name,
@@ -2536,13 +2573,13 @@ async def batch_auto_fill_template(
     if use_main_docx(template_file):
         raise HTTPException(400, "Batch templates must be .xlsx files.")
     results, summary = _batch_export_data(task_ids, db)
-    payloads = [data for _, data in results]
-    # When any input has rows, the template writer uses row mode. Preserve
-    # field-only tasks by projecting them into the same sequence.
-    if any(item.get("mode") == "rows" for item in payloads):
-        for data in payloads:
-            if data.get("mode") != "rows":
-                columns, rows = _task_result_to_rows(data)
-                data.update(mode="rows", columns=columns, rows=rows)
+    payloads = [data for _, _, data in results]
     result = main_excel.fill_batch_template(payloads, template_file)
+    unmatched = result.pop("skipped_tasks", [])
+    if unmatched:
+        summary["exported"] -= len(unmatched)
+        summary["skipped"] += len(unmatched)
+        summary["reasons"]["template_mismatch"] = len(unmatched)
+        summary["items"].extend({"index": results[i][0], "reason": "template_mismatch"} for i in unmatched[:50])
+        summary["items"] = sorted(summary["items"], key=lambda item: item["index"])[:50]
     return {**result, "export_summary": summary}

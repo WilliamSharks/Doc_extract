@@ -1904,7 +1904,8 @@ def pdf_background_parse_task(task_id: str, file_path: str, engine_name: str, us
         if ext == '.pdf' and isinstance(final_result, dict):
             final_result = pdf_attach_pdf_trace_to_result(final_result, file_path, filename)
         storage.write_debug_raw(task_id, final_result, engine_name)
-        update_task(db, task_id, 'parsed', task_result_json(final_result, engine_name), unless_cancelled=True)
+        if update_task(db, task_id, 'parsed', task_result_json(final_result, engine_name), unless_cancelled=True):
+            excel_cleanup_uploaded_files_for_task(task_id, file_path=file_path)
     except Exception as exc:
         db.rollback()
         error = {'error': task_error_message(exc, engine_name), 'error_stage': 'background_parse'}
@@ -1931,11 +1932,12 @@ async def pdf_parse_document(background_tasks: pdf_BackgroundTasks, task_id: str
         prefix = f'template_{task_id}_{pdf_uuid.uuid4().hex[:8]}'
         template_path = storage.save_upload(template_file, prefix, storage.PARSE_TEMPLATE_TYPES)
     try:
+        readers = storage.parse_background_tasks(background_tasks, template_path, pdf_safe_remove_file)
+        readers.add_task(pdf_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path)
         update_task(db, task_id, 'processing')
     except Exception:
         pdf_safe_remove_file(template_path)
         raise
-    background_tasks.add_task(pdf_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path)
     return {'message': 'Task queued for processing.', 'task_id': task_id, 'status': 'processing'}
 
 @pdf_app.post('/llm/parse/batch')
@@ -1944,8 +1946,9 @@ async def pdf_batch_parse_documents(background_tasks: pdf_BackgroundTasks, files
     batch_id = str(pdf_uuid.uuid4())[:12]
     response_tasks = []
     with storage.store_sources(files, template_file) as (sources, shared_template_path):
+        readers = storage.parse_background_tasks(background_tasks, shared_template_path, pdf_safe_remove_file)
         for task_id, name, path in sources:
-            background_tasks.add_task(pdf_background_parse_task, task_id, path, engine_name, user_requirement, shared_template_path)
+            readers.add_task(pdf_background_parse_task, task_id, path, engine_name, user_requirement, shared_template_path)
             response_tasks.append({'task_id': task_id, 'filename': name})
         create_parse_tasks(db, sources, 'processing', result_json='')
     return {'message': f'PDF files received and queued for processing: {len(files)}.', 'batch_id': batch_id, 'tasks': response_tasks}

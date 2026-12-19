@@ -507,6 +507,46 @@ test('partial template exports identify skipped files and preserve edits made du
   assert.equal(p.requests.length, 0);
 });
 
+test('template feedback combines skipped tasks and missing values, then clears after a complete fill', async () => {
+  const p = await extractionPage('simple');
+  p.evaluate('state.simple.sourceFiles.push({ name: "two.txt" }); state.simple.styleFile = { name: "form.xlsx" }');
+  await p.click('startBtn');
+  await p.reply('/llm/parse/batch', { tasks: [{ task_id: 'a' }, { task_id: 'b' }] });
+  p.poll();
+  await p.reply('/task/a/result', { status: 'completed' });
+  await p.reply('/task/b/result', { status: 'completed' });
+  await p.reply('/autofill/batch', {
+    download_url: '/download/result.xlsx',
+    export_summary: { requested: 2, exported: 1, skipped: 1, reasons: { template_mismatch: 1 },
+                      items: [{ index: 2, reason: 'template_mismatch' }] },
+    fill_summary: { written_rows: 8, incomplete_rows: 2, skipped_rows: 3, protected_cells: 1, missing_fields: ['Qty', 'City'] }
+  });
+  const notice = p.field('exportNotice');
+  assert.match(notice.textContent, /No matching writable fields \(1\) two.txt/);
+  assert.match(notice.textContent, /Partial template fill.*8 records.*Skipped 3/);
+  p.select('languageSelect', 'zh');
+  assert.match(notice.textContent, /模板部分填充。已写入 8 条记录，跳过 3 条/);
+  assert.match(notice.textContent, /未填字段（2） Qty、City/);
+  assert.match(notice.textContent, /保留了模板中 1 处/);
+  assert.match(p.evaluate('documentErrorText("The Word template is damaged or cannot be read. Save a new .docx copy and try again.")'), /Word 模板损坏/);
+  await p.click('simpleExportBtn');
+  await p.reply('/autofill/batch', { download_url: '/download/all.xlsx', fill_summary: { written_rows: 11 } });
+  assert.ok(notice.classes.has('hidden'));
+  assert.deepEqual(p.downloads, ['/download/all.xlsx']);
+});
+
+test('partial single Word template fill is visible even without a batch summary', async () => {
+  const p = await extractionPage('simple');
+  p.evaluate('state.simple.styleFile = { name: "report.docx" }');
+  await p.start('a');
+  p.poll();
+  await p.reply('/task/a/result', { status: 'completed' });
+  await p.reply('/autofill', { download_url: '/download/filled.docx',
+                              fill_summary: { written_rows: 1, missing_fields: ['City'] } });
+  assert.match(p.field('exportNotice').textContent, /Unfilled fields \(1\) City/);
+  assert.deepEqual(p.dialogs, []);
+});
+
 test('template export failure keeps completed results available for retry', async () => {
   const p = await extractionPage('simple');
   p.evaluate('state.simple.styleFile = { name: "out.xlsx" }');

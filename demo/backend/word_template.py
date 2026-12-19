@@ -1,0 +1,445 @@
+"""Conservative Word template filling. Never infer a column from its position."""
+
+from collections import Counter
+from copy import deepcopy
+from dataclasses import dataclass, field
+import json
+import math
+import os
+from pathlib import Path
+import re
+from tempfile import mkstemp
+from zipfile import ZipFile
+
+from docx import Document
+from docx.oxml.ns import qn
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.table import _Cell, _Row
+from docx.text.paragraph import Paragraph
+from fastapi import HTTPException
+
+from backend.template_matching import detail_rows, is_blank, match_headers
+
+
+MAX_ROWS = 10_000
+MAX_CELLS = 200_000
+MAX_BYTES = 64 * 1024 * 1024
+INVALID_DATA = "The saved result is missing or damaged. Retry extraction for this file."
+UNREADABLE = "The Word template is damaged or cannot be read. Save a new .docx copy and try again."
+LIMIT = "The Word template or the results exceed the filling limit. Use a smaller document or fewer rows."
+NO_MATCH = "No matching fields or writable rows were found in the Word template."
+SAVE_ERROR = "The filled Word document could not be saved. Check disk space and try again."
+MERGE_CONFLICT = "The template has merged cells in the data area. Unmerge them and try again."
+FORMULA_CONFLICT = "The template contains a formula that cannot be extended safely. Check the formulas and try again."
+_INVALID_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+_TOKEN = re.compile(r"\$?(?:(\{\{)|\{)([^{}\r\n]+)(?(1)\}\}|\})")
+_BRACES = str.maketrans("｛｝", "{}")
+_TOTAL = re.compile(
+    r"^(?:合计|小计|总计|汇总|备注|说明|附注|注|制表人?|审核人?|签名|数据来源|"
+    r"(?:grand\s*)?total|sub[- ]?total|notes?|remarks?|source)(?:$|[\s：:])", re.I
+)
+_CELL_REFERENCE = re.compile(r"\b[A-Z]{1,3}\$?[1-9]\d*\b", re.I)
+
+
+def read_data(raw, full_rows, apply_filters):
+    """Reject invalid saved payloads before opening or writing a template."""
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict) or data.get("mode", "fields") not in ("rows", "fields"):
+            raise ValueError
+        rows_mode = data.get("mode") == "rows"
+        if rows_mode:
+            rows = detail_rows(data.get("rows", []))
+            if rows is None:
+                raise ValueError
+            if not rows and data.get("preview_rows"):
+                if not isinstance(data["preview_rows"], list):
+                    raise ValueError
+                full_rows(data)  # Keep the standard preview-only 409 response.
+        else:
+            fields = data.get("fields")
+            if not isinstance(fields, dict):
+                raise ValueError
+            rows = [{k: v["value"] if isinstance(v, dict) else v for k, v in fields.items()}]
+        if len(rows) > MAX_ROWS or sum(len(row) for row in rows) > MAX_CELLS:
+            raise HTTPException(413, LIMIT)
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError
+            for name, value in row.items():
+                if isinstance(value, dict):
+                    value = row[name] = value["value"]
+                if (not name.strip() or _INVALID_XML.search(name) or isinstance(value, (dict, list))
+                        or isinstance(value, str) and _INVALID_XML.search(value)
+                        or isinstance(value, float) and not math.isfinite(value)):
+                    raise ValueError
+        count = len(rows)
+        if rows_mode:
+            rows, _ = apply_filters(rows, data.get("user_requirement", ""))
+        if not any(not is_blank(value) for row in rows for value in row.values()):
+            raise HTTPException(404, "No data available for export.")
+        return rows_mode, rows, count
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
+        raise HTTPException(409, INVALID_DATA) from None
+
+
+def load_template(source):
+    try:
+        with ZipFile(source) as archive:
+            if sum(part.file_size for part in archive.infolist()) > MAX_BYTES:
+                raise HTTPException(413, LIMIT)
+        doc = Document(source)
+        if len(doc.tables) > 512 or sum(1 for _ in doc.element.iter(qn("w:tc"))) > MAX_CELLS:
+            raise HTTPException(413, LIMIT)
+        return doc
+    except HTTPException:
+        raise
+    except Exception:
+        # ZIP members, relationships and XML can each fail in different readers.
+        raise HTTPException(422, UNREADABLE) from None
+
+
+def save_template(doc, output_path):
+    target = Path(output_path)
+    try:
+        fd, temp = mkstemp(dir=target.parent, prefix=".word-")
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                doc.save(stream)
+            os.replace(temp, target)
+        finally:
+            Path(temp).unlink(missing_ok=True)
+    except Exception:
+        raise HTTPException(500, SAVE_ERROR) from None
+
+
+@dataclass
+class FillStats:
+    rows: int = 0
+    hits: int = 0
+    protected: int = 0
+    blocked_values: int = 0
+    incomplete: int = 0
+    misses: int = 0
+    expected: dict = field(default_factory=dict)
+    filled: set = field(default_factory=set)
+    bytes_written: int = 0
+
+    def reserve(self, size):
+        self.bytes_written += size
+        if self.bytes_written > MAX_BYTES:
+            raise HTTPException(413, LIMIT)
+
+    def value(self, name, record, key):
+        self.expected[name] = None
+        value = record.get(key)
+        if is_blank(value):
+            self.misses += 1
+            return None
+        self.hits += 1
+        self.filled.add(name)
+        text = str(value)
+        self.reserve(len(text.encode("utf-8")))
+        return text
+
+    def summary(self, count):
+        return {"written_rows": self.rows, "skipped_rows": count - self.rows,
+                "incomplete_rows": self.incomplete, "protected_cells": self.protected,
+                "blocked_values": self.blocked_values,
+                "missing_fields": [name for name in self.expected if name not in self.filled]}
+
+
+def _protected(element):
+    return bool(element.xpath(".//w:fldSimple|.//w:instrText|.//w:fldChar|.//w:drawing|.//w:object|.//w:pict"))
+
+
+def _tokens(text):
+    return _TOKEN.finditer(text.translate(_BRACES))
+
+
+def replace_text_in_paragraph(paragraph, flat_data, stats=None):
+    """Replace original tokens once, retaining the runs on both sides of each token."""
+    stats = stats or FillStats()
+    runs = paragraph.runs
+    text = "".join(run.text for run in runs)
+    if not text or not any(c in text for c in "{｛"):
+        return 0
+    if _protected(paragraph._p) or text.lstrip().startswith("="):
+        stats.protected += 1
+        stats.blocked_values += int(any(match_headers([m[2].strip()], flat_data) for m in _tokens(text)))
+        return 0
+    start_hits = stats.hits
+    edits = []
+    for match in _tokens(text):
+        name = match[2].strip()
+        key = match_headers([name], flat_data).get(name)
+        value = stats.value(name, flat_data, key)
+        if value is not None:
+            edits.append((match.start(), match.end(), value))
+    index = len(runs) - 1
+    end = len(text)
+    # Right-to-left edits keep all earlier offsets valid, even inside one run.
+    for left, right, value in reversed(edits):
+        while index >= 0:
+            run = runs[index]
+            start = end - len(run.text)
+            if start < right:
+                prefix = run.text[:max(0, left - start)]
+                suffix = run.text[right - start:]
+                run.text = prefix + (value if left >= start else "") + suffix
+                if left >= start:
+                    end = start + len(run.text)
+                    break
+            end = start
+            index -= 1
+    return stats.hits - start_hits
+
+
+def fill_fields(doc, flat_data, stats):
+    # Walking XML paragraphs once also covers nested tables and merged cells.
+    parts = [doc.part] + [rel.target_part for rel in doc.part.rels.values()
+                          if rel.reltype in (RT.HEADER, RT.FOOTER) and not rel.is_external]
+    for part in parts:
+        for p in part.element.iter(qn("w:p")):
+            replace_text_in_paragraph(Paragraph(p, part), flat_data, stats)
+    stats.rows = int(stats.hits > 0)
+    stats.incomplete = int(bool(stats.expected.keys() - stats.filled))
+
+
+def _cells(row):
+    """Physical cells by grid offset. row.cells repeats merged cells and resolves upwards."""
+    col = row.grid_cols_before
+    for tc in row._tr.tc_lst:
+        if not 1 <= tc.grid_span <= 512 or not 0 <= col < 512:
+            raise HTTPException(413, LIMIT)
+        yield col, _Cell(tc, row.table)
+        col += tc.grid_span
+
+
+def _is_total(row):
+    return (any(_TOTAL.match(cell.text.strip()) for _, cell in _cells(row))
+            or any("ABOVE" in s.upper() for s in _formula_texts(row._tr)))
+
+
+def _formula_texts(tr):
+    yield from tr.xpath(".//w:fldSimple/@w:instr")
+    yield "".join(tr.xpath(".//w:instrText/text()"))
+    for text in tr.xpath(".//w:t/text()"):
+        if text.lstrip().startswith(("=", "＝")):
+            yield text
+
+
+def _header_mapping(labels, fields):
+    # Both sides of an exact duplicate heading are unsafe to fill.
+    counts = Counter(labels.values())
+    names = [s for s, count in counts.items() if count == 1]
+    mapped = match_headers(names, fields)
+    return {i: mapped[name] for i, name in labels.items() if name in mapped}
+
+
+def detect_table(table, fields):
+    """Look for the strongest header row or an explicit row of placeholders."""
+    best = None
+    parents = {}
+    vertical = {}
+    for index, row in enumerate(table.rows):
+        if index >= 60:
+            break
+        labels, groups, tokens = {}, {}, {}
+        for col, cell in _cells(row):
+            tc = cell._tc
+            label = cell.text.strip()
+            if tc.vMerge == "continue":
+                label = vertical.get(col, "")
+            elif tc.vMerge == "restart":
+                vertical[col] = label
+            else:
+                vertical.pop(col, None)
+            if not label:
+                continue
+            names = [m[2].strip() for m in _tokens(label)]
+            if names:
+                tokens[col] = names
+            elif tc.grid_span > 1:
+                groups.update(dict.fromkeys(range(col, col + tc.grid_span), label))
+            elif not _protected(tc):
+                labels[col] = label
+        if tokens:
+            if _is_total(row):
+                break
+            # Keep header-based columns alongside explicit templates in the same row.
+            headers = {}
+            if best and best["header_row_index"] == index - 1:
+                headers.update(best["headers_by_column"])
+            for col in tokens:
+                headers.pop(col, None)
+            mapping = _header_mapping(headers, fields)
+            for col, names in tokens.items():
+                matches = match_headers(names, fields)
+                if matches:
+                    mapping[col] = next(iter(matches.values()))
+            if mapping:
+                return _target(index, headers, mapping, "placeholder_row")
+            break
+        if len(labels) <= 1 and _is_total(row):
+            break
+        # A title spanning the whole table is not part of the column names.
+        if parents:
+            labels = {col: f"{parents[col]} / {s}" if col in parents else s for col, s in labels.items()}
+        parents = groups if len(set(groups.values())) > 1 or labels else {}
+        if groups:
+            continue
+        mapping = _header_mapping(labels, fields)
+        if mapping and (not best or len(mapping) > best["score"]):
+            best = _target(index, labels, mapping, "header")
+        if best and index > best["header_row_index"]:
+            break
+    return best
+
+
+def _target(index, labels, mapping, mode):
+    return {"header_row_index": index, "headers_by_column": labels, "column_mapping": mapping,
+            "headers": list(labels.values()), "header_mapping": {labels[i]: key for i, key in mapping.items()
+                                                               if i in labels},
+            "score": len(mapping), "mode": mode}
+
+
+def detect_best_target(doc, rows_data):
+    fields = list(dict.fromkeys(k for row in rows_data for k in row))
+    choices = []
+    for i, table in enumerate(doc.tables):
+        target = detect_table(table, fields)
+        if target:
+            choices.append(dict(target, table_index=i))
+    choices.sort(key=lambda t: (t["score"], t["mode"] == "placeholder_row"), reverse=True)
+    best = {"table_index": None, "column_mapping": {}, "headers": [], "header_mapping": {},
+            "header_row_index": None, "mode": "", "score": 0}
+    if choices and (len(choices) == 1 or choices[0]["score"] != choices[1]["score"]
+                    or choices[0]["mode"] != choices[1]["mode"]):
+        best = choices[0]
+    return dict(best, field_names=fields, table_count=len(doc.tables))
+
+
+def _locked(cell):
+    return (_protected(cell._tc) or cell._tc.vMerge is not None or bool(cell.tables)
+            or cell.text.lstrip().startswith(("=", "＝")))
+
+
+def _fill_row(row, target, record, stats):
+    misses = stats.misses
+    before = stats.hits
+    labels = target["headers_by_column"]
+    mapping = _header_mapping(labels, record)
+    for col, cell in _cells(row):
+        if (cell._tc.vMerge is not None or cell._tc.grid_span > 1 and not any(_tokens(cell.text))):
+            if any(i in mapping for i in range(col, col + cell._tc.grid_span)):
+                raise HTTPException(400, MERGE_CONFLICT)
+            stats.protected += 1
+            continue
+        if _locked(cell):
+            stats.protected += 1
+            stats.blocked_values += int(col in mapping and not is_blank(record.get(mapping[col])))
+            continue
+        if any(_tokens(cell.text)):
+            for para in cell.paragraphs:
+                replace_text_in_paragraph(para, record, stats)
+            continue
+        label = labels.get(col)
+        if not label or cell.text.strip():
+            continue
+        value = stats.value(label, record, mapping.get(col))
+        if value is None:
+            continue
+        paragraph = cell.paragraphs[0]
+        runs = paragraph.runs
+        (runs[0] if runs else paragraph.add_run()).text = value
+    if stats.hits == before:
+        return False
+    stats.rows += 1
+    stats.incomplete += int(stats.misses > misses)
+    return True
+
+
+def write_rows(table, target, rows, stats):
+    """Use each existing detail row once; grow by cloning the unfilled prototype."""
+    first = target["header_row_index"] + int(target["mode"] == "header")
+    original = list(table.rows)
+    existing = []
+    identity_rows = []
+    for row in original[first:]:
+        if _is_total(row):
+            stats.protected += sum(_locked(cell) for _, cell in _cells(row))
+            break
+        labels = {}
+        for col, cell in _cells(row):
+            if _locked(cell) or not cell.text.strip() or any(_tokens(cell.text)):
+                continue
+            key = target["column_mapping"].get(col)
+            if key:
+                labels[key] = cell.text.strip()
+            else:
+                labels[None] = cell.text.strip()
+        if labels:
+            if existing or None in labels:
+                break
+            identity_rows.append((row, labels))
+        elif not identity_rows:
+            existing.append(row)
+        else:
+            break
+
+    # Never reorder a template with pre-filled identifiers or append unrelated data.
+    if identity_rows:
+        _fill_identities(identity_rows, target, rows, stats)
+        return
+    if not existing:
+        if first < len(original) and not _is_total(original[first]):
+            return
+        blank = table.add_row()
+        original[first - 1]._tr.addnext(blank._tr)
+        existing = [blank]
+
+    if len(table.columns) * len(rows) > MAX_CELLS:
+        raise HTTPException(413, LIMIT)
+    prototype = deepcopy(existing[0]._tr)
+    fixed_references = any(_CELL_REFERENCE.search(s) for s in _formula_texts(prototype))
+    next_index = 0
+    previous = None
+    prototype_size = len(prototype.xml.encode("utf-8"))
+    for record in rows:
+        if not any(not is_blank(value) for value in record.values()):
+            continue
+        if next_index < len(existing):
+            row = existing[next_index]
+        else:
+            # Duplicating a vertical merge or an embedded object would change
+            # its scope or duplicate an identifier in the Word package.
+            if prototype.xpath(".//w:vMerge|.//w:drawing|.//w:object|.//w:bookmarkStart"):
+                break
+            row = _Row(deepcopy(prototype), table)
+        if not _fill_row(row, target, record, stats):
+            continue
+        if next_index >= len(existing):
+            if fixed_references:
+                raise HTTPException(400, FORMULA_CONFLICT)
+            stats.reserve(prototype_size)
+            previous._tr.addnext(row._tr)
+        previous = row
+        next_index += 1
+
+
+def _fill_identities(identity_rows, target, rows, stats):
+    keys = tuple(identity_rows[0][1])
+    if any(tuple(labels) != keys for _, labels in identity_rows):
+        return
+
+    def identity(record):
+        return tuple(str(record.get(k, "")).strip().casefold() for k in keys)
+
+    destinations = Counter(identity(labels) for _, labels in identity_rows)
+    counts = Counter(identity(record) for record in rows)
+    unique = {identity(record): record for record in rows if counts[identity(record)] == 1}
+    for row, labels in identity_rows:
+        key = identity(labels)
+        if destinations[key] == 1 and key in unique:
+            _fill_row(row, target, unique[key], stats)

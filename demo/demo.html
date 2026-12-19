@@ -3094,6 +3094,19 @@
         "批量模板当前仅支持 .xlsx 格式": "Batch templates must be .xlsx files.",
         "模板数据区包含合并单元格，请先取消合并再重试。": "The template has merged cells in the data area. Unmerge them and try again.",
         "无法读取 Excel 模板，请检查文件后重新上传。": "Could not read the Excel template. Check the file and upload it again.",
+        "Excel 模板超过 1,048,576 行上限，请减少记录后重试。": "The Excel template exceeds the 1,048,576-row limit. Reduce the number of rows and try again.",
+        "导出数据超过 Excel 的 16,384 列上限，请减少字段。": "The Excel export exceeds the 16,384-column limit. Select fewer fields.",
+        "单元格内容超过 Excel 的 32,767 字符上限，请缩短后重试。": "An Excel cell exceeds the 32,767-character limit. Shorten the value and try again.",
+        "数据含 Excel 无法保存的字符，请移除非法控制字符后重试。": "A value contains characters Excel cannot store. Remove invalid control characters and try again.",
+        "模板中有无法安全延展的公式，请检查公式后重试。": "The template contains a formula that cannot be extended safely. Check the formulas and try again.",
+        "无法安全扩展 Excel 模板，请在合计或备注行上方预留空白明细行。": "The Excel template cannot be expanded safely. Add blank data rows above the totals or notes and try again.",
+        "同一占位符收到多个不同值，请改用明细表或逐个文件导出。": "Several records supply different values for the same placeholder. Use a detail table or export each file separately.",
+        "同一模板字段有冲突值，请检查重复记录后重试。": "Conflicting values for the same template field. Check duplicate records and try again.",
+        "无法保存填充后的工作簿，请检查磁盘空间后重试。": "The filled workbook could not be saved. Check disk space and try again.",
+        "Word 模板损坏或无法读取，请另存为新的 .docx 文件后重试。": "The Word template is damaged or cannot be read. Save a new .docx copy and try again.",
+        "Word 模板或数据超出填充上限，请缩小文档或减少记录后重试。": "The Word template or the results exceed the filling limit. Use a smaller document or fewer rows.",
+        "Word 模板中没有匹配的字段或可写入的行，请检查占位符和明细表头。": "No matching fields or writable rows were found in the Word template.",
+        "无法保存填充后的 Word 文档，请检查磁盘空间后重试。": "The filled Word document could not be saved. Check disk space and try again.",
         "已保存的结果缺失或损坏，请重新提取此文件。": "The saved result is missing or damaged. Retry extraction for this file.",
         "已保存的批次损坏，请重新保存结果后再导出。": "The saved batch is damaged. Save the results again before exporting.",
         "未生成任何可写入模板的行数据": "No rows were generated for the template.",
@@ -3478,6 +3491,7 @@
         failed: ["提取失败", "Extraction failed"],
         cancelled: ["已取消", "Cancelled"],
         invalid_result: ["结果损坏", "Invalid result"],
+        template_mismatch: ["没有匹配的可写字段", "No matching writable fields"],
         empty_result: ["没有可导出数据", "No data to export"]
       };
       const names = currentTaskFilenames();
@@ -3493,6 +3507,33 @@
       if (skipped > items.length) {
         zh.push(`仅列出前 ${items.length} 个跳过的任务，统计包含全部任务。`);
         en.push(`Only the first ${items.length} skipped tasks are listed. Counts include every task.`);
+      }
+      return ui.msg(zh.join("\n"), en.join("\n"));
+    }
+
+    function templateSummaryMessage(response) {
+      const batch = response.export_summary && exportSummaryMessage(response.export_summary);
+      const summary = response.fill_summary;
+      if (!summary) return batch || null;
+      const { written_rows: written = 0, skipped_rows: skipped = 0, incomplete_rows: incomplete = 0,
+              missing_fields: missing = [], blocked_values: protectedCount = summary.protected_cells || 0 } = summary;
+      if (!skipped && !incomplete && !missing.length && !protectedCount) return batch || null;
+      const zh = batch ? [batch.zh] : [];
+      const en = batch ? [batch.en] : [];
+      zh.push(`模板部分填充。已写入 ${written} 条记录，跳过 ${skipped} 条。`);
+      en.push(`Partial template fill. Wrote ${ui.count(written, "record")}. Skipped ${skipped}.`);
+      if (incomplete) {
+        zh.push(`已写入的记录中有 ${incomplete} 条缺少部分字段。`);
+        en.push(`Records with missing values: ${incomplete}.`);
+      }
+      if (missing.length) {
+        const suffix = missing.length > 20 ? " …" : "";
+        zh.push(`未填字段（${missing.length}） ${missing.slice(0, 20).join("、")}${suffix}`);
+        en.push(`Unfilled fields (${missing.length}) ${missing.slice(0, 20).join(", ")}${suffix}`);
+      }
+      if (protectedCount) {
+        zh.push(`保留了模板中 ${protectedCount} 处已有内容或公式，未覆盖写入。`);
+        en.push(`Existing values or formulas preserved: ${protectedCount}.`);
       }
       return ui.msg(zh.join("\n"), en.join("\n"));
     }
@@ -9181,7 +9222,7 @@
         const downloadUrl = res?.download_url ? `${API_BASE}${res.download_url}` : "";
         assertDownloadUrlMatchesTemplate(downloadUrl, outputTemplateKind, styleFile);
         currentDownloadUrl = downloadUrl;
-        showExportNotice(res.export_summary ? exportSummaryMessage(res.export_summary) : null);
+        showExportNotice(templateSummaryMessage(res));
       } else if (requested === "auto" && !styleFile && outputTemplateKind === "docx_default") {
         currentDownloadUrl = buildDirectExportUrl("docx");
       } else {

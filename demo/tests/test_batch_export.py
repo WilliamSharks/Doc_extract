@@ -1,11 +1,13 @@
 """Exercise batch exports through the same routes used by the browser."""
 from io import BytesIO
+from pathlib import Path
 import json
 import os
 import tempfile
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
+from zipfile import ZipFile
 
 import httpx
 from docx import Document
@@ -93,6 +95,144 @@ class BatchExportTests(unittest.TestCase):
     def test_unknown_batch_without_tasks_is_not_exported(self):
         response = self.client.get("/export/excel/batch", params={"batch_id": "unknown"})
         self.assertEqual(response.status_code, 404)
+
+    def fill_excel(self, ids, book):
+        if isinstance(book, Workbook):
+            buffer = BytesIO()
+            book.save(buffer)
+            book.close()
+            book = buffer.getvalue()
+        path = "/autofill" if len(ids) == 1 else "/autofill/batch"
+        data = {"task_id" if len(ids) == 1 else "task_ids": ",".join(ids)}
+        return self.client.post(path, data=data, files={"template_file": ("form.xlsx", book)})
+
+    def read_filled(self, response):
+        response.raise_for_status()
+        result = self.client.get(response.json()["download_url"])
+        result.raise_for_status()
+        book = load_workbook(BytesIO(result.content))
+        self.addCleanup(book.close)
+        return book.active
+
+    def test_template_summary_tracks_actual_rows_and_original_task_positions(self):
+        rows = [{"城市": "A", "数量": 0}, {}, None, {"城市": "B", "数量": None}, {"Not a match": 12}]
+        task = self.create_task("parsed", {"mode": "rows", "rows": rows})
+        unrelated = self.create_task("parsed", {"fields": {"OldQty": 10}})
+        field = self.create_task("completed", {"fields": {"City": {"value": "C"}, "QTY": False}})
+        book = Workbook()
+        book.active.append(["City", "Qty.", "Amount", "Notes"])
+        book.active["C2"] = "=B2*3"
+        response = self.fill_excel([unrelated, task, "old", field], book)
+        sheet = self.read_filled(response)
+        self.assertEqual([sheet[f"A{index}"].value for index in range(2, 5)], ["A", "B", "C"])
+        self.assertEqual(sheet["C4"].value, "=B4*3")
+        summary = response.json()["export_summary"]
+        self.assertEqual(summary["exported"], 2)
+        self.assertEqual(summary["reasons"], {"missing": 1, "template_mismatch": 1})
+        self.assertEqual(summary["items"], [{"index": 1, "reason": "template_mismatch"}, {"index": 3, "reason": "missing"}])
+        self.assertEqual(response.json()["fill_summary"], {
+            "written_rows": 3, "skipped_rows": 4, "incomplete_rows": 3, "missing_fields": ["Notes"], "protected_cells": 0,
+        })
+
+    def test_field_tasks_become_distinct_rows_or_reject_conflicting_single_placeholder(self):
+        tasks = [self.create_task("parsed", {"fields": {"城市": city, "值": 0}}) for city in ["A", "B"]]
+        form = Workbook()
+        form.active["A1"] = "City = { City }"
+        response = self.fill_excel(tasks, form)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("different values", response.json()["detail"])
+        self.assertEqual(os.listdir(os.environ["HISTORY_FILE_DIR"]), [])
+        table = Workbook()
+        table.active.append(["City", "Value"])
+        sheet = self.read_filled(self.fill_excel(tasks, table))
+        self.assertEqual(list(sheet.values), [("City", "Value"), ("A", "0"), ("B", "0")])
+
+    def test_placeholder_styles_missing_fields_and_formula_literals(self):
+        task = self.create_task("completed", {"fields": {"客户名称": "=B2", "数量": 0}})
+        form = Workbook()
+        ws = form.active
+        ws.merge_cells("A1:B1")
+        ws["A1"] = "{{ Customer Name }}"
+        ws["A1"].style = "Headline 1"
+        ws["A2"] = "Q=｛QTY｝ / {Missing}"
+        ws["B2"] = '="{QTY}"'
+        response = self.fill_excel([task], form)
+        sheet = self.read_filled(response)
+        self.assertEqual(sheet["A1"].value, "=B2")
+        self.assertEqual(sheet["A1"].data_type, "s")
+        self.assertEqual(sheet["A1"].style, "Headline 1")
+        self.assertEqual(sheet["A2"].value, "Q=0 / {Missing}")
+        self.assertEqual(sheet["B2"].value, '="{QTY}"')
+        self.assertIn("A1:B1", sheet.merged_cells)
+        self.assertEqual(response.json()["fill_summary"]["missing_fields"], ["Missing"])
+
+    def test_source_to_template_keeps_detail_order_numeric_operands_and_shared_title(self):
+        source = Workbook()
+        source.active.append(["订单号", "客户名称", "数量", "单价"])
+        source.active.append(["0007", "Lee", 0, 5])
+        source.active.append(["0008", "Lee", 2, 1.5])
+        source.active.append(["0007", "Lee", 3, 4])
+        form = Workbook()
+        sheet = form.active
+        sheet["A1"] = "Customer: {Customer Name}"
+        sheet.merge_cells("A1:D1")
+        sheet.append(["Order No.", "Qty", "Unit Price", "Amount"])
+        sheet["D3"] = "=B3*C3"
+        sheet["A4"] = "合计"
+        sheet["D4"] = "=SUM(D3:D3)"
+        buffers = [BytesIO(), BytesIO()]
+        for book, stream in zip((source, form), buffers):
+            book.save(stream)
+            book.close()
+        result = self.client.post("/llm/parse/batch", files=[
+            ("files", ("source.xlsx", buffers[0].getvalue())), ("template_file", ("orders.xlsx", buffers[1].getvalue()))])
+        result.raise_for_status()
+        task_id = result.json()["tasks"][0]["task_id"]
+        task = self.client.get(f"/task/{task_id}/result").json()
+        self.assertEqual(task["status"], "parsed")
+        response = self.fill_excel([task_id], buffers[1].getvalue())
+        filled = self.read_filled(response)
+        self.assertEqual(filled["A1"].value, "Customer: Lee")
+        self.assertEqual(list(filled.values)[2:], [
+            ("0007", 0, 5, "=B3*C3"), ("0008", 2, 1.5, "=B4*C4"), ("0007", 3, 4, "=B5*C5"),
+            ("合计", None, None, "=SUM(D3:D5)")])
+        self.assertEqual(response.json()["fill_summary"]["incomplete_rows"], 0)
+
+    def test_rejected_template_does_not_leave_downloads_or_temporary_files(self):
+        task = self.create_task("parsed", {"mode": "rows", "rows": [{"City": "A"}]})
+        damaged = BytesIO()
+        with ZipFile(damaged, "w") as archive:
+            archive.writestr("[Content_Types].xml", "private diagnostic")
+            archive.writestr("xl/workbook.xml", "broken")
+        for template in [damaged.getvalue(), Workbook()]:
+            response = self.fill_excel([task], template)
+            self.assertEqual(response.status_code, 400)
+            self.assertNotIn("private", response.text)
+        form = Workbook()
+        form.active.append(["城市", "数量"])
+        data = BytesIO()
+        form.save(data)
+        form.close()
+        with patch.object(Workbook, "save", side_effect=OSError("private path")):
+            response = self.fill_excel([task], data.getvalue())
+        self.assertEqual(response.status_code, 500)
+        self.assertNotIn("private", response.text)
+        self.assertEqual(os.listdir(os.environ["HISTORY_FILE_DIR"]), [])
+
+    def test_streaming_export_preserves_literal_strings_and_cleans_up_on_failure(self):
+        task = self.create_task("parsed", {"mode": "rows", "rows": [{"Item": "=A1", "Flag": False},
+                                                                     {"Item": "#REF!", "Flag": 0}]})
+        self.assertEqual(self.export_rows({"task_ids": task}), [("Item", "Flag"), ("=A1", False), ("#REF!", 0)])
+        bad = self.create_task("parsed", {"fields": {"Item": "x" * 32768}})
+        output = Path(os.environ["HISTORY_FILE_DIR"])
+        before = set(output.iterdir())
+        from openpyxl.worksheet._writer import ALL_TEMP_FILES
+        prior = list(ALL_TEMP_FILES)
+        result = self.client.get("/export/excel/batch", params={"task_ids": f"{task},{bad}"})
+        self.assertEqual(result.status_code, 400)
+        self.assertIn("32,767", result.json()["detail"])
+        self.assertEqual(set(output.iterdir()), before)
+        self.assertEqual(ALL_TEMP_FILES, prior)
 
     def test_rejected_batch_identifies_file_and_rolls_back_other_uploads(self):
         files = [("files", ("valid.txt", b"hello")), ("files", ("broken.pdf", b"not a PDF"))]

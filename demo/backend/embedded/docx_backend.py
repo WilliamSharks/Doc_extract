@@ -16,7 +16,8 @@ del _shared_name
 
 from fastapi import UploadFile as docx_UploadFile, File as docx_File, Form as docx_Form, Depends as docx_Depends, HTTPException as docx_HTTPException, BackgroundTasks as docx_BackgroundTasks
 from backend.api_security import create_app
-from backend import file_storage as storage
+from backend import file_storage as storage, word_template
+from backend.template_matching import match_headers, normalize_header
 from backend.parser import DocumentReadError, word_row_values
 from backend.llm_gateway import public_task_result, redact_model_text, task_result_json
 from backend.model_endpoint import MODEL_MAX_RETRIES, model_http_client, model_request_errors, model_request_timeout, validate_base_url
@@ -1451,32 +1452,7 @@ def docx_detect_field_mode(parsed_data: docx_JsonType, filename: str) -> dict:
     return {'mode': 'fields', 'fields': formatted_fields}
 
 def docx_extract_template_headers_from_workbook(template_path: str) -> docx_Dict[str, docx_Any]:
-    wb = docx_openpyxl.load_workbook(template_path, data_only=True, read_only=False)
-    try:
-        best_sheet_name = ''
-        best_row_index = None
-        best_headers: docx_List[str] = []
-        best_score = 0
-        for sheet_name in wb.sheetnames:
-            ws = wb[sheet_name]
-            row_limit = docx__effective_scan_limit(ws.max_row, docx_TEMPLATE_HEADER_SCAN_LIMIT)
-            for row_idx in range(1, row_limit + 1):
-                headers = []
-                non_empty = 0
-                for col_idx in range(1, ws.max_column + 1):
-                    val = ws.cell(row=row_idx, column=col_idx).value
-                    text = str(val).strip() if val is not None else ''
-                    headers.append(text)
-                    if text:
-                        non_empty += 1
-                if non_empty >= 2 and non_empty > best_score:
-                    best_sheet_name = sheet_name
-                    best_row_index = row_idx
-                    best_score = non_empty
-                    best_headers = [h for h in headers if h]
-        return {'sheet_name': best_sheet_name, 'row_index': best_row_index, 'headers': best_headers}
-    finally:
-        wb.close()
+    return _excel_shared.excel_extract_template_headers_from_workbook(template_path)
 
 def docx_get_cached_template_metadata(template_path: str, engine_name: str) -> docx_Dict[str, docx_Any]:
     if not template_path or not docx_os.path.exists(template_path) or (not template_path.lower().endswith('.xlsx')):
@@ -1533,236 +1509,31 @@ docx_union_row_columns = excel_union_row_columns  # shared identical helper
 
 docx_safe_remove_file = excel_safe_remove_file  # shared identical helper
 
-def docx__normalize_docx_cell_text(text: docx_Any) -> str:
-    return str(text or '').replace('\r', ' ').replace('\n', ' ').strip()
+docx_replace_text_in_paragraph = word_template.replace_text_in_paragraph
+docx_detect_best_docx_write_target = word_template.detect_best_target
 
-def docx__collect_docx_row_texts(row) -> docx_List[str]:
-    return [docx__normalize_docx_cell_text(cell.text) for cell in row.cells]
 
-def docx__docx_unique_non_empty_headers(headers: docx_List[str]) -> docx_List[str]:
-    out: docx_List[str] = []
-    seen = set()
-    for h in headers or []:
-        val = docx__normalize_docx_cell_text(h)
-        if not val or val in seen:
-            continue
-        seen.add(val)
-        out.append(val)
-    return out
+def docx_detect_best_docx_table_and_header(doc, field_names):
+    return docx_detect_best_docx_write_target(doc, [dict.fromkeys(field_names)])
 
-def docx__score_docx_header_row(row_headers: docx_List[str], field_names: docx_List[str]) -> docx_Tuple[int, docx_Dict[str, str]]:
-    clean_headers = docx__docx_unique_non_empty_headers(row_headers)
-    clean_fields = [str(f).strip() for f in field_names if str(f).strip()]
-    if not clean_headers or not clean_fields:
-        return (0, {})
-    mapping: docx_Dict[str, str] = {}
-    used_fields = set()
-    score = 0
-    normalized_fields = {docx_normalize_label(f): f for f in clean_fields}
-    for header in clean_headers:
-        n_header = docx_normalize_label(header)
-        matched = ''
-        if n_header in normalized_fields:
-            matched = normalized_fields[n_header]
-            score += 100
-        else:
-            for n_field, raw_field in normalized_fields.items():
-                if raw_field in used_fields:
-                    continue
-                if n_header and (n_header in n_field or n_field in n_header):
-                    matched = raw_field
-                    score += 60
-                    break
-        if matched and matched not in used_fields:
-            mapping[header] = matched
-            used_fields.add(matched)
-    unique_hits = len(set(mapping.values()))
-    score += unique_hits * 50
-    if clean_headers and unique_hits == len(clean_headers):
-        score += 20
-    return (score, mapping)
 
-def docx_detect_best_docx_table_and_header(doc, field_names: docx_List[str]) -> docx_Dict[str, docx_Any]:
-    best: docx_Dict[str, docx_Any] = {'table_index': None, 'header_row_index': None, 'headers': [], 'header_mapping': {}, 'score': 0}
-    for table_idx, table in enumerate(doc.tables):
-        for row_idx, row in enumerate(table.rows):
-            headers = docx__collect_docx_row_texts(row)
-            score, mapping = docx__score_docx_header_row(headers, field_names)
-            if len(set(mapping.values())) >= 2 and score > int(best.get('score', 0)):
-                best = {'table_index': table_idx, 'header_row_index': row_idx, 'headers': headers, 'header_mapping': mapping, 'score': score}
-    return best
+def docx_replace_docx_placeholders(template_path: str, output_path: str, flat_data: dict) -> int:
+    doc = word_template.load_template(template_path)
+    stats = word_template.FillStats()
+    word_template.fill_fields(doc, flat_data, stats)
+    if stats.hits:
+        word_template.save_template(doc, output_path)
+    return stats.hits
 
-def docx_replace_text_in_paragraph(paragraph, flat_data: docx_Dict[str, docx_Any]) -> int:
-    hits = 0
-    for run in paragraph.runs:
-        original = run.text or ''
-        updated = original
-        for key, val in flat_data.items():
-            placeholder = f'{{{key}}}'
-            if placeholder in updated:
-                updated = updated.replace(placeholder, '' if val is None else str(val))
-        if updated != original:
-            run.text = updated
-            hits += 1
-    return hits
-
-def docx_replace_docx_placeholders(template_path: str, output_path: str, flat_data: docx_Dict[str, docx_Any]) -> int:
-    doc = docx_docx.Document(template_path)
-    replace_hits = 0
-    for para in doc.paragraphs:
-        replace_hits += docx_replace_text_in_paragraph(para, flat_data)
-    for table in doc.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                for para in cell.paragraphs:
-                    replace_hits += docx_replace_text_in_paragraph(para, flat_data)
-    doc.save(output_path)
-    return replace_hits
-
-def docx__remove_docx_rows_after_header(table, header_row_index: int) -> None:
-    while len(table.rows) > header_row_index + 1:
-        tr = table.rows[header_row_index + 1]._tr
-        table._tbl.remove(tr)
-
-def docx__extract_ordered_field_names_from_rows(rows_data: docx_List[docx_Dict[str, docx_Any]]) -> docx_List[str]:
-    field_names: docx_List[str] = []
-    for row in rows_data or []:
-        if not isinstance(row, dict):
-            continue
-        for key in row.keys():
-            k = str(key).strip()
-            if k and k not in field_names:
-                field_names.append(k)
-    return field_names
-
-def docx__row_non_empty_cell_count(row) -> int:
-    return sum((1 for cell in row.cells if docx__normalize_docx_cell_text(cell.text)))
-
-def docx__find_docx_placeholder_mapping(row, field_names: docx_List[str]) -> docx_Dict[str, str]:
-    field_set = {str(x).strip() for x in field_names if str(x).strip()}
-    mapping: docx_Dict[str, str] = {}
-    for cell in row.cells:
-        text = docx__normalize_docx_cell_text(cell.text)
-        if not text:
-            continue
-        hits = docx_re.findall('\\{([^{}]+)\\}', text)
-        for hit in hits:
-            name = str(hit).strip()
-            if name in field_set:
-                mapping[text] = name
-                break
-    return mapping
-
-def docx__table_max_cols(table) -> int:
-    try:
-        return max((len(r.cells) for r in table.rows), default=0)
-    except Exception:
-        return 0
-
-def docx__build_sequential_column_mapping(field_names: docx_List[str], col_count: int) -> docx_Dict[int, str]:
-    mapping: docx_Dict[int, str] = {}
-    for idx, field in enumerate(field_names[:max(col_count, 0)]):
-        mapping[idx] = field
-    return mapping
-
-def docx_detect_best_docx_write_target(doc, rows_data: docx_List[docx_Dict[str, docx_Any]]) -> docx_Dict[str, docx_Any]:
-    field_names = docx__extract_ordered_field_names_from_rows(rows_data)
-    best: docx_Dict[str, docx_Any] = {'table_index': None, 'header_row_index': None, 'headers': [], 'header_mapping': {}, 'column_mapping': {}, 'mode': '', 'score': -1, 'table_count': len(getattr(doc, 'tables', []) or []), 'field_names': field_names}
-    if not field_names:
-        return best
-    for table_idx, table in enumerate(doc.tables):
-        max_cols = docx__table_max_cols(table)
-        for row_idx, row in enumerate(table.rows):
-            headers = docx__collect_docx_row_texts(row)
-            score, mapping = docx__score_docx_header_row(headers, field_names)
-            unique_hits = len(set(mapping.values()))
-            if unique_hits >= 1:
-                score += max_cols * 3
-                if unique_hits >= 2:
-                    score += 80
-                if score > int(best.get('score', -1)):
-                    column_mapping = {}
-                    for col_idx, header in enumerate(headers):
-                        matched = mapping.get(header, '')
-                        if matched:
-                            column_mapping[col_idx] = matched
-                    best = {'table_index': table_idx, 'header_row_index': row_idx, 'headers': headers, 'header_mapping': mapping, 'column_mapping': column_mapping, 'mode': 'header', 'score': score, 'table_count': len(doc.tables), 'field_names': field_names}
-    if best.get('table_index') is not None:
-        return best
-    for table_idx, table in enumerate(doc.tables):
-        max_cols = docx__table_max_cols(table)
-        for row_idx, row in enumerate(table.rows):
-            placeholder_mapping = docx__find_docx_placeholder_mapping(row, field_names)
-            if placeholder_mapping:
-                headers = docx__collect_docx_row_texts(row)
-                column_mapping = {}
-                for col_idx, cell_text in enumerate(headers):
-                    for cell_key, field_name in placeholder_mapping.items():
-                        if cell_text == cell_key:
-                            column_mapping[col_idx] = field_name
-                            break
-                score = len(set(column_mapping.values())) * 150 + max_cols * 3
-                if score > int(best.get('score', -1)):
-                    best = {'table_index': table_idx, 'header_row_index': row_idx, 'headers': headers, 'header_mapping': placeholder_mapping, 'column_mapping': column_mapping, 'mode': 'placeholder_row', 'score': score, 'table_count': len(doc.tables), 'field_names': field_names}
-    if best.get('table_index') is not None:
-        return best
-    for table_idx, table in enumerate(doc.tables):
-        max_cols = docx__table_max_cols(table)
-        if max_cols <= 0:
-            continue
-        non_empty_rows = sum((1 for row in table.rows if docx__row_non_empty_cell_count(row) > 0))
-        score = max_cols * 20 + non_empty_rows * 5
-        if score > int(best.get('score', -1)):
-            best = {'table_index': table_idx, 'header_row_index': None, 'headers': [], 'header_mapping': {}, 'column_mapping': docx__build_sequential_column_mapping(field_names, max_cols), 'mode': 'sequential', 'score': score, 'table_count': len(doc.tables), 'field_names': field_names}
-    return best
-
-def docx__clear_docx_row_cells(row) -> None:
-    for cell in row.cells:
-        cell.text = ''
-
-def docx__find_first_writable_docx_row(table, start_row_index: int=0) -> int | None:
-    for idx in range(max(0, start_row_index), len(table.rows)):
-        row = table.rows[idx]
-        texts = [docx__normalize_docx_cell_text(cell.text) for cell in row.cells]
-        if not any(texts):
-            return idx
-        if all((docx_re.fullmatch('\\{[^{}]+\\}', t or '') for t in texts if t)):
-            return idx
-    return None
-
-def docx__write_docx_rows_by_column_mapping(table, column_mapping: docx_Dict[int, str], rows_data: docx_List[docx_Dict[str, docx_Any]], start_row_index: int | None=None) -> docx_Dict[str, docx_Any]:
-    write_hits = 0
-    written_row_count = 0
-    next_row_index = start_row_index
-    for row_data in rows_data or []:
-        if not isinstance(row_data, dict):
-            continue
-        if next_row_index is not None and next_row_index < len(table.rows):
-            target_row = table.rows[next_row_index]
-            docx__clear_docx_row_cells(target_row)
-            next_row_index += 1
-        else:
-            target_row = table.add_row()
-        row_written = 0
-        for col_idx, field_name in column_mapping.items():
-            if col_idx >= len(target_row.cells):
-                continue
-            value = row_data.get(field_name, '')
-            value_text = '' if value is None else str(value)
-            target_row.cells[col_idx].text = value_text
-            if value_text.strip():
-                write_hits += 1
-                row_written += 1
-        if row_written > 0:
-            written_row_count += 1
-    return {'written_row_count': written_row_count, 'write_hits': write_hits}
 
 def docx__docx_extract_group_label(text: str) -> str:
     raw = str(text or '').strip()
     if not raw:
         return ''
     m = docx_re.search('([A-Za-z0-9一-鿿·\\-_]{2,30}(?:市|区|县|州|盟))', raw)
-    return m.group(1).strip() if m else ''
+    if not m or m.group(1).endswith(('城市', '地区', '区域')):
+        return ''
+    return m.group(1).strip()
 
 def docx_detect_docx_table_section_labels(doc) -> docx_List[docx_Dict[str, docx_Any]]:
     sections: docx_List[docx_Dict[str, docx_Any]] = []
@@ -1794,173 +1565,84 @@ def docx_detect_docx_table_section_labels(doc) -> docx_List[docx_Dict[str, docx_
                     context_text = candidate
                     break
             sections.append({'table_index': table_idx, 'label': label, 'context_text': context_text})
+            recent_texts.clear()
     return sections
 
-def docx_infer_docx_group_field(rows_data: docx_List[docx_Dict[str, docx_Any]], template_sections: docx_List[docx_Dict[str, docx_Any]]=None) -> str:
-    rows_data = [r for r in rows_data or [] if isinstance(r, dict)]
-    if not rows_data:
+
+def docx_infer_docx_group_field(rows_data, template_sections=None):
+    labels = {normalize_header(s['label']) for s in template_sections or [] if s.get('label')}
+    if not labels:
         return ''
-    template_labels = [str((x or {}).get('label', '')).strip() for x in template_sections or [] if str((x or {}).get('label', '')).strip()]
-    candidate_fields: docx_List[str] = []
+    hits = {}
     for row in rows_data:
-        for key in row.keys():
-            k = str(key).strip()
-            if k and k not in candidate_fields:
-                candidate_fields.append(k)
-    if template_labels:
-        best_field = ''
-        best_hits = 0
-        for field in candidate_fields:
-            values = {str(row.get(field, '')).strip() for row in rows_data if str(row.get(field, '')).strip()}
-            hits = 0
-            for val in values:
-                if any((docx_normalize_label(val) == docx_normalize_label(lbl) or docx_normalize_label(val) in docx_normalize_label(lbl) or docx_normalize_label(lbl) in docx_normalize_label(val) for lbl in template_labels)):
-                    hits += 1
-            if hits > best_hits:
-                best_hits = hits
-                best_field = field
-        if best_field and best_hits > 0:
-            return best_field
-    preferred_names = ['城市', '地区', '区域', '部门', '单位', '项目', '类别', '区', '县']
-    normalized_map = {docx_normalize_label(f): f for f in candidate_fields}
-    for name in preferred_names:
-        key = normalized_map.get(docx_normalize_label(name))
-        if key:
-            return key
-    best_field = ''
-    best_score = -1
-    for field in candidate_fields:
-        values = [str(row.get(field, '')).strip() for row in rows_data if str(row.get(field, '')).strip()]
-        unique_count = len(set(values))
-        if unique_count <= 1:
-            continue
-        score = min(unique_count, 50)
-        if 2 <= unique_count <= max(2, len(rows_data) // 2) and score > best_score:
-            best_score = score
-            best_field = field
-    return best_field
+        for field, value in row.items():
+            key = normalize_header(value)
+            if key in labels:
+                hits.setdefault(field, set()).add(key)
+    best = max(map(len, hits.values()), default=0)
+    fields = [name for name, matches in hits.items() if len(matches) == best]
+    return fields[0] if len(fields) == 1 else ''
 
-def docx__group_rows_by_field(rows_data: docx_List[docx_Dict[str, docx_Any]], field_name: str) -> docx_Dict[str, docx_List[docx_Dict[str, docx_Any]]]:
-    grouped: docx_Dict[str, docx_List[docx_Dict[str, docx_Any]]] = {}
-    for row in rows_data or []:
-        if not isinstance(row, dict):
-            continue
-        key = str(row.get(field_name, '')).strip() if field_name else ''
-        if not key:
-            continue
-        grouped.setdefault(key, []).append(row)
-    return grouped
 
-def docx__label_match_score(left: str, right: str) -> int:
-    l = docx_normalize_label(left)
-    r = docx_normalize_label(right)
-    if not l or not r:
-        return -10 ** 9
-    if l == r:
-        return 1000
-    if l in r or r in l:
-        return 700 - abs(len(l) - len(r))
-    overlap = len(set(docx_re.findall('[A-Za-z0-9一-鿿]+', str(left))) & set(docx_re.findall('[A-Za-z0-9一-鿿]+', str(right))))
-    return overlap * 50
-
-def docx_build_docx_table_group_routes(rows_data: docx_List[docx_Dict[str, docx_Any]], doc) -> docx_Dict[str, docx_Any]:
+def docx_build_docx_table_group_routes(rows_data, doc):
     sections = docx_detect_docx_table_section_labels(doc)
-    group_field = docx_infer_docx_group_field(rows_data, sections)
-    grouped = docx__group_rows_by_field(rows_data, group_field) if group_field else {}
-    routes: docx_List[docx_Dict[str, docx_Any]] = []
-    used_groups = set()
-    if sections and grouped:
-        for section in sections:
-            table_index = section.get('table_index')
-            label = str(section.get('label', '')).strip()
-            best_group = ''
-            best_score = -10 ** 9
-            for group_name in grouped.keys():
-                if group_name in used_groups:
-                    continue
-                score = docx__label_match_score(group_name, label) if label else -10 ** 9
-                if score > best_score:
-                    best_score = score
-                    best_group = group_name
-            if best_group and best_score > 0:
-                routes.append({'table_index': table_index, 'label': label, 'group_name': best_group, 'row_count': len(grouped.get(best_group, [])), 'match_score': best_score})
-                used_groups.add(best_group)
-    unmatched_groups = [g for g in grouped.keys() if g not in used_groups]
-    return {'sections': sections, 'group_field': group_field, 'group_names': list(grouped.keys()), 'routes': routes, 'unmatched_groups': unmatched_groups}
+    field = docx_infer_docx_group_field(rows_data, sections)
+    if not field and any(s['label'] for s in sections):
+        columns = match_headers(['城市', '地区'], docx_union_row_columns(rows_data))
+        field = columns.get('城市') or columns.get('地区', '')
+    grouped = {}
+    if field:
+        for row in rows_data:
+            label = normalize_header(row.get(field))
+            if label:
+                grouped.setdefault(label, []).append(row)
+    labels = [normalize_header(s['label']) for s in sections]
+    routes = []
+    for section, label in zip(sections, labels):
+        if label in grouped and labels.count(label) == 1:
+            bucket = grouped[label]
+            routes.append({**section, 'group_name': bucket[0][field], 'row_count': len(bucket),
+                           'match_score': 1000})
+    return {'sections': sections, 'group_field': field, 'routes': routes,
+            'group_names': [bucket[0][field] for bucket in grouped.values()],
+            'unmatched_groups': [bucket[0][field] for key, bucket in grouped.items() if labels.count(key) != 1]}
 
-def docx_fill_rows_into_docx_tables_by_group(template_path: str, output_path: str, rows_data: docx_List[docx_Dict[str, docx_Any]]) -> docx_Dict[str, docx_Any]:
-    doc = docx_docx.Document(template_path)
-    diagnostics: docx_Dict[str, docx_Any] = {'mode': 'grouped_tables', 'group_field': '', 'sections': [], 'routes': [], 'written_tables': [], 'written_row_count': 0, 'write_hits': 0, 'table_count': len(doc.tables)}
-    if not rows_data:
-        doc.save(output_path)
-        diagnostics['error'] = 'no_rows'
-        return diagnostics
-    routing = docx_build_docx_table_group_routes(rows_data, doc)
-    diagnostics['group_field'] = routing.get('group_field', '')
-    diagnostics['sections'] = routing.get('sections', [])
-    diagnostics['routes'] = routing.get('routes', [])
-    diagnostics['group_names'] = routing.get('group_names', [])
-    diagnostics['unmatched_groups'] = routing.get('unmatched_groups', [])
-    group_field = routing.get('group_field', '')
-    routes = routing.get('routes', [])
-    if not group_field or not routes:
-        doc.save(output_path)
-        diagnostics['error'] = 'no_group_routing'
-        return diagnostics
-    grouped_rows = docx__group_rows_by_field(rows_data, group_field)
-    for route in routes:
-        table_index = route.get('table_index')
-        group_name = route.get('group_name', '')
-        if table_index is None or table_index >= len(doc.tables):
-            continue
-        bucket = grouped_rows.get(group_name, [])
-        if not bucket:
-            continue
-        table = doc.tables[table_index]
-        detected = docx_detect_best_docx_write_target(doc, bucket)
-        if detected.get('table_index') != table_index:
-            detected = {**detected, 'table_index': table_index}
-        column_mapping = detected.get('column_mapping', {}) or {}
-        header_row_index = detected.get('header_row_index')
-        mode = str(detected.get('mode', '') or '')
-        if not column_mapping:
-            continue
-        if mode == 'header' and header_row_index is not None:
-            docx__remove_docx_rows_after_header(table, header_row_index)
-            write_result = docx__write_docx_rows_by_column_mapping(table, column_mapping, bucket, start_row_index=None)
-        else:
-            first_writable_row = docx__find_first_writable_docx_row(table, 0)
-            write_result = docx__write_docx_rows_by_column_mapping(table, column_mapping, bucket, start_row_index=first_writable_row)
-        diagnostics['written_tables'].append({'table_index': table_index, 'group_name': group_name, 'label': route.get('label', ''), 'mode': mode, 'written_row_count': write_result.get('written_row_count', 0), 'write_hits': write_result.get('write_hits', 0), 'column_mapping': column_mapping})
-        diagnostics['written_row_count'] += write_result.get('written_row_count', 0)
-        diagnostics['write_hits'] += write_result.get('write_hits', 0)
-    doc.save(output_path)
-    return diagnostics
 
-def docx_fill_rows_into_docx_table_auto(template_path: str, output_path: str, rows_data: docx_List[docx_Dict[str, docx_Any]]) -> docx_Dict[str, docx_Any]:
-    doc = docx_docx.Document(template_path)
-    if not rows_data:
-        doc.save(output_path)
-        return {'table_index': None, 'header_row_index': None, 'headers': [], 'header_mapping': {}, 'column_mapping': {}, 'mode': 'no_rows', 'written_row_count': 0, 'write_hits': 0, 'table_count': len(doc.tables)}
-    detected = docx_detect_best_docx_write_target(doc, rows_data)
-    table_index = detected.get('table_index')
-    header_row_index = detected.get('header_row_index')
-    header_mapping = detected.get('header_mapping', {}) or {}
-    headers = detected.get('headers', []) or []
-    column_mapping = detected.get('column_mapping', {}) or {}
-    mode = str(detected.get('mode', '') or '')
-    if table_index is None or not column_mapping:
-        doc.save(output_path)
-        return {'table_index': None, 'header_row_index': header_row_index, 'headers': headers, 'header_mapping': header_mapping, 'column_mapping': column_mapping, 'mode': mode, 'written_row_count': 0, 'write_hits': 0, 'table_count': len(doc.tables), 'field_names': detected.get('field_names', [])}
-    table = doc.tables[table_index]
-    if mode == 'header' and header_row_index is not None:
-        docx__remove_docx_rows_after_header(table, header_row_index)
-        write_result = docx__write_docx_rows_by_column_mapping(table, column_mapping, rows_data, start_row_index=None)
-    else:
-        first_writable_row = docx__find_first_writable_docx_row(table, 0)
-        write_result = docx__write_docx_rows_by_column_mapping(table, column_mapping, rows_data, start_row_index=first_writable_row)
-    doc.save(output_path)
-    return {'table_index': table_index, 'header_row_index': header_row_index, 'headers': headers, 'header_mapping': header_mapping, 'column_mapping': column_mapping, 'mode': mode, 'written_row_count': write_result.get('written_row_count', 0), 'write_hits': write_result.get('write_hits', 0), 'table_count': len(doc.tables), 'field_names': detected.get('field_names', [])}
+def docx__fill_template_rows(doc, rows, stats, *, grouped=None):
+    # Evaluate each labelled table against its own columns, including reordered
+    # headers. Once groups are identified, never pour unmatched groups into it.
+    routing = docx_build_docx_table_group_routes(rows, doc) if grouped is not False else {}
+    field = routing.get('group_field')
+    if grouped or field:
+        for route in routing['routes']:
+            bucket = [row for row in rows if normalize_header(row.get(field)) == normalize_header(route['label'])]
+            table = doc.tables[route['table_index']]
+            target = word_template.detect_table(table, docx_union_row_columns(bucket))
+            if target:
+                word_template.write_rows(table, target, bucket, stats)
+        return {**routing, 'mode': 'grouped_tables'}
+    target = docx_detect_best_docx_write_target(doc, rows)
+    if target['table_index'] is not None:
+        word_template.write_rows(doc.tables[target['table_index']], target, rows, stats)
+    return target
+
+
+def docx__fill_table_file(template_path, output_path, rows_data, grouped):
+    doc = word_template.load_template(template_path)
+    stats = word_template.FillStats()
+    details = docx__fill_template_rows(doc, rows_data, stats, grouped=grouped)
+    if stats.hits:
+        word_template.save_template(doc, output_path)
+    return {**details, 'written_row_count': stats.rows, 'write_hits': stats.hits}
+
+
+def docx_fill_rows_into_docx_tables_by_group(template_path: str, output_path: str, rows_data: list) -> dict:
+    return docx__fill_table_file(template_path, output_path, rows_data, True)
+
+
+def docx_fill_rows_into_docx_table_auto(template_path: str, output_path: str, rows_data: list) -> dict:
+    return docx__fill_table_file(template_path, output_path, rows_data, False)
+
 
 def docx_fill_rows_into_template_by_ai_mapping(ws, rows_data: docx_List[docx_Dict[str, docx_Any]], template_headers: docx_List[str], template_header_row_index: int, engine_name: str) -> docx_Dict[str, docx_Any]:
     """Fill XLSX template rows while respecting pre-filled identity rows.
@@ -2231,40 +1913,17 @@ def docx_validate_parsed_result(data: dict) -> dict:
     return {'ok': False, 'message': 'No results found.', 'diagnostics': {'mode': data.get('mode', ''), 'row_count': len(rows), 'preview_row_count': len(preview_rows), 'field_count': len(fields), 'top_level_keys': list(data.keys())}}
 
 def docx__align_text_rows_to_template_headers(rows_data: docx_List[docx_Dict[str, docx_Any]], template_headers: docx_List[str]) -> docx_Tuple[docx_List[docx_Dict[str, docx_Any]], docx_Dict[str, str]]:
-    """Align text-document rows to template headers without adding another LLM call."""
-    rows = [row for row in (rows_data or []) if isinstance(row, dict)]
-    headers = [str(h).strip() for h in (template_headers or []) if str(h).strip()]
-    if not rows or not headers:
-        return (rows, {})
-    source_columns = docx_union_row_columns(rows)
-    mapping: docx_Dict[str, str] = {}
-    for header in headers:
-        if header in source_columns:
-            mapping[header] = header
-            continue
-        n_header = docx_normalize_label(header)
-        exact = next((src for src in source_columns if docx_normalize_label(src) == n_header), '')
-        if exact:
-            mapping[header] = exact
-            continue
-        candidates = []
-        for src in source_columns:
-            n_src = docx_normalize_label(src)
-            if not n_src or not n_header or docx_is_conflicting_label_match(header, src):
-                continue
-            if min(len(n_src), len(n_header)) >= 2 and (n_src in n_header or n_header in n_src):
-                candidates.append((abs(len(n_src) - len(n_header)), src))
-        mapping[header] = sorted(candidates, key=lambda x: x[0])[0][1] if candidates else ''
-
-    aligned_rows: docx_List[docx_Dict[str, docx_Any]] = []
-    for row in rows:
-        aligned: docx_Dict[str, docx_Any] = {}
-        for header in headers:
-            source_key = mapping.get(header, '')
-            aligned[header] = row.get(source_key, '') if source_key else ''
-        if any(str(v).strip() for v in aligned.values()):
-            aligned_rows.append(aligned)
-    return (aligned_rows, mapping)
+    """Keep unaligned columns and rows available for review and later export."""
+    rows = [row for row in rows_data or [] if isinstance(row, dict)]
+    headers = list(dict.fromkeys(str(h).strip() for h in template_headers or [] if str(h).strip()))
+    columns = list(dict.fromkeys(k for row in rows for k in row))
+    mapping = match_headers(headers, columns)
+    if not mapping:
+        return [], {}
+    remaining = [key for key in columns if key not in mapping.values()]
+    aligned = [{**{h: row.get(mapping.get(h), '') for h in headers},
+                **{k: row.get(k, '') for k in remaining}} for row in rows]
+    return aligned, mapping
 
 def docx_parse_excel_with_llm(excel_payload: docx_Dict[str, docx_Any], filename: str, engine_name: str, user_requirement: str, template_headers: docx_List[str], template_header_to_standard: docx_Dict[str, str]) -> docx_Dict[str, docx_Any]:
     """
@@ -2307,13 +1966,28 @@ async def docx_upload_file(file: docx_UploadFile=docx_File(...), db: docx_Sessio
         task_id = sources[0][0]
     return {'message': 'File uploaded and saved.', 'task_id': task_id}
 
+def docx_parse_background_tasks(background_tasks, template_path):
+    if not template_path or not template_path.lower().endswith('.xlsx'):
+        return storage.parse_background_tasks(background_tasks, template_path, docx_safe_remove_file)
+    # Capture the key before cleanup, while the file's metadata is available.
+    key = docx__file_cache_key(template_path, 'headers_only')
+
+    def release_template(path):
+        with docx__TEMPLATE_CACHE_LOCK:
+            docx__TEMPLATE_CACHE.pop(key, None)
+        return docx_safe_remove_file(path)
+
+    return storage.parse_background_tasks(background_tasks, template_path, release_template)
+
+
 @docx_app.post('/llm/parse/batch')
 async def docx_batch_parse_documents(background_tasks: docx_BackgroundTasks, files: docx_List[docx_UploadFile]=docx_File(...), model: str=docx_Form('DeepSeek'), user_requirement: str=docx_Form('请智能提取文档中的核心实体要素'), template_file: docx_UploadFile=docx_File(None), db: docx_Session=docx_Depends(docx_get_db)):
     engine_name = _a23_resolve_backend_engine(model)
     response_tasks = []
     with storage.store_sources(files, template_file) as (sources, shared_template_path):
+        readers = docx_parse_background_tasks(background_tasks, shared_template_path)
         for task_id, name, path in sources:
-            background_tasks.add_task(docx_background_parse_task, task_id, path, engine_name, user_requirement, shared_template_path)
+            readers.add_task(docx_background_parse_task, task_id, path, engine_name, user_requirement, shared_template_path)
             response_tasks.append({'task_id': task_id, 'filename': name})
         create_parse_tasks(db, sources, 'processing', result_json='')
     return {'message': f'Files received and queued for processing: {len(files)}.', 'tasks': response_tasks}
@@ -2367,7 +2041,7 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
                     return
                 docx_attach_trace_bundle_to_result(final_result, file_path, filename)
                 if update_task(db, task_id, 'parsed', task_result_json(final_result, engine_name), unless_cancelled=True):
-                    docx_cleanup_uploaded_files_for_task(task_id, file_path=file_path, template_path=template_path)
+                    docx_cleanup_uploaded_files_for_task(task_id, file_path=file_path)
                 return
             if docx_is_task_cancelled(db, task_id):
                 return
@@ -2430,7 +2104,7 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
                     aligned_rows, text_header_map = docx__align_text_rows_to_template_headers(filtered_rows, template_headers)
                     if aligned_rows:
                         final_result['rows'] = aligned_rows
-                        final_result['columns'] = template_headers
+                        final_result['columns'] = docx_union_row_columns(aligned_rows)
                         final_result['template_headers'] = template_headers
                         final_result['template_header_map'] = text_header_map
                 final_result['source_file_type'] = 'text_document'
@@ -2456,7 +2130,7 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
         storage.write_debug_raw(task_id, final_result, engine_name)
         saved = update_task(db, task_id, 'parsed', task_result_json(final_result, engine_name), unless_cancelled=True)
         if saved:
-            docx_cleanup_uploaded_files_for_task(task_id, file_path=file_path, template_path=template_path)
+            docx_cleanup_uploaded_files_for_task(task_id, file_path=file_path)
     except Exception as exc:
         db.rollback()
         try:
@@ -2482,11 +2156,12 @@ async def docx_parse_document(background_tasks: docx_BackgroundTasks, task_id: s
         prefix = f'template_{task_id}_{docx_uuid.uuid4().hex[:8]}'
         template_path = storage.save_upload(template_file, prefix, storage.PARSE_TEMPLATE_TYPES)
     try:
+        readers = docx_parse_background_tasks(background_tasks, template_path)
+        readers.add_task(docx_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path)
         update_task(db, task_id, 'processing')
     except Exception:
         docx_safe_remove_file(template_path)
         raise
-    background_tasks.add_task(docx_background_parse_task, task_id, source_path, engine_name, user_requirement, template_path)
     return {'message': 'Task queued for processing.', 'task_id': task_id, 'status': 'processing'}
 
 @docx_app.get('/task/{task_id}/result')
@@ -2598,52 +2273,39 @@ async def docx_batch_export_excel(task_ids: str, db: docx_Session=docx_Depends(d
 
 @docx_app.post('/autofill')
 async def docx_auto_fill_template(task_id: str=docx_Form(...), template_file: docx_UploadFile=docx_File(...), db: docx_Session=docx_Depends(docx_get_db)):
-    task = db.query(docx_ParseTask).filter(docx_ParseTask.task_id == task_id).first()
-    if not task or not task.result_json:
-        raise docx_HTTPException(status_code=404, detail='Task not found or results not ready.')
-    saved_data = docx_json.loads(task.result_json)
     name = storage.safe_filename(template_file.filename)
-    prefix = f'temp_{task_id}_{docx_uuid.uuid4().hex[:8]}'
-    user_template_path = storage.save_upload(template_file, prefix, storage.TEMPLATE_TYPES)
+    if name.lower().endswith('.xlsx'):
+        return await _excel_shared.excel_auto_fill_template(task_id=task_id, template_file=template_file, db=db)
+    storage.validate_upload(template_file, {'.docx'})
+    task = db.get(docx_ParseTask, task_id)
+    if not task or not task.result_json:
+        raise docx_HTTPException(404, 'Task not found or results not ready.')
+    if task.status not in {'parsed', 'completed'}:
+        raise docx_HTTPException(409, word_template.INVALID_DATA)
+    rows_mode, rows, count = word_template.read_data(
+        task.result_json, docx_get_full_rows_or_error, docx_apply_requirement_filters)
+    # Reading the upload stream directly avoids staging a second template file.
+    doc = word_template.load_template(template_file.file)
+    stats = word_template.FillStats()
     try:
-        ext = docx_os.path.splitext(name)[1].lower()
-        output_filename = f'{task_id}_Filled_{name}'
-        output_path = str(storage.history_path(output_filename))
-        if ext == '.xlsx':
-            if saved_data.get('mode') == 'rows':
-                rows_data = docx_get_full_rows_or_error(saved_data)
-                fill_payload = dict(saved_data)
-                fill_payload['rows'] = rows_data
-                fill_result = docx_autofill_excel_flex(user_template_path, output_path, fill_payload, engine_name='DeepSeek')
-            else:
-                fields = saved_data.get('fields', {})
-                flat_data = {k: v.get('value', '') if isinstance(v, dict) else v for k, v in fields.items()}
-                fill_result = docx_autofill_excel_flex(user_template_path, output_path, {'mode': 'fields', 'flat_data': flat_data, 'user_requirement': saved_data.get('user_requirement', ''), 'format_instructions': saved_data.get('format_instructions')}, engine_name='DeepSeek')
-            if fill_result['placeholder_hits'] == 0 and fill_result['header_hits'] == 0:
-                raise docx_HTTPException(status_code=400, detail={'message': 'No placeholders or matching column headers found in the template.', 'diagnostics': fill_result})
-        elif ext == '.docx':
-            if saved_data.get('mode') == 'rows':
-                rows_data = docx_get_full_rows_or_error(saved_data)
-                filtered_rows, requirement_diag = docx_apply_requirement_filters(rows_data, saved_data.get('user_requirement', '') if isinstance(saved_data, dict) else '')
-                effective_rows = filtered_rows if filtered_rows else rows_data
-                fill_result = docx_fill_rows_into_docx_tables_by_group(user_template_path, output_path, effective_rows)
-                fill_result['requirement_filtering'] = requirement_diag
-                if fill_result.get('write_hits', 0) == 0:
-                    fill_result = docx_fill_rows_into_docx_table_auto(user_template_path, output_path, effective_rows)
-                    fill_result['requirement_filtering'] = requirement_diag
-                if fill_result.get('write_hits', 0) == 0:
-                    raise docx_HTTPException(status_code=400, detail={'message': 'No writable table found in the DOCX template, or the template sections could not be matched to the data groups.', 'diagnostics': fill_result})
-            else:
-                fields = saved_data.get('fields', {})
-                flat_data = {k: v.get('value', '') if isinstance(v, dict) else v for k, v in fields.items()}
-                replace_hits = docx_replace_docx_placeholders(user_template_path, output_path, flat_data)
-                if replace_hits == 0:
-                    raise docx_HTTPException(status_code=400, detail='No {field} placeholders found in the DOCX template.')
+        if rows_mode:
+            docx__fill_template_rows(doc, rows, stats)
+            if not stats.hits and len(rows) == 1 and not doc.tables:
+                word_template.fill_fields(doc, rows[0], stats)
         else:
-            raise docx_HTTPException(status_code=400, detail='Select an .xlsx or .docx template.')
-    finally:
-        docx_safe_remove_file(user_template_path)
-    return {'message': 'Template filled successfully.', 'download_url': f'/download/{output_filename}'}
+            word_template.fill_fields(doc, rows[0], stats)
+            if not stats.hits and not stats.expected and doc.tables:
+                docx__fill_template_rows(doc, rows, stats)
+    except docx_HTTPException:
+        raise
+    except (ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError, RecursionError):
+        raise docx_HTTPException(422, word_template.UNREADABLE) from None
+    if not stats.hits:
+        raise docx_HTTPException(400, word_template.NO_MATCH)
+    output_filename = f'{task_id}_Filled_{docx_uuid.uuid4().hex[:8]}_{name}'
+    word_template.save_template(doc, storage.history_path(output_filename))
+    return {'message': 'Template filled successfully.', 'download_url': f'/download/{output_filename}',
+            'fill_summary': stats.summary(count)}
 
 @docx_app.post('/autofill/batch')
 async def docx_batch_auto_fill_template(task_ids: str=docx_Form(...), template_file: docx_UploadFile=docx_File(...), db: docx_Session=docx_Depends(docx_get_db)):

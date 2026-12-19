@@ -350,11 +350,20 @@ class SecurityRegressionTests(unittest.TestCase):
         from backend.embedded import pdf_backend
         data = [("files", ("one.csv", b"a,b")), ("files", ("two.txt", b"two")),
                 ("template_file", ("guide.pdf", b"%PDF-1.4\n%%EOF", "application/pdf"))]
-        with patch.object(pdf_backend, "pdf_background_parse_task", return_value=None) as background:
+        templates = []
+
+        def read_template(task_id, path, engine, requirement, template_path):
+            template = Path(template_path)
+            self.assertEqual(template.read_bytes(), b"%PDF-1.4\n%%EOF")
+            templates.append(template)
+
+        with patch.object(pdf_backend, "pdf_background_parse_task", side_effect=read_template) as background:
             result = self.client.post("/llm/parse/batch", files=data)
         self.assertEqual(result.status_code, 200)
         self.assertEqual(background.call_count, 2)
-        self.assertEqual(len(list(self.files.glob("batch_template_*_guide.pdf"))), 1)
+        self.assertEqual(templates[0], templates[1])
+        self.assertFalse(templates[0].exists())
+        self.assertEqual(list(self.files.glob("batch_template_*_guide.pdf")), [])
         task_id = result.json()["tasks"][0]["task_id"]
         saved = self.client.post("/save", json={"task_id": task_id, "mode": "rows", "columns": ["项目"], "rows": [{"项目": "样本"}]})
         self.assertEqual(saved.status_code, 200)

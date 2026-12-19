@@ -36,6 +36,11 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
 
+def _naive_utc_now():
+    """Keep the UTC convention of the existing timezone-naive DateTime column."""
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
 class ParseTask(Base):
     __tablename__ = "parse_tasks"
 
@@ -44,7 +49,7 @@ class ParseTask(Base):
     file_path = Column(String)
     status = Column(String, default="processing")
     result_json = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=_naive_utc_now)
 
 
 class BatchResult(Base):
