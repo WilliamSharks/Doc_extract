@@ -34,6 +34,8 @@ class LocalHttpSmokeTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {
             "HISTORY_FILE_DIR": str(history), "A23_MAX_CONCURRENT_TASKS": "1",
             "A23_STORAGE_RETENTION_DAYS": "40", "A23_TEMP_RETENTION_HOURS": "8",
+            "A23_DRAFT_RETENTION_DAYS": "11", "A23_DRAFT_CAPACITY_KIB": "512",
+            "A23_RESULT_PAGE_SIZE": "100",
             "A23_DAILY_REQUEST_BUDGET": "5", "A23_DAILY_TOKEN_BUDGET": "0",
             "A23_BUDGET_WARNING_PERCENT": "60",
             "A23_MODEL_MAX_RETRIES": "0", "A23_MODEL_MIN_INTERVAL_MS": "0",

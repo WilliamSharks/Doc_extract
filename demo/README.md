@@ -128,11 +128,15 @@ Recent operations include successful, blocked and failed compactions. The report
 - Source lookup pages large result tables. Searching can locate a row on a different page. Exports use the full selected results.
 - Check partial export notices for skipped files and their reasons. Template fills also report omitted records, missing fields, and protected values. If an export fails, correct the mapping or template and retry the export from the completed results.
 
-### Preview large results
+### Preview and edit large results
 
 For results over 300 rows or fields, 6,000 cells or 1 MiB of saved JSON, the browser requests a read-only first page. Select a file, jump to a page or move across wide tables in groups of 20 columns. **Compare saved versions** loads differences on demand. **Export full results**, template mapping and template downloads use complete saved results even when only one page is visible.
 
-Set `A23_RESULT_PAGE_SIZE` to 10–200 rows or fields before starting the service. The default is 100, including when the setting is invalid. If the file changes while you browse, choose **Load latest version**. **Edit and review all results**, source lookup and opening a filled template for editing load the complete results for all files. Allow extra time and memory for this step.
+Set `A23_RESULT_PAGE_SIZE` to 10–200 rows or fields before starting the service. The default is 100, including when the setting is invalid.
+
+1. Choose **Edit by page** and click a value. Orange highlights show unsaved edits. Changing pages or files keeps the edits in memory. Extra columns marked with an asterisk remain outside the declared export columns.
+2. Choose **Save changes across pages** to submit only the changed cells across the batch. The service reopens the affected rows for review. Other review decisions stay in place. If another editor saved changes, compare and merge your edits. When you have no edits to that file, choose **Load latest version**.
+3. Choose **Load full results** for global quality checks, row and column changes or AI editing. The browser asks to save outstanding edits first. Source lookup and opening a filled template for editing also load complete results for all files. Allow extra time and memory for this step.
 
 ### Review extracted results
 
@@ -154,7 +158,14 @@ Checks flag empty detail rows, later copies of an identical row, missing core va
 
 The editor automatically saves changed values and review decisions in this browser after a short pause. Drafts are separate for each service, task, base version and editing session. On reopening the task, choose **Restore draft** to inspect unsaved edits or **Discard draft** to remove the selected copy. A matching draft stays local until you save. A successful save clears that copy and keeps newer edits made during the request. Edits in other tabs remain separate.
 
-Drafts can contain sensitive business values in plain text. Use a trusted browser profile. Clearing site data deletes local drafts. If storage is unavailable or full, the page warns you to save to the server. Layout changes, formatting, AI changes to table structure and filled templates require a separate file. Local drafts do not affect downloads.
+On a large result, choose **Edit by page** to recover value changes across pages. Use **Load full results** for drafts containing review decisions or a different review rule set. Layout changes, formatting, AI changes to table structure and filled templates require a separate file. Local drafts do not affect downloads.
+
+**Manage local drafts** shows the task ID, base version, last update, expiry and size of each draft for this service in the current browser. You can delete the selected draft, expired drafts or all drafts for this service. Each action requires confirmation. Deleting a draft leaves current page edits and server results intact. Further edits can create a new draft.
+
+* `A23_DRAFT_RETENTION_DAYS` sets the number of days without updates before a draft is marked expired (1–365, default 30). Expired drafts remain recoverable until deleted.
+* `A23_DRAFT_CAPACITY_KIB` sets a per-service limit (256–4096 KiB, default 4096). Usage counts UTF-16 keys and values, including expired and damaged entries. At 80% the editor recommends cleanup. A write over the limit leaves existing copies intact. Invalid settings use the defaults.
+
+Drafts can contain sensitive business values in plain text. Use a trusted browser profile and delete unneeded drafts. Clearing site data deletes local drafts. Browser quotas can be lower than the configured limit. If storage is unavailable or full, save to the server before leaving the page.
 
 If the server has a newer version, the service compares your edits with the saved base and current values. Cells edited differently by both sides require a choice. Select **Keep local** or **Use server** for each cell, or set all choices together and adjust exceptions. **Merge and save choices** keeps independent changes and checks versions again. An intervening save requires another comparison. Review any affected rows. An expired base or incompatible layout prevents a safe merge and leaves the draft available.
 

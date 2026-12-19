@@ -2970,7 +2970,10 @@ test('field revisions preserve evidence, original viewer escapes values and rest
   const calls = [];
   revisionPage(p, async (url, options) => {
     calls.push(new URL(url).pathname+new URL(url).search);
-    if (!options) return original;
+    if (url.endsWith('/result?original=true')) {
+      assert.equal(options.headers['X-A23-Preview'],'full');
+      return original;
+    }
     const item = JSON.parse(options.body).items[0];
     if (url.endsWith('/restore')) assert.deepEqual(item,{task_id:'one',version:1});
     else {
@@ -3545,6 +3548,319 @@ test('a delayed merge plan cannot overwrite fresh input and unconfirmed choices 
   assert.equal(p.evaluate('revisionMerge.active()'),false);
   assert.equal(p.rows[0].cells[1].textContent,'9');
   assert.equal(draftItems(p.local).length,1);
+});
+
+function typePageValue(p, row, field, text) {
+  const grid = p.field('resultPageGrid');
+  grid.dataset.pageCell = row+':'+field;
+  grid.textContent = text;
+  grid.dispatchEvent(new Event('input'));
+}
+
+async function acknowledgePages(p) {
+  const {options,body} = p.requests[0];
+  assert.equal(options.headers['X-A23-Preview'],'1');
+  const {items} = JSON.parse(body);
+  await p.reply('/results/revisions',{items:items.map(({task_id,version,rules_key}) =>
+    ({task_id,revision:{version:version+1,rules_key,has_original:true}}))});
+  return items;
+}
+
+test('page editor overlays only changed cells, aggregates absolute offsets, saves and exports without loading the full table',async()=>{
+  const p = await serverPreview();
+  const first = pagedRows();
+  first.revision.rules_key='orders';
+  await p.reply('/task/one/result',first);
+  await p.click('resultPageEdit');
+  assert.match(p.grid(),/contenteditable="plaintext-only".*data-page-cell="1:Name"/);
+  assert.equal(p.evaluate('resultPager.edit(304,"Name","offscreen")'),false);
+  assert.equal(p.evaluate('resultPager.edit(0,"missing","unknown")'),false);
+  typePageValue(p,1,'Name','<local>');
+  typePageValue(p,1,'Amount','102');
+  typePageValue(p,1,'Amount','1');
+  assert.equal(p.field('resultPageGrid').dataset.edited,undefined);
+  await p.click('resultPageNext');
+  assert.ok(p.field('resultPageSave').disabled);
+  assert.equal(p.evaluate('resultPager.edit(1,"Name","too late")'),false);
+  await p.reply('/task/one/result/page',pagedRows(10));
+  typePageValue(p,15,'Amount','1015');
+  typePageValue(p,15,'result_page','');
+  await p.click('resultPagePrev');
+  assert.match(p.grid(),/data-edited="1">&lt;local&gt;/);
+  p.select('languageSelect','zh');
+  assert.match(p.field('resultPageChanges').textContent,/1 个文件共 3 格未保存/);
+  p.evaluate('revisionDrafts.flush()');
+  const [draft]=draftItems(p.local);
+  assert.deepEqual(draft,{task_id:'one',version:2,rules_key:'orders',changes:[
+    {row:1,field:'Name',value:'<local>'},{row:15,field:'Amount',value:'1015'},
+    {row:15,field:'result_page',value:''}],review_delta:{confirmed:[],pending:[1,15],cleared:[]}});
+  await p.click('resultPageSave');
+  assert.equal(p.evaluate('resultPager.edit(1,"Name","during save")'),false);
+  assert.ok(p.field('resultPageGrid').inert);
+  assert.deepEqual(await acknowledgePages(p),[draft]);
+  assert.deepEqual(draftItems(p.local),[]);
+  assert.equal(p.evaluate('resultRevisions.dirty()'),false);
+  assert.equal(p.evaluate('currentResults[0].result.rows.length'),10);
+  assert.equal(p.evaluate('activeRun.jobs[0].result.usage.total_tokens'),26);
+  assert.equal(p.evaluate('resultPager.version()'),3);
+  assert.match(p.grid(),/&lt;local&gt;/);
+  assert.doesNotMatch(p.grid(),/data-edited/);
+  await p.click('resultPageNext');
+  assert.equal(p.requests[0].searchParams.get('version'),'3');
+  await p.reply('/task/one/result/page',pagedRows(10,{version:3}));
+  await p.click('resultPageExport');
+  assert.equal(p.downloads[0].searchParams.get('task_id'),'one');
+  assert.equal(p.requests.length,0);
+  assert.equal(p.evaluate('currentRowData.length'),0);
+});
+
+test('page editor restores a last-page draft on demand, clears a reverted value and keeps edits on save failure',async()=>{
+  const p=await serverPreview(['one'],{draft:true});
+  await p.reply('/task/one/result',pagedRows());
+  await p.click('resultPageEdit');
+  assert.equal(p.evaluate('revisionDrafts.pending()'),true);
+  await p.click('revisionDraftRestore');
+  assert.deepEqual(Object.fromEntries(p.requests[0].searchParams),{offset:'300',limit:'10',version:'2'});
+  await p.reply('/task/one/result/page',pagedRows(300));
+  assert.match(p.grid(),/draft text/);
+  assert.equal(p.evaluate('revisionDrafts.pending()'),false);
+  assert.equal(draftItems(p.local).length,1);
+  typePageValue(p,304,'Name','<City 304>');
+  p.evaluate('revisionDrafts.flush()');
+  assert.deepEqual(draftItems(p.local),[]);
+  assert.equal(p.evaluate('resultRevisions.dirty()'),false);
+  typePageValue(p,304,'Name','Keep this');
+  await p.click('resultPageSave');
+  await p.reply('/results/revisions',new Error('Offline'));
+  assert.match(p.field('revisionStatus').textContent,/Could not save/);
+  assert.equal(draftItems(p.local)[0].changes[0].value,'Keep this');
+  assert.ok(p.evaluate('resultRevisions.dirty()'));
+  assert.equal(p.field('resultPageGrid').inert,false);
+  await p.click('resultPageSave');
+  await acknowledgePages(p);
+  assert.match(p.grid(),/Keep this/);
+  assert.deepEqual(draftItems(p.local),[]);
+  assert.equal(p.requests.length,0);
+});
+
+test('page editor saves mixed batch coordinates including integer-like vertical fields and small local files',async()=>{
+  const p=await serverPreview(['one','vertical','small']);
+  await p.reply('/task/one/result',pagedRows());
+  const vertical={mode:'fields',status:'completed',fields:{'10':{value:'ten'},'2':false},
+    columns:['10','2'],result_page:{offset:0,limit:2,total:4,version:0}};
+  await p.reply('/task/vertical/result',vertical);
+  await p.reply('/task/small/result',{mode:'rows',status:'parsed',rows:[{Part:'abc'}]});
+  await p.click('resultPageEdit');
+  typePageValue(p,3,'Amount','103');
+  p.select('resultPageFile','1');
+  assert.match(p.grid(),/data-page-cell="0:10">ten.*data-page-cell="1:2">false/);
+  typePageValue(p,0,'10','TEN');
+  await p.click('resultPageNext');
+  await p.reply('/task/vertical/result/page',{...vertical,fields:{X:'x',Y:null},columns:['X','Y'],
+    result_page:{...vertical.result_page,offset:2}});
+  typePageValue(p,3,'Y','why');
+  p.select('resultPageFile','2');
+  typePageValue(p,0,'Part','ABC');
+  p.select('resultPageFile','1');
+  assert.match(p.grid(),/TEN/);
+  await p.click('resultPageSave');
+  const items=await acknowledgePages(p);
+  assert.deepEqual(items.map(({task_id,version,changes})=>[task_id,version,changes]),[
+    ['one',2,[{row:3,field:'Amount',value:'103'}]],
+    ['vertical',0,[{row:0,field:'10',value:'TEN'},{row:3,field:'Y',value:'why'}]],
+    ['small',0,[{row:0,field:'Part',value:'ABC'}]]
+  ]);
+  assert.match(p.grid(),/TEN/);
+  assert.equal(p.evaluate('currentResults[1].result.fields["10"].value'),'TEN');
+  assert.equal(p.evaluate('Object.keys(currentResults[1].result.fields).length'),2);
+  p.select('resultPageFile','2');
+  assert.match(p.grid(),/ABC/);
+  assert.equal(p.requests.length,0);
+});
+
+test('page editor retains edits on a stale page and rebases only first and visible windows with per-cell choices',async()=>{
+  const p=await serverPreview();
+  await p.reply('/task/one/result',pagedRows());
+  await p.click('resultPageEdit');
+  typePageValue(p,0,'Name','mine');
+  typePageValue(p,0,'Amount','44');
+  await p.click('resultPageNext');
+  await p.reply('/task/one/result/page',pagedRows(10));
+  typePageValue(p,12,'Amount','99');
+  await p.click('resultPageNext');
+  const stale=()=>Object.assign(new Error('version changed'),{status:409});
+  await p.reply('/task/one/result/page',stale());
+  assert.match(p.field('resultPageStatus').textContent,/Save to compare/);
+  assert.equal(p.field('resultPageSave').disabled,false);
+  await p.click('resultPageSave');
+  const draft=JSON.parse(p.requests[0].body).items[0];
+  await p.reply('/results/revisions',stale());
+  const plan=conflictPlan(draft,3);
+  plan.changes=[draft.changes[2]];
+  await p.reply('/results/revisions/plan',{items:[plan]});
+  await p.click('revisionMergeServer');
+  p.field('revisionMergeCells').dataset={choice:'local',cellIndex:'1'};
+  await p.click('revisionMergeCells');
+  await p.click('revisionMergeApply');
+  assert.deepEqual(Object.fromEntries(p.requests[0].searchParams),{offset:'0',limit:'10',version:'3'});
+  const latest=pagedRows(0,{version:3});
+  latest.rows[0]={Name:'<server>',Amount:'15'};
+  await p.reply('/task/one/result/page',latest);
+  assert.equal(p.requests[0].searchParams.get('offset'),'10');
+  const second=pagedRows(10,{version:3});
+  second.rows[2].Name='remote only';
+  await p.reply('/task/one/result/page',second);
+  const [merged]=await acknowledgePages(p);
+  assert.equal(merged.version,3);
+  assert.deepEqual(merged.changes,[{row:12,field:'Amount',value:'99'},{row:0,field:'Amount',value:'44'}]);
+  assert.match(p.grid(),/remote only.*>99</);
+  assert.equal(p.evaluate('resultPager.version()'),4);
+  assert.equal(p.evaluate('revisionMerge.active() || resultRevisions.dirty()'),false);
+  await p.click('resultPagePrev');
+  assert.match(p.grid(),/&lt;server&gt;.*>44</);
+  assert.equal(p.requests.length,0);
+  assert.deepEqual(draftItems(p.local),[]);
+});
+
+test('page editor requires a successful save before explicitly switching to global review',async()=>{
+  const p=await serverPreview();
+  await p.reply('/task/one/result',pagedRows());
+  await p.click('resultPageEdit');
+  typePageValue(p,2,'Name','updated');
+  p.evaluate('window').confirm=()=>false;
+  await p.click('resultPageFull');
+  assert.equal(p.requests.length,0);
+  assert.equal(p.evaluate('resultRevisions.dirty()'),true);
+  p.evaluate('window').confirm=()=>true;
+  await p.click('resultPageFull');
+  await acknowledgePages(p);
+  const full=pagedRows(0,{version:3,full:true});
+  full.rows[2].Name='updated';
+  await p.reply('/task/one/result',full);
+  assert.ok(p.evaluate('qualityReview.paged()'));
+  assert.equal(p.evaluate('currentRowData.length'),305);
+  assert.equal(p.evaluate('resultPager.active()'),false);
+  assert.ok(!p.field('previewPanel').classes.has('page-editing'));
+  assert.deepEqual(draftItems(p.local),[]);
+});
+
+test('old full-review decisions cannot be silently submitted by the page editor, even when the base is stale',async()=>{
+  for (const version of [2,3]) {
+    const p=await serverPreview(['one'],{draft:true});
+    const key=draftPrefix+'one:2:writer';
+    const draft=JSON.parse(p.local.getItem(key));
+    draft.item.confirmed=[0];
+    p.local.setItem(key,JSON.stringify(draft));
+    await p.reply('/task/one/result',pagedRows(0,{version}));
+    await p.click('resultPageEdit');
+    await p.click('revisionDraftRestore');
+    assert.match(p.field('revisionStatus').textContent,/Load full results/);
+    p.select('languageSelect','zh');
+    assert.match(p.field('revisionStatus').textContent,/加载完整结果/);
+    assert.deepEqual(draftItems(p.local),[draft.item]);
+    assert.equal(p.evaluate('resultRevisions.dirty()'),false);
+    assert.equal(p.requests.length,0);
+  }
+});
+
+test('page editor rechecks a stale draft after another race, then can accept all server values without any write',async()=>{
+  const p=await serverPreview(['one'],{draft:true});
+  const key=draftPrefix+'one:2:writer';
+  const draft=JSON.parse(p.local.getItem(key));
+  draft.item.changes[0].row=0;
+  draft.item.pending=[0];
+  p.local.setItem(key,JSON.stringify(draft));
+  await p.reply('/task/one/result',pagedRows(0,{version:3}));
+  await p.click('resultPageEdit');
+  await p.click('revisionDraftRestore');
+  for (const version of [3,4]) {
+    const item=JSON.parse(p.requests[0].body).items[0];
+    assert.equal(item.confirmed,undefined);
+    assert.deepEqual(item.review_delta.pending,[0]);
+    await p.reply('/results/revisions/plan',{items:[conflictPlan(item,version)]});
+    assert.equal(p.field('revisionMergeApply').disabled,true);
+    await p.click('revisionMergeServer');
+    await p.click('revisionMergeApply');
+    assert.equal(p.requests[0].searchParams.get('version'),String(version));
+    if (version===3) {
+      await p.reply('/task/one/result/page',Object.assign(new Error('changed again'),{status:409}));
+      assert.equal(draftItems(p.local).length,1);
+    } else {
+      const latest=pagedRows(0,{version});
+      latest.rows[0].Name='<server>';
+      await p.reply('/task/one/result/page',latest);
+    }
+  }
+  assert.match(p.grid(),/&lt;server&gt;/);
+  assert.equal(p.evaluate('resultPager.version()'),4);
+  assert.equal(p.requests.length,0);
+  assert.deepEqual(draftItems(p.local),[]);
+  assert.match(p.field('revisionStatus').textContent,/No extra revision/);
+});
+
+test('numeric field order and review coordinates survive switching from server pages to the full editor',async()=>{
+  const p=await serverPreview();
+  const first={mode:'fields',status:'completed',columns:['Name','10'],fields:{Name:'first','10':'second'},
+    result_page:{offset:0,limit:2,total:3,version:0}};
+  await p.reply('/task/one/result',first);
+  await p.click('resultPageEdit');
+  typePageValue(p,1,'10','changed');
+  await p.click('resultPageSave');
+  const [saved]=await acknowledgePages(p);
+  assert.deepEqual(saved.changes,[{row:1,field:'10',value:'changed'}]);
+  await p.click('resultPageFull');
+  assert.equal(p.requests[0].options.headers['X-A23-Preview'],'full');
+  await p.reply('/task/one/result',{mode:'fields',status:'completed',fields:{Name:'first','2':'third','10':'changed'},
+    columns:['Name','10','2'],revision:{version:1,confirmed:[2],pending:[1]}});
+  assert.equal(p.evaluate('resultQuality.records(currentResults).map(r=>r.schema[0].name).join(",")'),'Name,10,2');
+  assert.equal(p.evaluate('normalizeTaskResult("one",currentResults[0].result).map(c=>c.field).join(",")'),'Name,10,2');
+});
+
+test('extra columns remain marked and a page edit is committed before template download, without a full read',async()=>{
+  const p=await serverPreview(['one'],{template:true});
+  await p.reply('/task/one/result',{...pagedRows(),declared_column_count:2});
+  assert.match(p.grid(),/result_page \*/);
+  assert.ok(!p.field('resultPageExtra').classes.has('hidden'));
+  await p.click('resultPageEdit');
+  typePageValue(p,2,'Name','edit before fill');
+  p.evaluate('window').confirm=()=>true;
+  await confirmTemplate(p);
+  const [item]=await acknowledgePages(p);
+  assert.deepEqual(item.changes,[{row:2,field:'Name',value:'edit before fill'}]);
+  assert.equal(p.requests[0].body.get('task_id'),'one');
+  await p.reply('/autofill',{download_url:'/download/new.xlsx'});
+  assert.equal(p.downloads[0].pathname,'/download/new.xlsx');
+  assert.equal(p.requests.length,0);
+  assert.equal(p.evaluate('currentRowData.length'),0);
+});
+
+test('field draft recovery validates each touched window once and retains its original copy on a read error',async()=>{
+  const p=await serverPreview(['one'],{draft:true});
+  const key=draftPrefix+'one:2:writer';
+  const draft=JSON.parse(p.local.getItem(key));
+  draft.item.changes=[{row:3,field:'10',value:'ten'},{row:4,field:'2',value:'two'}];
+  draft.item.pending=[3,4];
+  p.local.setItem(key,JSON.stringify(draft));
+  const fieldsPage=(offset, columns)=>({mode:'fields',status:'completed',columns,
+    fields:Object.fromEntries(columns.map(c=>[c,null])),revision:{version:2},
+    result_page:{offset,limit:2,total:5,version:2}});
+  await p.reply('/task/one/result',fieldsPage(0,['A','B']));
+  await p.click('resultPageEdit');
+  await p.click('revisionDraftRestore');
+  await p.reply('/task/one/result/page',new Error('offline'));
+  assert.equal(p.local.getItem(key),JSON.stringify(draft));
+  assert.ok(!p.evaluate('resultRevisions.dirty()'));
+  assert.match(p.grid(),/0:A/);
+  await p.click('revisionDraftRestore');
+  assert.equal(p.requests[0].searchParams.get('offset'),'2');
+  await p.reply('/task/one/result/page',fieldsPage(2,['C','10']));
+  assert.equal(p.requests[0].searchParams.get('offset'),'4');
+  await p.reply('/task/one/result/page',fieldsPage(4,['2']));
+  assert.equal(p.requests.length,0);
+  assert.match(p.grid(),/3:10" data-edited="1">ten/);
+  await p.click('resultPageSave');
+  assert.deepEqual((await acknowledgePages(p))[0].changes,draft.item.changes);
+  assert.equal(p.local.getItem(key),null);
 });
 
 test('server messages and location labels switch between English and Chinese', async () => {
@@ -4257,7 +4573,7 @@ test('server preview submits only task IDs for template mapping and download wit
   assert.equal(p.downloads[0].pathname,'/download/filled.xlsx');
 });
 
-test('server preview advertises local drafts but defers restoration until the full results are available', async () => {
+test('server preview advertises local drafts and can defer restoration until global review', async () => {
   const p = await serverPreview(['one'],{draft:true});
   await p.reply('/task/one/result',pagedRows());
   assert.ok(!p.field('resultPageDraft').classes.has('hidden'));
@@ -4320,4 +4636,326 @@ test('server preview preserves a valid page on incomplete responses and remember
   await p.reply('/task/one/result',pagedRows(0,{version:3}));
   assert.match(p.field('resultPageStatus').textContent,/Could not load full results/);
   assert.equal(p.evaluate('currentRowData.length'),0);
+});
+
+const draftPrefix = 'a23.revision.draft.v1:' + encodeURIComponent('http://localhost') + ':';
+const draftDay = 86400000;
+function managedDraft(id, {age = 0, version = 1, writer = 'other-tab', text = 'sensitive edit 📝'} = {}) {
+  const key = draftPrefix + id + ':' + version + ':' + writer;
+  const item = {task_id:id, version, rules_key:'', changes:[{row:0,field:'PrivateField',value:text}], confirmed:[],pending:[0]};
+  return [key,JSON.stringify({at:Date.now()-age*draftDay,item})];
+}
+function draftPolicy(p, days, kib) {
+  const fallback = p.document.querySelector;
+  p.document.querySelector = selector => selector === 'meta[name="a23-draft-policy"]' ?
+    {dataset:{days:String(days),kib:String(kib)}} : fallback(selector);
+}
+function draftStorageSize([key,value]) {
+  return 2*(key.length+value.length);
+}
+function draftFiller(bytes) {
+  const empty = managedDraft('reserve',{text:''});
+  return managedDraft('reserve',{text:'x'.repeat((bytes-draftStorageSize(empty))/2)});
+}
+
+test('draft manager scopes the list to this service, keeps contents private and confirms all three cleanup actions', async()=>{
+  assert.match(html, /id="revisionDraftPrivacy" data-zh="[^"]*明文[^"]*敏感[^"]*">[^<]*plain text[^<]*sharing this browser profile/);
+  assert.match(html, /data-zh="本机草稿未加密[^"]*">Local drafts are unencrypted/);
+  const recent = managedDraft('recent',{version:6,writer:'writer-not-for-display',text:'<img src=x> secret value'});
+  const old = managedDraft('older',{age:31});
+  const damaged = [draftPrefix+'damaged:0:other','{<private broken JSON>'];
+  const mismatch = [draftPrefix+'wrong:0:other',old[1]];
+  const unrelated = [
+    [draftPrefix+'recent:6:other:extra',recent[1]],
+    [draftPrefix+'<svg>:6:other',recent[1]],
+    [draftPrefix+'recent:6:<img>',recent[1]],
+    [draftPrefix+'recent:06:other',recent[1]],
+    [draftPrefix+'recent:9999999999999999:other',recent[1]],
+    ['a23.revision.draft.v1:'+encodeURIComponent('http://localhost:1234')+':recent:6:other',recent[1]],
+    ['a23.mapping.rules.v1','mapping settings']
+  ];
+  const entries = [recent,old,damaged,mismatch];
+  const local = storage([...entries,...unrelated]);
+  const p = await openPage('http://localhost/',{savedStorage:local});
+  const f = key => p.field('revisionDraftManager'+key);
+  const calls = p.calls.length;
+  await p.click('simpleModeBtn');
+  await p.click('revisionDraftManagerToggle');
+  assert.equal(f('Toggle').getAttribute('aria-expanded'),'true');
+  assert.match(f('Summary').textContent,/4 drafts.*1 expired.*2 damaged/);
+  assert.ok(f('Summary').textContent.includes(entries.map(draftStorageSize).reduce((a,b)=>a+b)+' bytes'));
+  assert.equal(f('Usage').max,4*1024*1024);
+  assert.match(f('Pick').innerHTML,/recent · v6.*older · v1.*Expired.*Damaged/);
+  assert.match(f('Info').textContent,/Task recent.*Base version 6/);
+  assert.doesNotMatch(['Pick','Summary','Info','Quota','Status'].map(id=>f(id).textContent+f(id).innerHTML).join(' '),
+    /secret value|private broken|PrivateField|sensitive edit|writer-not-for-display|<img|<svg/);
+  await p.click('revisionDraftManagerDelete');
+  assert.match(p.dialogs.at(-1),/recent.*v6.*cannot be undone/i);
+  assert.doesNotMatch(p.dialogs.at(-1),/secret value|PrivateField|writer-not-for-display/);
+  assert.equal(local.getItem(recent[0]),recent[1]);
+  p.select('revisionDraftManagerPick','2');
+  p.select('languageSelect','zh');
+  assert.equal(f('Pick').value,'2');
+  assert.match(f('Info').textContent,/损坏|格式异常/);
+  assert.match(f('Summary').textContent,/1 份过期.*2 份损坏/);
+  const prompts = [];
+  p.evaluate('window').confirm = text => {prompts.push(text); return true;};
+  await p.click('revisionDraftManagerExpired');
+  assert.match(prompts[0],/过期/);
+  assert.equal(local.getItem(old[0]),null);
+  assert.equal(local.getItem(damaged[0]),damaged[1]);
+  assert.ok(f('Expired').disabled);
+  await p.click('proModeBtn');
+  p.select('revisionDraftManagerPick','0');
+  await p.click('revisionDraftManagerDelete');
+  assert.equal(local.getItem(recent[0]),null);
+  assert.equal(local.getItem(mismatch[0]),mismatch[1]);
+  await p.click('revisionDraftManagerAll');
+  assert.match(prompts[2],/当前服务的全部/);
+  assert.ok(f('Delete').disabled && f('All').disabled);
+  assert.match(f('Summary').textContent,/0 份草稿/);
+  for (const [key,value] of unrelated) assert.equal(local.getItem(key),value);
+  assert.equal(p.calls.length,calls);
+  await p.click('revisionDraftManagerClose');
+  assert.ok(f('Panel').classes.has('hidden'));
+  assert.equal(f('Pick').innerHTML,'');
+});
+
+test('draft manager checks snapshots after confirmation and never removes newer or newly added drafts',async()=>{
+  const old = managedDraft('one',{age:32}), replacement = managedDraft('one',{text:'newer'});
+  const second = managedDraft('two',{age:31}), justAdded = managedDraft('three');
+  const local = storage([old,second]);
+  const p = await reviewEditor([draftDocument('one',1)],{savedStorage:local});
+  await p.click('revisionDraftManagerToggle');
+  const win = p.evaluate('window');
+  win.confirm = () => {
+    local.setItem(...replacement);
+    local.setItem(...justAdded);
+    return true;
+  };
+  await p.click('revisionDraftManagerAll');
+  assert.equal(local.getItem(second[0]),null);
+  assert.equal(local.getItem(old[0]),replacement[1]);
+  assert.equal(local.getItem(justAdded[0]),justAdded[1]);
+  assert.match(p.field('revisionDraftManagerStatus').textContent,/Deleted 1 draft.*Skipped 1 changed draft/);
+  assert.ok(p.evaluate('revisionDrafts.pending()'));
+  p.select('revisionDraftManagerPick','0');
+  const refreshed = managedDraft('three',{text:'newer again'});
+  local.setItem(...refreshed);
+  win.dispatchEvent(Object.assign(new Event('storage'),{key:refreshed[0]}));
+  assert.match(p.field('revisionDraftManagerStatus').textContent,/Another tab/);
+  win.confirm = () => true;
+  await p.click('revisionDraftManagerAll');
+  assert.equal(local.getItem(refreshed[0]),refreshed[1]);
+  assert.equal(p.evaluate('revisionDrafts.pending()'),false);
+  assert.ok(p.field('revisionDraftBox').classes.has('hidden'));
+});
+
+test('draft manager uses strict policy bounds and marks expired drafts without silently deleting them',async()=>{
+  const aged = managedDraft('doc',{age:3});
+  const local = storage([aged]);
+  const p = await openPage('http://localhost/',{savedStorage:local});
+  draftPolicy(p,1,256);
+  await p.click('revisionDraftManagerToggle');
+  assert.equal(p.field('revisionDraftManagerUsage').max,256*1024);
+  assert.match(p.field('revisionDraftManagerPolicy').textContent,/after 1 day /);
+  assert.equal(p.field('revisionDraftManagerExpired').disabled,false);
+  draftPolicy(p,365,4096);
+  await p.click('revisionDraftManagerRefresh');
+  assert.match(p.field('revisionDraftManagerPolicy').textContent,/365 days/);
+  assert.ok(p.field('revisionDraftManagerExpired').disabled);
+  for (const [days,kib] of [[366,4097],[0,255],['1.1','1e3'],['bad','']]) {
+    draftPolicy(p,days,kib);
+    await p.click('revisionDraftManagerRefresh');
+    assert.match(p.field('revisionDraftManagerPolicy').textContent,/30 days/);
+    assert.equal(p.field('revisionDraftManagerUsage').max,4*1024*1024);
+  }
+  assert.equal(local.getItem(aged[0]),aged[1]);
+});
+
+test('draft manager accounts UTF-16 key and value sizes, allows replacement at capacity and blocks larger writes without eviction',async()=>{
+  const local = storage([]);
+  const p = await reviewEditor([draftDocument()],{savedStorage:local});
+  draftPolicy(p,30,256);
+  const capacity = 256*1024;
+  p.edit(0,1,'one📝');
+  const key = local.writes.find(([k])=>k.startsWith(draftPrefix))[0];
+  const size = draftStorageSize([key,local.getItem(key)]);
+  local.setItem(...draftFiller(Math.floor(capacity*0.8/2)*2-size));
+  p.edit(0,1,'two📝');
+  assert.ok(p.field('revisionDraftManage').classes.has('hidden'));
+  p.edit(0,1,'two!📝');
+  assert.match(p.field('revisionDraftStatus').textContent,/80%/);
+  assert.ok(!p.field('revisionDraftManage').classes.has('hidden'));
+  const fill = draftFiller(capacity-size);
+  local.setItem(...fill);
+  p.edit(0,1,'new📝');
+  const previous = local.getItem(key);
+  assert.equal(JSON.parse(previous).item.changes[0].value,'new📝');
+  await p.click('revisionDraftManage');
+  assert.equal(p.field('revisionDraftManagerUsage').value,capacity);
+  assert.match(p.field('revisionDraftManagerQuota').textContent,/At capacity/);
+  p.edit(0,1,'newer📝');
+  assert.equal(local.getItem(key),previous);
+  assert.equal(local.getItem(fill[0]),fill[1]);
+  assert.equal(p.rows[0].cells[1].textContent,'newer📝');
+  assert.match(p.field('revisionDraftStatus').textContent,/exceed.*256 KiB.*Manage drafts/);
+  p.select('languageSelect','zh');
+  assert.match(p.field('revisionDraftStatus').textContent,/超过.*上限/);
+  revisionPage(p,async(_,opts)=>({items:JSON.parse(opts.body).items.map(savedRevision)}));
+  await p.click('revisionSave');
+  assert.equal(p.evaluate('currentResults[0].result.rows[0].Amount'),'newer📝');
+  assert.equal(local.getItem(key),null);
+  assert.equal(local.getItem(fill[0]),fill[1]);
+});
+
+test('draft manager deleting the current local copy leaves in-memory edits and pending requests intact',async()=>{
+  const local = storage([]);
+  const p = await reviewEditor([draftDocument()],{savedStorage:local});
+  p.edit(0,1,'unsaved edit');
+  await p.click('revisionDraftManagerToggle');
+  p.evaluate('window').confirm = () => true;
+  await p.click('revisionDraftManagerDelete');
+  assert.equal(p.evaluate('resultRevisions.dirty()'),true);
+  assert.equal(p.rows[0].cells[1].textContent,'unsaved edit');
+  assert.equal(p.evaluate('resultRevisions.payload()[0].changes[0].value'),'unsaved edit');
+  p.evaluate('window').dispatchEvent(new Event('pagehide'));
+  assert.deepEqual(draftItems(local),[]);
+  assert.match(p.field('revisionDraftStatus').textContent,/edits remain/);
+  p.edit(0,1,'changed again');
+  assert.equal(draftItems(local)[0].changes[0].value,'changed again');
+  const callbacks = [];
+  p.evaluate('window').setTimeout = fn => callbacks.push(fn);
+  p.edit(1,1,'pending');
+  await p.click('revisionDraftManagerAll');
+  assert.match(p.field('revisionDraftManagerStatus').textContent,/Skipped/);
+  p.evaluate('window').dispatchEvent(new Event('pagehide'));
+  assert.equal(draftItems(local)[0].changes[1].value,'pending');
+});
+
+test('draft manager handles read and deletion failures without exposing errors or losing edits',async()=>{
+  const entry=managedDraft('other');
+  const local=storage([entry]);
+  const p=await reviewEditor([draftDocument()],{savedStorage:local});
+  p.edit(0,1,'preserve');
+  const read=local.getItem;
+  local.getItem=()=>{throw Error('sensitive lookup details');};
+  await p.click('revisionDraftManagerToggle');
+  assert.ok(p.field('revisionDraftManagerAll').disabled);
+  assert.match(p.field('revisionDraftManagerStatus').textContent,/Cannot access local drafts/);
+  assert.doesNotMatch(p.field('revisionDraftManagerStatus').textContent,/sensitive/);
+  local.getItem=read;
+  await p.click('revisionDraftManagerRefresh');
+  local.removeItem=()=>{throw Error('unsafe details');};
+  p.evaluate('window').confirm=()=>true;
+  await p.click('revisionDraftManagerAll');
+  assert.match(p.field('revisionDraftManagerStatus').textContent,/Failed to delete 2/);
+  assert.doesNotMatch(p.field('revisionDraftManagerStatus').textContent,/unsafe/);
+  assert.equal(local.getItem(entry[0]),entry[1]);
+  assert.equal(p.rows[0].cells[1].textContent,'preserve');
+});
+
+test('draft manager preflights the entire batch and isolates a writer whose saved key was replaced in another tab',async()=>{
+  const local = storage([]);
+  const p = await reviewEditor([draftDocument('a'),draftDocument('b')],{savedStorage:local});
+  draftPolicy(p,30,256);
+  p.edit(0,1,'first');
+  const original = local.writes.find(([key])=>key.startsWith(draftPrefix));
+  const filler = draftFiller(256*1024-draftStorageSize(original));
+  local.setItem(...filler);
+  const before = local.writes.length;
+  p.edit(2,1,'second');
+  assert.equal(local.writes.length,before);
+  assert.equal(local.getItem(original[0]),original[1]);
+  assert.match(p.field('revisionDraftStatus').textContent,/exceed/);
+  local.removeItem(filler[0]);
+  const foreign = JSON.parse(original[1]);
+  foreign.item.changes[0].value = 'another tab';
+  local.setItem(original[0],JSON.stringify(foreign));
+  p.edit(0,1,'new first');
+  assert.deepEqual(draftItems(local).map(item=>item.changes[0].value).sort(),['another tab','new first','second']);
+  revisionPage(p,async(_,opts)=>({items:JSON.parse(opts.body).items.map(savedRevision)}));
+  await p.click('revisionSave');
+  assert.deepEqual(draftItems(local),[foreign.item]);
+  assert.equal(p.evaluate('revisionDrafts.pending()'),true);
+});
+
+function recoverableDraft(task_id, writer, characters) {
+  const changes = Array.from({length:4},(_,row)=>({row,field:'Name',value:task_id+row+'x'.repeat(characters)}));
+  const item = {task_id,version:2,changes,rules_key:'',review_delta:{confirmed:[],pending:[0,1,2,3],cleared:[]}};
+  return [draftPrefix+task_id+':2:'+writer,JSON.stringify({at:Date.now()-draftDay,item})];
+}
+
+test('restoring a draft larger than half the quota updates it in place and a successful save clears it',async()=>{
+  const entry = recoverableDraft('a','older-writer',19000);
+  assert.ok(draftStorageSize(entry) > 128*1024 && draftStorageSize(entry) < 256*1024);
+  const local = storage([entry]), doc = draftDocument('a',2);
+  doc.result.rows.push({Name:'C',Amount:'3'},{Name:'D',Amount:'4'});
+  const p = await reviewEditor([doc],{savedStorage:local});
+  draftPolicy(p,30,256);
+  await p.click('revisionDraftRestore');
+  assert.equal(p.evaluate('revisionDrafts.pending()'),false);
+  assert.equal(p.rows[3].cells[0].textContent.length,19002);
+  p.edit(0,1,'32');
+  assert.doesNotMatch(p.field('revisionDraftStatus').textContent,/exceed/);
+  assert.equal(draftItems(local).length,1);
+  assert.ok(local.writes.filter(([key])=>key.startsWith(draftPrefix)).every(([key])=>key===entry[0]));
+  const current = JSON.parse(local.getItem(entry[0])).item;
+  assert.equal(current.changes.length,5);
+  assert.equal(current.changes.find(c=>c.field==='Amount').value,'32');
+  revisionPage(p,async(_,opts)=>({items:JSON.parse(opts.body).items.map(savedRevision)}));
+  await p.click('revisionSave');
+  assert.equal(doc.result.rows[0].Amount,'32');
+  assert.equal(doc.result.rows[3].Name.length,19002);
+  assert.deepEqual(draftItems(local),[]);
+  assert.equal(p.evaluate('revisionDrafts.pending()'),false);
+});
+
+test('restoring several paged drafts keeps separate writer keys and never doubles either storage charge',async()=>{
+  const p = await serverPreview(['one','two']);
+  const first = recoverableDraft('one','old-writer-A',19000), second = recoverableDraft('two','old-writer-B',8000);
+  draftPolicy(p,30,256);
+  p.local.setItem(...first);
+  p.local.setItem(...second);
+  await p.reply('/task/one/result',pagedRows());
+  await p.reply('/task/two/result',pagedRows());
+  await p.click('resultPageEdit');
+  await p.click('revisionDraftRestore');
+  assert.equal(p.evaluate('revisionDrafts.pending()'),true);
+  await p.click('revisionDraftRestore');
+  assert.equal(p.evaluate('revisionDrafts.pending()'),false);
+  assert.equal(p.evaluate('resultRevisions.payload().length'),2);
+  for (const [index,entry] of [first,second].entries()) {
+    p.select('resultPageFile',String(index));
+    typePageValue(p,1,'Amount','edit '+index);
+    p.evaluate('revisionDrafts.flush()');
+    const changes = JSON.parse(p.local.getItem(entry[0])).item.changes;
+    assert.equal(changes.find(c=>c.field==='Amount').value,'edit '+index);
+    assert.equal(changes.length,5);
+  }
+  assert.equal(draftItems(p.local).length,2);
+  await p.click('resultPageSave');
+  assert.equal((await acknowledgePages(p)).length,2);
+  assert.deepEqual(draftItems(p.local),[]);
+});
+
+test('a draft replaced while recovery awaits a page survives later edits and server save',async()=>{
+  const p = await serverPreview(['one'],{draft:true});
+  await p.reply('/task/one/result',pagedRows());
+  await p.click('resultPageEdit');
+  await p.click('revisionDraftRestore');
+  const [key,raw] = p.local.writes.find(([key])=>key.startsWith(draftPrefix));
+  const newer = JSON.parse(raw);
+  newer.item.changes[0].value = 'other tab kept editing';
+  p.local.setItem(key,JSON.stringify(newer));
+  await p.reply('/task/one/result/page',pagedRows(300));
+  assert.match(p.grid(),/draft text/);
+  typePageValue(p,304,'Name','this tab edited');
+  p.evaluate('revisionDrafts.flush()');
+  assert.deepEqual(draftItems(p.local).map(item=>item.changes[0].value).sort(),['other tab kept editing','this tab edited']);
+  assert.equal(p.local.getItem(key),JSON.stringify(newer));
+  await p.click('resultPageSave');
+  const [sent] = await acknowledgePages(p);
+  assert.equal(sent.changes[0].value,'this tab edited');
+  assert.deepEqual(draftItems(p.local),[newer.item]);
 });

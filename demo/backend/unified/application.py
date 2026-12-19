@@ -250,9 +250,16 @@ def test_llm_connection(payload: dict = Body(...)):
 @app.get("/index.html")
 async def serve_index_page():
     """Serve the front-end from the same FastAPI origin, so /llm/test and uploads use the right host."""
+    from backend import editor_settings
     index_path = PROJECT_ROOT / "demo.html"
     if not index_path.exists():
         raise HTTPException(status_code=404, detail="Missing demo.html. Place it in the same directory as main.py.")
+    marker = editor_settings.policy_marker()
+    if marker != editor_settings.DEFAULT_MARKER:
+        page = await run_in_threadpool(index_path.read_bytes)
+        if editor_settings.DEFAULT_MARKER in page:
+            return Response(page.replace(editor_settings.DEFAULT_MARKER, marker, 1), media_type="text/html",
+                            headers={"Cache-Control": "private, no-store"})
     return FileResponse(str(index_path), media_type="text/html")
 
 
@@ -1147,7 +1154,8 @@ def _a23_trace_confidence_metadata_prior(result_data: dict) -> dict:
 @app.get("/task/{task_id}/result")
 async def get_task_result(task_id: str, request: Request, response: Response, original: bool = False, db: Session = Depends(main_excel.get_db)):
     response.headers["Cache-Control"] = "private, no-store"
-    if request.headers.get("X-A23-Preview") == "1":
+    preview = request.headers.get("X-A23-Preview")
+    if preview == "1":
         from backend import result_pages
         page = await run_in_threadpool(result_pages.response_page, db, task_id, original=original, automatic=True)
         if page is not None:
@@ -1155,6 +1163,11 @@ async def get_task_result(task_id: str, request: Request, response: Response, or
     result = await main_excel.get_task_result(task_id=task_id, db=db, original=original)
     if not isinstance(result, dict):
         return result
+    if (preview in ("1", "full") and result.get("status") in ("parsed", "completed")
+            and result.get("mode", "fields") == "fields" and isinstance(result.get("fields"), dict)):
+        # JavaScript enumerates integer-like keys first. Both editors need the
+        # stored field order for edits and review decisions to use the same row.
+        result["columns"] = list(result["fields"])
     batch_history.add_task_observations(db, task_id, result)
     return _a23_trace_confidence_metadata_prior(result)
 
@@ -1184,10 +1197,21 @@ async def save_result(data: dict, db: Session = Depends(main_excel.get_db)):
 
 
 @app.post("/results/revisions")
-async def revise_results(request: Request, db: Session = Depends(main_excel.get_db)):
+async def revise_results(request: Request, response: Response, db: Session = Depends(main_excel.get_db)):
     from backend import result_revisions
-    payload = await result_revisions.read_request(request)
-    return await run_in_threadpool(result_revisions.apply, db, payload)
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        payload = await result_revisions.read_request(request)
+        saved = await run_in_threadpool(result_revisions.apply, db, payload)
+    except HTTPException as error:
+        error.headers = {**(error.headers or {}), "Cache-Control": "private, no-store"}
+        raise
+    if request.headers.get("X-A23-Preview") != "1":
+        return saved
+    # Preserve the same atomic writer, including the review state of unseen pages.
+    keys = ("version", "has_original", "rules_key")
+    return {"items": [{"task_id": item["task_id"], "revision": {key: item["revision"][key] for key in keys}}
+                      for item in saved["items"]]}
 
 
 @app.post("/results/revisions/plan")

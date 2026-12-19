@@ -149,6 +149,15 @@ def _field_values(db, params, raw):
         yield key if raw else redact_model_text(key, {}), {'value': value} if shape == 'object' else value
 
 
+def _row_result(names, declared_count, rows, total):
+    result = dict(mode='rows', columns=list(names), rows=rows, row_count=total)
+    # Export honors declared columns. Additional sparse keys are visible in the
+    # preview, but must not silently expand the list of exported fields.
+    if 0 < declared_count < len(names):
+        result['declared_column_count'] = declared_count
+    return result
+
+
 def _sqlite_window(db, params, automatic, raw):
     info = db.execute(text(_SHAPE), params).one()
     mode = info.mode or ('fields' if info.fields_kind == 'object' else 'rows')
@@ -163,6 +172,7 @@ def _sqlite_window(db, params, automatic, raw):
     decode = json.loads if raw else _loads
     columns = decode(info.columns_json or '[]') or decode(info.template_json or '[]')
     names = dict.fromkeys(key for key in columns if isinstance(key, str))
+    declared_count = len(names)
     for kind, name in db.execute(text(_KEYS), params):
         if kind not in ('object', 'null'):
             raise HTTPException(409, _INCOMPLETE)
@@ -172,7 +182,7 @@ def _sqlite_window(db, params, automatic, raw):
     if automatic and total <= 300 and total * len(names) <= 6000 and info.bytes <= _LARGE_BYTES:
         return None
     rows = list(_sqlite_rows(db, params, raw=raw))
-    return dict(mode=mode, columns=list(names), rows=rows, row_count=total), total
+    return _row_result(names, declared_count, rows, total), total
 
 
 def _legacy_window(data, record, params, automatic):
@@ -187,12 +197,13 @@ def _legacy_window(data, record, params, automatic):
     elif mode == 'rows' and isinstance(rows, list) and (rows or not data.get('preview_rows')):
         columns = data.get('columns') or data.get('template_headers') or []
         names = dict.fromkeys(key for key in columns if isinstance(key, str))
+        declared_count = len(names)
         for row in rows:
             if row is not None and not isinstance(row, dict):
                 raise HTTPException(409, _INCOMPLETE)
             names.update(dict.fromkeys(row or {}))
         total, width = len(rows), len(names)
-        result = dict(mode=mode, rows=[_row(row) for row in rows[start:stop]], columns=list(names), row_count=total)
+        result = _row_result(names, declared_count, [_row(row) for row in rows[start:stop]], total)
     else:
         raise HTTPException(409, _INCOMPLETE)
     if automatic and total <= 300 and total * width <= 6000 and len(record.result_json.encode()) <= _LARGE_BYTES:

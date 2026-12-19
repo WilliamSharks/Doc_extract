@@ -1,7 +1,7 @@
 // Use the served page's session and API scripts. The server mocks the model transport.
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
-const {reviewEditor, revisionPage, storage, draftItems} = require('./review_fixture.cjs');
+const {openPage, reviewEditor, revisionPage, storage, draftItems} = require('./review_fixture.cjs');
 
 const port = Number(process.argv[2]);
 assert.ok(Number.isInteger(port) && port > 0 && port <= 65535);
@@ -17,6 +17,13 @@ async function loadApi() {
   const response = await localFetch('/');
   assert.equal(response.status, 200);
   const html = await response.text();
+  const markers = html.match(/<meta\b[^>]*name="a23-draft-policy"[^>]*>/g);
+  assert.equal(markers?.length, 1);
+  const policy = markers[0].match(/^<meta name="a23-draft-policy" data-days="(\d+)" data-kib="(\d+)">$/);
+  assert.ok(policy);
+  const draftPolicy = {days: policy[1], kib: policy[2]};
+  assert.deepEqual(draftPolicy, {days: '11', kib: '512'});
+  assert.match(response.headers.get('cache-control') || '', /\bno-store\b/i);
   const scripts = Array.from(html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi), match => match[1]);
   assert.match(html, /id="a23AccessToken"/);
   const field = { value: '', setAttribute() {} };
@@ -87,7 +94,7 @@ async function loadApi() {
     }
     return result.headers.get('content-type').startsWith('text/csv') ? result.text() : result.json();
   }
-  return {api, quality, business, apiFetch:page.apiFetch};
+  return {api, quality, business, apiFetch:page.apiFetch, draftPolicy};
 }
 
 async function waitUntilSettled(api, path) {
@@ -333,7 +340,7 @@ async function checkCompaction(api, saved) {
   assert.deepEqual(await api('/usage/today'), spent);
 }
 
-async function checkLargeResult(api, apiFetch) {
+async function checkLargeResult(api, apiFetch, draftPolicy) {
   // Seed a real uploaded task without spending model requests. Both tabs start
   // from the same version and edit cells on two different pages.
   const upload = new FormData();
@@ -425,18 +432,10 @@ async function checkLargeResult(api, apiFetch) {
   await post({task_id, version:2, review_delta:{pending:[1,10]}, changes:[
     {row:1, field:'city', value:'Server city'}, {row:10, field:'city', value:'Concurrent city'}
   ]});
-  async function clickAndSettle(id) {
-    await tab.click(id);
-    const until = Date.now() + 8000;
-    while (tab.evaluate('resultRevisions.busy()') && Date.now() < until) {
-      await new Promise(resolve=>setTimeout(resolve,10));
-    }
-    assert.equal(tab.evaluate('resultRevisions.busy()'),false);
-  }
-  await clickAndSettle('revisionSave');
+  await clickAndSettle(tab, 'revisionSave');
   assert.match(tab.field('revisionMergeCells').innerHTML,/Draft city.*Server city/s);
   await tab.click('revisionMergeServer');
-  await clickAndSettle('revisionMergeApply');
+  await clickAndSettle(tab, 'revisionMergeApply');
   const final = await api(result);
   assert.equal(final.revision.version, 4);
   assert.equal(final.rows[1].city, 'Server city');
@@ -444,6 +443,159 @@ async function checkLargeResult(api, apiFetch) {
   assert.equal(final.rows[10].city, 'Concurrent city');
   assert.deepEqual(final.revision.confirmed, [3,300]);
   assert.deepEqual(draftItems(local),[]);
+  await checkPagedEditor(task_id, final.revision.version, api, apiFetch, draftPolicy);
+}
+
+async function clickAndSettle(tab, id, ready = () => true) {
+  assert.equal(tab.field(id).disabled, false, id + ' is disabled');
+  await tab.click(id);
+  const until = Date.now() + 5000;
+  while (tab.evaluate('resultRevisions.busy()') || !ready()) {
+    if (Date.now() >= until) assert.fail(id + ' timed out');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
+async function checkPagedEditor(task_id, version, api, apiFetch, draftPolicy) {
+  const result = '/task/' + task_id + '/result';
+  const revisions = '/results/revisions';
+  const local = storage([['other-app', 'untouched']]);
+  const calls = [];
+  // Record each attempted URL before the UI can catch a rejected request.
+  // Only the initial preview, server pages and compact saves are allowed.
+  async function request(input, options = {}) {
+    const url = new URL(input, origin);
+    const path = url.pathname;
+    const call = {path, query: url.searchParams, preview: new Headers(options.headers).get('X-A23-Preview')};
+    calls.push(call);
+    assert.ok([result, result + '/page', revisions, revisions + '/plan'].includes(path), path);
+    if (path === result || path === revisions) assert.equal(call.preview, '1', path);
+    const reply = await apiFetch(input, options);
+    assert.match(reply.headers.get('cache-control') || '', /\bno-store\b/i);
+    if (reply.ok) {
+      const data = await reply.clone().json();
+      if (path === result || path === result + '/page') {
+        assert.equal(data.result_page.total, 450);
+        assert.ok(data.rows.length <= 100);
+        // Visiting two pages must not fetch the rest of the file in a loop.
+        assert.ok(data.result_page.offset + data.rows.length <= 200);
+      } else if (path === revisions) {
+        const revision = data.items[0].revision;
+        assert.deepEqual(Object.keys(revision).sort(), ['has_original', 'rules_key', 'version']);
+        call.version = revision.version;
+      }
+    }
+    call.status = reply.status;
+    return reply;
+  }
+  async function editor() {
+    const tab = await openPage(origin, {savedStorage: local});
+    const page = await request(result, {headers: {'X-A23-Preview': '1'}});
+    const query = tab.document.querySelector;
+    tab.document.querySelector = selector => selector === 'meta[name="a23-draft-policy"]'
+      ? {dataset: draftPolicy} : query(selector);
+    Object.assign(tab.evaluate('window'), {
+      apiFetch: request, samples: [{task_id, result: await page.json()}],
+      setTimeout(callback) { callback(); }, clearTimeout() {}
+    });
+    tab.evaluate('currentResults = samples');
+    revisionPage(tab, tab.evaluate('apiJson'));
+    tab.evaluate('renderResults()');
+    assert.ok(tab.evaluate('resultPager.active()'));
+    return tab;
+  }
+  const writer = await editor();
+  await clickAndSettle(writer, 'resultPageEdit');
+  assert.ok(writer.evaluate('resultPager').edit(5, 'city', 'Local city'));
+  await clickAndSettle(writer, 'resultPageNext', () => writer.field('resultPageJump').value === '2');
+  assert.ok(writer.evaluate('resultPager').edit(145, 'amount', '251'));
+  writer.evaluate('revisionDrafts.flush()');
+  assert.equal(draftItems(local).length, 1);
+  assert.equal(draftItems(local)[0].version, version);
+  assert.deepEqual(draftItems(local)[0].changes.map(change => change.row).sort((a,b) => a-b), [5, 145]);
+  const tab = await editor();
+  await clickAndSettle(tab, 'resultPageEdit');
+  assert.ok(tab.evaluate('revisionDrafts.pending()'));
+  const beforeRestore = calls.length;
+  await clickAndSettle(tab, 'revisionDraftRestore');
+  assert.ok(tab.evaluate('resultRevisions.dirty()'));
+  assert.equal(calls.length, beforeRestore);
+  assert.equal(draftItems(local).length, 1);
+  assert.match(tab.field('resultPageGrid').innerHTML, /Local city/);
+  await clickAndSettle(tab, 'resultPageNext', () => tab.field('resultPageJump').value === '2');
+  assert.match(tab.field('resultPageGrid').innerHTML, /data-page-cell="145:amount"[^>]*>251</);
+  await clickAndSettle(tab, 'resultPagePrev', () => tab.field('resultPageJump').value === '1');
+  assert.ok(calls.some(call => call.path === result + '/page' && call.query.get('offset') === '100'));
+  assert.ok(calls.every(call => !call.path.startsWith(revisions)));
+
+  await api(revisions, jsonPost({items: [{task_id, version, review_delta: {confirmed: [313]}, changes: [
+    {row: 5, field: 'city', value: 'Other tab'}, {row: 313, field: 'city', value: 'Remote only'}
+  ]}]}));
+  await clickAndSettle(tab, 'revisionSave');
+  assert.match(tab.field('revisionMergeCells').innerHTML, /Local city.*Other tab/s);
+  assert.equal(draftItems(local).length, 1);
+  const beforeMerge = calls.length;
+  await tab.click('revisionMergeLocal');
+  await clickAndSettle(tab, 'revisionMergeApply');
+  assert.deepEqual(calls.filter(call => call.path.startsWith(revisions)).map(call => [call.path, call.status]),
+    [[revisions, 409], [revisions + '/plan', 200], [revisions, 200]]);
+  assert.equal(calls.find(call => call.version)?.version, version + 2);
+  const [refresh, write] = calls.slice(beforeMerge);
+  assert.equal(refresh.path, result + '/page');
+  assert.equal(refresh.query.get('offset'), '0');
+  assert.equal(refresh.query.get('version'), String(version + 1));
+  assert.equal(write.path, revisions);
+  assert.equal(tab.evaluate('resultPager.version()'), version + 2);
+  assert.deepEqual(draftItems(local), []);
+  const read = offset => api(result + '/page?limit=1&offset=' + offset + '&version=' + (version + 2));
+  const first = await read(5), second = await read(145);
+  assert.equal(first.rows[0].city, 'Local city');
+  assert.equal(second.rows[0].amount, '251');
+  assert.deepEqual(first.revision.pending, [5]);
+  assert.deepEqual(second.revision.pending, [145]);
+  const remote = await read(313);
+  assert.equal(remote.rows[0].city, 'Remote only');
+  assert.deepEqual(remote.revision.confirmed, [313]);
+
+  const fresh = await editor();
+  await clickAndSettle(fresh, 'resultPageEdit');
+  assert.ok(fresh.evaluate('resultPager').edit(8, 'city', 'Direct save'));
+  const start = calls.length;
+  await clickAndSettle(fresh, 'revisionSave');
+  assert.deepEqual(calls.slice(start).map(call => [call.path, call.version]), [[revisions, version + 3]]);
+  assert.equal(fresh.evaluate('resultPager.version()'), version + 3);
+  const stored = await api(result + '/page?offset=8&limit=1&version=' + (version + 3));
+  assert.equal(stored.rows[0].city, 'Direct save');
+  assert.deepEqual(draftItems(local), []);
+
+  // A second editor can manage drafts owned by the first. Use a 12-day-old
+  // copy to distinguish the served 11-day policy from the default 30 days.
+  const owner = await editor();
+  await clickAndSettle(owner, 'resultPageEdit');
+  assert.ok(owner.evaluate('resultPager').edit(6, 'city', 'Discard me'));
+  owner.evaluate('revisionDrafts.flush()');
+  const key = Array.from({length: local.length}, (_, i) => local.key(i))
+    .find(name => name.startsWith('a23.revision.draft.v1:'));
+  const data = JSON.parse(local.getItem(key));
+  const expired = key.replace(/:[^:]+$/, ':expired');
+  local.setItem(expired, JSON.stringify({...data, at: Date.now() - 12 * 86400000}));
+  const manager = await editor();
+  const requests = calls.length;
+  await manager.click('revisionDraftManagerToggle');
+  await manager.click('revisionDraftManagerRefresh');
+  assert.match(manager.field('revisionDraftManagerPolicy').textContent, /11/);
+  assert.match(manager.field('revisionDraftManagerQuota').textContent, /512 KiB/);
+  assert.doesNotMatch(manager.field('revisionDraftManagerPick').innerHTML, /Discard me/);
+  await manager.click('revisionDraftManagerExpired');
+  assert.equal(local.getItem(expired), null);
+  assert.ok(local.getItem(key));
+  manager.select('revisionDraftManagerPick', '0');
+  await manager.click('revisionDraftManagerDelete');
+  assert.deepEqual(draftItems(local), []);
+  assert.equal(local.getItem('other-app'), 'untouched');
+  assert.equal(calls.length, requests);
+  manager.checkStorage();
+  assert.ok(calls.every(call => call.status === 200 || call.status === 409));
 }
 
 async function run() {
@@ -459,7 +611,7 @@ async function run() {
     assert.equal(unauthorized.status, 401);
     await unauthorized.json();
   }
-  const {api, quality, business, apiFetch} = await loadApi();
+  const {api, quality, business, apiFetch, draftPolicy} = await loadApi();
   const form = new FormData();
   form.append('file', new Blob(['document'], { type: 'text/plain' }), 'smoke.txt');
   const { task_id: id } = await api('/upload', { method: 'POST', body: form });
@@ -555,7 +707,7 @@ async function run() {
   const ids = await checkUsageAndRetry(api, submit);
   const saved = await checkQuality(api, quality, business, ids);
   await checkHistory(api, saved);
-  await checkLargeResult(api, apiFetch);
+  await checkLargeResult(api, apiFetch, draftPolicy);
   await checkCompaction(api, saved);
   await checkRestore(api, saved);
 }
