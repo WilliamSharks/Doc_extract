@@ -281,6 +281,15 @@ def calendar_day(text):
         return None
 
 
+def _overrides(rule):
+    return tuple({date.fromisoformat(value).toordinal() for value in rule.get(field, ())}
+                 for field in ('holidays', 'workdays'))
+
+
+def _working(day, closed, opened):
+    return day in opened or ((day - 1) % 7 < 5 and day not in closed)  # ordinal 1 was a Monday
+
+
 def warning_cutoff(as_of, rule):
     """Latest due ordinal whose grace has ended, calculated once per rule.
 
@@ -292,13 +301,35 @@ def warning_cutoff(as_of, rule):
     day = as_of.toordinal()
     if not remaining or rule.get('grace_mode') != 'business':
         return day - remaining
-    closed = {date.fromisoformat(value).toordinal() for value in rule.get('holidays', ())}
-    opened = {date.fromisoformat(value).toordinal() for value in rule.get('workdays', ())}
+    closed, opened = _overrides(rule)
     while remaining and day > 0:
-        if day in opened or ((day - 1) % 7 < 5 and day not in closed):  # ordinal 1 was a Monday
+        if _working(day, closed, opened):
             remaining -= 1
         day -= 1
     return day
+
+
+def grace_deadline(due, rule):
+    """Walk forward only for visible audit rows. Report overrides that changed the count."""
+    holidays, workdays = [], []
+    if due is None:
+        return None, holidays, workdays
+    day, remaining = due.toordinal(), rule.get('grace_days', 0)
+    if rule.get('grace_mode') == 'business' and remaining:
+        closed, opened = _overrides(rule)
+        while remaining and day < date.max.toordinal():
+            day += 1
+            if _working(day, closed, opened):
+                remaining -= 1
+                if (day - 1) % 7 >= 5:
+                    workdays.append(date.fromordinal(day).isoformat())
+            elif (day - 1) % 7 < 5:
+                holidays.append(date.fromordinal(day).isoformat())
+    else:
+        day += remaining
+        remaining = 0
+    deadline = date.fromordinal(day).isoformat() if not remaining and day <= date.max.toordinal() else None
+    return deadline, holidays, workdays
 
 
 @dataclass(frozen=True, slots=True)
@@ -422,23 +453,29 @@ class Installments:
                 self.inconsistent = True
             self.declared = total
 
-    def allocate(self, cutoff, tolerance, overdue_reason):
-        """Apply each payment once, in due-date then source-row order."""
+    def distribution(self, cutoff, tolerance, overdue_reason):
+        """One common pass for checks and audit details, ordered by due date and source row."""
         if self.paid < -tolerance:
             return  # Only the net credit can be established, not individual balances.
         available = max(Decimal(0), self.paid)
         self.plans.sort()
         for day, row, amount, settled in self.plans:
-            if available >= amount:
-                available -= amount
-                continue
-            balance = amount - available
-            available = Decimal(0)
+            applied = min(available, amount)
+            available -= applied
+            balance = amount - applied
+            reason = None
             if balance > tolerance:
                 if settled:
-                    yield row, 'schedule'
+                    reason = 'schedule'
                 elif day <= cutoff:
-                    yield row, overdue_reason
+                    reason = overdue_reason
+            yield day, row, amount, applied, balance, reason
+
+    def allocate(self, cutoff, tolerance, overdue_reason):
+        """Apply each payment once, in due-date then source-row order."""
+        for _, row, _, _, _, reason in self.distribution(cutoff, tolerance, overdue_reason):
+            if reason:
+                yield row, reason
 
     def issue(self, tolerance, scheduled):
         if self.plans is not None and self.paid < -tolerance:
@@ -459,3 +496,150 @@ class Installments:
                 return 'coverage'
             return 'installments'
         return None
+
+
+def _money(value):
+    """Exact decimal strings keep fractional credits intact across JSON and JavaScript."""
+    if value is None:
+        return None
+    if not value:
+        return '0'
+    text = format(value, 'f')
+    return text.rstrip('0').rstrip('.') if '.' in text else text
+
+
+class InstallmentAudit:
+    """An on-demand page for just one contract and currency. No source text is returned."""
+
+    def __init__(self, request, rule, as_of, cutoff, offset, limit):
+        self.rule, self.as_of, self.cutoff = rule, as_of, cutoff
+        self.fifo = rule.get('allocation') == 'fifo'
+        self.links = request.get('view') == 'allocations'
+        self.window = range(offset, offset + limit)
+        self.group = Installments(plans=[] if self.fifo else None)
+        self.count = self.total = 0
+        self.rows = {}
+        self.receipts = []
+        self.gross = self.refund = self.due = self.unpaid = self.overdue = Decimal(0)
+        self.has_plan = self.unknown = self.included = False
+        self.finding = None
+        self.header = dict(row=request['row'], rule=request['rule'], view=request.get('view', 'entries'),
+                           allocation=rule.get('allocation', 'direct'), as_of=as_of.isoformat(),
+                           grace_mode=rule.get('grace_mode', 'calendar'), grace_days=rule.get('grace_days', 0),
+                           offset=offset, limit=limit)
+
+    def invalid(self, reason, currency=None):
+        # A malformed receipt can alter every installment. Never display a partial sum as definitive.
+        return dict(self.header, currency=currency, gross=None, refund=None, paid=None, due=None,
+                    unpaid=None, overdue=None, reason=reason, entries=[], total=0)
+
+    def _link(self, payment, plan, amount):
+        if self.total in self.window:
+            self.rows[self.total] = dict(payment_row=payment, plan_row=plan, amount=_money(amount))
+        self.total += 1
+
+    def _plan(self, row, day, amount, applied, balance, state=''):
+        self.has_plan = True
+        if row in self.rows and not self.links:
+            self.rows[row].update(allocated=_money(applied), balance=_money(balance))
+        if not day and state not in ('due', 'future'):
+            self.unknown = True
+        if state == 'due' or (day and day <= self.as_of.toordinal()):
+            self.due += amount
+            self.unpaid += balance
+            if not day or day <= self.cutoff:
+                self.overdue += balance
+
+    def _flag(self, row, reason):
+        # Prefer the selected row's own warning. Otherwise show the first
+        # warning in the ledger, keeping a specific finding over a group total.
+        selected = self.header['row']
+        if not reason or (self.finding and self.finding[0] == selected):
+            return
+        if self.finding is None or row == selected or row < self.finding[0]:
+            self.finding = row, reason
+
+    def add(self, row, entry, total, *, actual, target, status, due, posted, refund):
+        """Retain only visible entries, FIFO plans and (for the links view) positive receipt coordinates."""
+        day = calendar_day(due) if due else None
+        recorded = calendar_day(posted) if posted else None
+        included = recorded is None or recorded <= self.as_of
+        zero = Decimal(0)
+        net = entry.paid if entry else zero
+        receipt = (actual or zero) if self.fifo else net
+        gross = max(receipt, zero)
+        credit = abs(refund or zero) + max(-receipt, zero)
+        if included:
+            self.gross += gross
+            self.refund += credit
+        if entry:
+            self.group.add(row, entry, total)
+            self.included = True
+        if self.fifo:
+            planned = target or None
+            if self.links and net > 0:
+                self.receipts.append((recorded.toordinal() if recorded else 0, row, net))
+        else:
+            # In a single-column schedule a pending amount can be a plan, not a receipt.
+            planned = target if target is not None else (entry.due or entry.future or None)
+            if planned is None and day and net > 0:
+                # A dated, settled single-column installment contributes to
+                # both sides of the schedule. Undated receipts prove no due date.
+                planned = net
+        if not self.links:
+            if self.total in self.window:
+                deadline, holidays, workdays = grace_deadline(day, self.rule)
+                self.rows[row] = dict(row=row, date=recorded.isoformat() if recorded else None,
+                                      gross=_money(gross), refund=_money(credit), net=_money(net), included=included,
+                                      due_date=day.isoformat() if day else None, deadline=deadline,
+                                      planned=_money(planned), allocated=None, balance=None,
+                                      holidays=holidays, workdays=workdays)
+            self.total += 1
+        self.count += 1
+        if self.fifo:
+            return
+        if entry.unknown_balance:
+            self.unknown = True
+        if entry.overdue:
+            self._flag(row, 'grace' if self.header['grace_days'] and day else 'overdue')
+        if planned is not None and planned < 0:
+            # A legacy paid row can record a signed reversal in both columns.
+            # It reduces receipts but cannot establish a negative obligation.
+            self.unknown = True
+        elif planned is not None:
+            applied = max(zero, min(planned, net))
+            self._plan(row, day.toordinal() if day else None, planned, applied, planned - applied,
+                       _STATUS.get(label(status), ''))
+            if self.links and applied:
+                self._link(row, row, applied)
+
+    def _distribute(self):
+        # Same-row credits reduce their own receipt. The existing net pool caps
+        # the total applied, so remaining credits reduce the latest receipts first.
+        # This is a deterministic reconciliation, not an inferred bank reference.
+        self.receipts.sort()
+        stream = iter(self.receipts)
+        left = Decimal(0)
+        overdue = 'grace' if self.header['grace_days'] else 'overdue'
+        plans = self.group.distribution(self.cutoff, self.rule['tolerance'], overdue)
+        for day, row, amount, applied, balance, reason in plans:
+            self._plan(row, day, amount, applied, balance)
+            self._flag(row, reason)
+            while self.links and applied:
+                if not left:
+                    _, source, left = next(stream)
+                part = min(left, applied)
+                self._link(source, row, part)
+                left -= part
+                applied -= part
+
+    def result(self, currency, scheduled):
+        if self.fifo:
+            self._distribute()
+        if self.included:
+            self._flag(self.group.last, self.group.issue(self.rule['tolerance'], scheduled))
+        known = self.has_plan and not self.unknown
+        return dict(self.header, currency=currency, gross=_money(self.gross), refund=_money(self.refund),
+                    paid=_money(self.group.paid), due=_money(self.due) if known else None,
+                    unpaid=_money(self.unpaid) if known else None, overdue=_money(self.overdue) if known else None,
+                    reason=self.finding[1] if self.finding else None, total=self.total, entries=list(self.rows.values()))

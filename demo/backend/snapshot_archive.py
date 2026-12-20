@@ -3,7 +3,7 @@
 The caller selects business files and validates metadata. The archive layer never
 extracts ZIP paths directly, preserves external attributes, or overwrites a target.
 """
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import errno
 import hashlib
@@ -35,6 +35,14 @@ _SECRET_NAMES = {'a23_llm_config.local.json', 'a23_token'}
 
 class InvalidSnapshot(ValueError):
     """A rejected snapshot or path. Keep file names out of public diagnostics."""
+
+
+class InsufficientSpace(OSError):
+    """Only byte counts are safe to include in the CLI error."""
+    def __init__(self, space):
+        super().__init__(errno.ENOSPC, 'Not enough free space to restore.')
+        self.required = space['required_bytes']
+        self.free = space['free_bytes']
 
 
 def _require(condition):
@@ -327,27 +335,54 @@ def _verify(archive, manifest, stage=None):
         _require(digest == row['sha256'])
 
 
-def restore_archive(source, destination, prepare):
-    """Read and verify every member before writing any data into a private stage."""
+def _space(parent, records):
+    # The stage is renamed on this volume. No second copy of the payload is
+    # needed. Allow for common allocation units and directory metadata. This
+    # is an estimate, not a reservation against concurrent writes or quotas.
+    block = 4096
+    payload = sum(row['size'] for row in records)
+    required = sum(max(1, (row['size'] + block - 1) // block) * block for row in records) + (1 << 20)
+    free = shutil.disk_usage(parent).free
+    return dict(payload_bytes=payload, required_bytes=required, free_bytes=free, enough_space=free >= required)
+
+
+@contextmanager
+def verified_restore(source, destination):
+    """Share all archive checks between the read-only preview and actual restore."""
     target = _absolute(destination)
     _unused(target)
     path = checked_path(source)
     stamp = _stamp(path.lstat())
-    with tempfile.TemporaryDirectory(dir=target.parent, prefix='.a23-restore-') as folder:
-        stage = Path(folder) / 'data'
+    with _read_file(path, stamp) as stream, ExitStack() as readers:
         try:
-            with _read_file(path, stamp) as stream:
-                offset = _directory(stream, stamp[2])
-                with ZipFile(stream) as archive:
-                    members = _members(archive, stream, offset)
-                    manifest = _parse_manifest(archive.read(members.pop(MANIFEST)), members)
-                    _verify(archive, manifest)
-                    stage.mkdir(mode=0o700)
-                    _verify(archive, manifest, stage)
+            offset = _directory(stream, stamp[2])
+            archive = readers.enter_context(ZipFile(stream))
+            members = _members(archive, stream, offset)
+            manifest = _parse_manifest(archive.read(members.pop(MANIFEST)), members)
+            _verify(archive, manifest)
         except InvalidSnapshot:
             raise
         except (BadZipFile, LargeZipFile, struct.error, ValueError, RecursionError, NotImplementedError):
             raise InvalidSnapshot('Invalid or damaged snapshot.') from None
+        _unused(target)
+        try:
+            yield archive, manifest, _space(target.parent, manifest['files'])
+        except (BadZipFile, LargeZipFile):
+            raise InvalidSnapshot('Invalid or damaged snapshot.') from None
+
+
+def restore_archive(source, destination, prepare):
+    """Verify, measure and only then allocate a private stage on the destination disk."""
+    target = _absolute(destination)
+    with ExitStack() as cleanup:
+        with verified_restore(source, target) as (archive, manifest, space):
+            if not space['enough_space']:
+                raise InsufficientSpace(space)
+            folder = cleanup.enter_context(tempfile.TemporaryDirectory(dir=target.parent, prefix='.a23-restore-'))
+            stage = Path(folder) / 'data'
+            stage.mkdir(mode=0o700)
+            _verify(archive, manifest, stage)
+        # The reader has rechecked the source file identity and closed the ZIP.
         prepare(stage, manifest['metadata'])
         checked_path(stage, directory=True)
         _publish(stage, target)

@@ -104,8 +104,15 @@ async function financePagesFlow(bytes) {
     editCell("0:Payment", "110");
     await turn("Next", 10, "100");
     await review("first-edit-coverage", 2, 1);
+    click('#pageReviewRows [data-action="audit"]');
+    await until("installment-draft-breakdown", () => visible($("#financeAuditResult")));
+    check($("#financeAuditSummary").textContent.includes("Includes unsaved edits") &&
+      $("#financeAuditRow").value === "301" && $('[data-amount="paid"] dd').textContent === "310" &&
+      $('[data-amount="due"] dd').textContent === "310" && $('[data-amount="unpaid"] dd').textContent === "0",
+      "installment-draft-totals");
     editCell("10:Payment", "90");
     await review("second-edit-balanced", 2, 0);
+    check(!visible($("#financeAuditPanel")), "installment-invalidated");
     await until("installment-draft", draftMatches);
     return requestReload("restore");
   }

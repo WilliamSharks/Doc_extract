@@ -58,21 +58,21 @@ def _require(condition):
         raise SnapshotError(_UNSAFE)
 
 
-def _json(path, maximum=1024 * 1024):
-    _require(path.stat().st_size <= maximum)
-    obj = json.loads(path.read_text(encoding='utf-8-sig'))
+def _json(stream, maximum=1024 * 1024):
+    raw = stream.read(maximum + 1)
+    _require(len(raw) <= maximum)
+    obj = json.loads(raw.decode('utf-8-sig'))
     _require(isinstance(obj, dict))
     return obj
 
 
-def _scan_secrets(path):
+def _scan_secrets(stream):
     tail = b''
-    with path.open('rb') as stream:
-        while chunk := stream.read(1024 * 1024):
-            data = tail + chunk
-            if _SECRET.search(data):
-                raise SnapshotError(_SECRET_FOUND)
-            tail = data[-128:]
+    while chunk := stream.read(1024 * 1024):
+        data = tail + chunk
+        if _SECRET.search(data):
+            raise SnapshotError(_SECRET_FOUND)
+        tail = data[-128:]
 
 
 def _settings(data):
@@ -146,12 +146,13 @@ def _inventory(root, history):
     return found, {name: _stamp(path) for name, path in found.items()}
 
 
-def _check_library(files):
-    for name, path in files.items():
+def _check_library(files, open_member):
+    for name in files:
         if not name.startswith('learning_data/samples/'):
             continue
-        record = _json(path, 64 * 1024 * 1024)
-        sid = path.stem
+        with open_member(name) as stream:
+            record = _json(stream, 64 * 1024 * 1024)
+        sid = Path(name).stem
         _require(record.get('sample_id') == sid)
         for key, directory in (('source', 'originals'), ('target_file', 'targets')):
             item = record.get(key, {})
@@ -161,11 +162,11 @@ def _check_library(files):
                 continue
             _require(isinstance(ref, str) and ref.startswith(f'learning_data/{directory}/{sid}_') and ref in files)
             if item.get('sha256'):
-                with files[ref].open('rb') as stream:
+                with open_member(ref) as stream:
                     _require(hashlib.file_digest(stream, 'sha256').hexdigest() == item['sha256'])
 
 
-def _check_database(path, *, history=None):
+def _check_database(path, *, history=None, root=None):
     """Validate on the private copy. Only the producer rewrites source paths."""
     uri = path.as_uri() + ('?mode=rw' if history else '?mode=ro')
     with closing(sqlite3.connect(uri, uri=True)) as db, db:
@@ -183,7 +184,11 @@ def _check_database(path, *, history=None):
             stored = Path(raw)
             _require(_history_name(stored.name))
             if history:
-                _require(stored.parent in (Path('.'), Path('test_files'), history))
+                # Early stores also used project-relative paths such as
+                # files/one.xlsx. Only accept that alias for the exact
+                # configured directory. Never resolve a path from the DB.
+                declared = not stored.anchor and root is not None and root / stored.parent == history
+                _require(stored.parent in (Path('.'), Path('test_files'), history) or declared)
                 db.execute('UPDATE parse_tasks SET file_path=? WHERE task_id=?', ('test_files/' + stored.name, task))
             else:
                 _require(raw == 'test_files/' + stored.name)
@@ -217,19 +222,21 @@ def create_snapshot(root, destination, *, database=None, history=None):
         original = version()
         files, stamps = _inventory(root, history)
         copy_database(db, stage / _DB)
-        _check_database(stage / _DB, history=history)
-        _check_library(files)
+        _check_database(stage / _DB, history=history, root=root)
+        _check_library(files, lambda name: files[name].open('rb'))
         config = _configuration(files.pop('.env', None))
         (stage / _CONFIG).write_text(json.dumps(config, sort_keys=True), encoding='utf-8')
         if _LEARNING in files:
-            settings = _settings(_json(files[_LEARNING]))
+            with files[_LEARNING].open('rb') as stream:
+                settings = _settings(_json(stream))
             files[_LEARNING] = stage / 'settings.json'
             files[_LEARNING].write_text(json.dumps(settings, sort_keys=True), encoding='utf-8')
         files.update({_DB: stage / _DB, _CONFIG: stage / _CONFIG})
         for name, path in files.items():
             if _SECRET.search(name.encode('utf-8')):
                 raise SnapshotError(_SECRET_FOUND)
-            _scan_secrets(path)
+            with path.open('rb') as stream:
+                _scan_secrets(stream)
 
         def stable():
             if stamps != _inventory(root, history)[1] or original != version():
@@ -238,25 +245,54 @@ def create_snapshot(root, destination, *, database=None, history=None):
         return archive.create_archive(destination, files, _METADATA, before_publish=stable)
 
 
-def _prepare(stage, metadata):
+def _check_payload(metadata, files, open_member):
+    """Validate application layout, settings and references from ZIP or staged files."""
     _require(metadata == _METADATA and type(metadata.get('layout')) is int)
-    files = {p.relative_to(stage).as_posix(): p for p in stage.rglob('*') if p.is_file()}
-    _require({_DB, _CONFIG} <= files.keys() and all(_member(name) for name in files))
-    config = _json(files[_CONFIG])
+    _require({_DB, _CONFIG}.issubset(files) and all(_member(name) for name in files))
+    with open_member(_DB) as stream:
+        header = stream.read(100)
+        _require(len(header) == 100 and header.startswith(b'SQLite format 3\x00'))
+    with open_member(_CONFIG) as stream:
+        config = _json(stream)
     _require(all(k in _NUMERIC and isinstance(v, str) and _SETTING.fullmatch(v) for k, v in config.items()))
     if _LEARNING in files:
-        settings = _json(files[_LEARNING])
+        with open_member(_LEARNING) as stream:
+            settings = _json(stream)
         _require(settings == _settings(settings))
-    for path in files.values():
-        _scan_secrets(path)
+    for name in files:
+        _require(not _SECRET.search(name.encode('utf-8')))
+        with open_member(name) as stream:
+            _scan_secrets(stream)
+    _check_library(files, open_member)
+
+
+def _prepare(stage, metadata):
+    files = {p.relative_to(stage).as_posix(): p for p in stage.rglob('*') if p.is_file()}
+    _check_payload(metadata, files, lambda name: files[name].open('rb'))
     _check_database(files[_DB])
-    _check_library(files)
     for folder in ('test_files', 'learning_data/originals', 'learning_data/targets', 'learning_data/samples'):
         (stage / folder).mkdir(parents=True, exist_ok=True)
 
 
-def restore_snapshot(source, destination):
-    return archive.restore_archive(source, destination, _prepare)
+def restore_snapshot(source, destination, *, dry_run=False):
+    """Preview never creates a directory or deserializes a whole database into RAM."""
+    if not dry_run:
+        return archive.restore_archive(source, destination, _prepare)
+    with archive.verified_restore(source, destination) as (bundle, manifest, space):
+        files = {row['path']: row['size'] for row in manifest['files']}
+        _check_payload(manifest['metadata'], files, bundle.open)
+        # Paths and business file names may themselves contain private data.
+        categories = {_DB: 'database', _CONFIG: 'configuration', 'test_files': 'history',
+                      'learning_data': 'learning', 'batch_summaries': 'batch_summaries'}
+        groups = {key: dict(count=0, bytes=0) for key in categories.values()}
+        for name, size in files.items():
+            group = groups[categories[name.partition('/')[0]]]
+            group['count'] += 1
+            group['bytes'] += size
+        return dict(dry_run=True, format=manifest['format'], version=manifest['version'],
+                    layout=manifest['metadata']['layout'], created_at=manifest['created_at'],
+                    manifest_sha256=manifest['manifest_sha256'], file_count=len(files), groups=groups,
+                    sqlite_integrity_check='deferred', **space)
 
 
 def main():
@@ -270,14 +306,26 @@ def main():
     restore = commands.add_parser('restore')
     restore.add_argument('archive')
     restore.add_argument('destination')
+    restore.add_argument('--dry-run', action='store_true',
+                         help='Verify the archive and estimate disk space without writing. 只读校验快照并估算磁盘空间。')
     args = parser.parse_args()
     try:
         if args.action == 'create':
             manifest = create_snapshot(args.root, args.archive, database=args.database, history=args.history)
         else:
-            manifest = restore_snapshot(args.archive, args.destination)
+            manifest = restore_snapshot(args.archive, args.destination, dry_run=args.dry_run)
+            if args.dry_run:
+                manifest['note'] = ('No files written. SQLite integrity is checked during restore. '
+                                    '未写入文件。正式恢复时检查 SQLite 完整性。')
+                print(json.dumps(manifest, ensure_ascii=False, indent=2))
+                if not manifest['enough_space']:
+                    raise archive.InsufficientSpace(manifest)
+                return 0
     except FileExistsError:
         message = 'Destination exists. Choose a new name. 目标已存在，请使用新名称。'
+    except archive.InsufficientSpace as exc:
+        message = (f'Not enough disk space. Need {exc.required} bytes, available {exc.free} bytes. '
+                   f'目标磁盘空间不足，需要 {exc.required} 字节，可用 {exc.free} 字节。')
     except SnapshotError as exc:
         message = str(exc)
     except (OSError, sqlite3.Error, ValueError, RecursionError, OverflowError) as exc:

@@ -161,8 +161,13 @@ class QualityRuleTests(unittest.TestCase):
                     elapsed = sum(d in opened or (d.weekday() < 5 and d not in closed)
                                   for d in (as_of - timedelta(days=n) for n in range(span)))
                     self.assertEqual(due.toordinal() <= through, elapsed >= days, (due, as_of, days))
+                    deadline, _, _ = finance.grace_deadline(due, dict(rule, grace_days=days))
+                    self.assertEqual(date.fromisoformat(deadline) <= as_of, elapsed >= days)
         self.assertLess(finance.warning_cutoff(date.min, dict(rule, grace_days=365)), 1)
         self.assertEqual(finance.warning_cutoff(date.max, dict(rule, grace_days=0)), date.max.toordinal())
+        self.assertEqual(finance.grace_deadline(date.max, dict(rule, grace_days=0)), ('9999-12-31', [], []))
+        for mode in ('calendar', 'business'):
+            self.assertIsNone(finance.grace_deadline(date.max, dict(rule, grace_mode=mode, grace_days=1))[0])
 
     def assertInvalid(self, rules):
         with self.assertRaises(HTTPException) as caught:

@@ -170,6 +170,7 @@
       case "duplicates": return duplicatesFlow(bytes);
       case "finance": return financeFlow(bytes);
       case "finance-pages": return financePagesFlow(bytes);
+      case "finance-audit": return financeAuditFlow(bytes);
       case "template": return templateFlow(bytes);
       case "draft": return draftFlow();
       case "conflict": return conflictFlow();

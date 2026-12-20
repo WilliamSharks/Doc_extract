@@ -80,6 +80,56 @@ class SnapshotArchiveTests(unittest.TestCase):
         self.rewrite([(self.name, b'original')], json.dumps(manifest))
         self.reject()
 
+    def test_preflight_checks_every_member_and_never_allocates_a_stage(self):
+        expected = self.build()
+        stamp = self.path.stat().st_mtime_ns
+        with patch.object(archive.tempfile, 'TemporaryDirectory', side_effect=AssertionError('stage created')), \
+                patch.object(archive.shutil, 'disk_usage', return_value=Mock(free=0)) as probe:
+            with archive.verified_restore(self.path, self.restored) as (bundle, manifest, space):
+                self.assertEqual(manifest, expected)
+                self.assertEqual(bundle.read(self.name), b'original')
+                self.assertEqual(space['payload_bytes'], 8)
+                self.assertFalse(space['enough_space'])
+                self.assertEqual(space['free_bytes'], 0)
+            self.assertEqual(stamp, self.path.stat().st_mtime_ns)
+            probe.assert_called_once_with(self.root)
+            self.rewrite([(self.name, b'modified')], json.dumps(expected))
+            with self.assertRaises(archive.InvalidSnapshot), archive.verified_restore(self.path, self.restored):
+                self.fail('corrupt member with a new CRC passed the dry run')
+            self.rewrite([('../outside.txt', b'original')], json.dumps(expected))
+            with self.assertRaises(archive.InvalidSnapshot), archive.verified_restore(self.path, self.restored):
+                self.fail('unsafe path passed the dry run')
+            probe.assert_called_once()
+        self.assertEqual(set(self.root.iterdir()), {self.input, self.path})
+
+    def test_actual_restore_rechecks_free_space_before_staging_and_allows_exact_fit(self):
+        self.input.write_bytes(bytes(4097))
+        self.files['second'] = self.input
+        manifest = self.build()
+        required = (1 << 20) + 4 * 4096
+        before = set(self.root.iterdir())
+        prepare = Mock()
+        with patch.object(archive.shutil, 'disk_usage', return_value=Mock(free=required)) as probe:
+            with archive.verified_restore(self.path, self.restored) as (_, _, space):
+                self.assertEqual(space, dict(free_bytes=required, payload_bytes=8194, required_bytes=required,
+                                             enough_space=True))
+            with patch.object(archive.tempfile, 'TemporaryDirectory', side_effect=AssertionError('stage created')):
+                probe.return_value.free -= 1
+                with self.assertRaises(archive.InsufficientSpace) as error:
+                    archive.restore_archive(self.path, self.restored, prepare)
+                self.assertEqual(error.exception.errno, errno.ENOSPC)
+                self.assertEqual((error.exception.required, error.exception.free), (required, required - 1))
+                with patch.object(archive.shutil, 'disk_usage', side_effect=PermissionError('unavailable')), \
+                        self.assertRaises(PermissionError):
+                    archive.restore_archive(self.path, self.restored, prepare)
+                self.assertEqual(set(self.root.iterdir()), before)
+                prepare.assert_not_called()
+            probe.return_value.free += 1
+            self.assertEqual(archive.restore_archive(self.path, self.restored, prepare), manifest)
+            prepare.assert_called_once()
+            self.assertEqual(probe.call_count, 3)
+            self.assertEqual((self.restored / 'second').read_bytes(), self.input.read_bytes())
+
     def test_duplicate_ambiguous_and_unlisted_entries_are_rejected(self):
         manifest = self.build()
         raw = json.dumps(manifest)

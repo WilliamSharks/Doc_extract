@@ -404,7 +404,7 @@ def _amount(raw: str) -> Decimal | None:
     return number.value if number else None
 
 
-def _payment_entry(data, rule, fields, day, cutoff, unit, raw, declared):
+def _payment_entry(data, rule, fields, day, cutoff, unit, raw, declared, *, evidence=None):
     if fields is None:
         return None, '', None, 'schedule'
     amounts = []
@@ -424,6 +424,7 @@ def _payment_entry(data, rule, fields, day, cutoff, unit, raw, declared):
     values = {name: number.value for name, number in amounts}
     actual, target = values.get(rule['payment']), values.get(fields.get('planned'))
     status, due = _text(data.get(fields.get('status'))), _text(data.get(fields.get('due')))
+    payment_date = refund = None
     if rule.get('allocation') == 'fifo':
         payment_date = _text(data.get(fields['payment_date'])) if 'payment_date' in fields else None
         refund = values.get(fields['refund'], Decimal(0)) if 'refund' in fields else None
@@ -432,7 +433,52 @@ def _payment_entry(data, rule, fields, day, cutoff, unit, raw, declared):
     else:
         entry = finance.classify_payment(actual, target, status, due, day, rule['tolerance'], cutoff=cutoff)
         reason = 'schedule' if entry is None else None
+    if evidence is not None:
+        evidence.update(actual=actual, target=target, status=status, due=due, posted=payment_date, refund=refund)
     return entry, currency, values.get(rule['column']), reason
+
+
+def installment_audit(request, rules, columns, anchor, records, offset, limit):
+    """Read one requested ledger with exactly the same binding and parsing as the quality pass."""
+    rule = rules.installments[request['rule']]
+    day = date.fromisoformat(rule['as_of']) if 'as_of' in rule else rules.today
+    cutoff = finance.warning_cutoff(day, rule)
+    audit = finance.InstallmentAudit(request, rule, day, cutoff, offset, limit)
+    contract = _text(anchor.get(rule['contract']))
+    if not contract or len(contract) > 128 or len(contract.encode('utf-16-le')) > 256:
+        return audit.invalid('payment')
+    fields = finance.schedule_fields(rule, columns)
+    names = finance.currency_columns(columns)
+
+    def parse(data, unit, evidence=None):
+        return _payment_entry(data, rule, fields, day, cutoff, unit,
+                              _text(data.get(rule['payment'])), _text(data.get(rule['column'])), evidence=evidence)
+
+    with localcontext() as context:
+        context.prec = 2048
+        _, currency, _, error = parse(anchor, finance.row_currency(anchor, names))
+        if error:
+            return audit.invalid(error, currency or None)
+        for row, data in enumerate(records):
+            if _text(data.get(rule['contract'])) != contract:
+                continue
+            details = {}
+            unit = finance.row_currency(data, names)
+            entry, ccy, total, reason = parse(data, unit, details)
+            if reason:
+                # Ignore unrelated currencies, but do not infer a payment from an invalid same-ledger row.
+                if (ccy or unit) == currency:
+                    return audit.invalid(reason, currency)
+                continue
+            if ccy != currency:
+                continue
+            if audit.count >= _MAX_INSTALLMENT_GROUPS:
+                raise HTTPException(413, 'Too many installment groups or invalid entries. Split the file or use fewer rules.')
+            if entry and entry.plan and len(audit.group.plans) >= _MAX_FIFO_PLANS:
+                raise HTTPException(413, 'Too many planned installments for payment allocation. '
+                                         'Split the file or use fewer rules.')
+            audit.add(row, entry, total, **details)
+        return audit.result(currency, bool(fields))
 
 
 @dataclass

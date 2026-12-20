@@ -226,6 +226,146 @@ class ResultQualityTests(unittest.TestCase):
         self.check(status=400, rules=[dict(rule, workdays=rule['holidays'])])
         self.check(status=400, rules=[dict(rule, refund='Paid')])
 
+    def _audit_fixture(self):
+        case = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))['audit']
+        rows = [dict(zip(case['columns'], row, strict=True)) for row in case['rows']]
+        rows[0]['ID'] = {'value': 'AX', 'quote': 'private evidence'}
+        rows[2]['Notes'] = 'private record'
+        rows[3]['Paid'] = {'value': 70}
+        rows[5]['Refund'] = {'value': 20}
+        self.put(dict(mode='rows', rows=rows, source_document={'html': 'private document'}))
+        return case
+
+    def test_audit_golden_split_receipt_overrides_and_separate_currency(self):
+        case = self._audit_fixture()
+        lookup = dict(rules=[case['rule']], audit=dict(row=0, rule=0))
+        # A cache hit for the standard check cannot replace or retain the ledger.
+        normal = self.check(rules=lookup['rules'], code='business')
+        self.assertEqual([r['row'] for r in normal['rows']], [0])
+        with patch.object(result_revisions, 'load_result', side_effect=AssertionError('Full read')), \
+             patch.object(result_pages, 'iter_rows', wraps=result_pages.iter_rows) as streamed:
+            result = self.check(**lookup)
+            streamed.assert_called_once()
+        self.assertEqual(result, dict(version=0, audit=case['expected']))
+        self.assertNotIn('private', json.dumps(result))
+        self.assertNotIn('AX', json.dumps(result))
+        # Also allow a row with no flags. A matching ID with a different currency
+        # must never contribute a receipt or a balance.
+        lookup['audit']['row'] = 7
+        other = self.check(**lookup)['audit']
+        self.assertEqual((other['currency'], other['paid'], other['unpaid'], other['reason']), ('USD', '100', '0', None))
+        self.assertEqual([r['row'] for r in other['entries']], [7])
+        for view, expected in [('entries', case['expected']['entries']), ('allocations', case['allocations'])]:
+            for offset in (0, 2, 4, 6, 200):
+                with self.subTest(view=view, offset=offset):
+                    actual = self.check(audit=dict(row=2, rule=1, view=view), limit=2, offset=offset,
+                                        rules=[dict(type='required', column='ID'), case['rule']])['audit']
+                    self.assertEqual(actual, dict(case['expected'], row=2, rule=1, view=view, offset=offset,
+                                                  limit=2, total=len(expected), entries=expected[offset:offset+2]))
+        self.assertEqual(self.check(rules=lookup['rules'], code='business'), normal)
+        self.assertEqual(self.engine.pool.checkedout(), 0)
+
+    def test_audit_applies_edits_before_grouping_without_writing_or_reusing_stale_results(self):
+        case = self._audit_fixture()
+        lookup = dict(rules=[case['rule']], audit=dict(row=0, rule=0, view='allocations'))
+        change = dict(row=5, field='Date', value='2026-07-08')
+        amended = self.check(**lookup, changes=[change])['audit']
+        self.assertEqual((amended['paid'], amended['refund'], amended['overdue'], amended['reason']),
+                         ('100', '0', '0', None))
+        self.assertEqual(amended['entries'][-1], dict(payment_row=3, plan_row=0, amount='60'))
+        self.assertEqual(self.check(**lookup)['audit']['paid'], '80')
+        switch = self.check(**lookup, changes=[dict(row=0, field='CCY', value='USD')])['audit']
+        self.assertEqual((switch['currency'], switch['due'], switch['paid']), ('USD', '160', '100'))
+        with self.factory() as db:
+            self.assertEqual(db.query(ResultRevision).count(), 0)
+        self.revise(changes=[change], confirmed=[0], rules_key='reviewed')
+        self.check(status=409, **lookup)
+        self.assertEqual(self.check(version=1, **lookup)['audit'], amended)
+        with self.factory() as db:
+            self.assertEqual(json.loads(db.query(ResultRevision).one().metadata_json)['confirmed'], [0])
+
+    def test_audit_rejects_bad_coordinates_and_fails_closed_on_invalid_ledger(self):
+        case = self._audit_fixture()
+        rule = case['rule']
+        anchor = dict(row=0, rule=0)
+        for bad in (None, [], {}, dict(rule=0), dict(row=0), dict(anchor, view=[]), dict(anchor, view='total'),
+                    dict(anchor, row=True), dict(anchor, row=-1), dict(anchor, row=8), dict(anchor, rule=False),
+                    dict(anchor, rule=1), dict(anchor, filename='private'), dict(anchor, row=2**63)):
+            with self.subTest(audit=bad):
+                self.check(status=400, rules=[rule], audit=bad)
+        self.check(status=400, rules=[dict(type='required', column='ID')], audit=anchor)
+        lookup = dict(rules=[rule], audit=anchor)
+        self.put(dict(fields={'Total': 100}), task='vertical')
+        self.check(task='vertical', status=400, **lookup)
+        self.check(status=400, **lookup, changes=[dict(row=7, field='unknown', value=1)])
+        with patch('backend.quality_rules._MAX_INSTALLMENT_GROUPS', 3):
+            self.check(status=413, **lookup)
+        with patch('backend.quality_rules._MAX_FIFO_PLANS', 2):
+            self.check(status=413, **lookup)
+        for field, value, reason in [('Date', 'bad', 'payment_date'), ('Paid', -10, 'double_refund'),
+                                     ('Refund', '$10', 'currency')]:
+            result = self.check(**lookup, changes=[dict(row=5, field=field, value=value)])['audit']
+            self.assertEqual((result['reason'], result['paid'], result['entries']), (reason, None, []))
+        excess = self.check(**lookup, changes=[dict(row=5, field='Refund', value='100.001')])['audit']
+        self.assertEqual((excess['paid'], excess['reason'], excess['unpaid']), ('-0.001', 'over_refund', None))
+        self.assertIsNone(excess['entries'][0]['balance'])
+        self.assertEqual(self.check(**lookup)['audit'], case['expected'])
+        self.assertEqual(self.engine.pool.checkedout(), 0)
+
+    def test_fifo_credits_offset_their_receipt_before_later_funds_then_cap_the_net_pool(self):
+        rows = [dict(ID='C', CCY='USD', Planned=100, Due='2026-06-28', Total=100),
+                dict(ID='C', CCY='USD', Paid=50, Refund=-20, Date='2026-06-30'),
+                dict(ID='C', CCY='USD', Paid=45, Date='2026-06-30'),
+                dict(ID='C', CCY='USD', Paid=25, Date='2026-07-01'),
+                dict(ID='C', CCY='USD', Paid=-30, Date='2026-07-02')]
+        self.put(dict(mode='rows', rows=rows))
+        rule = dict(type='installments', column='Total', contract='ID', payment='Paid', as_of='2026-07-02',
+                    planned='Planned', due='Due', payment_date='Date', refund='Refund', allocation='fifo')
+        args = dict(rules=[rule], audit=dict(row=0, rule=0, view='allocations'))
+        ledger = self.check(**args)['audit']
+        self.assertEqual((ledger['gross'], ledger['refund'], ledger['paid'], ledger['overdue']), ('120', '50', '70', '30'))
+        self.assertEqual(ledger['entries'], [dict(payment_row=1, plan_row=0, amount='30'),
+                                             dict(payment_row=2, plan_row=0, amount='40')])
+        # A later reversal cannot absorb the earlier net amount until included.
+        rule['as_of'] = '2026-07-01'
+        earlier = self.check(**args)['audit']
+        self.assertIsNone(earlier['reason'])
+        self.assertEqual(earlier['entries'], [dict(payment_row=i, plan_row=0, amount=n)
+                                              for i, n in enumerate(['30', '45', '25'], 1)])
+
+    def test_audit_direct_unknown_schedule_signed_adjustment_and_calendar_grace(self):
+        self.put(dict(rows=[dict(ID='K', CCY='KWD', Paid='1.5e-2', Total='0.012'),
+                            dict(ID='K', CCY='KWD', Paid='(0.003)')]))
+        rule = dict(type='installments', column='Total', contract='ID', payment='Paid', as_of='2026-07-07')
+        args = dict(rules=[rule], audit=dict(row=0, rule=0))
+        ledger = self.check(**args)['audit']
+        self.assertEqual((ledger['gross'], ledger['refund'], ledger['paid']), ('0.015', '0.003', '0.012'))
+        self.assertEqual((ledger['due'], ledger['unpaid'], ledger['overdue'], ledger['reason']), (None,) * 4)
+        self.put(dict(rows=[dict(ID='K', CCY='USD', Paid=40, Total=150, Planned=100, Due='2026-07-06'),
+                            dict(ID='K', CCY='USD', Paid=10, Planned=50, Due='2026-07-15')]), task='schedule')
+        rule['grace_days'] = 2
+        plan = self.check(task='schedule', **args)['audit']
+        self.assertEqual((plan['gross'], plan['due'], plan['unpaid'], plan['overdue'], plan['reason']),
+                         ('50', '100', '60', '0', None))
+        self.assertEqual(plan['entries'][0]['deadline'], '2026-07-08')
+        self.assertEqual(plan['entries'][1]['balance'], '40')
+        args['audit']['view'] = 'allocations'
+        self.assertEqual(self.check(task='schedule', **args)['audit']['entries'],
+                         [dict(payment_row=0, plan_row=0, amount='40'), dict(payment_row=1, plan_row=1, amount='10')])
+
+    def test_audit_single_amount_schedule_keeps_dated_settlements_in_due_total(self):
+        self.put(dict(rows=[dict(ID='K', CCY='USD', Paid=70, Total=150, Due='2026-06-30', Status='Paid'),
+                            dict(ID='K', CCY='USD', Paid=30, Due='2026-07-07', Status='Overdue'),
+                            dict(ID='K', CCY='USD', Paid=50, Due='2026-07-15', Status='Upcoming')]))
+        rule = dict(type='installments', column='Total', contract='ID', payment='Paid', as_of='2026-07-07')
+        ledger = self.check(rules=[rule], audit=dict(row=0, rule=0))['audit']
+        self.assertEqual((ledger['paid'], ledger['due'], ledger['unpaid'], ledger['overdue']),
+                         ('70', '100', '30', '30'))
+        self.assertEqual([r['allocated'] for r in ledger['entries']], ['70', '0', '0'])
+        mismatch = [dict(row=0, field='Total', value=151)]
+        selected = self.check(rules=[rule], changes=mismatch, audit=dict(row=2, rule=0))['audit']
+        self.assertEqual((ledger['reason'], selected['reason']), ('overdue', 'coverage'))
+
     def test_optional_ledger_columns_do_not_change_legacy_installments_or_silently_guess_dates(self):
         rows = [dict(ID='A', CCY='USD', Paid=100, Total=100, Plan=100, Due='2026-07-02',
                      Date='2026-07-07', Refund=0),

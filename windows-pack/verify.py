@@ -35,7 +35,7 @@ template_matching excel_template word_template storage_cleanup storage_errors sq
 usage_reports result_revisions result_exports
 revision_history revision_diffs result_pages revision_merge editor_settings result_quality quality_rules revision_windows
 batch_duplicates duplicate_review duplicate_retention quality_index editor_html pdf_tables pdf_margins pdf_layout
-embedded/__init__ embedded/docx_backend embedded/excel_backend embedded/pdf_backend
+excel_segments embedded/__init__ embedded/docx_backend embedded/excel_backend embedded/pdf_backend
 learning/__init__ learning/router learning/service unified/__init__ unified/application'''.split()
 PRODUCT_FILES = (*ROOT_FILES, *(f'backend/{m}.py' for m in MODULES), 'learning_data/README.txt')
 # Prevent flattened tests and tools even if those source directories are absent.

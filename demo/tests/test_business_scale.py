@@ -3,7 +3,7 @@
 Run python -B -W default -m tests.test_business_scale -v for measurements.
 Append --large to raise the measured batch from 384 to 1,200 detail rows.
 Use --trace-10k instead for the separate 10,000-row XLSX tracing benchmark.
-Use --trace-50k to measure extraction and first, middle and final source segments.
+Use --trace-50k to measure extraction, random jumps, all segments and concurrent readers.
 """
 import argparse
 from collections import OrderedDict
@@ -15,9 +15,11 @@ import gc
 from io import BytesIO, StringIO
 import json
 import os
+from pathlib import Path
+import re
 import sys
 import tempfile
-from threading import Event, Lock
+from threading import Barrier, Event, Lock
 import time
 import unittest
 from unittest.mock import patch
@@ -245,7 +247,11 @@ class BusinessScaleUnitTests(unittest.TestCase):
         load_test_app()
         from backend.embedded import excel_backend as excel
 
-        count, limit = (50_000, 200) if _TRACE_50K else (24, 6)
+        count, limit = (50_000, 200) if _TRACE_50K else (320, 80)
+        anchors = excel.excel_segments
+        self.enterContext(patch.object(anchors, "_cache", OrderedDict()))
+        if not _TRACE_50K:
+            self.enterContext(patch.object(anchors, "_BUILD_FROM", 128))
         book = Workbook(write_only=True)
         sheet = book.create_sheet(_DETAIL)
         sheet.append(LEDGER)
@@ -258,6 +264,7 @@ class BusinessScaleUnitTests(unittest.TestCase):
         book.close()
         self.enterContext(patch.object(excel, "excel_TRACE_XLSX_MAX_ROWS", limit))
         gc.collect()
+        opened = open_files(Path(folder))
         monitor = ProcessWindow()
         with ThreadPoolExecutor(max_workers=1) as pool:
             sampler = pool.submit(monitor.poll)
@@ -276,7 +283,7 @@ class BusinessScaleUnitTests(unittest.TestCase):
                     self.assertTrue(all(not item["source_selector"] for item in
                                         result["trace_items"][(limit - 1) * len(LEDGER):]))
                     timings = []
-                    for offset in (0, count // 2, count + 1 - limit):
+                    for offset in (0, count // 2, count + 1 - limit, count // 2):
                         start = time.perf_counter()
                         page = excel.excel_source_segment(path, name, offset=offset, limit=limit)
                         timings.append(time.perf_counter() - start)
@@ -289,22 +296,73 @@ class BusinessScaleUnitTests(unittest.TestCase):
                             self.assertIn(f'data-source-cell="{_DETAIL}!A{num}"', page["html"])
                             self.assertIn(f">TX-{num - 2:06}</td>", page["html"])
                         monitor.sample()
+                    self.assertEqual(len(anchors._cache), 1)
+                    offsets = next(iter(anchors._cache.values()))
+                    self.assertLessEqual(len(offsets), count // anchors._STRIDE + 1)
+                    self.assertEqual(offsets.itemsize, 8)
+                    # Verify every address and ID in cursor order, including
+                    # the one-row tail. Keep only a single rendered page.
+                    ids = re.compile(r'data-source-cell="[^"]+!A(\d+)"[^>]*>TX-(\d+)</td>')
+
+                    def verify(offset):
+                        segment = excel.excel_source_segment(path, name, offset=offset, limit=limit)
+                        stop = min(offset + limit, count + 1)
+                        self.assertEqual(segment["offset"], offset)
+                        self.assertEqual([(int(n), int(key)) for n, key in ids.findall(segment["html"])],
+                                         [(n, n - 2) for n in range(max(2, offset + 1), stop + 1)])
+                        self.assertEqual(segment["next_offset"], stop if stop <= count else None)
+                        self.assertFalse(segment["truncated"])
+                        return segment["next_offset"]
+
+                    offset = windows = 0
+                    begin = time.perf_counter()
+                    while offset is not None:
+                        offset = verify(offset)
+                        windows += 1
+                    sequential = time.perf_counter() - begin
+                    self.assertEqual(windows, count // limit + 1)
+                    # Four simultaneous cold jumps must share one scan, then
+                    # independent ZIP streams can safely serve interleaved reads.
+                    anchors._cache.clear()
+                    workers, repeats = (4, 6) if _TRACE_50K else (4, 1)
+                    ready = Barrier(workers)
+
+                    def reader(index):
+                        ready.wait(timeout=10)
+                        for turn in range(repeats):
+                            jump = index + workers * turn
+                            verify(count + 1 - limit - jump * limit // 4)
+                            monitor.sample()
+
+                    begin = time.perf_counter()
+                    with patch.object(anchors, "_build", wraps=anchors._build) as build, \
+                            ThreadPoolExecutor(max_workers=workers) as readers:
+                        list(readers.map(reader, range(workers)))
+                    parallel = time.perf_counter() - begin
+                    self.assertEqual(build.call_count, 1)
+                    self.assertEqual(len(anchors._cache), 1)
+                    self.assertEqual(next(iter(anchors._cache.values())), offsets)
             finally:
                 monitor.stop.set()
                 sampler.result(timeout=5)
+        self.assertFalse(open_files(Path(folder)) - opened)
+        self.assertEqual(os.listdir(folder), [name])
         if _TRACE_50K:
             del result, page
             gc.collect()
             rss, handles = zip(monitor.baseline, monitor.peak, monitor.probe())
             print("Rows / segment", count, limit, "samples", monitor.samples)
-            print("Seconds (extract, initial trace, first/middle/last segment)",
+            print("Seconds (extract, initial trace, first/cold middle/warm last/warm middle)",
                   [round(t, 3) for t in (extracted - started, previewed - extracted, *timings)])
+            print("Offset count / bytes", len(offsets), len(offsets) * offsets.itemsize)
+            print("Sequential windows / seconds", windows, round(sequential, 3))
+            print("Concurrent readers / windows / seconds", workers, workers * repeats, round(parallel, 3))
             print("RSS MiB (baseline, sampled peak, after GC)",
                   [round(x / _MIB, 2) for x in rss] if None not in rss else "unavailable")
             print("Windows handles (baseline, sampled peak, after GC)",
                   list(handles) if None not in handles else "unavailable")
             self.assertGreater(monitor.samples, 5)
-            self.assertLess(time.perf_counter() - started, 60)
+            self.assertLess(time.perf_counter() - started, 90)
             if sys.platform == "win32":
                 self.assertNotIn(None, rss)
                 self.assertNotIn(None, handles)
@@ -312,7 +370,102 @@ class BusinessScaleUnitTests(unittest.TestCase):
                 self.assertLess(rss[1] - rss[0], 128 * _MIB, rss)
                 self.assertLess(rss[2] - rss[0], 64 * _MIB, rss)
             if None not in handles:
+                self.assertLessEqual(handles[1] - handles[0], 64, handles)
                 self.assertLessEqual(handles[2] - handles[0], 16, handles)
+
+    def test_source_offsets_isolate_sheets_files_and_borrowed_streams(self):
+        self.enterContext(offline_network())
+        load_test_app()
+        from backend import layout
+        from backend.embedded import excel_backend as excel
+
+        anchors = excel.excel_segments
+        self.enterContext(patch.multiple(anchors, _cache=OrderedDict(), _MAX_SHEETS=2))
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'offsets.xlsx'
+
+        def write(value):
+            book = Workbook()
+            for ws in (book.active, book.create_sheet("Hidden")):
+                if ws.title == "Hidden":
+                    ws.sheet_state = "veryHidden"
+                ws.append(["ID", "Amount"])
+                ws["A1025"] = value + ws.title
+                ws["B1025"] = 300
+                ws["B1025"].number_format = "0.00"
+                ws["A1320"] = value + "-tail"
+            path.write_bytes(acceptance.office_bytes(book))
+
+        def read(offset, target=path):
+            return excel.excel_source_segment(target, path.name, offset=offset, limit=4)
+
+        write("old")
+        with patch.object(anchors, "_build", wraps=anchors._build) as build:
+            self.assertNotIn("oldSheet", read(200)["html"])
+            self.assertEqual(build.call_count, 0)
+            self.assertIn("oldSheet", read(1024)["html"])
+            self.assertIn("300.00", read(1024)["html"])
+            self.assertEqual(read(1022), read(1022, BytesIO(path.read_bytes())))
+            for offset in (1025, 1319):
+                self.assertEqual(read(offset), read(offset, BytesIO(path.read_bytes())))
+            with self.assertRaises(excel.excel_HTTPException) as error:
+                read(1320)
+            self.assertEqual(error.exception.status_code, 400)
+            self.assertEqual(build.call_count, 1)
+            old = next(iter(anchors._cache))
+            with layout.capture("Hidden"):
+                self.assertIn("oldHidden", read(1024)["html"])
+                self.assertNotIn("oldSheet", read(1024)["html"])
+            hidden = next(reversed(anchors._cache))
+            self.assertEqual(read(1024)["sheets"], ["Sheet"])
+            self.assertEqual(build.call_count, 2)
+            self.assertEqual(list(anchors._cache), [hidden, old])
+            # Replace a workbook at the same path and preserve its timestamp.
+            stamp = path.stat()
+            write("changed")
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            self.assertIn("changedSheet", read(1024)["html"])
+            self.assertEqual(build.call_count, 3)
+            self.assertEqual(len(anchors._cache), 2)
+            self.assertIn(old, anchors._cache)
+            self.assertNotIn(hidden, anchors._cache)
+
+    def test_source_offsets_follow_xml_events_and_decline_implicit_rows(self):
+        self.enterContext(offline_network())
+        load_test_app()
+        from backend.embedded import excel_backend as excel
+        from openpyxl.worksheet._reader import WorkSheetParser
+
+        anchors = excel.excel_segments
+        self.enterContext(patch.multiple(anchors, _cache=OrderedDict(), _BUILD_FROM=128))
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'offsets.xlsx'
+        book = Workbook()
+        for i in range(1, 141):
+            book.active.append([f"合同-{i}", i])
+        raw = acceptance.office_bytes(book)
+        marker = b'<row r="129">'
+        for implicit in (False, True):
+            with ZipFile(BytesIO(raw)) as source, ZipFile(path, "w") as output:
+                for name in source.namelist():
+                    value = source.read(name)
+                    if name.endswith("sheet1.xml"):
+                        self.assertIn(marker, value)
+                        value = value.replace(marker, b'<!-- <row r="999"/> -->' +
+                                              (b'<row>' if implicit else marker))
+                    output.writestr(name, value)
+            with patch.object(anchors, "_build", wraps=anchors._build) as build:
+                for offset in (128, 130):
+                    # A real jump must skip the prefix at the XML parser,
+                    # independently of scheduler noise in the timing test.
+                    with patch.object(WorkSheetParser, "parse_row", autospec=True,
+                                      side_effect=WorkSheetParser.parse_row) as parse:
+                        result = excel.excel_source_segment(path, path.name, offset=offset, limit=8)
+                    expected = (offset if implicit else offset - 128) + 8 + 1  # One-row lookahead.
+                    self.assertEqual(parse.call_count, expected)
+                    self.assertEqual(result, excel.excel_source_segment(
+                        BytesIO(path.read_bytes()), path.name, offset=offset, limit=8))
+                    self.assertIn(f"合同-{offset + 1}", result["html"])
+                self.assertEqual(build.call_count, 1)
+                self.assertEqual(next(reversed(anchors._cache.values())) is None, implicit)
 
     def test_source_segment_boundaries_and_selection(self):
         self.enterContext(offline_network())

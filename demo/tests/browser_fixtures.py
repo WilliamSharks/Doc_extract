@@ -2,6 +2,7 @@
 import csv
 import json
 from contextlib import closing
+from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
 
@@ -50,6 +51,13 @@ def inputs(case):
                 "SECOND": duplicate_sheet("B", "right-note", 21)}
     if case == "finance":
         return {"FIXTURE": finance_sheet(False), "SECOND": finance_sheet(True)}
+    if case == "finance-audit":
+        data = json.loads(Path(__file__).with_name("finance_cases.json").read_text(encoding="utf-8"))["audit"]
+        book = Workbook()
+        book.active.append(data["columns"])
+        for row in data["rows"]:
+            book.active.append(row)
+        return {"FIXTURE": office_bytes(book), "AUDIT_RULE": json.dumps(data["rule"]).encode("ascii")}
     if case == "finance-pages":
         # Three paid installments and one future balance span four server pages.
         book = Workbook()

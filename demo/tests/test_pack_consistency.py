@@ -36,7 +36,8 @@ class WindowsPackConsistencyTests(unittest.TestCase):
         self.assertIn('backend/duplicate_retention.py', self.files)
         self.assertIn('backend/finance.py', self.files)
         for module in ('quality_rules', 'result_quality', 'batch_duplicates', 'duplicate_review',
-                       'embedded/excel_backend', 'storage_errors', 'sqlite_recovery', 'data_snapshot', 'snapshot_archive'):
+                       'embedded/excel_backend', 'excel_segments', 'storage_errors', 'sqlite_recovery',
+                       'data_snapshot', 'snapshot_archive'):
             self.assertIn(f'backend/{module}.py', self.files)
         self.assertIn('backend/pdf_tables.py', self.files)
         self.assertIn('backend/pdf_margins.py', self.files)
@@ -52,6 +53,7 @@ class WindowsPackConsistencyTests(unittest.TestCase):
                    if path.suffix.casefold() in {'.py', '.js', '.cjs', '.mjs', '.json'} and path.is_file()}
         self.assertTrue({'tests/browser_smoke.py', 'tests/local_http_smoke.cjs', 'tests/test_pack_consistency.py',
                          'tests/browser_finance.js', 'tests/browser_finance_pages.js',
+                         'tests/browser_finance_audit.js',
                          'tests/test_business_scale.py', 'tests/finance_cases.json',
                          'tests/test_data_snapshot.py', 'tests/test_snapshot_archive.py',
                          'tests/test_duplicate_upgrade.py', 'tests/test_schema_upgrade.py',

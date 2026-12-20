@@ -20,7 +20,7 @@ from backend.database import ParseTask, ResultRevision
 _INVALID = 'Invalid result quality request.'
 _FAILED = 'Could not check result quality. Try again later.'
 _CODES = quality_index.CODES
-_KEYS = {'version', 'offset', 'limit', 'pending_only', 'code', 'changes', 'review_delta', 'rules_key', 'rules'}
+_KEYS = {'version', 'offset', 'limit', 'pending_only', 'code', 'changes', 'review_delta', 'rules_key', 'rules', 'audit'}
 _MAX_ISSUES = quality_index.MAX_ISSUES
 
 
@@ -60,7 +60,15 @@ def _parameters(task_id, payload):
         if exc.detail == revisions._INVALID:
             raise HTTPException(400, _INVALID) from None
         raise
-    return item, offset, limit, quality_rules.compile_rules(payload.get('rules', []))
+    rules = quality_rules.compile_rules(payload.get('rules', []))
+    if 'audit' in payload:
+        audit = payload['audit']
+        if (not isinstance(audit, dict) or not audit.keys() <= {'row', 'rule', 'view'}
+                or type(audit.get('row')) is not int or not 0 <= audit['row'] < 2**63
+                or type(audit.get('rule')) is not int or audit['rule'] not in rules.installments
+                or audit.get('view', 'entries') not in ('entries', 'allocations')):
+            raise HTTPException(400, _INVALID)
+    return item, offset, limit, rules
 
 
 # Keep these header and scalar rules in step with resultQuality in demo.html.
@@ -157,11 +165,14 @@ def _decisions(db, item, count):
     return confirmed, pending, explicit, changed
 
 
-def _check(db, item, offset, limit, rules, code, pending_only, builder=None):
+def _check(db, item, offset, limit, rules, code, pending_only, builder=None, audit=None):
     task_id, version = item['task_id'], item['version']
-    page = result_pages.read_page(db, task_id, version=version, limit=0)
+    page = result_pages.read_page(db, task_id, version=version, offset=audit['row'] if audit else 0,
+                                  limit=1 if audit else 0)
     count = page['result_page']['total']
     vertical = page['mode'] == 'fields'
+    if audit and (vertical or audit['row'] >= count):
+        raise HTTPException(400, _INVALID)
     confirmed, pending, explicit, changed = _decisions(db, item, count)
     if vertical:
         # Cross-field rules need a single ordered map. This projection excludes
@@ -213,6 +224,14 @@ def _check(db, item, offset, limit, rules, code, pending_only, builder=None):
                         yield ChainMap(changes[i], data) if i in changes else data
                     else:
                         yield overlay(i, data)
+
+        if audit:
+            # Reconcile the requested contract even if the row has no findings.
+            # The anchor and stream must use the same draft overlay and version.
+            anchor = overlay(audit['row'], page['rows'][0])
+            with closing(projected()) as records:
+                details = quality_rules.installment_audit(audit, rules, columns, anchor, records, offset, limit)
+            return dict(version=version, audit=details)
 
         # The final payment may be on any page. Use the same read snapshot and
         # edit overlay for both passes without retaining the full table.
@@ -277,8 +296,10 @@ def check(db, task_id, payload):
         connection, owned = quality_index.read_snapshot(db)
         code, pending_only = payload.get('code', ''), payload.get('pending_only', False)
         builder = None
-        # Do not index caller-owned transactions, which may later roll back.
-        budget = quality_index.capacity_bytes() if owned else 0
+        # The findings index stores no transaction details or monetary values.
+        # Never index caller-owned transactions, which may later roll back.
+        audit = payload.get('audit')
+        budget = quality_index.capacity_bytes() if owned and not audit else 0
         if budget:
             key = _cache_key(connection, item, rules)
             if key is not None:
@@ -290,7 +311,7 @@ def check(db, task_id, payload):
                     if head and head.status in ('parsed', 'completed') and (head.version or 0) == item['version']:
                         return quality_index.page(cached, item['version'], offset, limit, rules, code, pending_only)
                 builder = quality_index.Builder(rules, budget)
-        result = _check(db, item, offset, limit, rules, code, pending_only, builder)
+        result = _check(db, item, offset, limit, rules, code, pending_only, builder, audit)
         if builder is not None:
             builder.store(key, result['rules_changed'])
         if connection.dialect.name != 'sqlite':

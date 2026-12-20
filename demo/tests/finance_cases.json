@@ -97,6 +97,45 @@
     ["discount", "CNY", "1.0001", "50%", 0.5001, 0, "discount", "HALF_EVEN", {"CNY":4}],
     ["discount", "EUR", "1.0001", "0.3", "0.7001", 0, null, "HALF_UP", {"EUR":0}]
   ],
+  "audit": {
+    "columns": ["ID","CCY","Paid","Total","Planned","Due","Status","Date","Refund"],
+    "rule": {"type":"installments","column":"Total","contract":"ID","payment":"Paid","planned":"Planned","due":"Due",
+      "payment_date":"Date","refund":"Refund","allocation":"fifo","as_of":"2026-07-07","grace_days":2,
+      "grace_mode":"business","holidays":["2026-07-06"],"workdays":["2026-07-04"]},
+    "rows": [
+      ["AX", "CNY", "", 120, 60, "2026-07-03", "Unpaid", "", ""],
+      ["AX", "RMB", "", "", 40, "2026-07-02", "", "", ""],
+      ["AX", "CNY", "", "", 20, "2026-07-09", "Upcoming", "", ""],
+      ["AX", "CNY", 70, "", "", "", "预付", "2026-07-02", ""],
+      ["AX", "CNY", 30, "", "", "", "Paid", "2026-06-26", ""],
+      ["AX", "CNY", "", "", "", "", "退款", "2026-07-07", 20],
+      ["AX", "CNY", 60, "", "", "", "Paid", "2026-07-08", ""],
+      ["AX", "USD", 100, 100, 100, "2026-07-03", "Paid", "2026-06-30", ""]
+    ],
+    "expected": {
+      "row":0,"rule":0,"view":"entries","currency":"CNY","as_of":"2026-07-07","allocation":"fifo",
+      "grace_mode":"business","grace_days":2,"gross":"100","refund":"20","paid":"80","due":"100",
+      "unpaid":"20","overdue":"20","reason":"grace","offset":0,"limit":10,"total":7,
+      "entries":[
+        {"row":0,"date":null,"gross":"0","refund":"0","net":"0","included":true,"due_date":"2026-07-03",
+          "deadline":"2026-07-07","planned":"60","allocated":"40","balance":"20","holidays":["2026-07-06"],"workdays":["2026-07-04"]},
+        {"row":1,"date":null,"gross":"0","refund":"0","net":"0","included":true,"due_date":"2026-07-02",
+          "deadline":"2026-07-04","planned":"40","allocated":"40","balance":"0","holidays":[],"workdays":["2026-07-04"]},
+        {"row":2,"date":null,"gross":"0","refund":"0","net":"0","included":true,"due_date":"2026-07-09",
+          "deadline":"2026-07-13","planned":"20","allocated":"0","balance":"20","holidays":[],"workdays":[]},
+        {"row":3,"date":"2026-07-02","gross":"70","refund":"0","net":"70","included":true,"due_date":null,
+          "deadline":null,"planned":null,"allocated":null,"balance":null,"holidays":[],"workdays":[]},
+        {"row":4,"date":"2026-06-26","gross":"30","refund":"0","net":"30","included":true,"due_date":null,
+          "deadline":null,"planned":null,"allocated":null,"balance":null,"holidays":[],"workdays":[]},
+        {"row":5,"date":"2026-07-07","gross":"0","refund":"20","net":"-20","included":true,"due_date":null,
+          "deadline":null,"planned":null,"allocated":null,"balance":null,"holidays":[],"workdays":[]},
+        {"row":6,"date":"2026-07-08","gross":"60","refund":"0","net":"0","included":false,"due_date":null,
+          "deadline":null,"planned":null,"allocated":null,"balance":null,"holidays":[],"workdays":[]}
+      ]
+    },
+    "allocations":[{"payment_row":4,"plan_row":1,"amount":"30"},{"payment_row":3,"plan_row":1,"amount":"10"},
+      {"payment_row":3,"plan_row":0,"amount":"40"}]
+  },
   "dated_schedule": [
     ["A", "CNY", "", 100, 60, "2026-07-03", "Unpaid", "", "", "grace"],
     ["A", "CNY", "", "", 40, "2026-07-02", "", "", "", null],

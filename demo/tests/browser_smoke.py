@@ -50,7 +50,7 @@ def run_browser(binary, root, origin, downloads, case):
                    '--disable-crashpad-for-testing',
                    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
                    f'--proxy-server=http://127.0.0.1:{sink.getsockname()[1]}', '--proxy-bypass-list=<-loopback>;' + origin]
-        if case in ('usability', 'keyboard', 'ime', 'dpi', 'finance', 'finance-pages'):
+        if case in ('usability', 'keyboard', 'ime', 'dpi', 'finance', 'finance-pages', 'finance-audit'):
             from tests.browser_keys import run_with_keys
             html = run_with_keys(command + ['--window-size=1024,768'], root, env, origin)
         else:
@@ -75,6 +75,7 @@ SCRIPTS = {'export': '', 'draft': 'browser_revisions.js', 'conflict': 'browser_r
            'batch': 'browser_batch.js', 'quality': 'browser_quality.js',
            'duplicates': 'browser_duplicates.js', 'finance': 'browser_finance.js',
            'finance-pages': 'browser_finance_pages.js', 'template': 'browser_template.js',
+           'finance-audit': 'browser_finance_audit.js',
            'usability': 'browser_usability.js', 'keyboard': 'browser_keyboard.js', 'ime': 'browser_ime.js',
            'dpi': 'browser_dpi.js'}
 
@@ -137,6 +138,8 @@ def check_requests(case, responses, tasks, reads, protected):
     if case == 'finance':
         exact.update({'/results/duplicates/groups': 2, '/results/duplicates/detail': 1,
                       '/results/duplicates/decide': 0, '/results/duplicates/export': 0})
+    if case == 'finance-audit':
+        exact['/task/*/result/quality'] = 3
     if case == 'template':
         exact.update({'/autofill/sheets': 1, '/autofill/preview': 3, '/autofill': 1, '/download/*': 1})
     if case in ('ime', 'dpi'):
@@ -155,7 +158,7 @@ def check_requests(case, responses, tasks, reads, protected):
         check_batch(reads)
         return
     pages = {'conflict': 2, 'quality': 2, 'template': 0, 'duplicates': 0, 'finance': 0,
-             'usability': 1, 'keyboard': 0, 'ime': 0}.get(case, 3)
+             'usability': 1, 'keyboard': 0, 'ime': 0, 'finance-audit': 0}.get(case, 3)
     count = 1 if single else 2
     if (len(tasks) != count or responses['/task/*/result', 200] < loads * count
             or responses['/task/*/result/page', 200] < pages):

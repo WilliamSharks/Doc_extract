@@ -653,7 +653,22 @@
     #qualityTablePager { margin: 8px 0; padding: 10px 12px; background: #f3f7fa; border-radius: 10px; font-size: 13px; }
     #qualityTablePager input { width: 70px; padding: 6px; border: 1px solid var(--line); border-radius: 6px; }
     #qualityTablePager p { flex-basis: 100%; margin: 0; color: var(--sub); }
-    #previewPanel.result-readonly > :not(.history-toolbar, #resultPagePanel, #revisionPanel, #duplicateGroupPanel),
+    #financeAuditPanel { min-width: 0; border-left: 4px solid #28668f; }
+    #financeAuditPanel .quality-line { margin-bottom: 8px; }
+    #financeAuditPanel :is(input,select) { padding: 6px; max-width: min(100%, 24rem); min-width: 0; }
+    #financeAuditRow { width: 90px; }
+    #financeAuditTotals { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); gap: 6px; }
+    #financeAuditTotals div { background: #f3f7fa; border-radius: 6px; padding: 10px; overflow-wrap: anywhere; }
+    #financeAuditTotals dd { font-weight: 650; margin: 4px 0 0; font-size: 16px; }
+    #financeAuditSummary, #financeAuditStatus { overflow-wrap: anywhere; }
+    #financeAuditScroll { overflow: auto; max-height: min(46vh, 440px); }
+    #financeAuditScroll table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+    #financeAuditScroll th, #financeAuditScroll td { text-align: start; border-bottom: 1px solid var(--line); padding: 7px; vertical-align: top; white-space: nowrap; }
+    #financeAuditScroll thead th { position: sticky; top: 0; background: #e3eef8; }
+    #financeAuditScroll details { white-space: normal; max-width: 22rem; }
+    #financeAuditScroll summary { white-space: nowrap; cursor: pointer; }
+    #financeAuditScroll tr[data-selected] { background: #fff3da; box-shadow: inset 3px 0 #905500; }
+    #previewPanel.result-readonly > :not(.history-toolbar, #resultPagePanel, #revisionPanel, #duplicateGroupPanel, #financeAuditPanel),
     #previewPanel.result-readonly #revisionPanel > :not(#revisionDiffPanel, #revisionSaveLine, #revisionDraftStatus, #revisionDraftManage, #revisionMergePanel),
     #previewPanel.result-readonly:not(.page-editing) #revisionPanel > :not(#revisionDiffPanel),
     #previewPanel.result-readonly #revisionDiffRollbackLine,
@@ -3531,6 +3546,7 @@
                     <option value="manual" data-zh="人工复核且无规则异常">Manual review without issues</option>
                   </select>
                   <button type="button" class="btn" id="pageReviewRefresh" data-zh="重新检查">Recheck</button>
+                  <button type="button" class="btn hidden" id="pageReviewAudit" aria-controls="financeAuditPanel" aria-expanded="false" data-zh="分期计算明细">Installment breakdown</button>
                 </div>
                 <p data-zh="按当前文件检查，包含未保存的修改。检查不会保存结果或调用模型。">Checks include unsaved edits in this file. They do not save results or call a model.</p>
                 <div id="pageReviewStatus" role="status"></div>
@@ -3682,6 +3698,7 @@
                 <span><strong data-zh="规则检查">Rule checks</strong> · <span id="qualityCounts"></span></span>
                 <label><input type="checkbox" id="qualityOnly"> <span data-zh="仅看待复核项">Only show rows needing review</span></label>
                 <button class="btn" type="button" id="qualityRecheck" data-zh="重新检查">Recheck</button>
+                <button class="btn hidden" type="button" id="qualityAudit" aria-controls="financeAuditPanel" aria-expanded="false" data-zh="分期计算明细">Installment breakdown</button>
               </div>
               <div id="qualityIssues"></div>
               <div class="quality-line hidden" id="qualityPager">
@@ -3690,6 +3707,35 @@
                 <button type="button" class="btn" id="qualityNext" data-zh="下一页">Next</button>
               </div>
               <p data-zh="橙框表示待复核，绿框表示已确认。高对比度模式下分别使用虚线和双线。修改提取值或确认后，请保存修订。筛选不会删除其他行。">Orange outlines need review. Green outlines are confirmed. High contrast mode uses a dashed edge for pending items and a double line for confirmed items. Save revisions after editing values or confirming rows. Filters keep all other rows intact.</p>
+            </section>
+
+            <section id="financeAuditPanel" class="quality-box hidden" aria-labelledby="financeAuditTitle">
+              <div class="quality-line">
+                <span><strong id="financeAuditTitle" tabindex="-1" data-zh="分期计算明细">Installment breakdown</strong></span>
+                <button id="financeAuditClose" class="btn" type="button" data-zh="收起明细">Close breakdown</button>
+              </div>
+              <div class="quality-line">
+                <label for="financeAuditFile" data-zh="文件">File</label><select id="financeAuditFile"></select>
+                <label for="financeAuditRule" data-zh="分期规则">Installment rule</label><select id="financeAuditRule"></select>
+                <label for="financeAuditRow" data-zh="文件内的结果行号">Result row in file</label>
+                <input type="number" id="financeAuditRow" value="1" step="1" min="1">
+                <button id="financeAuditCheck" class="btn primary" type="button" data-zh="查看计算依据">Show calculation</button>
+              </div>
+              <p data-zh="按所选行的合同、币种和文件核对，包含未保存的改动。行号从 1 开始。空缺或无法核实的金额显示为 —。">Checks use the selected row’s contract, currency and file, including unsaved edits. Row numbers start at 1. A dash means the amount is absent or cannot be verified.</p>
+              <div id="financeAuditStatus" role="status" aria-live="polite"></div>
+              <div id="financeAuditResult" class="hidden">
+                <p id="financeAuditSummary"></p>
+                <dl id="financeAuditTotals"></dl>
+                <p id="financeAuditBasis"></p>
+                <div class="quality-line">
+                  <button class="btn" type="button" id="financeAuditEntries" aria-pressed="true" data-zh="收付与计划">Transactions and plans</button>
+                  <button class="btn" type="button" id="financeAuditAllocations" aria-pressed="false" data-zh="逐笔付款分摊">Payment allocations</button>
+                  <button class="btn" type="button" id="financeAuditPrev" data-zh="上一页明细">Previous details</button>
+                  <span id="financeAuditRange" role="status"></span>
+                  <button class="btn" type="button" id="financeAuditNext" data-zh="下一页明细">Next details</button>
+                </div>
+                <div id="financeAuditScroll" tabindex="0" role="region" aria-labelledby="financeAuditTitle"></div>
+              </div>
             </section>
 
             <section id="revisionPanel" class="quality-box hidden" aria-label="Saved revisions" data-zh-aria-label="已保存的修订">
@@ -4952,7 +4998,8 @@
         }
         return "v1_" + (a >>> 0).toString(36) + "_" + (b >>> 0).toString(36);
       }
-      return {create, validate, validateRule, formats, operands, scheduleFields, key:rulesKey};
+      return {create, validate, validateRule, formats, operands, scheduleFields, key:rulesKey,
+        explanation: reason => Object.hasOwn(financeMessages,reason) ? financeMessages[reason] : null};
     })();
 
     // A local, deterministic check. No calls to a model, no writes to source values.
@@ -12845,6 +12892,195 @@
 
     // Review annotations stay outside the table. Only task-local cell changes
     // and review decisions are submitted, never HTML or display row numbers.
+    // One read-only calculation for both editors. The service sees only the
+    // selected installment rule and changes to the selected file, on demand.
+    const financeAudit = (() => {
+      const el = key => document.getElementById("financeAudit" + key);
+      const pick = ui.choose;
+      const number = value => value ?? "—";
+      const aligned = ["gross","refund","paid","due","unpaid","overdue"];
+      const limit = 10;
+      let state = null;
+      function close(focus = false) {
+        if (!state) return;
+        const {opener, toggle} = state;
+        clear();
+        state = null;
+        toggle.setAttribute("aria-expanded","false");
+        el("Panel").classList.add("hidden");
+        el("File").innerHTML = el("Rule").innerHTML = "";
+        if (focus) returnFocus(opener,toggle);
+      }
+      function clear() {
+        state.request?.abort?.();
+        state.request = state.data = null;
+        el("Result").classList.add("hidden");
+        el("Totals").innerHTML = el("Scroll").innerHTML = "";
+        el("Summary").textContent = el("Range").textContent = el("Basis").textContent = "";
+        ui.set(el("Status"),"");
+        el("Check").disabled = false;
+      }
+      function validate(response,query,count) {
+        const a = response?.audit;
+        const amount = v => v === null || (typeof v === "string" && v.length <= 4096 &&
+          /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(v));
+        const date = v => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v);
+        const dates = list => Array.isArray(list) && list.length <= 366 && list.every(date);
+        const row = i => Number.isSafeInteger(i) && i >= 0 && i < count;
+        const valid = x => a.view === "allocations" ?
+          row(x?.payment_row) && row(x.plan_row) && amount(x.amount) && x.amount !== null :
+          row(x?.row) && typeof x.included === "boolean" &&
+          ["gross","refund","net","planned","allocated","balance"].every(key => amount(x[key])) &&
+          ["date","due_date","deadline"].every(key => x[key] === null || date(x[key])) &&
+          dates(x.holidays) && dates(x.workdays);
+        if (!a || response.version !== query.version || a.rule !== 0 || a.row !== query.audit.row ||
+            a.view !== query.audit.view || a.offset !== query.offset || a.limit !== limit ||
+            !Number.isSafeInteger(a.total) || a.total < 0 || !Array.isArray(a.entries) ||
+            a.entries.length !== Math.max(0,Math.min(limit,a.total - a.offset)) ||
+            (a.currency != null && typeof a.currency !== "string") || !date(a.as_of) ||
+            !["fifo","direct"].includes(a.allocation) || !["business","calendar"].includes(a.grace_mode) ||
+            !Number.isInteger(a.grace_days) || a.grace_days < 0 || a.grace_days > 365 ||
+            (a.reason !== null && !businessRules.explanation(a.reason)) ||
+            !aligned.every(key => amount(a[key])) || !a.entries.every(valid)) {
+          throw ui.error("分期明细不完整，请重新核对。","Incomplete installment breakdown. Check again.");
+        }
+        return a;
+      }
+      function calendar(entry) {
+        const dates = (label, list) => list.length ? '<div>' + label + " " + list.join(", ") + '</div>' : "";
+        const info = dates(pick("节假日","Holidays"),entry.holidays) +
+          dates(pick("补班日","Make-up workdays"),entry.workdays);
+        return number(entry.deadline) + (info ? '<details><summary>' +
+          pick("计日依据","Calendar details") + '</summary>' + info + '</details>' : "");
+      }
+      function table(a, allocations) {
+        if (!a.entries.length) return pick("本页无可核对的明细。","No details available on this page.");
+        const labels = allocations ?
+          pick(["付款行","计划行","分摊金额"],["Payment row","Plan row","Allocated amount"]) :
+          pick(["结果行","交易日","付款","退款","计入净额","到期日","宽限截止日","计划额","已抵扣","本期余额"],
+               ["Row","Transaction date","Receipt","Refund","Net counted","Due date","Grace deadline","Planned","Allocated","Balance"]);
+        const cells = a.entries.map(x => {
+          const values = allocations ? [x.payment_row+1,x.plan_row+1,x.amount] :
+            [x.row+1,x.date,x.gross,x.refund,x.included ? x.net : pick("核对日后，未计入","After review date · excluded"),
+              x.due_date,x.deadline,x.planned,x.allocated,x.balance];
+          const selected = allocations ? x.plan_row === a.row || x.payment_row === a.row : x.row === a.row;
+          return "<tr" + (selected ? " data-selected" : "") + ">" + values.map((value,i) => {
+            if (!i) return '<th scope="row">' + value + "</th>";
+            return "<td>" + (i === 6 ? calendar(x) : escapeHtml(number(value))) + "</td>";
+          }).join("") + "</tr>";
+        });
+        return '<table><thead><tr>' + labels.map(label => '<th scope="col">' + label + "</th>").join("") +
+          "</tr></thead><tbody>" + cells.join("") + "</tbody></table>";
+      }
+      function render() {
+        const a = state?.data;
+        if (!a) return;
+        const allocations = a.view === "allocations", fifo = a.allocation === "fifo";
+        const mode = a.grace_mode === "business" ? pick("工作日","Business days") : pick("自然日","Calendar days");
+        const reason = businessRules.explanation(a.reason);
+        ui.set(el("Status"),reason ? ui.msg(...reason) : "");
+        el("Summary").textContent = [
+          pick("核对日 ","As of ") + a.as_of, a.currency || pick("币种未知","Currency unknown"),
+          fifo ? pick("按到期日分摊","Earliest due first") : pick("逐行核对","Check each row"),
+          pick("宽限天数 ","Grace period (days) ") + a.grace_days + " · " + mode,
+          pick("已保存版本 ","Saved version ") + state.version,
+          state.edited ? pick("含未保存修改","Includes unsaved edits") : ""
+        ].filter(Boolean).join(" · ");
+        const labels = pick(["累计付款","退款与红冲","净已付","已到期应付","剩余欠付（含宽限期内）","已满宽限期的欠付"],
+          ["Gross receipts","Refunds and credits","Net paid","Due to date","Unpaid including grace","Unpaid after grace"]);
+        el("Totals").innerHTML = aligned.map((key,i) => '<div data-amount="' + key + '"><dt>' +
+          labels[i] + '</dt><dd>' + escapeHtml(number(a[key])) + '</dd></div>').join("");
+        el("Basis").textContent = pick("净已付 = 累计付款 − 退款与红冲。","Net paid = gross receipts − refunds and credits. ") +
+          (fifo ? pick("退款先抵同笔付款，余款从最后入账的付款开始扣减。净付款按入账顺序抵扣最早到期的计划。分摊仅用于核对，不能证明实际凭证对应关系。",
+            "Refunds reduce the same receipt first, then the latest receipts. Remaining payments cover the earliest plans in posting order. This calculation cannot establish actual voucher links.") :
+            pick("按原行核对，款项不跨行分摊。","Payments apply to their own rows only."));
+        for (const id of ["Entries","Allocations"]) el(id).setAttribute("aria-pressed",String(id.toLowerCase() === a.view));
+        el("Prev").disabled = !a.offset;
+        el("Next").disabled = a.offset + a.limit >= a.total;
+        el("Range").textContent = a.total ? (a.offset+1) + "–" + (a.offset+a.entries.length) + " / " + a.total : "0 / 0";
+        el("Scroll").innerHTML = table(a,allocations);
+        el("Scroll").scrollLeft = el("Scroll").scrollTop = 0;
+        el("Result").classList.remove("hidden");
+      }
+      async function query(view = "entries", offset = 0) {
+        const s = state;
+        if (!s || s.request || resultRevisions.busy()) return;
+        const file = s.files[Number(el("File").value)], rule = s.rules[Number(el("Rule").value)];
+        const row = Number(el("Row").value) - 1;
+        if (!file || !rule || !Number.isSafeInteger(row) || row < 0 || row >= file.count) {
+          clear();
+          ui.set(el("Status"),ui.msg("请输入当前文件内的有效行号。","Enter a valid row number for this file."));
+          return;
+        }
+        const request = s.request = typeof AbortController === "function" ? new AbortController() : {};
+        const current = () => state === s && s.request === request && s.results === currentResults && s.run === activeRun;
+        el("Check").disabled = true;
+        ui.set(el("Status"),ui.msg("正在核对分期明细…","Checking installments…"));
+        try {
+          const {version,changes} = s.read(file.id);
+          const body = {version,changes,rules:[rule],offset,limit,audit:{row,rule:0,view}};
+          const result = await apiJson(API_BASE + "/task/" + encodeURIComponent(file.id) + "/result/quality", {
+            method:"POST",cache:"no-store",signal:request.signal,headers:{"Content-Type":"application/json"},
+            body:JSON.stringify(body)
+          });
+          if (!current()) return;
+          s.data = validate(result,body,file.count);
+          s.version = version;
+          s.edited = changes.length > 0;
+          render();
+        } catch (error) {
+          if (current()) {
+            // Never leave a previous page or stale totals visible after a failed version check.
+            clear();
+            ui.set(el("Status"),ui.failure("无法读取分期明细","Could not load installment breakdown",error));
+          }
+        } finally {
+          if (current()) { s.request = null; el("Check").disabled = false; }
+        }
+      }
+      function open({files,id,row,rules,read,opener,toggle,column,paged}) {
+        if (resultRevisions.busy() || !files.length || !rules.length) return;
+        if (state && opener === toggle) return close(true);
+        if (!paged && !confirm(pick("查看明细时将把所选分期规则和当前文件的修改发送至本服务核对，不保存、不调用模型。继续？",
+          "Send the selected installment rule and edits for the selected file to this service for calculation? Nothing is saved and no model is called."))) return;
+        close();
+        state = {files,rules,read,opener,toggle,results:currentResults,run:activeRun};
+        const options = values => values.map((v,i) => '<option value="' + i + '">' + escapeHtml(v) + "</option>").join("");
+        el("File").innerHTML = options(files.map(f => f.name));
+        el("File").value = String(Math.max(0,files.findIndex(f => f.id === id)));
+        el("File").disabled = files.length === 1;
+        el("Rule").innerHTML = options(rules.map((r,i) => (i+1) + " · " + [r.column,r.contract,r.payment].join(" / ")));
+        el("Rule").value = String(Math.max(0,rules.findIndex(r => r.column === column)));
+        el("Rule").disabled = rules.length === 1;
+        el("Row").value = String(row + 1);
+        el("Row").max = String(files[Number(el("File").value)].count);
+        toggle.setAttribute("aria-expanded","true");
+        el("Panel").classList.remove("hidden");
+        el("Title").focus();
+        el("Panel").scrollIntoView?.({block:"nearest"});
+        void query();
+      }
+      el("Close").addEventListener("click",() => close(true));
+      el("File").addEventListener("change",() => {
+        if (!state) return;
+        clear();
+        el("Row").max = String(state.files[Number(el("File").value)].count);
+        el("Row").value = "1";
+      });
+      el("Rule").addEventListener("change",() => { if (state) clear(); });
+      el("Row").addEventListener("input",() => { if (state) clear(); });
+      onKey(el("Row"),event => { if (event.key === "Enter") { event.preventDefault(); void query(); } });
+      el("Check").addEventListener("click",() => query());
+      for (const name of ["Entries","Allocations"]) el(name).addEventListener("click",() => {
+        if (state?.data && state.data.view !== name.toLowerCase()) void query(name.toLowerCase());
+      });
+      for (const [key,delta] of [["Prev",-1],["Next",1]]) el(key).addEventListener("click",() => {
+        const a = state?.data;
+        if (a && !el(key).disabled) void query(a.view,a.offset + delta*a.limit);
+      });
+      return {open,close,render};
+    })();
+
     const qualityReview = (() => {
       const el = suffix => document.getElementById("quality" + suffix);
       const pageSize = 5;
@@ -12900,6 +13136,8 @@
         el("Counts").textContent = counts + duplicates;
         if (segmentSize) tableRange();
         el("Panel").classList.toggle("hidden", !mounted);
+        const audit = mounted && !template && currentResultMode === "rows" && activeRules().some(r => r.type === "installments");
+        el("Audit").classList.toggle("hidden",!audit);
         if (!mounted) {
           el("Issues").innerHTML = "";
           return;
@@ -12924,8 +13162,11 @@
           const message = reasons.length ? reasons.map(reason).join(" · ") :
             ui.choose("修改后已无规则提示", "No rule violations after editing");
           const status = confirmed ? ui.choose("已确认", "Confirmed") : ui.choose("待复核", "Needs review");
+          const auditButton = audit && taskData.get(taskId)?.mode === "rows" ?
+            '<button class="btn" type="button" aria-controls="financeAuditPanel" data-qaudit="' + index + '">' +
+              ui.choose("计算依据","Breakdown") + '</button>' : "";
           return '<div class="quality-line"><span><strong>' + status + ' · ' + escapeHtml(location(taskId, row)) +
-            '</strong> · ' + escapeHtml(message) + '</span><button class="btn" type="button" data-qfocus="' + index +
+            '</strong> · ' + escapeHtml(message) + '</span>' + auditButton + '<button class="btn" type="button" data-qfocus="' + index +
             '">' + ui.choose("定位", "Locate") + '</button><button class="btn" type="button" data-qconfirm="' + index +
             '">' + (confirmed ? ui.choose("重新复核", "Reopen") : ui.choose("确认复核", "Confirm review")) + '</button></div>';
         }).join("") || ui.choose("当前没有待复核项。", "No rows need review.");
@@ -13244,6 +13485,7 @@
       }
 
       function recheck(restoredReviews) {
+        financeAudit.close();
         if (segmentSize) {
           flush();
           indexRows(rows, names, new Map(entries));
@@ -13382,7 +13624,27 @@
         showPanel("previewPanel");
         el("Panel").scrollIntoView?.({block: "nearest"});
       });
-      el("Issues").addEventListener("click", event => act(event.target.dataset));
+      function audit(opener,index) {
+        if (!mounted || template || el("Audit").classList.contains("hidden")) return;
+        flush();
+        const entry = entries.get(index);
+        if (index !== undefined && !entry) return;
+        const choices = currentResults.filter(({result}) => result?.mode === "rows" && result.rows?.length)
+          .map(({task_id:id,result}) => ({id,name:files.get(id),count:result.rows.length}));
+        const rules = activeRules().filter(r => r.type === "installments");
+        const column = entry?.reasons.find(i => i.code === "business" && rules.some(r => r.column === i.column))?.column;
+        financeAudit.open({files:choices,id:entry?.taskId,row:entry?.row ?? 0,rules,column,opener,toggle:el("Audit"),
+          read(id) {
+            const draft = payload().find(item => item.task_id === id);
+            return {version:taskData.get(id).version,changes:draft?.changes || []};
+          }});
+      }
+      el("Audit").addEventListener("click",event => audit(event.target));
+      el("Issues").addEventListener("click", event => {
+        const {qaudit} = event.target.dataset;
+        if (qaudit !== undefined) audit(event.target, Number(qaudit));
+        else act(event.target.dataset);
+      });
       el("Only").addEventListener("change", () => {
         clearTableCellSelection();
         page = 0;
@@ -13394,7 +13656,10 @@
       el("Previous").addEventListener("click", () => { page--; render(); });
       el("Next").addEventListener("click", () => { page++; render(); });
       for (const id of ["languageSelect", "llmGatewayLanguageSelect"]) {
-        document.getElementById(id).addEventListener("change", render);
+        document.getElementById(id).addEventListener("change", () => {
+          render();
+          financeAudit.render();
+        });
       }
       function traceChanged(item, value) {
         if (!source.length || template) return;
@@ -13548,6 +13813,7 @@
       }
 
       function saved(items, snapshot) {
+        financeAudit.close();
         for (const {task_id, revision} of items) {
           Object.assign(taskData.get(task_id), {version:revision.version, rulesKey:revision.rules_key || "",
             confirmed:new Set(revision.confirmed), pending:new Set(revision.pending)});
@@ -14451,6 +14717,7 @@
       }
 
       function clear() {
+        financeAudit.close();
         operation = original = null;
         revisionDrafts.clear();
         revisionMerge.clear();
@@ -14476,6 +14743,7 @@
       }
 
       function changed() {
+        financeAudit.close();
         if (!enabled) return;
         editNumber++;
         revisionDrafts.schedule();
@@ -15801,12 +16069,15 @@
         const field = key => document.getElementById("pageReview" + key);
         const valid = (v,s) => current(v) && !!s && v.review === s;
         const codes = new Set(["missing","empty","duplicate","date","number","amount","business","manual"]);
+        const canAudit = v => v.page?.mode === "rows" && v.review.rules.some(rule => rule.type === "installments");
         function controls(v,blocked) {
           const s = v.review;
           if (!s) return;
           if (!blocked && s.awaiting && valid(v,s)) void query(v);
           const data = s.data, busy = blocked || !!s.request;
           for (const key of ["Only","Code","Refresh"]) field(key).disabled = busy;
+          field("Audit").classList.toggle("hidden",!canAudit(v));
+          field("Audit").disabled = busy || !data || !v.total;
           field("Prev").disabled = busy || !data?.offset;
           field("Next").disabled = busy || !data || data.offset + data.limit >= data.total;
           field("Rows").inert = busy;
@@ -15834,6 +16105,7 @@
                 '" data-action="' + action + '"' + (disabled ? ' disabled' : '') + '>' + text + '</button>';
               return '<div class="quality-line" data-reviewed="' + (confirmed ? 1 : 0) + '"><span><strong>' + label +
                 " · " + state + "</strong> · " + escapeHtml(message + more) + "</span>" +
+                (canAudit(v) ? button("audit",ui.choose("计算依据","Breakdown")) : "") +
                 button("locate",ui.choose("定位","Locate")) +
                 (original && (!code || code === "duplicate") ? button("original",ui.choose("定位首行","Locate first match")) : "") +
                 button("toggle",confirmed ? ui.choose("取消确认","Reopen") : ui.choose("确认复核","Confirm review"),data.rules_changed) + "</div>";
@@ -15843,6 +16115,7 @@
           controls(v,resultRevisions.busy() || v.loadingAll || !!v.request || v.stale);
         }
         function close(v) {
+          financeAudit.close();
           clearTimeout(v.review?.timer);
           v.review = null;
           el("Review").setAttribute("aria-expanded","false");
@@ -15889,6 +16162,7 @@
         async function query(v,offset = 0) {
           const s = v?.review;
           if (!valid(v,s) || v.request || v.loadingAll || v.stale) return;
+          financeAudit.close();
           clearTimeout(s.timer);
           s.awaiting = false;
           const task = v.items[v.index], {version,changes,review_delta} = taskDraft(v,task.task_id);
@@ -15965,12 +16239,24 @@
           cell?.scrollIntoView?.({block:"center",inline:"nearest"});
           cell?.focus();
         }
+        function audit(opener,entry) {
+          const v = view, s = v?.review;
+          if (!valid(v,s) || field("Audit").disabled || !canAudit(v)) return;
+          const task = v.items[v.index], id = task.task_id;
+          const rules = s.rules.filter(r => r.type === "installments");
+          const column = entry?.issues.find(i => i.code === "business" && rules.some(r => r.column === i.column))?.column;
+          financeAudit.open({files:[{id,name:task.result.source_file || id,count:v.total}],
+            id,row:entry?.row ?? v.offset,rules,column,opener,toggle:field("Audit"),paged:true,
+            read:() => taskDraft(v,id)});
+        }
+        field("Audit").addEventListener("click",event => audit(event.target));
         field("Rows").addEventListener("click", event => {
           const v = view, s = v?.review, data = s?.data;
           const {action,finding} = event.target.dataset;
           const entry = data?.rows[Number(finding)];
           if (!valid(v,s) || !entry || v.stale || v.request || v.loadingAll || resultRevisions.busy()) return;
           const issue = entry.issues.find(i => i.code === field("Code").value) || entry.issues[0];
+          if (action === "audit") return audit(event.target,entry);
           if (action === "locate") return locate(v,s,entry.row,issue?.column);
           if (action === "original") {
             const duplicate = entry.issues.find(i => i.code === "duplicate");
@@ -16296,6 +16582,7 @@
         return true;
       }
       function conflict(v, index) {
+        financeAudit.close();
         duplicates.close(v);
         duplicateGroups.close(true);
         v.conflicts.add(index);

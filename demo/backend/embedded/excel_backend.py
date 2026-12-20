@@ -11,7 +11,7 @@ from backend.llm_gateway import resolve_backend_engine as _a23_resolve_backend_e
 from fastapi import UploadFile as excel_UploadFile, File as excel_File, Form as excel_Form, Depends as excel_Depends, HTTPException as excel_HTTPException, BackgroundTasks as excel_BackgroundTasks
 from backend.api_security import checked_task_ids, create_app, validate_save
 from backend import file_storage as storage
-from backend import excel_layout, finance
+from backend import excel_layout, excel_segments, finance
 from backend.template_matching import apply_mapping, align_rows, detail_rows, formula_value, is_blank, mapping_preview, match_headers
 from backend.parser import (
     DocumentReadError, TEXT_EXTENSIONS, WordLayout, office_source, read_docx_file, read_text_file, require_document_text,
@@ -194,6 +194,13 @@ _INVALID_SEGMENT = 'Invalid worksheet or source preview range.'
 
 
 class _StreamingSheet(ReadOnlyWorksheet):
+    segment_offset = 0
+
+    def _get_source(self):
+        if self.segment_offset:
+            return excel_segments.source(self.parent._archive, self._worksheet_path, self.segment_offset)
+        return super()._get_source()
+
     def _get_size(self):
         # openpyxl 3.1 scans the whole XML looking for a missing dimension,
         # even when a caller only requests the first few rows.
@@ -512,6 +519,7 @@ def excel_source_segment(file_path, source_filename, *, offset=0, limit=200, she
             sheets = excel_layout.selected_sheets(wb, diagnose=False)
             if sheet >= len(sheets):
                 raise excel_HTTPException(400, _INVALID_SEGMENT)
+            sheets[sheet].segment_offset = offset
             html, more, clipped = _xlsx_preview([sheets[sheet]], source_filename, offset=offset, limit=limit)
             return dict(html=html, sheets=[ws.title for ws in sheets], sheet=sheet, offset=offset,
                         limit=limit, next_offset=more, truncated=clipped)

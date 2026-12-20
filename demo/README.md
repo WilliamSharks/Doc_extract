@@ -124,13 +124,15 @@ Finish pending work and stop the service. From `demo/` in a source checkout, cho
 ```powershell
 New-Item -ItemType Directory -Force .a23-snapshots
 python -B -m backend.data_snapshot create . .a23-snapshots/backup.zip
+python -B -m backend.data_snapshot restore .a23-snapshots/backup.zip .a23-snapshots/restored --dry-run
 python -B -m backend.data_snapshot restore .a23-snapshots/backup.zip .a23-snapshots/restored
 ```
 
 - The default sources are `A23_data.db` and `test_files/` under the first argument to `create`. For custom locations, pass `--database` and `--history` with the actual paths. The snapshot includes committed SQLite changes in the WAL, retained uploads and outputs, batch summaries, learning samples and their files. Active work or a detected change during backup stops publication.
 - Keep the ZIP private. It is unencrypted and contains original documents. Provider settings, access credentials, raw debug files and the original `.env` are excluded. A check for common credential patterns cannot sanitize arbitrary documents. Browser drafts and rules stay in the browser. Export named rules separately.
 - Restore only a trusted archive. SHA256 checks detect corruption but cannot authenticate the sender. Keep the original ZIP intact. The tool accepts a single uncompressed archive under 2 GiB with up to 20,000 data files. It checks paths, links and hashes, verifies the staged data and refuses any existing destination, including an empty directory.
-- The new directory contains data only. With the service stopped, use it as the data folder of a clean compatible application copy. Keep `A23_data.db`, `test_files/`, `learning_data/` and any `batch_summaries/` together. Reconfigure the provider and check history, a source file and a sample before retiring the old copy. `configuration.json` lists selected numeric settings for reference only.
+- Run `--dry-run` first. It verifies the archive without creating the destination and prints a JSON summary by category, omitting file names. Compare `required_bytes` with `free_bytes` on the destination disk. The estimate rounds each file up to at least one 4 KiB block and adds 1 MiB. Insufficient space returns exit code 1. Allow extra room for migration and other disk activity. The preview reserves no space.
+- Proceed without `--dry-run` only after reviewing the report. Restore checks space again before staging, then runs the full SQLite integrity check. The new directory contains data only. With the service stopped, use it as the data folder of a clean compatible application copy. Keep `A23_data.db`, `test_files/`, `learning_data/` and any `batch_summaries/` together. On first start the service migrates supported older schemas. Reconfigure the provider and check history, a source file and a sample before retiring the old copy. `configuration.json` lists selected numeric settings for reference only.
 
 ### Review storage and clean up old files
 
@@ -307,6 +309,11 @@ Use a complete ledger for installments. With no schedule, the rule compares sign
 
 Within one file, contract and currency, a payment of 90 against two installments of 60 covers the earlier installment and leaves 30 on the next. Ties follow source row order. The check leaves original amounts unchanged. Supply a ledger as of the date you are checking. The app cannot reconstruct historical receipts from today's totals.
 
+With an installment rule active, open **Installment breakdown** in the full or paged row review, or choose **Breakdown** beside a finding. Select the file, rule and result row within that file, starting at 1. The service checks that contract and currency at the saved version with any current cell edits. The full editor asks before sending the rule and edits. Paged review uses its existing consent. This read-only calculation uses no model.
+
+- **Transactions and plans** shows gross receipts, refunds, net paid, the amount due and balances before and after the grace deadline. Expand **Calendar details** to see holidays and make-up workdays that affected counting. A dash means the amount or date could not be established. A future transaction is marked as excluded.
+- **Payment allocations** shows payment and plan rows and the amount applied. With **Earliest due first**, refunds reduce the same receipt first, then the latest remaining receipts. Net receipts apply in posting order, with file row order breaking ties or replacing missing date bindings. Use these links to check the arithmetic. They cannot establish actual bank references.
+
 Older rule sets keep their defaults. For a ledger open overnight, recheck it to update date-based findings. Existing confirmations stay attached to unchanged data. Review any new warnings even on confirmed rows.
 
 **Export JSON** and **Import JSON** transfer rule definitions. Imported rules require explicit application. Do not include sensitive data in rule definitions. A browser can keep up to 20 named sets with 32 rules each. Imports are limited to 64 KiB. This example requires an invoice number and checks its format and the total.
@@ -362,6 +369,7 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `backend/llm_gateway.py` | Shared model configuration and client creation |
 | `backend/parser.py` | Text conversion for TXT, DOCX, and XLSX files |
 | `backend/layout.py`, `backend/excel_layout.py` | Per-file reading notices, source worksheet selection and formula cache checks |
+| `backend/excel_segments.py` | Bounded worksheet row offsets for XLSX source previews |
 | `backend/pdf_tables.py` | PDF table continuity, repeated and merged headers and exact source row matching |
 | `backend/pdf_margins.py` | Repeated PDF margins and page counters |
 | `backend/pdf_layout.py` | Two-column reading order, spanning headings, captions, rotation, unruled columns and dense bilingual tables |
@@ -369,11 +377,12 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `backend/learning/` | Reference examples, evidence alignment, and few-shot learning |
 | `backend/database.py`, `backend/database_maintenance.py` | SQLAlchemy data layer, SQLite health counters and guarded manual compaction |
 | `backend/sqlite_recovery.py`, `backend/storage_errors.py` | Verified SQLite copies, offline restore and safe storage diagnostics |
+| `backend/data_snapshot.py`, `backend/snapshot_archive.py` | Offline data archives, read-only restore checks and staged recovery |
 | `backend/result_revisions.py`, `backend/result_exports.py` | Versioned edits, original snapshots, review history and streamed CSV and JSON downloads |
 | `backend/revision_history.py`, `backend/revision_diffs.py` | Retained versions, rollback, cell comparisons and change downloads |
 | `backend/result_pages.py`, `backend/revision_merge.py` | Version-checked preview pages and three-way merge planning |
 | `backend/result_quality.py`, `backend/quality_rules.py` | File-level quality checks, filtered review pages and business rules |
-| `backend/finance.py` | Monetary field labels and currency checks for review, duplicate matching and Excel formulas |
+| `backend/finance.py` | Currency checks, installment schedules, payment allocations and review calculations |
 | `backend/quality_index.py`, `backend/batch_duplicates.py` | Bounded SQLite review indexes and paged cross-file matches |
 | `backend/duplicate_review.py` | Group comparisons, versioned member decisions and safe duplicate reports |
 | `backend/duplicate_retention.py` | SQLite retention checks for superseded reviews and protected batch references |
@@ -411,7 +420,7 @@ The separate `tests.test_business_scale` command prints stage timings, sampled p
 
 For the separate Excel tracing benchmark, run `python -B -W default -m tests.test_business_scale -v --trace-10k` from `demo/`. It checks 35,000 source links across two sheets after filtering 10,000 rows. Only this fixture raises the preview limits. The command reports native and JSON lookup times and sampled memory separately.
 
-Run `python -B -W default -m tests.test_business_scale -v --trace-50k` separately to measure extraction, initial tracing and three 200-row source windows in a generated 50,000-row workbook. It reports sampled process memory and Windows handles where available. Later windows take longer because the worksheet is read sequentially. A clipped preview or ambiguous match may leave an automatic source link blank.
+Run `python -B -W default -m tests.test_business_scale -v --trace-50k` separately for a generated 50,000-row workbook. It checks all 251 windows (200 rows each, including the header and a short final window), then 24 jumps across four concurrent readers. It reports cold and warm timings, sampled process memory and Windows handles where available. A bounded offset cache skips earlier cell parsing on eligible sheets. ZIP data before the window still needs decompression. A clipped preview or ambiguous match may leave an automatic source link blank.
 
 The third command prints samples for one warm-up and three measured rounds, with two concurrent batches per round. Append `--long` for twelve measured rounds or `--rounds 50` for a longer run (3–100). Each round checks downloads, cleanup, SQLite locks, pooled connections, Python allocations, open files and empty temporary directories. It creates reclaimable test pages in a disposable database, checks file sizes before and after compaction and verifies the write-ahead log is empty. Retained records take space. Windows reports the process working set (RSS) and native handle count. Linux reads RSS from `/proc` when available. Unsupported counters show as unavailable. Samples taken between rounds can miss short peaks and slow leaks.
 
@@ -423,7 +432,8 @@ On Windows, run `python -B -W default tests/browser_smoke.py` from `demo/` separ
 - `quality` filters exceptions, corrects and confirms a record on page 24, then checks the saved review after reload.
 - `duplicates` compares two fields across files, saves keep and ignore decisions, reloads and reads both reports from disk. Checks cover CSV formula protection and the exact public fields in JSON.
 - `finance` applies financial rules to two workbooks, checks bilingual findings for currency conflicts, installment balances, tax rounding and refunds, then verifies that only the intended same-currency payment matches across files.
-- `finance-pages` edits payments across pages, restores a draft, resolves a concurrent revision and checks that the remaining future installment reconciles after saving and reloading.
+- `finance-pages` checks an unsaved payment in the breakdown, restores a draft, resolves a concurrent revision and checks that the remaining future installment reconciles after saving and reloading.
+- `finance-audit` checks the bilingual ledger, make-up workdays, refunds, payment allocations, future transactions and currency isolation.
 - `template` selects the target sheet, corrects a mapping, saves and reapplies a named rule, then verifies the downloaded workbook's values and cross-sheet formula.
 - `usability` checks uploads and result controls at 1024 × 768 and 390 × 844 CSS pixels, including long filenames and horizontal scrolling inside the table. It uses real browser key events to navigate, edit and cancel changes, then verifies the saved values in the test database. It requires an installed browser that supports the Chromium debugging pipe. No debugging port is opened.
 - `keyboard` uses the same private pipe to check focus, forward and reverse navigation, multiline edits and cancellation in the full editor. It checks the review filter and reads saved values back from SQLite.

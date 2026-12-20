@@ -3235,6 +3235,96 @@ test('quality checks explain missing fields, malformed values, empty and repeate
   assert.deepEqual(p.calls.map(r => r.route), [sessionPath, statusPath]);
 });
 
+test('installment breakdown isolates the selected file, requires consent and explains the golden ledger in both languages', async () => {
+  const {columns,rows,rule,expected,allocations}=require('./finance_cases.json').audit;
+  const active={version:1,name:'local only',rules:[{type:'required',column:'ID'},rule]};
+  const ledger=rows.map(values=>Object.fromEntries(columns.map((k,i)=>[k,values[i]])));
+  const p=await reviewEditor([
+    {task_id:'one',result:{mode:'rows',rows:ledger}},
+    {task_id:'two',result:{mode:'rows',rows:[{...ledger[0],ID:'private'}]}}
+  ],{savedStorage:storage([[businessStorage,JSON.stringify({sets:[active],active})]])});
+  const sent=[];
+  revisionPage(p, async (url,opts)=>{
+    const body=JSON.parse(opts.body);
+    sent.push([new URL(url).pathname,body]);
+    return {version:0,audit:body.audit.view==='entries' ? expected :
+      {...expected,view:'allocations',total:allocations.length,entries:allocations}};
+  });
+  const panel=p.field('financeAuditPanel'), grid=p.field('financeAuditScroll');
+  p.evaluate('window').confirm=()=>false;
+  await p.click('qualityAudit');
+  assert.notEqual(p.field('qualityAudit').getAttribute('aria-expanded'),'true');
+  assert.equal(sent.length,0);
+  p.evaluate('window').confirm=()=>true;
+  assert.match(p.list(),/data-qaudit="0"/);
+  p.field('qualityIssues').dataset={qaudit:'0'};
+  await p.click('qualityIssues');
+  assert.deepEqual(sent,[['/task/one/result/quality',{version:0,changes:[],rules:[{...rule,tolerance:0}],offset:0,limit:10,
+    audit:{row:0,rule:0,view:'entries'}}]]);
+  assert.match(p.field('financeAuditTotals').innerHTML,/Net paid.*80.*Due to date.*100.*Unpaid after grace.*20/);
+  assert.match(grid.innerHTML,/2026-07-07.*Holidays.*2026-07-06.*Make-up workdays.*2026-07-04.*After review date/);
+  p.select('languageSelect','zh');
+  assert.match(grid.innerHTML,/宽限截止日.*计日依据.*补班日/);
+  assert.match(p.field('financeAuditBasis').textContent,/净已付.*退款/);
+  assert.match(p.field('financeAuditTotals').innerHTML,/到期应付.*100.*剩余欠付.*20/);
+  await p.click('financeAuditAllocations');
+  assert.match(grid.innerHTML,/付款行.*计划行.*分摊金额.*>5<.*>2<.*>30<.*>4<.*>1<.*>40</);
+  assert.equal(sent.length,2);
+  assert.equal(p.evaluate('resultRevisions.dirty()'),false);
+  p.select('financeAuditFile','1');
+  assert.equal(grid.innerHTML,'');
+  p.type('financeAuditRow','2');
+  await p.click('financeAuditCheck');
+  assert.match(p.field('financeAuditStatus').textContent,/有效行号/);
+  assert.equal(sent.length,2);
+  p.edit(3,2,'66');
+  assert.ok(panel.classes.has('hidden'));
+  await p.click('qualityAudit');
+  assert.deepEqual(sent.at(-1)[1].changes,[{row:3,field:'Paid',value:'66'}]);
+  assert.match(p.field('financeAuditSummary').textContent,/含未保存修改/);
+  assert.doesNotMatch(JSON.stringify(sent),/private|local only/);
+});
+
+test('paged installment audit fetches bounded details and ignores closed or mismatched responses',async()=>{
+  const {rule,expected}=require('./finance_cases.json').audit;
+  const p=await serverPreview();
+  await p.reply('/task/one/result',pagedRows());
+  p.evaluate('window').rule=rule;
+  p.evaluate('enabledBusinessSet={name:"local",rules:[rule]}');
+  p.evaluate('window').confirm=()=>true;
+  const path='/task/one/result/quality';
+  await p.click('resultPageReview');
+  await p.reply(path,findings([{row:0,confirmed:false,issues:[{code:'business',column:'Total',zh:'欠付',en:'Check'}]}]));
+  assert.match(p.field('pageReviewRows').innerHTML,/data-action="audit"/);
+  await reviewAction(p,0,'audit');
+  const body=()=>JSON.parse(p.requests[0].body);
+  assert.deepEqual(body(),{version:2,changes:[],rules:[rule],offset:0,limit:10,audit:{row:0,rule:0,view:'entries'}});
+  const entries=Array.from({length:11},(_,row)=>({...expected.entries[0],row}));
+  await p.reply(path,{version:2,audit:{...expected,total:11,entries:entries.slice(0,10)}});
+  await p.click('financeAuditNext');
+  assert.equal(body().offset,10);
+  await p.reply(path,{version:2,audit:{...expected,total:11,offset:10,entries:entries.slice(10)}});
+  assert.equal(p.field('financeAuditRange').textContent,'11–11 / 11');
+  assert.equal(p.field('financeAuditNext').disabled,true);
+  await p.click('financeAuditPrev');
+  assert.equal(body().offset,0);
+  await p.click('financeAuditClose');
+  await p.reply(path,{version:2,audit:expected});
+  assert.ok(p.field('financeAuditPanel').classes.has('hidden'));
+  assert.equal(p.field('financeAuditScroll').innerHTML,'');
+  await p.click('pageReviewAudit');
+  await p.reply(path,{version:3,audit:expected});
+  assert.match(p.field('financeAuditStatus').textContent,/Incomplete installment/);
+  await p.click('financeAuditCheck');
+  const invalid=structuredClone(expected);
+  invalid.entries[0].workdays=['<img src=x>'];
+  await p.reply(path,{version:2,audit:invalid});
+  assert.equal(p.field('financeAuditScroll').innerHTML,'');
+  p.select('languageSelect','zh');
+  assert.match(p.field('financeAuditStatus').textContent,/明细不完整/);
+  assert.equal(p.requests.length,0);
+});
+
 test('financial golden cases agree across paged and full editors, including half cents and credits', async () => {
   const fixture = require('./finance_cases.json');
   const p = await openPage('http://localhost/');
