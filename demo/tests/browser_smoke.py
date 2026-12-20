@@ -50,7 +50,7 @@ def run_browser(binary, root, origin, downloads, case):
                    '--disable-crashpad-for-testing',
                    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
                    f'--proxy-server=http://127.0.0.1:{sink.getsockname()[1]}', '--proxy-bypass-list=<-loopback>;' + origin]
-        if case in ('usability', 'keyboard', 'ime'):
+        if case in ('usability', 'keyboard', 'ime', 'dpi'):
             from tests.browser_keys import run_with_keys
             html = run_with_keys(command + ['--window-size=1024,768'], root, env, origin)
         else:
@@ -74,7 +74,8 @@ def run_browser(binary, root, origin, downloads, case):
 SCRIPTS = {'export': '', 'draft': 'browser_revisions.js', 'conflict': 'browser_revisions.js',
            'batch': 'browser_batch.js', 'quality': 'browser_quality.js',
            'duplicates': 'browser_duplicates.js', 'template': 'browser_template.js',
-           'usability': 'browser_usability.js', 'keyboard': 'browser_keyboard.js', 'ime': 'browser_ime.js'}
+           'usability': 'browser_usability.js', 'keyboard': 'browser_keyboard.js', 'ime': 'browser_ime.js',
+           'dpi': 'browser_dpi.js'}
 
 
 def batch_reader(cancelled, reads):
@@ -119,10 +120,11 @@ def check_requests(case, responses, tasks, reads, protected):
     if failures != ({('/results/revisions', 409): 1} if case == 'conflict' else {}):
         raise RuntimeError(f'{case}: unexpected HTTP errors {failures}')
     loads = {'export': 2, 'draft': 3, 'quality': 2, 'duplicates': 2}.get(case, 1)
-    single = case not in ('batch', 'duplicates')
+    batch = case in ('batch', 'duplicates')
+    single = not batch and case != 'dpi'
     exact = {'/': loads, '/auth/local-session': loads, '/llm/config/status': loads,
              '/source/sheets': int(single), '/upload': int(single), '/llm/parse': int(single),
-             '/llm/parse/batch': int(not single), '/export/excel': int(case == 'export'),
+             '/llm/parse/batch': int(batch), '/export/excel': int(case == 'export'),
              '/results/revisions': {'export': 1, 'conflict': 2, 'quality': 1, 'usability': 1,
                                     'keyboard': 2, 'ime': 2}.get(case, 0),
              '/results/revisions/plan': int(case == 'conflict'), '/task/*/cancel': int(case == 'batch'),
@@ -132,14 +134,18 @@ def check_requests(case, responses, tasks, reads, protected):
                       '/results/duplicates/decide': 2, '/results/duplicates/export': 2})
     if case == 'template':
         exact.update({'/autofill/sheets': 1, '/autofill/preview': 3, '/autofill': 1, '/download/*': 1})
-    if case == 'ime':
-        exact.update({'/tasks': 2, '/llm/test': 0, '/llm/config/save': 0, '/llm/config': 0})
+    if case in ('ime', 'dpi'):
+        exact.update({'/tasks': 2 if case == 'ime' else 0, '/llm/test': 0, '/llm/config/save': 0, '/llm/config': 0})
     for path, expected in exact.items():
         if responses[path, 200] != expected:
             raise RuntimeError(f'{case}: expected {expected} successful requests for {path}, got {responses[path, 200]}')
     files = {'export': 1, 'template': 1, 'duplicates': 2}.get(case, 0)
     if len(protected) != files or not all(protected):
         raise RuntimeError(f'{case}: expected {files} protected attachments without private URL parameters')
+    if case == 'dpi':
+        if tasks:
+            raise RuntimeError('The DPI-only scenario must not open tasks')
+        return
     if case == 'batch':
         check_batch(reads)
         return

@@ -152,6 +152,7 @@
       visible($("#languageSelect")) && !document.body.classList.contains("llm-gateway-active"));
     check(sessionStorage.getItem(key) !== "failed", "previous-page");
     switch ("__CASE__") {
+      case "dpi": return dpiFlow();
       case "ime": return imeFlow();
       case "keyboard": return keyboardFlow();
       case "usability": return usabilityFlow(bytes);

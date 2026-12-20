@@ -9,11 +9,12 @@ from contextlib import ExitStack, suppress
 
 _POLL = """(() => {
   const d = document.documentElement.dataset;
-  const key = d.press, viewport = d.viewport, ime = d.ime;
+  const key = d.press, viewport = d.viewport, ime = d.ime, wheel = d.wheel;
   if (key) delete d.press;
   if (viewport) delete d.viewport;
   if (ime) delete d.ime;
-  return {key, viewport, ime, step:d.step, status:d.smoke};
+  if (wheel) delete d.wheel;
+  return {key, viewport, ime, wheel, step:d.step, status:d.smoke};
 })()"""
 
 
@@ -118,8 +119,10 @@ def run_with_keys(command, root, env, origin):
             return call('Runtime.evaluate', expression=expression, returnByValue=True)['result']['value']
 
         def resize(viewport):
-            width, height = {'desktop': (1024, 768), 'narrow': (390, 844)}[viewport]
-            call('Emulation.setDeviceMetricsOverride', width=width, height=height, deviceScaleFactor=1, mobile=False)
+            # Keep a 1366 x 768 physical content area at both laptop scales.
+            width, height, scale = {'desktop': (1024, 768, 1), 'narrow': (390, 844, 1),
+                                    'dpi125': (1093, 614, 1.25), 'dpi150': (911, 512, 1.5)}[viewport]
+            call('Emulation.setDeviceMetricsOverride', width=width, height=height, deviceScaleFactor=scale, mobile=False)
 
         try:
             target = call('Target.createTarget', url='about:blank')['targetId']
@@ -145,6 +148,9 @@ def run_with_keys(command, root, env, origin):
                     break
                 if viewport := state.get('viewport'):
                     resize(viewport)
+                elif wheel := state.get('wheel'):
+                    call('Input.dispatchMouseEvent', type='mouseWheel', x=430, y=110, deltaX=0,
+                         deltaY={'down': 2048, 'up': -2048}[wheel])
                 elif state.get('ime') == 'begin':
                     call('Input.imeSetComposition', text='zhong', selectionStart=5, selectionEnd=5)
                 elif state.get('ime') == 'commit':

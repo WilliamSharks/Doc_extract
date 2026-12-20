@@ -1,17 +1,20 @@
 """Run one warm-up and three measured rounds on the same loopback server.
 
 Run 'python -B -W default -m tests.test_batch_soak -v' to see the samples.
+Append '--long' for twelve measured rounds in the same process.
 """
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 import gc
 from io import BytesIO, FileIO
 import os
 from pathlib import Path
 import sqlite3
 import stat
+import sys
 import tempfile
+import threading
 import time
 import tracemalloc
 import unittest
@@ -27,6 +30,102 @@ from backend import quality_index, storage_cleanup
 _MIB = 1024 * 1024
 _ROUNDS = 3
 _BATCHES = 2
+_RSS_BUDGET = 32 * _MIB
+_RSS_STEP = 4 * _MIB
+_HANDLE_BUDGET = 16
+
+
+def process_probe(platform=sys.platform):
+    """Read current RSS and process handle count, never the lifetime peak."""
+    if platform == "linux":
+        def linux_sample():
+            try:
+                resident = Path("/proc/self/statm").read_text(encoding="ascii").split()[1]
+                return int(resident) * os.sysconf("SC_PAGE_SIZE"), None
+            except (OSError, ValueError, IndexError, AttributeError):
+                return None, None
+        return linux_sample
+    if platform != "win32":
+        return lambda: (None, None)
+
+    import ctypes
+    from ctypes.wintypes import BOOL, DWORD, HANDLE
+
+    class MemoryCounters(ctypes.Structure):
+        _fields_ = [
+            ("cb", DWORD), ("PageFaultCount", DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    current = kernel.GetCurrentProcess
+    current.argtypes, current.restype = [], HANDLE
+    memory, handles = kernel.K32GetProcessMemoryInfo, kernel.GetProcessHandleCount
+    memory.argtypes, memory.restype = [HANDLE, ctypes.POINTER(MemoryCounters), DWORD], BOOL
+    handles.argtypes, handles.restype = [HANDLE, ctypes.POINTER(DWORD)], BOOL
+    # This pseudo-handle has no CloseHandle obligation. Reuse both native buffers.
+    process = current()
+    counters, count = MemoryCounters(cb=ctypes.sizeof(MemoryCounters)), DWORD()
+    counters_ptr, count_ptr = ctypes.byref(counters), ctypes.byref(count)
+
+    def windows_sample():
+        if not memory(process, counters_ptr, counters.cb) or not handles(process, count_ptr):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return counters.WorkingSetSize, count.value
+
+    return windows_sample
+
+
+def excessive_growth(values, budget, step, threads=None):
+    """Catch a jump above the warm baseline or three successive growing rounds."""
+    if max(values) - values[0] > budget:
+        return True
+    streak = 0
+    for i in range(1, len(values)):
+        # AnyIO starts and retires workers lazily. Only compare adjacent handle
+        # counts with the same thread count; the absolute bound always applies.
+        comparable = threads is None or threads[i] == threads[i - 1]
+        streak = streak + 1 if comparable and values[i] - values[i - 1] >= step else 0
+        if streak >= 3:
+            return True
+    return False
+
+
+class ProcessProbeTests(unittest.TestCase):
+    def test_non_windows_uses_current_residency_or_reports_unavailable(self):
+        self.assertEqual(process_probe("darwin")(), (None, None))
+        linux = process_probe("linux")
+        with patch.object(os, "sysconf", return_value=4096, create=True), \
+             patch.object(Path, "read_text", return_value="500 31 12 0 0 0 0"):
+            self.assertEqual(linux(), (31 * 4096, None))
+        for raw in ("", "123 bad"):
+            with patch.object(Path, "read_text", return_value=raw):
+                self.assertEqual(linux(), (None, None))
+        with patch.object(Path, "read_text", side_effect=FileNotFoundError):
+            self.assertEqual(linux(), (None, None))
+
+    def test_rss_tracks_growth_not_absolute_size_or_single_arena_expansion(self):
+        def grows(*mib):
+            return excessive_growth([n * _MIB for n in mib], _RSS_BUDGET, _RSS_STEP)
+
+        self.assertFalse(grows(500, 532, 532, 531))
+        self.assertFalse(grows(500, 504, 508, 503, 507))
+        self.assertTrue(grows(500, 533, 530, 530))
+        self.assertTrue(grows(500, 500, 504, 508, 512))
+
+    def test_handle_trend_restarts_at_thread_changes_but_keeps_the_budget(self):
+        def grows(handles, threads):
+            return excessive_growth(handles, _HANDLE_BUDGET, 1, threads)
+
+        self.assertFalse(grows([250, 252, 252, 252], [7] * 4))
+        self.assertFalse(grows([250, 252, 256, 258], [7, 7, 8, 8]))
+        self.assertFalse(grows([250, 266, 254, 250], [7, 9, 8, 7]))
+        self.assertTrue(grows([250, 267, 267, 267], [7, 9, 9, 9]))
+        self.assertTrue(grows([250, 251, 252, 253], [7] * 4))
+        self.assertTrue(grows([250, 256, 257, 258, 259], [7, 8, 8, 8, 8]))
 
 
 def workbook(rows):
@@ -181,11 +280,18 @@ class BatchSoakTests(unittest.TestCase):
         self.assertEqual(open_files(self.root) - self.initial_handles, set())
 
     def test_repeated_batches_in_one_server(self):
+        probe = process_probe()
+        probe()
+        # Hold simultaneous checkouts once. Otherwise the pool can lazily open
+        # more SQLite files on a later round with different worker scheduling.
+        with ExitStack() as pool:
+            for _ in range(self.engine.pool.size()):
+                pool.enter_context(self.engine.connect()).exec_driver_sql("SELECT 1").scalar_one()
         own_trace = not tracemalloc.is_tracing()
         if own_trace:
             tracemalloc.start()
             self.addCleanup(tracemalloc.stop)
-        samples, peaks = [], []
+        samples, peaks, native, threads = [], [], [], []
         for index in range(_ROUNDS + 1):
             if own_trace:
                 tracemalloc.reset_peak()
@@ -201,14 +307,33 @@ class BatchSoakTests(unittest.TestCase):
             self.verify_idle((index + 1) * _BATCHES)
             gc.collect()
             samples.append(tracemalloc.get_traced_memory()[0])
+            native.append(probe())
+            threads.append(threading.active_count())
+        rss, handles = zip(*native)
         if __name__ == "__main__":
             print("Python live KiB (warm-up, then measured rounds)", [s // 1024 for s in samples])
             if peaks:
                 print("Python peak above round start KiB", [p // 1024 for p in peaks])
+            print("Process RSS KiB", [s // 1024 for s in rss] if None not in rss else "unavailable")
+            print("Windows process handles", list(handles) if None not in handles else "unavailable")
+            print("Python threads", threads)
         self.assertLess(max(samples[1:]) - samples[0], 3 * _MIB, samples)
         if own_trace:
             self.assertLess(max(peaks[1:]), 16 * _MIB, peaks)
+        if sys.platform == "win32":
+            self.assertNotIn(None, rss)
+            self.assertNotIn(None, handles)
+        if None not in rss:
+            self.assertGreater(min(rss), 0)
+            self.assertFalse(excessive_growth(rss, _RSS_BUDGET, _RSS_STEP), ("RSS bytes", rss))
+        if None not in handles:
+            self.assertGreater(min(handles), 0)
+            self.assertFalse(excessive_growth(handles, _HANDLE_BUDGET, 1, threads),
+                             ("process handles", handles, "Python threads", threads))
 
 
 if __name__ == "__main__":
+    if "--long" in sys.argv:
+        sys.argv.remove("--long")
+        _ROUNDS = 12
     unittest.main()

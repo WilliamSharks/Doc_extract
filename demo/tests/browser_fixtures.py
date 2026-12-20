@@ -21,6 +21,8 @@ def duplicate_sheet(prefix, note, decoy):
 
 
 def inputs(case):
+    if case == "dpi":
+        return {"FIXTURE": b""}
     if case == "duplicates":
         return {"FIXTURE": duplicate_sheet("A", "left-note", 20),
                 "SECOND": duplicate_sheet("B", "right-note", 21)}

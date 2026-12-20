@@ -172,7 +172,7 @@ def pdf__read_file_for_langchain(file_path: str) -> str:
     reader.report(total_pages)
     if not chunks:
         raise DocumentReadError('No readable text or tables found in the PDF. Run OCR on scanned pages and upload it again.')
-    instruction = '【PDF解析说明】以下内容来自 pdfplumber 提取，[结构化表格]区域为精确行列数据，请以表格区域为准，忽略普通文本因排版错乱产生的重复数据。不要拼接跨页残行或猜测不明确的列位置。'
+    instruction = '【PDF解析说明】以下内容来自 pdfplumber 提取，[结构化表格]区域为精确行列数据，请以表格区域为准，忽略普通文本因排版错乱产生的重复数据。不要拼接跨页残行或猜测不明确的列位置。合并单元格以结构化区域为准，不要补写空白金额、编号等字段。'
     return '\n\n'.join([instruction, f'【总页数：{total_pages}】', *chunks])
 
 def pdf__llm_model_kwargs(engine_name: str) -> dict:
@@ -703,11 +703,19 @@ def pdf_build_pdf_source_trace(file_path: str, filename: str) -> pdf_Dict[str, p
                         cell_selector = f'{row_selector}:c{col_idx}'
                         cell_norm = pdf__trace_norm(cell_text)
                         cell_objs.append({'page': page_idx, 'table_index': table_idx, 'row_index': row_idx, 'col_index': col_idx, 'selector': cell_selector, 'row_selector': row_selector, 'text': cell_text, 'norm': cell_norm, 'row_text': row_text, 'row_norm': row_norm})
-                        is_heading = row_idx == table.header_index + 1 or (table.multilevel and row_idx <= table.header_index)
+                        is_heading = (row_idx == table.header_index + 1 or row_idx - 1 in table.repeated
+                                      or (table.multilevel and row_idx <= table.header_index))
                         tag = 'th' if is_heading else 'td'
                         section_parts.append(f'<{tag} data-source-cell="{pdf_html.escape(cell_selector, quote=True)}" data-source-row="{pdf_html.escape(row_selector, quote=True)}" data-source-page="{page_idx}" data-source-col="{col_idx}" data-source-norm="{pdf_html.escape(cell_norm, quote=True)}">{pdf_html.escape(cell_text)}</{tag}>')
                     section_parts.append('</tr>')
                     table_obj['rows'].append({'page': page_idx, 'table_index': table_idx, 'row_index': row_idx, 'selector': row_selector, 'cells': cells, 'row_text': row_text, 'row_norm': row_norm, 'cell_meta': cell_objs})
+                    # Keep both the untouched physical grid and sparse pointers
+                    # to the real origin of any inherited grouping values.
+                    if row_idx - 1 in table.repeated:
+                        table_obj['rows'][-1]['repeated_header'] = True
+                    if row_idx - 1 in table.inherited:
+                        table_obj['rows'][-1]['inherited'] = [(col, origin + 1)
+                                                             for col, origin in table.inherited[row_idx - 1]]
                 section_parts.append('</tbody></table></div>')
                 if table_obj['rows']:
                     page_obj['tables'].append(table_obj)

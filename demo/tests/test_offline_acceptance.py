@@ -573,6 +573,36 @@ class OfflineAcceptanceTests(unittest.TestCase):
         self.assertEqual(tax, [f"pdf:p{p}:t1:r{r}:c3" for p, r in [(2, 3), (2, 4), (3, 3), (4, 1)]])
         self.assertEqual(self.api(f"/export/json?task_id={task}"), {"columns": FIELDS, "rows": rows})
 
+    def test_pdf_merged_groups_and_repeated_leaf_headers_over_http(self):
+        from tests.test_pdf_spans import EXPECTED, FIELDS, LEAVES, span_pdf
+
+        self.api("/llm/config/save", json={"provider": "lmstudio", "model": "fixture",
+                                           "base_url": "http://127.0.0.1:1234/v1"})
+        with patch.object(self, "model", return_value=self.model_response(EXPECTED)) as model:
+            batch = self.api("/llm/parse/batch", files={"files": ("续表与分组.pdf", span_pdf())})
+            task = batch["tasks"][0]["task_id"]
+            url = f"/task/{task}/result"
+            result = self.settle(url)
+        self.assertEqual(result["status"], "parsed")
+        model.assert_called_once()
+        prompt = json.loads(model.call_args.args[0].content)["messages"][-1]["content"]
+        self.assertEqual(prompt.count(" | ".join(FIELDS)), 1)
+        self.assertNotIn(" | ".join(LEAVES), prompt)
+        self.assertIn("B101 | 12 | 2 | North", prompt)
+        self.assertNotIn("B105 | 18", prompt)
+        notices = {"pdf_multilevel_header": [1, 3], "pdf_header_inherited": [2],
+                   "pdf_rowspan": [1], "pdf_rowspan_uncertain": [3]}
+        page = self.api(url + "/page?offset=1&limit=2&version=0")
+        for response in (result, page):
+            self.assertCountEqual(response["reading_notices"], [
+                dict(code=code, pages=pages, count=len(pages), total=3) for code, pages in notices.items()])
+        self.assertEqual(page["rows"], EXPECTED[1:3])
+        self.assertEqual(result["rows"], EXPECTED)
+        locations = [t["source_selector"] for t in result["trace_items"] if t["field"] == "Region"]
+        self.assertEqual(locations, [f"pdf:p{p}:t1:r{r}:c4" for p, r in
+                                     [(1, 3), (1, 3), (2, 2), (2, 3), (3, 3), (3, 4)]])
+        self.assertEqual(self.api(f"/export/json?task_id={task}"), {"columns": FIELDS, "rows": EXPECTED})
+
     def test_generated_files_end_to_end(self):
         pdf, word, excel = self.mixed_batch()
         self.check_budget()

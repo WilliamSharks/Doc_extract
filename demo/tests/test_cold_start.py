@@ -14,6 +14,25 @@ import unittest
 
 
 class ColdStartTests(unittest.TestCase):
+    def test_schema_only_import_releases_database_before_temp_cleanup(self):
+        from tests.isolated_runtime import TEST_ROOT
+
+        with tempfile.TemporaryDirectory(dir=TEST_ROOT) as folder:
+            env = dict(os.environ, TMP=folder, TEMP=folder, TMPDIR=folder, PYTHONUTF8="1")
+            probe = subprocess.run(
+                [sys.executable, '-B', '-W', 'default', '-c',
+                 'from tests.isolated_runtime import TEST_ROOT\n'
+                 'from backend.database import engine\n'
+                 'assert (TEST_ROOT / "empty.db").is_file()\n'
+                 'print(TEST_ROOT)'],
+                cwd=Path(__file__).resolve().parents[1], env=env, timeout=30,
+                capture_output=True, encoding='utf-8')
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+            self.assertEqual(probe.stderr, '')
+            root = Path(probe.stdout.strip())
+            self.assertEqual(root.resolve().parent, Path(folder).resolve())
+            self.assertFalse(root.exists())
+
     def test_clean_install_over_loopback_and_graceful_shutdown(self):
         # Import here only. The probe must never initialize the suite's shared
         # environment, preconfigure a token or substitute its learning service.

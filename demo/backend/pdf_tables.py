@@ -1,6 +1,6 @@
 """Read ruled PDF tables in page order, without changing physical row addresses."""
 from collections import OrderedDict, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 
 from backend.layout import notice
@@ -48,10 +48,22 @@ def trace_index(source_trace):
             if not headers or len(set(headers)) != len(headers):
                 continue
             labels = _labels(headers)
+            physical = None
             for row in reversed(table["rows"]):
-                if row["row_index"] > table["header_row"] and _labels(row["cells"]) != labels:
-                    pages = index[_trace_key(zip(headers, row["cells"]))]
-                    pages.setdefault(row["page"], []).append((headers, row))
+                if (row["row_index"] <= table["header_row"] or row.get("repeated_header")
+                        or _labels(row["cells"]) == labels):
+                    continue
+                values = row["cells"]
+                if row.get("inherited"):
+                    if physical is None:
+                        physical = {r["row_index"]: r for r in table["rows"]}
+                    meta = row["cell_meta"].copy()
+                    for col, origin in row["inherited"]:
+                        meta[col] = physical[origin]["cell_meta"][col]
+                    row = dict(row, cell_meta=meta)
+                    values = [cell["text"] for cell in meta]
+                pages = index[_trace_key(zip(headers, values))]
+                pages.setdefault(row["page"], []).append((headers, row))
     return index
 
 
@@ -105,6 +117,17 @@ class Fragment:
     rotated: bool = False
     multilevel: bool = False
     uncertain_header: bool = False
+    repeated: set = field(default_factory=set)
+    inherited: dict = field(default_factory=dict)
+
+    def values(self, index):
+        """Resolve validated spans only for extraction. Keep physical cells intact."""
+        cells = self.rows[index]
+        if index in self.inherited:
+            cells = cells.copy()
+            for col, origin in self.inherited[index]:
+                cells[col] = self.rows[origin][col]
+        return cells
 
     def header_labels(self):
         """Do not suppress equal data rows mistaken for an independent header."""
@@ -119,8 +142,8 @@ class Fragment:
         for index, cells in enumerate(self.rows, 1):
             if index <= (self.header_index + 1 if start is None else start):
                 continue
-            if any(cells) and _labels(cells) != labels:
-                yield index, cells
+            if index - 1 not in self.repeated and any(cells) and _labels(cells) != labels:
+                yield index, self.values(index - 1)
 
     def model_lines(self):
         """Expose column context to isolated chunks without inventing a physical row."""
@@ -131,32 +154,22 @@ class Fragment:
             lines.append(" | ".join(self.header))
         labels = self.header_labels()
         for index, cells in enumerate(self.rows):
-            if self.multilevel and index <= self.header_index:
+            if index in self.repeated or (self.multilevel and index <= self.header_index):
                 continue
             if not any(cells):
                 continue
             if _labels(cells) == labels and (self.continued or index > self.header_index):
                 continue
-            lines.append(" | ".join(cells))
+            lines.append(" | ".join(self.values(index)))
         return lines
 
 
-def _grid(physical, start=0):
-    """Only rectangular, unmerged grids provide reliable physical column boundaries."""
-    edges = ()
-    for index, row in enumerate(physical):
-        if index < start:
-            continue
-        if not row.cells or any(cell is None for cell in row.cells):
-            return ()
-        current = tuple(cell[0] for cell in row.cells) + (row.cells[-1][2],)
-        if start and any(cell[2] != current[i + 1] or cell[3] != row.bbox[3]
-                         for i, cell in enumerate(row.cells)):
-            return ()
-        if edges and edges != current:
-            return ()
-        edges = current
-    return edges
+def _edges(physical):
+    """One complete row anchors all vertical grid lines, even if the last row is merged."""
+    for row in physical:
+        if row.cells and None not in row.cells:
+            return tuple(cell[0] for cell in row.cells) + (row.cells[-1][2],)
+    return ()
 
 
 def _merged_header(physical, rows):
@@ -178,10 +191,9 @@ def _merged_header(physical, rows):
     if not vertical and any(_kind(v) != "text" for v in rows[1] if v):
         return None  # A single damaged ruling directly above data is not a tier.
     width = len(top)
-    leaves = physical[-1].cells
-    if width > 128 or len(leaves) != width or None in leaves:
+    edges = _edges(physical)
+    if width > 128 or len(edges) != width + 1:
         return ()
-    edges = tuple(c[0] for c in leaves) + (leaves[-1][2],)
     boundaries = {x: col for col, x in enumerate(edges)}
     paths = [[] for _ in top]
     active = [None] * width
@@ -215,12 +227,98 @@ def _merged_header(physical, rows):
         if depth < 2 or any(bottom != next_y for _, _, bottom in active):
             return ()
         fields = [" / ".join(path) for path in paths]
-        if len(set(_labels(fields))) != width or _grid(physical, depth) != edges:
+        if len(set(_labels(fields))) != width:
             return ()
         if not vertical and not any(_kind(v) != "text" for row in rows[depth:depth + 2] for v in row if v):
             return ()  # Without a vertical span, all-text data can resemble a second tier.
         return fields, depth - 1, edges
     return ()
+
+
+def _detail_grid(physical, rows, start, edges, header):
+    """Prove each missing cell is covered by an earlier box in exactly one column.
+
+    Complete repeated tiers are allowed only if the resulting paths and physical
+    boundaries agree. No vertical span may cross a repeated header.
+    """
+    active, spans, repeated = {}, [], set()
+    if not edges or len(physical) != len(rows):
+        return None
+    for index in range(start, len(physical)):
+        if index in repeated:
+            continue
+        row = physical[index]
+        if len(row.cells) != len(edges) - 1 or len(rows[index]) != len(row.cells):
+            return None
+        if header and not active and None in row.cells:
+            # Three tiers plus two candidate records suffice to validate a repeat.
+            again = _merged_header(physical[index:index + 5], rows[index:index + 5])
+            if again and again[2] == edges and _labels(again[0]) == _labels(header):
+                repeated.update(range(index, index + again[1] + 1))
+                continue
+        top = row.bbox[1]
+        bottom = physical[index + 1].bbox[1] if index + 1 < len(physical) else row.bbox[3]
+        for col, cell in enumerate(row.cells):
+            if cell is None:
+                if col not in active or rows[index][col]:
+                    return None
+                origin, lower = active[col]
+                if lower < bottom:
+                    return None
+                if lower == bottom:
+                    spans.append((col, origin, index))
+                    del active[col]
+            elif (col in active or cell[0] != edges[col] or cell[2] != edges[col + 1]
+                  or cell[1] != top or cell[3] < bottom):
+                return None
+            elif cell[3] > bottom:
+                active[col] = (index, cell[3])
+    return None if active else (spans, repeated)
+
+
+_GROUP_FIELDS = frozenset((
+    "region", "area", "group", "department", "division", "category", "city", "province",
+    "country", "branch", "district", "team", "地区", "区域", "分组", "组别", "部门", "类别",
+    "分类", "品类", "城市", "省份", "国家", "分公司", "网点", "团队",
+))
+_TOTAL = re.compile(r"\b(?:grand\s*)?(?:sub[-\s]*)?totals?\b|[合总小累]\s*计|汇\s*总", re.I)
+
+
+def _has_total(cells):
+    return any(_TOTAL.search(value) for value in cells)
+
+
+def _leaf_match(labels, fields):
+    return len(labels) == len(fields) and all(
+        not value or value == field.rsplit("/", 1)[-1] for value, field in zip(labels, fields))
+
+
+def _inherit_groups(fragment, spans):
+    """Fill text groups only. Amounts, identifiers and totals must never be copied."""
+    labels = fragment.header_labels()
+    if not labels or len(labels) > 128:
+        return True
+    uncertain = False
+    for col, first, last in spans:
+        value = fragment.rows[first][col]
+        field_name = labels[col].rsplit("/", 1)[-1] if fragment.multilevel else labels[col]
+        safe = (first > fragment.header_index and last - first <= 512
+                and field_name in _GROUP_FIELDS
+                and 0 < len(value) <= 80 and any(ch.isalpha() for ch in value)
+                and not re.search(r"[\r\n\d$€¥￥%]", value))
+        if safe:
+            for i in range(first, last + 1):
+                row = fragment.rows[i]
+                if (not any(v for j, v in enumerate(row) if j != col) or _leaf_match(_labels(row), labels)
+                        or _has_total(row)):
+                    safe = False
+                    break
+        if safe:
+            for i in range(first + 1, last + 1):
+                fragment.inherited.setdefault(i, []).append((col, first))
+        else:
+            uncertain = True
+    return uncertain
 
 
 @dataclass
@@ -260,14 +358,15 @@ def _split_row(left, right):
                                   or any(not a and b for a, b in zip(left, right)))))
 
 
-def _can_continue(tail, fragment):
+def _can_continue(tail, fragment, *, start=0):
     labels = _labels(tail.header)
-    if any(re.fullmatch(r"(?:grand\s*)?(?:sub)?total|[合总小]计", s, flags=re.I) for s in tail.last):
+    if _has_total(tail.last):
         return False
-    if not tail.near_bottom and not _consecutive(tail.last[0], fragment.header[0]):
+    first = fragment.rows[start] if start else fragment.header
+    if not tail.near_bottom and not _consecutive(tail.last[0], first[0]):
         return False
-    for row in fragment.rows:
-        if not any(row) or _labels(row) == labels:
+    for index, row in enumerate(fragment.rows):
+        if index < start or index in fragment.repeated or not any(row) or _labels(row) == labels:
             continue
         # A row of labels or a change in a typed column is ambiguous, even
         # when the grids line up. Require two comparable values per row.
@@ -312,6 +411,12 @@ class TableReader:
         if len(group["pages"]) < 60:
             group["pages"].append(page_number)
 
+    def _reject_header(self, fragment, number):
+        fragment.header, fragment.header_index = [], -1
+        fragment.repeated.clear()
+        fragment.uncertain_header = True
+        self._warn("pdf_header_uncertain", number)
+
     def read(self, page, number, failures=None):
         self._page_warnings.clear()
         previous, self.tail = self.tail, None
@@ -352,24 +457,36 @@ class TableReader:
                 continue
             physical = table.rows if table is not None else []
             merged = _merged_header(physical, rows)
-            if merged is None:
-                edges = _grid(physical)
-            elif not merged:
-                fragment.header, fragment.header_index = [], -1
-                fragment.uncertain_header = True
-                self._warn("pdf_header_uncertain", number)
+            edges = merged[2] if merged else _edges(physical)
+            aligned = not index and previous and _aligned(previous, edges, page, table, self.layout.suppressed)
+            hierarchy = merged[0] if merged else None
+            if not hierarchy and aligned and previous.multilevel:
+                hierarchy = previous.header
+            start = merged[1] + 1 if merged else 0
+            detail = _detail_grid(physical, rows, start, edges, hierarchy)
+            if (merged == () or (detail is None and hierarchy and (merged or not fragment.header_labels()))):
+                self._reject_header(fragment, number)
                 continue
-            else:
+            if merged:
                 fragment.header, fragment.header_index, edges = merged
                 fragment.multilevel = True
                 self._warn("pdf_multilevel_header", number)
+            if detail is None:
+                spans, edges = [], ()
+                aligned = False
+                if any(cell and cell[3] > physical[i + 1].bbox[1]
+                       for i, band in enumerate(physical[:-1]) for cell in band.cells):
+                    self._warn("pdf_rowspan_uncertain", number)
+            else:
+                spans, fragment.repeated = detail
             if index == 0 and previous:
                 labels, prior = _labels(fragment.header), _labels(previous.header)
-                aligned = _aligned(previous, edges, page, table, self.layout.suppressed)
                 starts_with_header = fragment.multilevel or leading is fragment.header
                 repeated = bool(prior and labels == prior and starts_with_header)
+                leaf_only = (previous.multilevel and not fragment.multilevel and prior and starts_with_header
+                             and _leaf_match(labels, prior))
                 candidate = next((row for _, row in fragment.records()), []) if repeated else leading
-                split = (aligned and previous.near_bottom and (repeated or not fragment.multilevel)
+                split = (aligned and not leaf_only and previous.near_bottom and (repeated or not fragment.multilevel)
                          and _split_row(previous.last, candidate))
                 if split:
                     self._warn("pdf_split_row", number)
@@ -392,6 +509,20 @@ class TableReader:
                         fragment.continued = True
                         fragment.header_page = previous.header_page
                         fragment.multilevel |= previous.multilevel
+                elif leaf_only:
+                    # Unqualified leaf names can occur in a different table.
+                    # Demand a unique full match, geometry, sequence and types.
+                    first_data = fragment.header_index + 1
+                    if (aligned and all(labels) and len(set(labels)) == len(labels) and first_data < len(rows)
+                            and _consecutive(previous.last[0], rows[first_data][0])
+                            and _can_continue(previous, fragment, start=first_data)):
+                        fragment.header = previous.header
+                        fragment.header_page = previous.header_page
+                        fragment.multilevel = fragment.continued = True
+                        self._warn("pdf_header_inherited", number)
+                    else:
+                        self._reject_header(fragment, number)
+                        continue
                 elif sorted(labels) == sorted(prior):
                     # Explicitly reordered labels supersede the old column order.
                     canonical = dict(zip(prior, previous.header))
@@ -413,10 +544,23 @@ class TableReader:
                 if (self.repeated_headers is not None and fragment.continued
                         and (merged or any(_labels(row) == prior for row in rows))):
                     self.repeated_headers.add(frozenset(prior))
+            if fragment.repeated:
+                if not fragment.multilevel:
+                    self._reject_header(fragment, number)
+                    continue
+                self._warn("pdf_header_inherited", number)
+                if self.repeated_headers is not None:
+                    self.repeated_headers.add(frozenset(_labels(fragment.header)))
+            if spans:
+                if _inherit_groups(fragment, spans):
+                    self._warn("pdf_rowspan_uncertain", number)
+                if fragment.inherited:
+                    self._warn("pdf_rowspan", number)
             if index == len(tables) - 1:
                 header = fragment.header
                 labels = fragment.header_labels()
-                last = next((row for row in reversed(rows) if any(row)), [])
+                last = next((fragment.values(i) for i in reversed(range(len(rows)))
+                             if i not in fragment.repeated and any(rows[i])), [])
                 # Keep the width for warnings even if the header or grid
                 # cannot safely be inherited on the next page.
                 if not labels or _labels(last) == labels or len(last) != len(header):

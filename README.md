@@ -35,7 +35,7 @@ uvicorn main:app --host 127.0.0.1 --port 8000
 
 Open `http://127.0.0.1:8000/` or `http://localhost:8000/` on the same computer. The home page establishes a session using an HttpOnly cookie. After the initial setup, select **Reconfigure model** on the main screen to reopen the settings page.
 
-When you reopen settings, **Tab** and **Shift+Tab** cycle through the dialog. Choose **Back to workspace** or press **Esc** to discard unsaved settings and return to the button that opened it. First setup, a reset and an expired session still require a valid connection and model configuration.
+In model setup, **Tab** and **Shift+Tab** cycle through available controls. The dialog scrolls to keep keyboard focus visible, including on a scaled display. When you reopen settings, choose **Back to workspace** or press **Esc** to discard unsaved changes and return to the button that opened it. First setup, a reset and an expired session still require a valid connection and model configuration.
 
 ### Access and model settings
 
@@ -151,7 +151,8 @@ Recent operations include successful, blocked and failed compactions. The report
 - **PDF layout warnings** identify possible borderless columns or a record split across a page break. Check column alignment in the source. For a split, compare the indicated page's first row with the previous page's last row. The reader keeps the fragments separate and leaves unruled text available for review.
 - **Two-column PDF text** is read down the left column and then down the right when the two blocks are distinct and every line can be verified. Large headings spanning both columns stay in place above or between sections. If the boundaries are unclear, the reader keeps the original order. The source preview keeps the physical layout.
 - **Figure captions and table notes** stay in the text. The reader flags likely captions and notes by page. Check which figure or table each belongs to, especially when units are given in a note.
-- **Merged PDF headers** can form two or three levels in ruled tables with a regular body. A grouped field such as `Sales / Tax` keeps its parent label. Use the full name when multiple groups contain the same field. Ambiguous hierarchies retain the original grid for review.
+- **Merged PDF headers** can form two or three levels in ruled tables. A field such as `Sales / Tax` keeps its parent label. Matching repeated tiers are excluded from the data. If only the last tier repeats on the next page, the reader needs unique labels, aligned columns, consecutive identifiers and compatible values to reuse the parent labels. Ambiguous hierarchies retain the original grid for review.
+- **Vertically merged PDF cells** can supply a text label such as a region or department to multiple records in the same group. The source link points to the starting cell. Check the indicated pages for amounts, identifiers, totals and uncertain spans. The table reader leaves those blanks unfilled.
 - **Rotation and dense tables** have separate page notices. A rotated grid is available for comparison but cannot supply inferred headers to the next page. Check text orientation and the rows at page breaks, especially in compact tables containing Chinese and English.
 
 ### Preview and edit large results
@@ -329,7 +330,7 @@ With Node.js installed, the suite also starts a temporary HTTP server on a rando
 
 The second command reruns just the generated-document acceptance test included in discovery. It starts a real loopback server, replaces the model transport with fixed responses and generates its own XLSX, DOCX and PDF files. It checks mixed uploads and retry, budget enforcement, paged review, conflict resolution, rollback, duplicate decisions and downloads, both template formats, cleanup and SQLite maintenance in a disposable workspace.
 
-The third command prints memory samples from the repeated batch test included in discovery. One service handles eight batches in four rounds. Each round checks the downloaded files, cleanup, database compaction, SQLite locks, pooled connections, Python file handles and temporary directories. The measurements cover Python allocations over a short run. They exclude native memory and total process memory.
+The third command prints samples for one warm-up and three measured rounds, with two concurrent batches per round. Append `--long` for twelve measured rounds. Each round checks downloads, cleanup, database compaction, SQLite locks, pooled connections, Python allocations, open files and temporary directories. Windows also reports the process working set (RSS) and native handle count. Linux reads RSS from `/proc` when available. Unsupported counters show as unavailable. Samples taken between rounds can miss short peaks and slow leaks.
 
 Discovery includes golden tests with explicit expected values for nested Word tables with merges and revisions, Excel sheets with hidden tabs, grouped headers and missing formula caches, and PDF tables spanning pages. They check missing, repeated and reordered PDF headers, ambiguous grids, source locations, repeated margins, identical body text, page counters and page-specific warnings for scans, blank pages, split rows and borderless layouts.
 
@@ -342,5 +343,6 @@ On Windows, run `python -B -W default tests/browser_smoke.py` from `demo/` separ
 - `usability` checks uploads and result controls at 1024 × 768 and 390 × 844 CSS pixels, including long filenames and horizontal scrolling inside the table. It uses real browser key events to navigate, edit and cancel changes, then verifies the saved values in the test database. It requires an installed browser that supports the Chromium debugging pipe. No debugging port is opened.
 - `keyboard` uses the same private pipe to check focus, forward and reverse navigation, multiline edits and cancellation in the full editor. It checks the review filter and reads saved values back from SQLite.
 - `ime` drives Chromium's text composition and keyboard events in the editors, task search and model settings. It checks committed Chinese text, focus return, Tab order and accessibility attributes. The test does not interact with the operating system's candidate window or a screen reader.
+- `dpi` emulates 125% and 150% display scaling in a 1366 × 768 content area. It checks scrolling, button hit targets, focus containment in the model dialog, focus return and keyboard access outside the inline draft manager. Windows display settings stay unchanged.
 
 See `ARCHITECTURE.md` and `OPTIMIZATION_NOTES.md` beside `main.py` for implementation details, performance measurements, and compatibility information.

@@ -2096,7 +2096,7 @@
 
     /* ================= A23 大模型配置启动页（进入主站前） ================= */
     body.llm-gateway-active {
-      overflow: auto;
+      overflow: hidden;
     }
 
     body.llm-gateway-active > .page {
@@ -2108,14 +2108,15 @@
     }
 
     body.llm-gateway-active #llmGatewayPage {
-      min-height: 100vh;
-      display: grid;
-      place-items: center;
-      padding: 28px;
-      background:
-        radial-gradient(circle at 12% 8%, rgba(16, 163, 127, 0.16), transparent 32%),
-        radial-gradient(circle at 85% 20%, rgba(15, 118, 110, 0.10), transparent 30%),
-        var(--bg);
+      height: 100vh;
+      height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      overflow: auto;
+      overscroll-behavior: contain;
+      scroll-padding-block: 12px;
+      padding: 18px;
+      background: var(--bg);
     }
 
     .llm-gateway-shell {
@@ -2500,13 +2501,17 @@
 
 
     /* ================= 简化版启动配置页覆盖样式 ================= */
-    body.llm-gateway-active #llmGatewayPage {
-      padding: 18px;
-      background: var(--bg);
-      overflow: auto;
+    #llmGatewayPage :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
     }
 
     .llm-simple-card {
+      /* Auto margins collapse to zero when zoom makes the card taller than the viewport. */
+      flex: none;
+      margin: auto;
+      min-width: 0;
+      overflow-wrap: anywhere;
       width: min(760px, 100%);
       background: #fff;
       border: 1px solid var(--line);
@@ -2766,7 +2771,7 @@
 </head>
 <body class="pro-mode llm-gateway-active">
 
-  <section id="llmGatewayPage" role="dialog" aria-modal="true" aria-labelledby="llmGatewayTitle" aria-label="Model configuration" data-zh-aria-label="大模型配置页面">
+  <section id="llmGatewayPage" role="dialog" aria-modal="true" tabindex="-1" aria-labelledby="llmGatewayTitle" aria-label="Model configuration" data-zh-aria-label="大模型配置页面">
     <main class="llm-simple-card">
       <div class="llm-simple-head">
         <div>
@@ -16441,6 +16446,9 @@
         case "pdf_table_caption":
         case "pdf_multilevel_header":
         case "pdf_header_uncertain":
+        case "pdf_header_inherited":
+        case "pdf_rowspan":
+        case "pdf_rowspan_uncertain":
         case "pdf_unreadable": {
           if (!Array.isArray(item.pages) || !item.pages.length) return "";
           const pages = item.pages.slice(0, 60).join(", ") + (n > item.pages.length ? "…" : "");
@@ -16455,6 +16463,12 @@
               "Multi-level headers were combined. Check the parent and child labels."],
             pdf_header_uncertain: ["多级表头的合并范围或列名不明确，已保留原网格。请对照原表核对字段与首行数据。",
               "The merged header boundaries or column names are unclear. The original grid was kept. Check the fields and first data row."],
+            pdf_header_inherited: ["已沿用多级表头，重复表头未计入明细。请核对续表的列名。",
+              "Multi-level headers were carried forward. Repeated labels were excluded from the data. Check the column names."],
+            pdf_rowspan: ["已在纵向合并范围内沿用分组文字。请核对各行所属分组。",
+              "Group labels were carried down within vertically merged cells. Check the group for each row."],
+            pdf_rowspan_uncertain: ["纵向合并值不宜自动填入明细，已保留原值和空白。请对照原表核对。",
+              "Some vertically merged values could not be safely repeated. Check the original values and blanks against the source."],
             pdf_columns: ["识别到双栏正文，已按先左栏、后右栏的顺序读取。",
               "Two text columns detected. The left column was read before the right column."],
             pdf_columns_uncertain: ["疑似双栏排版，分栏边界不明确。已保留原顺序，请核对段落顺序。",
@@ -17455,14 +17469,35 @@
   // Only voluntary reconfiguration is dismissible. First setup, a reset and
   // an expired session must still pass the normal connection checks.
   onEscape(gateway, cancelGateway);
-  onKey(gateway, event => {
-    if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey) return;
-    const stops = Array.from(gateway.querySelectorAll("button, input, select"))
-      .filter(node => !node.disabled && node.tabIndex >= 0 && node.getClientRects().length);
-    if (stops.length && event.target === (event.shiftKey ? stops[0] : stops.at(-1))) {
-      event.preventDefault();
-      (event.shiftKey ? stops.at(-1) : stops[0]).focus();
-    }
+
+  // Provider changes replace controls and pending requests can disable the
+  // current stop. Re-read the dialog in DOM order, including after focus loss.
+  function gatewayStops() {
+    return Array.from(gateway.querySelectorAll("button, input, select, textarea, a[href], [tabindex]"))
+      .filter(node => node.tabIndex >= 0 && !node.disabled && !node.matches?.(":disabled") &&
+        !node.closest?.('[hidden], [inert], [aria-hidden="true"]') && node.getClientRects().length &&
+        (!window.getComputedStyle || window.getComputedStyle(node).visibility === "visible"));
+  }
+
+  function focusGateway(node = gateway) {
+    node.focus();
+    if (node !== gateway) node.scrollIntoView?.({block:"nearest", inline:"nearest", behavior:"instant"});
+  }
+
+  window.addEventListener("focusin", event => {
+    if (!document.body.classList.contains("llm-gateway-active") ||
+        event.target === gateway || gateway.contains(event.target)) return;
+    focusGateway(gatewayStops()[0]);
+  }, true);
+
+  onKey(window, event => {
+    if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey ||
+        !document.body.classList.contains("llm-gateway-active")) return;
+    const stops = gatewayStops();
+    const current = stops.indexOf(event.target);
+    event.preventDefault();
+    if (current < 0) focusGateway(event.shiftKey ? stops.at(-1) : stops[0]);
+    else focusGateway(stops[(current + (event.shiftKey ? -1 : 1) + stops.length) % stops.length]);
   });
   back.addEventListener("click", cancelGateway);
 

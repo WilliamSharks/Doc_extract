@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import sys
 import tempfile
 from unittest.mock import patch
 
@@ -15,6 +16,18 @@ from unittest.mock import patch
 _TEST_DIR = tempfile.TemporaryDirectory(prefix="a23-regression-")
 atexit.register(_TEST_DIR.cleanup)
 TEST_ROOT = Path(_TEST_DIR.name)
+
+
+@atexit.register
+def _release_test_pool():
+    # Importing the database alone initializes the schema. A selected test
+    # may never load the ASGI app, but Windows still needs the DB closed
+    # before the earlier TemporaryDirectory cleanup runs.
+    engine = getattr(sys.modules.get("backend.database"), "engine", None)
+    if engine is not None and engine.url.database and Path(engine.url.database).parent == TEST_ROOT:
+        engine.dispose()
+
+
 os.environ.update({
     "A23_DATABASE_URL": f"sqlite:///{TEST_ROOT / 'empty.db'}",
     "A23_SQLITE_TIMEOUT": "30",
@@ -103,5 +116,4 @@ def load_test_app():
     from backend.database import engine
     if Path(engine.url.database).parent != TEST_ROOT:
         raise RuntimeError("回归必须使用临时数据库")
-    atexit.register(engine.dispose)
     return main

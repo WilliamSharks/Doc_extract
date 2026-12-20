@@ -78,6 +78,54 @@ test('model dialog wraps Tab, cancels only voluntary setup and restores focus wi
   assert.ok(last.hidden && p.inGateway());
 });
 
+test('modal focus follows dynamic controls, recovers outside focus and releases the page after close', async () => {
+  const p = await openPage('http://localhost/');
+  const ids = ['llmGatewayPage','llmGatewayLanguageSelect','llmGatewayCloudBtn','llmGatewayModel',
+    'llmGatewayResetBtn','llmGatewayCancelBtn','llmReconfigureBtn'];
+  const [panel,lang,cloud,model,reset,back,outside] = ids.map(id=>p.field(id));
+  const focus = focusTracker(p,...ids);
+  const controls = [lang,cloud,model,reset,back];
+  panel.querySelectorAll = () => controls;
+  panel.contains = node => controls.includes(node);
+  for (const node of controls) {
+    node.tabIndex = 0;
+    node.getClientRects = () => node.hidden ? [] : [{}];
+  }
+  const tab = (target,flags={}) => inputEvent(p,target,'keydown',{key:'Tab',...flags},panel);
+  await p.click('llmReconfigureBtn');
+  lang.disabled = true;
+  back.hidden = true;
+  model.closest = () => panel; // An inert subsection.
+  assert.ok(tab(cloud,{shiftKey:true}));
+  assert.equal(focus(),'llmGatewayResetBtn');
+  assert.ok(tab(reset));
+  assert.equal(focus(),'llmGatewayCloudBtn');
+  assert.equal(tab(cloud,{ctrlKey:true}),false);
+  assert.ok(tab(cloud,{keyCode:229}));
+  assert.equal(focus(),'llmGatewayCloudBtn');
+  assert.ok(tab(cloud));
+  assert.equal(focus(),'llmGatewayResetBtn');
+  inputEvent(p,reset,'focusin');
+  assert.equal(focus(),'llmGatewayResetBtn');
+  inputEvent(p,outside,'focusin');
+  assert.equal(focus(),'llmGatewayCloudBtn');
+  cloud.disabled = true;
+  assert.ok(tab(cloud));
+  assert.ok(tab(reset,{shiftKey:true}));
+  assert.equal(focus(),'llmGatewayResetBtn');
+  reset.disabled = true;
+  assert.ok(tab(reset));
+  assert.equal(focus(),'llmGatewayPage');
+  assert.match(html,/<section id="llmGatewayPage"[^>]+tabindex="-1"/);
+  back.hidden = false;
+  assert.ok(tab(panel,{shiftKey:true}));
+  assert.equal(focus(),'llmGatewayCancelBtn');
+  await p.click('llmGatewayCancelBtn');
+  inputEvent(p,outside,'focusin');
+  assert.equal(tab(outside),false);
+  assert.equal(focus(),'llmReconfigureBtn');
+});
+
 test('mandatory gateway blocks IME submissions and cannot be dismissed after a 401', async () => {
   const p = await openPage('http://localhost/',{bootstrap:false});
   const token = p.field('a23AccessToken'), panel = p.field('llmGatewayPage');
@@ -973,16 +1021,19 @@ test('PDF headings, captions, merged labels and ambiguous grids keep page ranges
     ['pdf_figure_caption','Possible figure captions','已保留疑似图注'],
     ['pdf_table_caption','Possible table captions or notes','已保留疑似表题或表注'],
     ['pdf_multilevel_header','Multi-level headers were combined','已按层级组合多级表头'],
-    ['pdf_header_uncertain','The merged header boundaries','多级表头的合并范围或列名不明确']
+    ['pdf_header_uncertain','The merged header boundaries','多级表头的合并范围或列名不明确'],
+    ['pdf_header_inherited','Multi-level headers were carried forward','已沿用多级表头'],
+    ['pdf_rowspan','Group labels were carried down','已在纵向合并范围内沿用分组文字'],
+    ['pdf_rowspan_uncertain','Some vertically merged values','纵向合并值不宜自动填入明细']
   ];
   const rows = [{'销售 / Tax':2}];
   await p.reply('/task/headings/result',{status:'parsed',mode:'rows',columns:Object.keys(rows[0]),rows,
-    reading_notices:messages.map(([code],i)=>({code,total:8,count:2,pages:[i+1,8]}))});
+    reading_notices:messages.map(([code],i)=>({code,total:12,count:2,pages:[i+1,12]}))});
   const notice = p.field('readingNotice'), en = notice.textContent;
   p.select('languageSelect','zh');
   messages.forEach(([,english,chinese],i)=>{
-    assert.ok(en.includes('Pages '+(i+1)+', 8 (2/8) '+english));
-    assert.ok(notice.textContent.includes('第 '+(i+1)+', 8 页（2/8 页）'+chinese));
+    assert.ok(en.includes('Pages '+(i+1)+', 12 (2/12) '+english));
+    assert.ok(notice.textContent.includes('第 '+(i+1)+', 12 页（2/12 页）'+chinese));
   });
   p.select('languageSelect','en');
   assert.equal(notice.textContent,en);
