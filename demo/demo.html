@@ -1887,6 +1887,8 @@
     .doc-editor-page tr > th:first-child {
       user-select: text;
       cursor: text;
+      white-space: pre-wrap;
+      scroll-margin: 6px;
     }
 
     .doc-editor-page tr:first-child > td:hover,
@@ -3700,6 +3702,7 @@
                 <article
                   class="doc-editor-page is-disabled"
                   id="docEditor"
+                  tabindex="-1"
                   contenteditable="false"
                   spellcheck="false"
                   data-placeholder="Results appear here after extraction. Click a cell to set the anchor. Ctrl/⌘-click to add a range, or click a header to add an entire column or row." data-zh-data-placeholder="提取完成后，结果表格会在这里自动显示。单击单元格定锚点；Ctrl/⌘ 点击追加矩形区域，点表头/行头则追加整列/整行。"
@@ -4714,7 +4717,7 @@
         "表格预览与表格编辑已合并：当前区域既是预览结果，也是二次编辑区。Excel 式选择：单击选择单元格，双击任意格子（包括表头和首列）进入编辑；Ctrl/⌘ 点击另一个单元格追加矩形区域，Ctrl/⌘ 点击表头/行头追加整列/整行。": "Edit the results directly in the preview. Click to select a cell or double-click to edit, including headers and the first column. Ctrl/⌘-click another cell to add a range, or a header to add an entire column or row.",
         "表格预览与表格编辑已合并。新任务完成后，结果表格会直接显示在这里并可编辑；支持 Excel 式选择：单击定锚点，双击任意格子进入编辑；Ctrl/⌘ 点击追加矩形区域，点表头/行头追加整列/整行。": "Results appear here after extraction. Click to set an anchor or double-click any cell to edit. Ctrl/⌘-click to add a range, or click a header to add an entire column or row.",
         "暂无可编辑的表格结果。": "No results are available to edit.",
-        "已进入单元格编辑。按 Esc 可取消选择，Ctrl/⌘+Z 可撤销。": "Editing a cell. Press Esc to clear the selection or Ctrl/⌘+Z to undo.",
+        "Tab / Shift+Tab 切换单元格，Enter 下移，Shift+Enter 换行，Esc 恢复进入当前格时的内容。": "Tab / Shift+Tab moves between cells, Enter moves down, Shift+Enter inserts a line break, and Esc restores the value on focus.",
         "暂无可撤销操作": "Nothing to undo",
         "暂无可撤销的操作。": "Nothing to undo.",
         "编辑": "Edit",
@@ -5346,7 +5349,7 @@
 
     const DOC_UNDO_LIMIT = 50;
     let docUndoStack = [];
-    let docUndoInputCell = null;
+    let docCellEdit = null;
 
     const state = {
       simple: { sourceFiles: [], styleFile: null, worksheet: null },
@@ -6001,7 +6004,7 @@
 
     function clearDocUndoStack() {
       docUndoStack = [];
-      docUndoInputCell = null;
+      docCellEdit = null;
       updateDocUndoButton();
     }
 
@@ -6012,10 +6015,10 @@
       }
       // Typing in one value cell must not serialize the entire table.
       const tr = cell?.parentElement;
-      if (tr?.dataset.qorigin !== undefined && cell.cellIndex >= 0 && tr.rowIndex >= 0) {
+      if (tr?.dataset.qorigin !== undefined && qualityReview.trackedRow(tr) && cell.cellIndex >= 0 && tr.rowIndex >= 0) {
         const index = Number(tr.dataset.qorigin);
         docUndoStack.push({row:tr.rowIndex, col:cell.cellIndex, content:cell.innerHTML, reason,
-          origin:index, review:qualityReview.undoReview(index)});
+          origin:index, review:qualityReview.undoReview(index), peers:new Map()});
         if (docUndoStack.length > DOC_UNDO_LIMIT) docUndoStack.shift();
         updateDocUndoButton();
         return true;
@@ -6044,7 +6047,7 @@
 
     function pushDocUndoBeforeMutation(reason = "编辑") {
       const pushed = pushDocUndoState(reason);
-      if (pushed) docUndoInputCell = null;
+      if (pushed) docCellEdit = null;
       return pushed;
     }
 
@@ -6061,19 +6064,15 @@
         return;
       }
       const restoredCell = snapshot.origin !== undefined && qualityReview.undoCell(snapshot);
-      if (!restoredCell && snapshot.row !== undefined) {
-        const cell = docEditor.querySelector("table")?.rows[snapshot.row]?.cells[snapshot.col];
-        if (!cell) return;
-        cell.innerHTML = snapshot.content;
-        qualityReview.onEdit({target:cell});
-      } else if (snapshot.html !== undefined) {
+      if (snapshot.html !== undefined) {
         docEditor.innerHTML = snapshot.html || "";
         ui.updateHeadings(docEditor);
         setAllDocTableCellsEditable(true);
         qualityReview.recheck();
         resultRevisions.changed();
       }
-      docUndoInputCell = null;
+      docCellEdit = null;
+      resultRevisions.afterUndo();
       clearTableCellSelection();
       lastSelectedTableRow = null;
       lastSelectedTableColumnIndex = null;
@@ -6081,7 +6080,10 @@
       lastSelectedTableCell = null;
       updateDocUndoButton();
       const firstCell = restoredCell || docEditor.querySelector("td,th");
-      if (firstCell) firstCell.focus();
+      if (firstCell) {
+        firstCell.focus();
+        if (firstCell === restoredCell) rememberDocCell(firstCell);
+      }
       const reason = snapshot.reason || "上一步操作";
       setDocStatus(ui.msg(`已撤销：${ui.chinese(reason)}。`, `Undone: ${ui.english(reason)}.`));
     }
@@ -6189,6 +6191,8 @@
 
     function setAllDocTableCellsEditable(enabled) {
       if (!docEditor) return;
+      // Each cell is its own editing host, including in a fully expanded table.
+      docEditor.querySelectorAll("table").forEach(table => table.contentEditable = "false");
       docEditor.querySelectorAll("td,th").forEach(cell => {
         if (enabled && qualityReview.lockedCell(cell)) {
           cell.setAttribute("contenteditable", "false");
@@ -6225,7 +6229,7 @@
       placeCaretAtEnd(cell);
       lastSelectedTableCell = cell;
       lastSelectedTableRow = cell.parentElement || null;
-      setDocStatus("已进入单元格编辑。按 Esc 可取消选择，Ctrl/⌘+Z 可撤销。");
+      showCellKeys();
       return true;
     }
 
@@ -6726,6 +6730,7 @@
           cell.style.background = "#f4f6f8";
         }
       });
+      setAllDocTableCellsEditable(true);
       setDocStatus("已将首行设置为加粗表头。" );
     }
 
@@ -11924,7 +11929,7 @@
       let source = [], rows = [], baseline = [], files = new Map(), bodyRows = [], page = 0;
       let mounted = false, template = false, timer = null, general, business, names, schema, rulesKey, dateOverrides;
       let rowNumbers = new WeakMap(), byName = new Map(), known = new Map(), allColumns = [], sourceNames;
-      const entries = new Map(), pending = new Set(), edits = new Set(), taskData = new Map();
+      const entries = new Map(), pending = new Set(), edits = new Map(), taskData = new Map();
       const initial = new Map(), traceRows = new Map();
       const touched = new Map();
       let fieldRows = null, segmentSize = 0, segment = 0, visible = [], filtered = null;
@@ -12130,7 +12135,7 @@
       function attach() {
         const table = docEditor.querySelector("table");
         if (!table || !source.length || template) return;
-        table.contentEditable = "inherit";
+        table.contentEditable = "false";
         mounted = true;
         bodyRows = Array.from(table.querySelectorAll("tbody tr"));
         bodyRows.forEach((tr, index) => {
@@ -12162,7 +12167,7 @@
 
       function drawPage(requested, rebuild = false) {
         clearTableCellSelection();
-        docUndoInputCell = null;
+        docCellEdit = null;
         if (rebuild) filtered = el("Only").checked ? Array.from(pending).sort((a,b) => a - b) : null;
         segment = requested;
         const {start, end} = tableRange();
@@ -12252,6 +12257,10 @@
         return bodyRows[index];
       }
 
+      function trackedRow(tr) {
+        return mounted && !layoutChanged && rowNumbers.get(tr) === Number(tr.dataset.qorigin);
+      }
+
       function undoReview(index) {
         flush();
         const entry = entries.get(index);
@@ -12265,14 +12274,7 @@
         const cell = tr?.cells[step.col];
         if (!cell || tr.dataset.qorigin !== String(i)) return false;
         cell.innerHTML = step.content;
-        const previous = entries.get(i);
-        if (previous) {
-          entries.delete(i);
-          pending.delete(i);
-          pendingOrigins.delete(previous.key);
-        }
-        if (step.review) entries.set(i, step.review);
-        changeRow(i, readRow(tr, i), false);
+        changeRow(i, readRow(tr, i), false, step);
         resultRevisions.changed();
         if (filtered) {
           if (!pending.has(i)) reveal(i);
@@ -12300,7 +12302,12 @@
         return {taskId, row, data, schema:applicable};
       }
 
-      function recheck() {
+      function headerReviews() {
+        flush();
+        return new Map(entries);
+      }
+
+      function recheck(restoredReviews) {
         if (segmentSize) {
           flush();
           indexRows(rows, names, new Map(entries));
@@ -12308,7 +12315,7 @@
           return;
         }
         stopTimer();
-        const changed = new Set(edits);
+        const changed = new Set(edits.keys());
         edits.clear();
         if (!mounted) return;
         const table = docEditor.querySelector("table");
@@ -12321,7 +12328,7 @@
         const records = bodyRows.map((tr, index) => {
           if (tr.dataset.qorigin !== String(index) || tr.cells.length !== (fieldRows ? 4 : headers.length)) layoutChanged = true;
           const oldIndex = oldRows.get(tr);
-          const entry = entries.get(oldIndex);
+          const entry = restoredReviews ? restoredReviews.get(index) : entries.get(oldIndex);
           if (entry) previous.set(index, entry);
           rowNumbers.set(tr, index);
           const record = readRow(tr, index, columns);
@@ -12338,14 +12345,23 @@
 
       function touch(i) { touched.set(i, ++editSequence); }
 
-      function changeRow(i, record, edited = true) {
+      function changeRow(i, record, edited = true, step = null) {
         const affected = general.update(i, record);
         for (const peer of business.update(i, record)) affected.add(peer);
+        // Intermediate edits can change duplicates or totals outside this row.
+        // Keep only affected decisions, including the absence of a prior issue.
+        if (!edited && step) for (const peer of step.peers.keys()) affected.add(peer);
         rows[i] = record;
         for (const index of affected) {
           const old = entries.get(index);
           const wasPending = pending.has(index);
-          updateEntry(index, old, edited && index === i);
+          if (edited && step && index !== i && !step.peers.has(index)) step.peers.set(index, old);
+          if (!edited && step && (index === i || step.peers.has(index))) {
+            entries.delete(index);
+            pending.delete(index);
+            if (old) pendingOrigins.delete(old.key);
+            updateEntry(index, index === i ? step.review : step.peers.get(index));
+          } else updateEntry(index, old, edited && index === i);
           // Keep the active editing host in place. Reopened dependencies are
           // reachable immediately, without rebuilding the entire filter.
           if (filtered && edited && !wasPending && pending.has(index)) filtered.push(index);
@@ -12357,7 +12373,7 @@
       function flush() {
         stopTimer();
         if (!edits.size) return;
-        for (const index of edits) changeRow(index, readRow(bodyRows[index], index));
+        for (const [index, step] of edits) changeRow(index, readRow(bodyRows[index], index), true, step);
         edits.clear();
         render();
       }
@@ -12374,7 +12390,8 @@
           resultRevisions.changed();
           return;
         }
-        edits.add(i);
+        const step = docCellEdit?.step;
+        edits.set(i, step?.origin === i ? step : null);
         resultRevisions.changed();
         stopTimer();
         if (typeof setTimeout !== "function") return flush();
@@ -12437,7 +12454,7 @@
         if (segmentSize) return drawPage(0, true);
         paint();
       });
-      el("Recheck").addEventListener("click", recheck);
+      el("Recheck").addEventListener("click", () => recheck());
       el("Previous").addEventListener("click", () => { page--; render(); });
       el("Next").addEventListener("click", () => { page++; render(); });
       for (const id of ["languageSelect", "llmGatewayLanguageSelect"]) {
@@ -12606,7 +12623,7 @@
       }
 
       return { begin, clear, attach, recheck, onEdit, allowBulkEdit, badge, traceChanged, rulesChanged, payload, saved, recover, reason,
-        mountPages, paged:() => !!segmentSize, lockedCell, allRowsHtml, undoReview, undoCell,
+        mountPages, paged:() => !!segmentSize, lockedCell, allRowsHtml, trackedRow, undoReview, undoCell, headerReviews,
         snapshot: () => new Map(Array.from(touched, ([i, stamp]) => [i, {stamp, data:rows[i].data}])),
         showingTemplate: () => template };
     })();
@@ -13529,6 +13546,16 @@
         ui.set(el("Status"), ui.msg("有未保存的修订，请在刷新前保存。", "Unsaved revisions. Save before refreshing."));
       }
 
+      function afterUndo() {
+        if (!enabled || !dirty || operation || resultPager.editing()) return;
+        revisionDrafts.flush();
+        try { if (payload().length) return; }
+        catch (_) { return; } // Layout changes still need a separate download.
+        dirty = false;
+        controls();
+        ui.set(el("Status"), ui.msg("没有需要保存的变更。", "No changes to save."));
+      }
+
       function drawOriginal() {
         if (!original) return;
         const result = original.result;
@@ -13945,7 +13972,7 @@
         return !operation && (!dirty || confirm(ui.choose("修订尚未提交到服务端。请确认本机草稿已保存，仍要切换任务吗？",
           "Changes have not been submitted. Check that the local draft was saved. Switch tasks anyway?")));
       }
-      return {begin, clear, changed, rollback, rulesKey, beforeExport, beforeEditedDownload, download, mayLeave, restoreDraft, merge, payload, save,
+      return {begin, clear, changed, afterUndo, rollback, rulesKey, beforeExport, beforeEditedDownload, download, mayLeave, restoreDraft, merge, payload, save,
         busy:() => !!operation, dirty:() => dirty};
     })();
 
@@ -16677,10 +16704,85 @@
       btn.addEventListener("click", () => {
         runTableAction(btn.dataset.docTableAction);
         if (qualityReview.paged() || btn.dataset.docTableAction === "undo") return;
+        if (["addRow", "addCol"].includes(btn.dataset.docTableAction)) setAllDocTableCellsEditable(true);
         qualityReview.recheck();
         if (!["undo", "selectAllRows", "clearSelection"].includes(btn.dataset.docTableAction)) resultRevisions.changed();
       });
     });
+
+    function showCellKeys() {
+      setDocStatus("Tab / Shift+Tab 切换单元格，Enter 下移，Shift+Enter 换行，Esc 恢复进入当前格时的内容。");
+    }
+
+    function editingCell(event) {
+      if (!currentDocumentEdit.loaded || docEditor.contentEditable !== "true") return null;
+      const node = event.target === docEditor ? window.getSelection?.()?.anchorNode : event.target;
+      const cell = (node?.closest ? node : node?.parentElement)?.closest?.("td,th");
+      return cell && cell.cellIndex >= 0 && docEditor.contains(cell) ? cell : null;
+    }
+
+    function rememberDocCell(cell) {
+      docCellEdit = {cell, content:cell.innerHTML, heading:cell.dataset.uiHeading};
+    }
+
+    function prepareCellInput(cell) {
+      if (docCellEdit?.cell !== cell) rememberDocCell(cell);
+      if (!docCellEdit.started) {
+        docCellEdit.started = true;
+        // A renamed header changes the review schema for every row. Preserve
+        // those decisions only while editing that header.
+        if (cell.closest("thead")) docCellEdit.reviews = qualityReview.headerReviews();
+        if (pushDocUndoState("手动编辑", cell)) {
+          const step = docCellEdit.step = docUndoStack.at(-1);
+          // Some input methods dispatch input without beforeinput.
+          if (step.origin !== undefined) step.content = docCellEdit.content;
+        }
+      }
+      delete cell.dataset.uiHeading;
+    }
+
+    function cancelCellInput(cell) {
+      const edit = docCellEdit;
+      if (!cell || edit?.cell !== cell || !edit.started || (edit.step && docUndoStack.at(-1) !== edit.step)) return false;
+      let target = cell;
+      if (edit.step?.origin !== undefined) {
+        if (!qualityReview.trackedRow(cell.parentElement)) return false;
+        target = qualityReview.undoCell(edit.step);
+        if (!target) return false;
+      } else {
+        cell.innerHTML = edit.content;
+        if (edit.heading !== undefined) cell.dataset.uiHeading = edit.heading;
+        qualityReview.recheck(edit.reviews);
+      }
+      if (edit.step) docUndoStack.pop();
+      updateDocUndoButton();
+      resultRevisions.afterUndo();
+      startCellDirectEdit(target);
+      rememberDocCell(target);
+      setDocStatus(ui.msg("已撤销本次单元格编辑。", "Restored the value from when this cell gained focus."));
+      return true;
+    }
+
+    function insertCellBreak(cell) {
+      // A browser-inserted <br> is lost when review and revision code reads textContent.
+      const selection = window.getSelection();
+      if (!selection.rangeCount || !cell.contains(selection.anchorNode) || !cell.contains(selection.focusNode)) {
+        placeCaretAtEnd(cell);
+      }
+      prepareCellInput(cell);
+      const range = selection.getRangeAt(0);
+      range.deleteContents();
+      const newline = document.createTextNode("\n");
+      range.insertNode(newline);
+      // Chromium otherwise treats a final newline as its caret placeholder
+      // and inserts subsequent characters before the newline.
+      const tail = newline.nextSibling;
+      if (!tail || (tail.nodeType === Node.TEXT_NODE && !tail.length && !tail.nextSibling)) {
+        newline.after(document.createElement("br"));
+      }
+      selection.collapse(newline, 1);
+      qualityReview.onEdit({target:cell});
+    }
 
     if (docEditor) {
       docEditor.addEventListener("mousedown", event => {
@@ -16732,33 +16834,57 @@
         setDocStatus("已选中 1 个单元格，并已作为矩形选择锚点。Ctrl/⌘ 点击另一个单元格会追加矩形区域；Ctrl/⌘ 点击表头/行头会追加整列/整行。" );
       });
 
-      docEditor.addEventListener("beforeinput", event => {
-        if (!currentDocumentEdit.loaded || docEditor.contentEditable !== "true") return;
-        // Nested editable cells can dispatch beforeinput on the outer editing host.
-        const cell = event.target === docEditor ? getActiveTableCell() : event.target?.closest?.("td,th");
-        if (qualityReview.lockedCell(cell)) { event.preventDefault(); return; }
-        if (!cell || !docEditor.contains(cell)) return;
-        if (docUndoInputCell !== cell) {
-          pushDocUndoState("手动编辑", cell);
-          docUndoInputCell = cell;
-        }
-        delete cell.dataset.uiHeading;
+      docEditor.addEventListener("focusin", event => {
+        const cell = editingCell(event);
+        if (!cell || qualityReview.lockedCell(cell)) return;
+        rememberDocCell(cell);
+        cell.scrollIntoView({block:"nearest", inline:"nearest", behavior:"instant"});
+        showCellKeys();
       });
-
-      docEditor.addEventListener("input", qualityReview.onEdit);
-      docEditor.addEventListener("focusout", () => {
-        docUndoInputCell = null;
+      docEditor.addEventListener("focusout", () => { docCellEdit = null; });
+      docEditor.addEventListener("beforeinput", event => {
+        const cell = editingCell(event);
+        if (qualityReview.lockedCell(cell)) { event.preventDefault(); return; }
+        if (cell) prepareCellInput(cell);
+      });
+      docEditor.addEventListener("input", event => {
+        const cell = editingCell(event);
+        if (cell && docCellEdit?.cell === cell) prepareCellInput(cell);
+        qualityReview.onEdit(event);
       });
 
       docEditor.addEventListener("keydown", event => {
+        if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.altKey) return;
         if ((event.ctrlKey || event.metaKey) && String(event.key || "").toLowerCase() === "z") {
           event.preventDefault();
           restoreDocUndoState();
           return;
         }
-        if (event.key !== "Escape") return;
-        clearTableCellSelection();
-        setDocStatus("已取消选择。" );
+        if (event.ctrlKey || event.metaKey) return;
+        const cell = editingCell(event);
+        if (event.key === "Escape" && !event.shiftKey) {
+          event.preventDefault();
+          if (!cancelCellInput(cell)) {
+            clearTableCellSelection();
+            setDocStatus("已取消选择。");
+          }
+          return;
+        }
+        if (!cell || qualityReview.lockedCell(cell)) return;
+        if (event.key === "Tab") {
+          clearTableCellSelection(); // Native tab order skips hidden rows and can leave the table.
+        } else if (event.key === "Enter") {
+          event.preventDefault();
+          if (event.shiftKey) return insertCellBreak(cell);
+          const rows = cell.closest("table").rows;
+          for (let i = cell.parentElement.rowIndex + 1; i < rows.length; i++) {
+            const next = rows[i].cells[cell.cellIndex];
+            if (next?.isContentEditable && !qualityReview.lockedCell(next) && next.getClientRects().length) {
+              startCellDirectEdit(next);
+              break;
+            }
+          }
+        }
       });
     }
 

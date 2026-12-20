@@ -41,7 +41,8 @@ PRODUCT_FILES = (*ROOT_FILES, *(f'backend/{m}.py' for m in MODULES), 'learning_d
 # Dependencies and the embedded standard library have their own file checks.
 LOCAL_TEST_SCRIPTS = {'browser_smoke.py', 'browser_flow.js', 'browser_revisions.js', 'browser_batch.js',
                       'browser_fixtures.py', 'browser_quality.js', 'browser_duplicates.js', 'browser_template.js',
-                      'browser_keys.py', 'browser_usability.js', 'test_office_golden.py',
+                      'browser_keys.py', 'browser_usability.js', 'browser_keyboard.js',
+                      'test_batch_soak.py', 'test_office_golden.py',
                       'test_pdf_golden.py', 'test_pdf_margins.py', 'test_pdf_columns.py'}
 # Public, blank deployment settings only. Compatibility aliases and parser tuning
 # knobs are not template entries. Some have different semantics when set to "".

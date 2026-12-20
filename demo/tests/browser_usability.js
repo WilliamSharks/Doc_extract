@@ -14,29 +14,6 @@ async function usabilityFlow(bytes) {
         node.scrollWidth <= node.clientWidth + 1, "overflow-" + label + "-" + (node.id || node.tagName));
     }
   }
-  function accessible(node, label, scroll = true) {
-    if (scroll) node.scrollIntoView({block:"center", inline:"nearest", behavior:"instant"});
-    const rect = node.getBoundingClientRect();
-    check(visible(node) && !node.disabled && rect.left >= 0 && rect.right <= innerWidth &&
-      rect.top >= 0 && rect.bottom <= innerHeight && [0.2, 0.5, 0.8].every(fraction =>
-        node.contains(document.elementFromPoint(rect.left + rect.width * fraction, rect.top + rect.height / 2))),
-      "obscured-" + label);
-  }
-  async function press(key, label) {
-    let down = false, up = false;
-    const observe = event => {
-      if (event.isTrusted && event.key === key) {
-        if (event.type === "keydown") down = true;
-        if (event.type === "keyup" && down) up = true;
-      }
-    };
-    addEventListener("keydown", observe, true);
-    addEventListener("keyup", observe, true);
-    root.dataset.press = key;
-    await until("key-" + label, () => up);
-    removeEventListener("keydown", observe, true);
-    removeEventListener("keyup", observe, true);
-  }
   function focused(coord) {
     const node = cell(coord);
     check(node?.isContentEditable && node === document.activeElement, "focus-" + coord.replace(":", "-"));

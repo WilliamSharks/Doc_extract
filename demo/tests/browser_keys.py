@@ -16,6 +16,28 @@ _POLL = """(() => {
 })()"""
 
 
+def _press(call, chord):
+    shifted = chord in ('Shift+Tab', 'Shift+Enter')
+    key = chord.removeprefix('Shift+') if shifted else chord
+    code = {'Tab': 9, 'Enter': 13, 'Escape': 27}[key]
+    method = 'Input.dispatchKeyEvent'
+    # CDP's Shift flag (8) must also be present on the main key's release.
+    event = dict(key=key, code=key, windowsVirtualKeyCode=code, nativeVirtualKeyCode=code,
+                 modifiers=8 if shifted else 0)
+    if shifted:
+        shift = dict(key='Shift', code='ShiftLeft', location=1, windowsVirtualKeyCode=16, nativeVirtualKeyCode=16)
+        call(method, type='rawKeyDown', modifiers=8, **shift)
+    try:
+        if key == 'Enter':
+            call(method, type='keyDown', text='\r', **event)
+        else:
+            call(method, type='rawKeyDown', **event)
+        call(method, type='keyUp', **event)
+    finally:
+        if shifted:
+            call(method, type='keyUp', modifiers=0, **shift)
+
+
 def run_with_keys(command, root, env, origin):
     """Launch the disposable browser with the smoke runner's existing isolation flags."""
     import _winapi
@@ -123,13 +145,7 @@ def run_with_keys(command, root, env, origin):
                 if viewport := state.get('viewport'):
                     resize(viewport)
                 elif key := state.get('key'):
-                    code = {'Tab': 9, 'Enter': 13, 'Escape': 27}[key]
-                    event = dict(key=key, code=key, windowsVirtualKeyCode=code, nativeVirtualKeyCode=code)
-                    if key == 'Enter':
-                        call('Input.dispatchKeyEvent', type='keyDown', text='\r', **event)
-                    else:
-                        call('Input.dispatchKeyEvent', type='rawKeyDown', **event)
-                    call('Input.dispatchKeyEvent', type='keyUp', **event)
+                    _press(call, key)
                 else:
                     time.sleep(0.025)
         finally:

@@ -31,6 +31,35 @@
       await sleep(50);
     }
   }
+  function accessible(node, label, scroll = true) {
+    if (scroll) node.scrollIntoView({block:"center", inline:"nearest", behavior:"instant"});
+    const rect = node.getBoundingClientRect();
+    check(visible(node) && !node.disabled && rect.left >= 0 && rect.right <= innerWidth &&
+      rect.top >= 0 && rect.bottom <= innerHeight && [0.2, 0.5, 0.8].every(fraction =>
+        node.contains(document.elementFromPoint(rect.left + rect.width * fraction, rect.top + rect.height / 2))),
+      "obscured-" + label);
+  }
+  async function press(chord, label) {
+    const shifted = chord.startsWith("Shift+"), key = shifted ? chord.slice(6) : chord;
+    let down = false, up = false, released = !shifted;
+    const observe = event => {
+      if (!event.isTrusted) return;
+      if (event.key === key && event.shiftKey === shifted) {
+        if (event.type === "keydown") down = true;
+        if (event.type === "keyup" && down) up = true;
+      }
+      if (event.key === "Shift" && event.type === "keyup" && !event.shiftKey && up) released = true;
+    };
+    addEventListener("keydown", observe, true);
+    addEventListener("keyup", observe, true);
+    try {
+      root.dataset.press = chord;
+      await until("key-" + label, () => up && released);
+    } finally {
+      removeEventListener("keydown", observe, true);
+      removeEventListener("keyup", observe, true);
+    }
+  }
   async function waitForParse(label) {
     // Hold virtual time while the real worker runs. The application still
     // submits and polls the task itself, and must render the expected result.
@@ -123,6 +152,7 @@
       visible($("#languageSelect")) && !document.body.classList.contains("llm-gateway-active"));
     check(sessionStorage.getItem(key) !== "failed", "previous-page");
     switch ("__CASE__") {
+      case "keyboard": return keyboardFlow();
       case "usability": return usabilityFlow(bytes);
       case "quality": return qualityFlow();
       case "duplicates": return duplicatesFlow(bytes);

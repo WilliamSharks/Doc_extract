@@ -163,6 +163,8 @@ Set `A23_RESULT_PAGE_SIZE` to 10–200 rows or fields before starting the servic
 5. In a paged batch, choose **Check across files** to compare saved results. Select a row or its first occurrence to see that page. Save outstanding edits and run the check again to include them. A changed version prompts a reload or merge. This check never confirms or deletes rows.
 6. Choose **Load full results** to replace an existing review rule set, change the layout or use AI editing. The browser asks to save outstanding edits first. Source lookup and opening a filled template for editing also load complete results for all files. Allow extra time and memory for this step.
 
+In the full editor, **Tab** and **Shift+Tab** move forward and back through visible editable cells. **Enter** moves down in the same column, skipping filtered rows and stopping at the last visible row of the current section. **Shift+Enter** inserts a line break. **Esc** cancels this visit to the cell and restores its previous value and review state. Earlier edits remain available to **Ctrl+Z** or **⌘+Z**. These keys work both before and after expanding a large table.
+
 Cross-file summaries accept 2–100 results with at most 1,000,000 detail rows in total. They skip field-only files, empty rows, source metadata and rows with complex cell values. Columns may be reordered. Names are compared without case distinctions. Values retain case after trimming and Unicode normalization. Each matching row in a later file counts once, even if several earlier rows match. The full editor also counts cross-file matches during local checks.
 
 `A23_QUALITY_CACHE_MIB` sets the shared SQLite review index budget per service process. The default is 16 MiB. Set an integer from 1 to 128, or 0 to disable caching. Changing pages or filters can reuse the index for the same snapshot, rules and edits. Saving, restoring, rolling back, changing rules or switching database connections can require a new scan. Large indexes fall back to scanning without dropping findings.
@@ -312,6 +314,7 @@ Run these commands from `demo/` in the source tree. The portable package omits t
 ```bash
 python -B -W default -m unittest discover -s tests -v
 python -B -W default -m unittest tests.test_offline_acceptance -v
+python -B -W default -m tests.test_batch_soak -v
 node tests/local_autoconfig_ui.cjs
 python tools/benchmark_core.py
 ```
@@ -319,6 +322,8 @@ python tools/benchmark_core.py
 With Node.js installed, the suite also starts a temporary HTTP server on a random loopback port and runs the served page's scripts to check uploads, queueing, cancellation, result checks, cleanup records and database compaction. This test uses an isolated database and temporary files. It does not render a browser or call a live model. The suite also checks the Windows file list, pinned dependencies and runtime checksum list offline without creating a package. To exercise the full model workflow, install the dependencies in `requirements.txt` and configure a cloud API or a local model service.
 
 The second command reruns just the generated-document acceptance test included in discovery. It starts a real loopback server, replaces the model transport with fixed responses and generates its own XLSX, DOCX and PDF files. It checks mixed uploads and retry, budget enforcement, paged review, conflict resolution, rollback, duplicate decisions and downloads, both template formats, cleanup and SQLite maintenance in a disposable workspace.
+
+The third command prints memory samples from the repeated batch test included in discovery. One service handles eight batches in four rounds. Each round checks the downloaded files, cleanup, database compaction, SQLite locks, pooled connections, Python file handles and temporary directories. The measurements cover Python allocations over a short run. They exclude native memory and total process memory.
 
 Discovery includes golden tests with explicit expected values for nested Word tables with merges and revisions, Excel sheets with hidden tabs, grouped headers and missing formula caches, and PDF tables spanning pages. They check missing, repeated and reordered PDF headers, ambiguous grids, source locations, repeated margins, identical body text, page counters and page-specific warnings for scans, blank pages, split rows and borderless layouts.
 
@@ -329,5 +334,6 @@ On Windows, run `python -B -W default tests/browser_smoke.py` from `demo/` separ
 - `duplicates` compares two fields across files, saves keep and ignore decisions, reloads and reads both reports from disk. Checks cover CSV formula protection and the exact public fields in JSON.
 - `template` selects the target sheet, corrects a mapping, saves and reapplies a named rule, then verifies the downloaded workbook's values and cross-sheet formula.
 - `usability` checks uploads and result controls at 1024 × 768 and 390 × 844 CSS pixels, including long filenames and horizontal scrolling inside the table. It uses real browser key events to navigate, edit and cancel changes, then verifies the saved values in the test database. It requires an installed browser that supports the Chromium debugging pipe. No debugging port is opened.
+- `keyboard` uses the same private pipe to check focus, forward and reverse navigation, multiline edits and cancellation in the full editor. It checks the review filter and reads saved values back from SQLite.
 
 See `ARCHITECTURE.md` and `OPTIMIZATION_NOTES.md` beside `main.py` for implementation details, performance measurements, and compatibility information.

@@ -41,7 +41,8 @@ class WindowsPackConsistencyTests(unittest.TestCase):
     def test_browser_and_golden_scripts_stay_out_of_the_application_manifest(self):
         for leaf in ('browser_smoke.py', 'browser_flow.js', 'browser_revisions.js', 'browser_batch.js',
                      'browser_fixtures.py', 'browser_quality.js', 'browser_duplicates.js', 'browser_template.js',
-                     'browser_keys.py', 'browser_usability.js', 'test_office_golden.py',
+                     'browser_keys.py', 'browser_usability.js', 'browser_keyboard.js',
+                     'test_batch_soak.py', 'test_office_golden.py',
                      'test_pdf_golden.py', 'test_pdf_margins.py', 'test_pdf_columns.py'):
             with self.subTest(script=leaf):
                 for path in (leaf, 'backend/' + leaf.upper()):

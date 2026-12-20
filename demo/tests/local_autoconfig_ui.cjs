@@ -3482,6 +3482,164 @@ test('paged vertical fields preserve evidence, offscreen trace edits and unfilte
   assert.doesNotMatch(JSON.stringify(draft),/excerpt/);
 });
 
+// Delegate to the actual document editor listeners. Native focus movement and
+// selection ranges are exercised separately by the headless browser.
+function fullKeyboard(p) {
+  const editor = p.field('docEditor'), win = p.evaluate('window');
+  const table = editor.querySelector('table');
+  const header = {cells:p.headers, dataset:{}, rowIndex:0};
+  p.headers.forEach((cell,i) => {
+    cell.parentElement = header;
+    cell.cellIndex = i;
+    Object.defineProperty(cell, 'innerHTML', {
+      get() { return this.textContent; }, set(value) { this.textContent = value; }
+    });
+  });
+  table.rows = [header, ...p.rows];
+  editor.contains = cell => table.rows.some(row => row.cells.includes(cell));
+  let active;
+  win.getSelection = () => ({anchorNode:active});
+  for (const row of table.rows) for (const cell of row.cells) {
+    cell.isContentEditable = true;
+    cell.closest = selector => ({'td,th':cell, tr:row, table, thead:row === header ? header : null})[selector];
+    cell.scrollIntoView = () => {};
+    cell.getClientRects = () => row.dataset.qhide ? [] : [{}];
+  }
+  function send(type, props = {}) {
+    const event = Object.assign(new Event(type, {cancelable:true}), props);
+    Object.defineProperty(event, 'target', {value:active});
+    return editor.dispatchEvent(event);
+  }
+  return {
+    focus(row, col) {
+      if (active) send('focusout');
+      active = table.rows[row+1].cells[col];
+      send('focusin');
+      return active;
+    },
+    key(key, modifiers) { return send('keydown', {key, ...modifiers}); },
+    type(value, before = true) {
+      if (before) assert.ok(send('beforeinput'));
+      active.textContent = value;
+      send('input');
+    }
+  };
+}
+
+test('full table uses native Tab, skips hidden rows on Enter and leaves composition and shortcuts alone', async () => {
+  const doc = draftDocument();
+  doc.result.rows.push({Name:'C', Amount:'bad'});
+  doc.result.rows[0].Amount = 'bad';
+  const p = await reviewEditor([doc]);
+  p.only(true);
+  const {focus,key} = fullKeyboard(p);
+  assert.equal(p.field('docEditor').querySelector('table').contentEditable, 'false');
+  focus(0,1);
+  assert.match(p.field('docEditorStatus').textContent, /Shift\+Enter inserts/);
+  for (const shiftKey of [false,true]) assert.ok(key('Tab',{shiftKey}));
+  for (const modifier of [{isComposing:true},{keyCode:229},{ctrlKey:true},{altKey:true},{metaKey:true}]) {
+    assert.ok(key('Enter',modifier));
+  }
+  assert.equal(p.selected.length,0);
+  assert.equal(key('Enter'),false);
+  assert.equal(p.selected[0],p.rows[2].cells[1]);
+  focus(2,1);
+  assert.equal(key('Enter'),false);
+  assert.equal(p.selected.length,1);
+  p.select('languageSelect','zh');
+  focus(0,1);
+  assert.match(p.field('docEditorStatus').textContent, /Shift\+Enter 换行/);
+});
+
+test('full editor Shift+Enter replaces a selection with a literal revision newline in one undo step', async () => {
+  const local = storage([]);
+  const p = await reviewEditor([draftDocument()], {savedStorage:local});
+  const {focus,key} = fullKeyboard(p);
+  const cell = focus(0,0), win = p.evaluate('window');
+  const selection = {anchorNode:cell, focusNode:cell, rangeCount:1,
+    getRangeAt:() => ({
+      deleteContents() { cell.textContent = 'Ace'; },
+      insertNode(n) { cell.textContent = 'A' + n.textContent + 'ce'; }
+    }),
+    collapse(n,offset) { this.after = [n.textContent, offset]; }
+  };
+  cell.contains = target => target === cell;
+  win.getSelection = () => selection;
+  win.Node = {TEXT_NODE:3};
+  win.document.createTextNode = textContent => ({textContent, nextSibling:{nodeType:3, length:2}});
+  assert.equal(key('Enter',{shiftKey:true}),false);
+  assert.deepEqual(selection.after,['\n',1]);
+  assert.deepEqual(draftItems(local)[0].changes,[{row:0,field:'Name',value:'A\nce'}]);
+  assert.equal(p.evaluate('docUndoStack.length'),1);
+  assert.equal(key('Escape'),false);
+  assert.equal(cell.textContent,'Alice');
+  assert.deepEqual(draftItems(local),[]);
+});
+
+test('Escape on a full table header restores the schema and earlier review decisions', async () => {
+  const local = storage([]), doc = draftDocument();
+  doc.result.rows[0].Amount = 'bad';
+  const p = await reviewEditor([doc], {savedStorage:local});
+  const {focus,type,key} = fullKeyboard(p);
+  p.confirmRow(0);
+  const cell = focus(-1,1);
+  type('Notes');
+  assert.equal(key('Escape'),false);
+  assert.equal(cell.textContent,'Amount');
+  assert.equal(p.evaluate('qualityReview.badge(0)'),'');
+  assert.deepEqual(draftItems(local)[0].confirmed,[0]);
+});
+
+test('full editor cancels only this focus session, preserving earlier revisions, confirmations and undo', async () => {
+  const local = storage([]);
+  const p = await reviewEditor([draftDocument()], {savedStorage:local});
+  const {focus,type,key} = fullKeyboard(p);
+  const cell = focus(0,1);
+  type('42');
+  p.confirmRow(0);
+  focus(1,1);
+  assert.equal(key('Escape'),false);
+  assert.equal(cell.textContent,'42');
+  focus(0,1);
+  type('56',false);
+  type('567');
+  assert.ok(key('Escape',{isComposing:true}));
+  assert.equal(cell.textContent,'567');
+  assert.equal(key('Escape'),false);
+  assert.equal(cell.textContent,'42');
+  assert.equal(p.evaluate('docUndoStack.length'),1);
+  assert.equal(p.evaluate('resultRevisions.dirty()'),true);
+  const [item] = draftItems(local);
+  assert.deepEqual(item.changes,[{row:0,field:'Amount',value:'42'}]);
+  assert.deepEqual(item.confirmed,[0]);
+  assert.equal(key('z',{ctrlKey:true}),false);
+  assert.equal(cell.textContent,'7');
+  assert.equal(p.evaluate('resultRevisions.dirty()'),false);
+  assert.deepEqual(draftItems(local),[]);
+});
+
+test('Escape restores dependent duplicate decisions even after intermediate checks or delayed input', async () => {
+  const local = storage([]), doc = draftDocument();
+  doc.result.rows[1] = {...doc.result.rows[0]};
+  const p = await reviewEditor([doc], {savedStorage:local});
+  const {focus,type,key} = fullKeyboard(p);
+  p.confirmRow(1);
+  focus(0,0);
+  type('Other');
+  assert.match(p.evaluate('qualityReview.badge(1)'), /Review/);
+  type('third');
+  assert.equal(key('Escape'),false);
+  assert.equal(p.evaluate('qualityReview.badge(1)'),'');
+  assert.deepEqual(draftItems(local)[0].confirmed,[1]);
+  assert.deepEqual(draftItems(local)[0].changes,[]);
+  p.evaluate('window').setTimeout = () => 42;
+  type('t');
+  assert.equal(key('Escape'),false);
+  assert.equal(p.rows[0].cells[0].textContent,'Alice');
+  assert.equal(p.evaluate('qualityReview.badge(1)'),'');
+  assert.equal(p.evaluate('docUndoStack.length'),0);
+});
+
 function draftDocument(id='draft', version=0) {
   return {task_id:id, result:{status:'completed',mode:'rows',source_file:id+'.txt',
     rows:[{Name:'Alice',Amount:'7'},{Name:'Bob',Amount:'9'}],
