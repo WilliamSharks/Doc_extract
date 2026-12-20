@@ -19,7 +19,7 @@ from sqlalchemy.orm import sessionmaker
 
 from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app, offline_network
 from backend import (batch_duplicates, batch_history, database, duplicate_review, quality_index,
-                     result_pages, result_revisions, storage_cleanup)
+                     result_exports, result_revisions, storage_cleanup)
 from backend.database import DuplicateDecision, DuplicateReview, ParseTask
 
 
@@ -284,10 +284,10 @@ class DuplicateReviewTests(unittest.TestCase):
         # Force a real disk spill while keeping the fixture small.
         created = []
         def small_spool(**kwargs):
-            stream = tempfile.SpooledTemporaryFile(**{**kwargs, 'max_size': 50})
+            stream = self.enterContext(tempfile.SpooledTemporaryFile(**{**kwargs, 'max_size': 50}))
             created.append(stream)
             return stream
-        with patch.object(duplicate_review, 'SpooledTemporaryFile', small_spool):
+        with patch.object(result_exports, 'SpooledTemporaryFile', small_spool):
             info = self.groups()
             for fmt in ('json', 'csv'):
                 self.post('export', snapshot=info['snapshot'], revision=0, format=fmt)

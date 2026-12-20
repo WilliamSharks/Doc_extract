@@ -1,5 +1,6 @@
 """Integration checks for authenticated batch recovery without a browser session."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import timedelta
 from io import BytesIO
 import json
@@ -141,9 +142,8 @@ class BatchHistoryTests(unittest.TestCase):
             self.assertIsNone(db.get(database.ParseBatch, batch).requirement)
         download = self.client.get('/export/excel/batch', params={'batch_id': batch, 'task_ids': ','.join(current)})
         download.raise_for_status()
-        book = load_workbook(BytesIO(download.content), read_only=True)
-        self.assertEqual(list(book.active.values), [('name',), ('first.txt',), ('second.txt',)])
-        book.close()
+        with closing(load_workbook(BytesIO(download.content), read_only=True)) as book:
+            self.assertEqual(list(book.active.values), [('name',), ('first.txt',), ('second.txt',)])
 
     def test_mixed_retry_preserves_template_lifetime_and_handles_deleted_sources(self):
         batch, ids = self.submit(mixed=True, template=True)
@@ -220,9 +220,8 @@ class BatchHistoryTests(unittest.TestCase):
         self.assertEqual(self.client.get('/task/' + ids[1] + '/result').json()['status'], 'error')
         download = self.client.get('/export/excel/batch', params={'batch_id': batch})
         download.raise_for_status()
-        book = load_workbook(BytesIO(download.content), read_only=True)
-        self.assertEqual(list(book.active.values), [('name',), ('saved',)])
-        book.close()
+        with closing(load_workbook(BytesIO(download.content), read_only=True)) as book:
+            self.assertEqual(list(book.active.values), [('name',), ('saved',)])
 
     def test_invalid_legacy_references_do_not_displace_a_page_or_override_a_current_batch(self):
         first, ids = self.submit()

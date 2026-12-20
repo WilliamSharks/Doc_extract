@@ -5,6 +5,19 @@ const vm = require('node:vm');
 const {html, cacheKey, resumeKey, sessionPath, statusPath, tick, model, storage, openPage,
   reviewEditor, revisionPage, draftItems} = require('./review_fixture.cjs');
 
+test('all inline scripts compile independently and the page has no remote script dependencies', () => {
+  const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+  assert.ok(scripts.length > 0);
+  assert.equal(scripts.length, [...html.matchAll(/<script\b/gi)].length);
+  for (const match of scripts) {
+    const [, attributes, code] = match;
+    const lineOffset = html.slice(0, match.index).split('\n').length - 1;
+    assert.doesNotMatch(attributes, /\ssrc\s*=\s*["']?\s*(?:[a-z][\w+.-]*:)?\/\//i);
+    if (!/\ssrc\s*=/i.test(attributes)) new vm.Script(code, {filename:'demo/demo.html',lineOffset});
+  }
+  assert.doesNotMatch(html, /data-cf-beacon|static\.cloudflareinsights\.com/i);
+});
+
 test('model setup defaults to English and remembers both language choices across reloads', async () => {
   assert.match(html, /<html lang="en">/);
   assert.match(html, /<title>Smart Document Extraction<\/title>/);
@@ -2259,6 +2272,8 @@ test('download uses an English fallback and preserves server file names', async 
   for (const [disposition, expected] of [
     ['', 'Extraction_Results'],
     ['attachment; filename="report.xlsx"', 'report.xlsx'],
+    ["attachment; filename*=UTF-8''broken%ZZ", 'Extraction_Results'],
+    ["attachment; filename=\"fallback.xlsx\"; filename*=UTF-8''broken%ZZ", 'fallback.xlsx'],
     ["attachment; filename*=UTF-8''" + encodeURIComponent('报表.xlsx'), '报表.xlsx']
   ]) {
     page.evaluate(`apiFetch = async () => ({ ok: true, headers: new Headers({
@@ -2267,6 +2282,53 @@ test('download uses an English fallback and preserves server file names', async 
     await page.evaluate('downloadResult("/export/excel")');
     assert.equal(anchor.download, expected);
   }
+});
+
+test('downloads release temporary links and URLs after setup failures and defer only successful revocation', async () => {
+  const page = await openPage('http://localhost/');
+  const win = page.evaluate('window');
+  const revoked = [], timers = [], removed = [];
+  let phase;
+  win.URL = class extends URL {
+    static createObjectURL() { return 'blob:' + phase; }
+    static revokeObjectURL(url) { revoked.push(url); }
+  };
+  win.apiFetch = async () => ({ok:true,headers:new Headers(),blob:async()=>new Blob(['test'])});
+  win.setTimeout = (callback,delay) => timers.push({callback,delay});
+  page.document.createElement = () => ({
+    click() { if (phase === 'click') throw new Error('click failed'); },
+    remove() { removed.push(phase); this.href = ''; }
+  });
+  page.document.body.appendChild = () => { if (phase === 'append') throw new Error('append failed'); };
+  for (phase of ['append','click']) {
+    await assert.rejects(page.evaluate('downloadResult("/export/excel")'),new RegExp(phase + ' failed'));
+  }
+  assert.deepEqual(revoked,['blob:append','blob:click']);
+  assert.equal(timers.length,0);
+  phase = 'ok';
+  await page.evaluate('downloadResult("/export/excel")');
+  assert.deepEqual(removed,['append','click','ok']);
+  assert.deepEqual(timers.map(t => t.delay),[60000]);
+  assert.deepEqual(revoked,['blob:append','blob:click']);
+  timers[0].callback();
+  assert.deepEqual(revoked,['blob:append','blob:click','blob:ok']);
+});
+
+test('stale downloads cancel unread bodies without replacing the current result or surfacing cancellation failures', async () => {
+  const page = await openPage('http://localhost/');
+  const win = page.evaluate('window');
+  let finish, cancelled = 0;
+  win.apiFetch = () => new Promise(resolve => { finish = resolve; });
+  for (const fail of [false,true]) {
+    win.isCurrent = true;
+    const pending = page.evaluate('downloadResult("/export/excel", null, () => isCurrent)');
+    win.isCurrent = false;
+    finish({body:{async cancel() { cancelled++; if (fail) throw new Error('already closed'); }},
+      blob:()=>assert.fail('stale response was read')});
+    await pending;
+  }
+  assert.equal(cancelled,2);
+  assert.deepEqual(page.dialogs,[]);
 });
 
 test('mixed selection skips empty and unsupported sources and rejects an empty template', async () => {
@@ -5420,7 +5482,7 @@ test('duplicate reports use authenticated POST and safe filenames, rejecting sta
   const p = await reviewEditor(duplicateDocuments());
   const win = p.evaluate('window');
   revisionPage(p,async()=>duplicateSummary({revision:7}));
-  const reports = [], calls = [];
+  const reports = [], calls = [], discarded = [];
   let finish, mode='ok';
   p.document.createElement=()=>({click(){ reports.push(this.download); },remove(){}});
   win.fetch=async(url,options)=>{
@@ -5430,6 +5492,7 @@ test('duplicate reports use authenticated POST and safe filenames, rejecting sta
     return {ok:true,status:200,headers:new Headers({'Content-Type':mode==='html'?'text/html':
       calls.at(-1).body.format==='csv'?'text/csv; charset=utf-8':'application/json',
       'Content-Disposition':mode==='inline'?'inline':'attachment; filename="bad.exe"'}),
+      body:{async cancel(){ discarded.push(mode); }},
       blob:()=>new Promise(resolve=>{finish=()=>resolve(new Blob(['report']));})};
   };
   await p.click('duplicateGroupToggle');
@@ -5450,6 +5513,7 @@ test('duplicate reports use authenticated POST and safe filenames, rejecting sta
   }
   assert.deepEqual(reports,['duplicate-review.json','duplicate-review.csv']);
   for (mode of ['html','inline','over']) await p.click('duplicateGroupCsv');
+  assert.deepEqual(discarded,['html','inline']);
   p.select('languageSelect','zh');
   assert.match(p.field('duplicateGroupStatus').textContent,/报告超过导出上限/);
   mode='changed';

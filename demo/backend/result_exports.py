@@ -1,12 +1,12 @@
 """Stream only the selected table values, without task or document metadata."""
 import csv
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from io import StringIO
 import json
 import math
 import os
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, SpooledTemporaryFile
 import unicodedata
 from urllib.parse import quote
 
@@ -33,6 +33,19 @@ class SpooledDownload(StreamingResponse):
             await super().__call__(scope, receive, send)
         finally:
             self.stream.close()
+
+
+@contextmanager
+def build_report(output, filename):
+    """Close failed reports here. Only a finished report passes ownership to the response."""
+    from backend.storage_cleanup import temp_dir
+
+    with ExitStack() as cleanup:
+        stream = cleanup.enter_context(SpooledTemporaryFile(
+            max_size=2**20, mode="w+", encoding="utf-8", newline="", dir=temp_dir()))
+        yield SpooledDownload(stream, output, filename)
+        stream.seek(0)
+        cleanup.pop_all()  # SpooledDownload closes it on completion or disconnect.
 
 
 def download_url(filename):

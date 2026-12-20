@@ -17,6 +17,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy.pool import QueuePool
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATABASE_PATH = PROJECT_ROOT / "A23_data.db"
@@ -241,6 +242,40 @@ _recovery_mutex = threading.Lock()
 _worker_file = None
 _worker_pid = None
 _worker_slot = None
+_service_users = 0
+
+
+def _close_worker():
+    global _worker_file, _worker_pid, _worker_slot
+    if _worker_file is not None:
+        _worker_file.close()
+    _worker_file = _worker_pid = _worker_slot = None
+
+
+atexit.register(_close_worker)
+
+
+def service_started():
+    """Multiple ASGI lifespans in one process share the same pool and worker slot."""
+    global _service_users
+    with _worker_mutex:
+        _service_users += 1
+
+
+def service_stopped():
+    from backend.file_storage import _parse_queue
+
+    global _service_users
+    # Keep recover_interrupted's lock order. Do not release a live peer's
+    # worker slot or destroy an in-memory database when a client disconnects.
+    with _recovery_mutex, _worker_mutex:
+        _service_users -= 1
+        if _service_users or _parse_queue.busy():
+            return
+        if engine.dialect.name != 'sqlite' or not isinstance(engine.pool, QueuePool) or engine.pool.checkedout():
+            return
+        _close_worker()
+        engine.dispose()
 
 
 def _lock_slot(slot, *, unlock=False):
@@ -268,19 +303,21 @@ def _local_worker():
     with _worker_mutex:
         if _worker_pid == os.getpid():
             return _worker_slot
-        if _worker_file:
-            _worker_file.close()
+        _close_worker()
         lock = Path(str(Path(path).resolve()) + '-workers.lock')
         if lock.is_symlink():
             raise OSError('Invalid worker lock path.')
         _worker_file = lock.open('a+b', buffering=0)
-        atexit.register(_worker_file.close)
-        for _ in range(16):
-            slot = secrets.randbelow(2**30) + 1
-            if _lock_slot(slot):
-                _worker_pid, _worker_slot = os.getpid(), slot
-                return slot
-        raise OSError('No worker lock available.')
+        try:
+            for _ in range(16):
+                slot = secrets.randbelow(2**30) + 1
+                if _lock_slot(slot):
+                    _worker_pid, _worker_slot = os.getpid(), slot
+                    return slot
+            raise OSError('No worker lock available.')
+        except BaseException:
+            _close_worker()
+            raise
 
 
 def _owner_rows(ids):

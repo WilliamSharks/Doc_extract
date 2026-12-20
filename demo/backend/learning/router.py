@@ -36,17 +36,19 @@ def _public_sample(item: dict, include_text: bool = False, include_all_provenanc
 
 def _save_upload_temp(upload: UploadFile, allowed) -> Path:
     suffix = Path(validate_upload(upload, allowed)).suffix
-    temp = NamedTemporaryFile(dir=storage_cleanup.temp_dir(), prefix="a23_learning_", suffix=suffix, delete=False)
-    temp_path = Path(temp.name)
+    temp_path = None
     try:
-        with temp:
+        with NamedTemporaryFile(dir=storage_cleanup.temp_dir(), prefix="a23_learning_",
+                                suffix=suffix, delete=False) as temp:
+            temp_path = Path(temp.name)
             copy_upload(upload, temp)
         return temp_path
-    except Exception:
-        try:
-            temp_path.unlink(missing_ok=True)
-        except Exception:
-            pass
+    except BaseException:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise
 
 
@@ -104,7 +106,7 @@ async def get_learning_sample_review(sample_id: str):
 
 
 @router.post("/samples")
-async def create_learning_sample(
+def create_learning_sample(
     source_file: UploadFile = File(...),
     target_file: UploadFile = File(...),
     sample_name: str = Form(""),

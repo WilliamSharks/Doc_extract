@@ -1,5 +1,6 @@
 
 import codecs
+from contextlib import contextmanager
 import os
 import re
 from io import StringIO
@@ -143,10 +144,21 @@ def _word_paragraphs(part) -> List[str]:
     return [line for line in lines if line]
 
 
+@contextmanager
+def office_source(source):
+    """Own files opened from a path, but leave caller-supplied streams open."""
+    if hasattr(source, 'read'):
+        yield source
+    else:
+        with open(source, 'rb') as stream:
+            yield stream
+
+
 def read_docx_file(file_path: str, *, formatted: bool = False) -> str:
     """Share Word content between the primary parser and all model adapters."""
     try:
-        doc = Document(file_path)
+        with office_source(file_path) as stream:
+            doc = Document(stream)
         paragraphs = _word_paragraphs(doc)
 
         tables = []

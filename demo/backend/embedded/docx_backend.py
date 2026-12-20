@@ -5,12 +5,28 @@ from backend.llm_gateway import (
     task_error_message,
 )
 
-# The legacy monolith intentionally shared a number of helpers by directly
-# referring to ``excel_*`` globals. Import those prefixed names into this module
-# so the extraction preserves that exact dependency without duplicating helpers.
+# Declare parser dependencies explicitly so a missing helper fails at import.
 from . import excel_backend as _excel_shared
+from .excel_backend import (
+    excel__apply_openpyxl_style_to_cell, excel__build_forced_openpyxl_font,
+    excel__contains_table_format_intent, excel__effective_scan_limit, excel__extract_source_rows,
+    excel__history_generated_file_name, excel__is_chinese_font_name,
+    excel__is_effective_table_format_config, excel__langchain_model_kwargs,
+    excel__normalize_table_format_style_for_target, excel__parse_table_style_clause,
+    excel__pick_best_header_index, excel__read_file_for_langchain, excel__refresh_rows_metadata,
+    excel__safe_history_path, excel__sheet_row_values, excel__table_cell_has_value,
+    excel__trace_append_limited, excel__trace_cell_value_matches, excel__trace_effective_limit,
+    excel__trace_escape, excel__trace_item_limit_reached, excel__trace_row_selector_from_cell_rec,
+    excel_cleanup_uploaded_files_by_task_id, excel_cleanup_uploaded_files_for_task,
+    excel_collect_placeholders_from_workbook, excel_detect_structured_rows,
+    excel_get_full_rows_or_error, excel_is_task_cancelled, excel_normalize_label,
+    excel_parse_llm_json, excel_retain_success_history_files, excel_safe_remove_file,
+    excel_union_row_columns, excel_unique_non_empty,
+)
+
+# Keep other historical excel_* exports available to external importers.
 for _shared_name in dir(_excel_shared):
-    if _shared_name.startswith("excel_"):
+    if _shared_name.startswith("excel_") and _shared_name not in globals():
         globals()[_shared_name] = getattr(_excel_shared, _shared_name)
 del _shared_name
 
@@ -32,8 +48,6 @@ import json as docx_json
 import pandas as docx_pd
 import re as docx_re
 import time as docx_time
-import html as docx_html
-from copy import copy as docx_copy
 import hashlib as docx_hashlib
 from threading import Lock as docx_Lock
 from datetime import datetime as docx_datetime
@@ -42,6 +56,9 @@ from backend.database import write_with_retry
 from backend.database import create_parse_tasks, update_task, get_db as docx_get_db, ParseTask as docx_ParseTask
 from backend.llm_controller import analyze_document as docx__primary_analyze_document
 import logging as docx_logging
+# Compatibility attributes re-exported by main.py.
+docx_html = _excel_shared.excel_html
+docx_copy = _excel_shared.excel_copy
 docx_app = create_app(title='Smart Document Extraction - Template API')
 docx_logger = docx_logging.getLogger(__name__)
 
@@ -856,7 +873,6 @@ def docx_build_trace_items_for_result(result_data: docx_Dict[str, docx_Any], sou
             source_row_selector = str(row_match.get('selector') or '')
             source_row_confidence = row_match.get('confidence', 0)
             source_block = str(block_match.get('selector') or '')
-            source_block_confidence = block_match.get('confidence', 0)
             source_context = block_match.get('text', '')
             row_label = ''
             for label_key in columns:
@@ -2035,7 +2051,6 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
         ext = docx_os.path.splitext(file_path)[1].lower()
         template_headers: docx_List[str] = []
         template_header_to_standard: docx_Dict[str, str] = {}
-        template_row_index = None
         if template_path and docx_os.path.exists(template_path) and template_path.lower().endswith('.xlsx'):
             try:
                 if docx_is_task_cancelled(db, task_id):
@@ -2044,7 +2059,6 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
                 if docx_is_task_cancelled(db, task_id):
                     return
                 template_headers = docx_unique_non_empty(template_meta.get('headers', []) or [])
-                template_row_index = template_meta.get('row_index')
                 template_header_to_standard = template_meta.get('template_header_to_standard', {}) or {}
             except docx_HTTPException as exc:
                 raise DocumentReadError(str(exc.detail)) from exc
@@ -2053,7 +2067,6 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
             except Exception:
                 template_headers = []
                 template_header_to_standard = {}
-                template_row_index = None
         if ext == '.xlsx':
             if docx_is_task_cancelled(db, task_id):
                 return

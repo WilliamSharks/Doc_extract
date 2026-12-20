@@ -45,6 +45,50 @@ class DocumentReadingTests(unittest.TestCase):
         self.readers = (self.app.excel__read_file_for_langchain,
                         self.app.docx__read_file_for_langchain, self.app.pdf__read_file_for_langchain)
 
+    def test_broken_office_xml_releases_owned_streams_even_while_error_is_held(self):
+        for suffix, member, loader, original in (
+            ("docx", "word/document.xml", "backend.parser.Document", Document),
+            ("xlsx", "xl/workbook.xml", "backend.embedded.excel_backend.excel_openpyxl.load_workbook", load_workbook),
+        ):
+            with self.subTest(suffix=suffix):
+                path = self.root / ("broken." + suffix)
+                with ZipFile(path, "w") as archive:
+                    archive.writestr("[Content_Types].xml", "<Types>")
+                    archive.writestr(member, "invalid")
+                with patch(loader, wraps=original) as opened:
+                    with self.assertRaises(DocumentReadError) as error:
+                        self.app.excel__read_file_for_langchain(str(path))
+                    self.assertIsNotNone(error.exception.__cause__)
+                    self.assertTrue(opened.call_args.args[0].closed)
+                with path.open("rb") as borrowed:
+                    with self.assertRaises(DocumentReadError):
+                        self.app.excel__read_file_for_langchain(borrowed)
+                    self.assertFalse(borrowed.closed)
+                path.unlink()
+
+    def test_office_readers_leave_caller_streams_open_after_success(self):
+        doc = Document()
+        doc.add_paragraph("Sample")
+        with BytesIO() as stream:
+            doc.save(stream)
+            stream.seek(0)
+            self.assertEqual(read_docx_file(stream), "Sample")
+            self.assertFalse(stream.closed)
+        book = Workbook()
+        self.addCleanup(book.close)
+        book.active.append(["Sample", 0])
+        with BytesIO() as stream:
+            stream.name = "sample.xlsx"
+            book.save(stream)
+            stream.seek(0)
+            self.assertIn("Sample | 0", self.app.excel__read_file_for_langchain(stream))
+            self.assertFalse(stream.closed)
+        with BytesIO() as stream:
+            stream.name = "unrelated.pdf"
+            with self.assertRaisesRegex(DocumentReadError, "Unsupported file format"):
+                self.app.excel__read_file_for_langchain(stream)
+            self.assertFalse(stream.closed)
+
     def test_word_merged_cells_repeated_rows_and_blank_tables(self):
         path = self.root / "report.docx"
         doc = Document()

@@ -4,13 +4,12 @@ import csv
 from itertools import zip_longest
 import json
 import re
-from tempfile import SpooledTemporaryFile
 
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from backend import result_exports, result_pages, revision_history, storage_cleanup
+from backend import result_exports, result_pages, revision_history
 from backend.database import ResultRevision
 from backend.llm_gateway import redact_model_text
 
@@ -251,9 +250,8 @@ def export(db, task_ids, output, start, end):
     # Finish every task before sending the first byte. A stale or corrupt
     # version must never turn into a successful partial export.
     with _snapshot(db):
-        stream = SpooledTemporaryFile(max_size=2**20, mode="w+", encoding="utf-8", newline="",
-                                      dir=storage_cleanup.temp_dir())
-        try:
+        with result_exports.build_report(output, "Result_Changes") as response:
+            stream = response.stream
             if output == "csv":
                 stream.write("\ufeff")
                 writer = csv.writer(stream, quoting=csv.QUOTE_ALL)
@@ -276,8 +274,4 @@ def export(db, task_ids, output, start, end):
                 raise HTTPException(404, "No changed cells to export.")
             if output == "json":
                 stream.write("]}")
-            stream.seek(0)
-            return result_exports.SpooledDownload(stream, output, "Result_Changes")
-        except BaseException:
-            stream.close()
-            raise
+            return response

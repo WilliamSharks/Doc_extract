@@ -1,4 +1,5 @@
 """Parse uploads are scoped to the request, even when readers fail or stop."""
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from io import BytesIO
 import os
@@ -8,8 +9,10 @@ import unittest
 from unittest.mock import patch
 import warnings
 
+from fastapi import UploadFile
+
 from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app, offline_network
-from backend import database
+from backend import database, file_storage
 
 
 class ResourceCleanupTests(unittest.TestCase):
@@ -33,6 +36,46 @@ class ResourceCleanupTests(unittest.TestCase):
     def task(self, task_id):
         with database.SessionLocal() as db:
             return db.get(database.ParseTask, task_id)
+
+    def test_upload_close_failure_cleans_partial_file_and_rolls_back_the_batch(self):
+        original_open = Path.open
+
+        @contextmanager
+        def fail_last_close(path, mode, *args, **kwargs):
+            with original_open(path, mode, *args, **kwargs) as stream:
+                yield stream
+            if mode == 'xb' and path.name.endswith('_last.txt'):
+                raise OSError('failed to flush the last file')
+
+        first, last = [UploadFile(BytesIO(b'content'), filename=name) for name in ('first.txt', 'last.txt')]
+        template = UploadFile(BytesIO(self._xlsx()), filename='guide.xlsx')
+        with patch.object(Path, 'open', fail_last_close), self.assertRaisesRegex(OSError, 'failed to flush'):
+            with file_storage.store_sources([first, last], template):
+                self.fail('Incomplete uploads cannot be registered.')
+        self.assertEqual(list(self.history.iterdir()), [])
+
+    def test_upload_failure_keeps_existing_and_replaced_destinations(self):
+        target = self.history / 'source.txt'
+        target.write_bytes(b'existing')
+        upload = UploadFile(BytesIO(b'content'), filename='source.txt')
+        with self.assertRaises(FileExistsError):
+            file_storage.save_upload_at(upload, target)
+        self.assertEqual(target.read_bytes(), b'existing')
+
+        original_open = Path.open
+
+        @contextmanager
+        def replace_on_close(path, mode, *args, **kwargs):
+            with original_open(path, mode, *args, **kwargs) as stream:
+                yield stream
+            if mode == 'xb':
+                target.replace(path)
+                raise OSError('close failed after replacement')
+
+        destination = self.history / 'replacement.txt'
+        with patch.object(Path, 'open', replace_on_close), self.assertRaisesRegex(OSError, 'close failed'):
+            file_storage.save_upload_at(upload, destination)
+        self.assertEqual(destination.read_bytes(), b'existing')
 
     def test_task_timestamp_stays_naive_utc_without_deprecation_warnings(self):
         with api_client(self.main.app) as client, warnings.catch_warnings():

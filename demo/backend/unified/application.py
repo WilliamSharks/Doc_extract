@@ -8,17 +8,14 @@ adapter so existing route code and compatibility attributes keep working unchang
 """
 
 try:
+    from backend import llm_gateway as _gateway
     from backend.llm_gateway import (
-        LLM_CONFIG_PREFIX,
         PROVIDER_LABELS as A23_PROVIDER_LABELS,
-        clean_llm_text as _clean_llm_text,
         decode_llm_config as _decode_llm_config,
-        default_llm_values as _default_llm_values,
         encode_llm_config as _encode_llm_config,
         encode_llm_config_from_dict as _encode_llm_config_from_dict,
         llm_config_to_kwargs as _llm_config_to_kwargs,
         model_kwargs_from_engine,
-        normalize_provider_name as _normalize_provider_name,
         provider_settings as _provider_settings,
         redact_model_text,
         resolve_backend_engine as _a23_resolve_backend_engine,
@@ -26,6 +23,12 @@ try:
     )
 except ImportError as exc:
     raise ImportError("The application requires backend.llm_gateway. Check the module and its dependencies.") from exc
+
+# Compatibility attributes for existing main.py imports.
+LLM_CONFIG_PREFIX = _gateway.LLM_CONFIG_PREFIX
+_clean_llm_text = _gateway.clean_llm_text
+_default_llm_values = _gateway.default_llm_values
+_normalize_provider_name = _gateway.normalize_provider_name
 
 from backend.embedded import excel_backend as _excel_backend
 from backend.embedded import docx_backend as _docx_backend
@@ -139,14 +142,21 @@ async def _daily_cleanup():
 
 @asynccontextmanager
 async def _lifespan(app):
-    await run_in_threadpool(batch_history.maintain_history)
-    await run_in_threadpool(_maintain_records)
-    async with anyio.create_task_group() as group:
-        group.start_soon(_daily_cleanup)
-        try:
-            yield
-        finally:
-            group.cancel_scope.cancel()
+    from backend import database
+
+    database.service_started()
+    try:
+        await run_in_threadpool(batch_history.maintain_history)
+        await run_in_threadpool(_maintain_records)
+        async with anyio.create_task_group() as group:
+            group.start_soon(_daily_cleanup)
+            try:
+                yield
+            finally:
+                group.cancel_scope.cancel()
+    finally:
+        with anyio.CancelScope(shield=True):
+            await run_in_threadpool(database.service_stopped)
 
 
 app = create_app(title="Smart Document Extraction", local_sessions=True, lifespan=_lifespan)

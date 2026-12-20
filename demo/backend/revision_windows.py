@@ -8,7 +8,7 @@ import sqlite3
 import zlib
 
 from fastapi import HTTPException
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, text, update
 from sqlalchemy.exc import OperationalError
 
 from backend import result_pages

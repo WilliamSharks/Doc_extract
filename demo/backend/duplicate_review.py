@@ -5,14 +5,13 @@ import csv
 import json
 import os
 import re
-from tempfile import SpooledTemporaryFile
 
 from fastapi import HTTPException
 from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from backend import (batch_duplicates, duplicate_retention, quality_index, quality_rules, result_exports,
-                     result_pages, result_quality, revision_diffs, storage_cleanup)
+                     result_pages, result_quality, revision_diffs)
 from backend.database import DuplicateDecision as Decision, DuplicateReview as Review, write_with_retry
 
 
@@ -239,9 +238,8 @@ def _export(db, tasks, fields, index, output):
     summary = _summary(db, tasks, index)
     summary['pending'] = index.rows - summary['kept'] - summary['ignored']
     summary['fields'] = [name if _public_label(name) else _MASK for name in fields]
-    stream = SpooledTemporaryFile(max_size=2**20, mode='w+', encoding='utf-8', newline='',
-                                  dir=storage_cleanup.temp_dir())
-    try:
+    with result_exports.build_report(output, 'Duplicate_Review') as response:
+        stream = response.stream
         with closing(_records(db, index)) as records:
             if output == 'csv':
                 stream.write('\ufeff')
@@ -259,11 +257,7 @@ def _export(db, tasks, fields, index, output):
                         stream.write(',')
                     stream.write(json.dumps(record, separators=(',', ':')))
                 stream.write(']}')
-        stream.seek(0)
-        return result_exports.SpooledDownload(stream, output, 'Duplicate_Review')
-    except BaseException:
-        stream.close()
-        raise
+        return response
 
 
 def handle(db, action, payload):

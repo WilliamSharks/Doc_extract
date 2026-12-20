@@ -263,13 +263,23 @@ def copy_upload(upload, output):
 def save_upload_at(upload_file, destination, allowed=SOURCE_TYPES):
     validate_upload(upload_file, allowed)
     path = stored_history_path(destination)
-    with path.open('xb') as output:
-        try:
+    created = None
+    try:
+        with path.open('xb') as output:
+            created = os.fstat(output.fileno())
             copy_upload(upload_file, output)
-        except BaseException:
-            output.close()
-            path.unlink(missing_ok=True)
-            raise
+    except BaseException:
+        # Buffered writes can fail on close. Only discard our own partial file,
+        # never an existing destination or a replacement at the same path.
+        if created is not None and created.st_ino:
+            try:
+                if os.path.samestat(created, path.lstat()):
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logging.getLogger(__name__).warning('Could not remove an incomplete upload.')
+        raise
     return str(path)
 
 
@@ -362,6 +372,11 @@ class _ParseQueue:
     def has_running_tasks(self):
         with self._lock:
             return self._running > 0
+
+    def busy(self):
+        """Check both states atomically during shutdown."""
+        with self._lock:
+            return self._running > 0 or bool(self._waiting)
 
     async def acquire(self, task_id):
         from backend.database import task_has_status

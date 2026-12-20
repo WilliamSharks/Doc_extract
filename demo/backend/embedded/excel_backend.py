@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """Excel parsing functions and internal compatibility routes for the unified API."""
+from contextlib import closing
+
 from backend.llm_gateway import resolve_backend_engine as _a23_resolve_backend_engine, task_error_message
 
 from fastapi import UploadFile as excel_UploadFile, File as excel_File, Form as excel_Form, Depends as excel_Depends, HTTPException as excel_HTTPException, BackgroundTasks as excel_BackgroundTasks
@@ -7,7 +9,7 @@ from backend.api_security import checked_task_ids, create_app, validate_save
 from backend import file_storage as storage
 from backend.template_matching import apply_mapping, align_rows, detail_rows, is_blank, mapping_preview, match_headers, restore_measures
 from backend.parser import (
-    DocumentReadError, TEXT_EXTENSIONS, read_docx_file, read_text_file, require_document_text, word_row_values,
+    DocumentReadError, TEXT_EXTENSIONS, office_source, read_docx_file, read_text_file, require_document_text, word_row_values,
 )
 from backend.llm_gateway import public_task_result, redact_model_text, task_result_json, task_status_response
 from backend.model_endpoint import MODEL_MAX_RETRIES, model_http_client, ModelRequestError, model_request_errors, model_request_timeout, validate_base_url
@@ -33,7 +35,11 @@ excel_logger = excel_logging.getLogger(__name__)
 
 def excel__read_file_for_langchain(file_path: str) -> str:
     """Read source content for model requests, including the Word adapter."""
-    ext = excel_os.path.splitext(str(file_path))[1].lower()
+    borrowed = hasattr(file_path, 'read')
+    ext = excel_os.path.splitext(str(getattr(file_path, 'name', file_path)))[1].lower()
+    if borrowed and ext not in ('.docx', '.xlsx'):
+        # Other adapters dispatch by path, including the PDF fallback to this reader.
+        raise DocumentReadError('Unsupported file format.')
     if ext in TEXT_EXTENSIONS or ext == '.py':
         return require_document_text(read_text_file(file_path))
     if ext == '.pdf':
@@ -44,8 +50,8 @@ def excel__read_file_for_langchain(file_path: str) -> str:
         return read_docx_file(file_path)
     try:
         if ext == '.xlsx':
-            wb = excel_openpyxl.load_workbook(file_path, data_only=True, read_only=True)
-            try:
+            with office_source(file_path) as stream, closing(excel_openpyxl.load_workbook(
+                    stream, data_only=True, read_only=True)) as wb:
                 chunks = []
                 for sheet_name in wb.sheetnames[:3]:
                     ws = wb[sheet_name]
@@ -60,8 +66,6 @@ def excel__read_file_for_langchain(file_path: str) -> str:
                         chunks.append(f'[Sheet] {sheet_name}')
                         chunks.extend(rows)
                 return require_document_text('\n'.join(chunks))
-            finally:
-                wb.close()
     except DocumentReadError:
         raise
     except Exception as extract_err:
@@ -875,7 +879,6 @@ def excel_build_trace_items_for_result(result_data: excel_Dict[str, excel_Any], 
             source_row_selector = str(row_match.get('selector') or '')
             source_row_confidence = row_match.get('confidence', 0)
             source_block = str(block_match.get('selector') or '')
-            source_block_confidence = block_match.get('confidence', 0)
             source_context = block_match.get('text', '')
             row_label = ''
             for label_key in columns:
@@ -1546,11 +1549,8 @@ def excel__source_data_rows(rows, spans, index, headers, limit):
 
 def excel__source_sheets(file_path):
     """Keep format errors at the workbook boundary, separate from row processing."""
-    from contextlib import closing, nullcontext
-
     try:
-        source = nullcontext(file_path) if hasattr(file_path, 'read') else open(file_path, 'rb')
-        with source as stream, closing(excel_openpyxl.load_workbook(
+        with office_source(file_path) as stream, closing(excel_openpyxl.load_workbook(
                 stream, data_only=True, read_only=True)) as workbook:
             sheets = workbook.worksheets
             for ws in sheets:
@@ -1658,11 +1658,8 @@ def excel_detect_field_mode(parsed_data: excel_JsonType, filename: str) -> dict:
 
 def excel_open_template_workbook(template_path):
     """Check merge sizes before openpyxl materializes every cell in every sheet."""
-    from contextlib import closing, nullcontext
-
     try:
-        source = nullcontext(template_path) if hasattr(template_path, 'read') else open(template_path, 'rb')
-        with source as stream:
+        with office_source(template_path) as stream:
             with closing(excel_openpyxl.load_workbook(stream, read_only=True)) as check:
                 if not check.worksheets:
                     raise ValueError('Template has no worksheets')

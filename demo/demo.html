@@ -5132,10 +5132,32 @@
       if (message) notice.scrollIntoView?.({ block: "nearest" });
     }
 
+    function downloadBlob(blob, filename, delay = 60000) {
+      const link = document.createElement("a");
+      link.download = filename;
+      const objectUrl = URL.createObjectURL(blob);
+      let started = false;
+      try {
+        link.href = objectUrl;
+        document.body.appendChild(link);
+        link.click();
+        started = true;
+      } finally {
+        // Keep successful downloads alive long enough for the browser to start reading.
+        if (started) setTimeout(() => URL.revokeObjectURL(objectUrl), delay);
+        else URL.revokeObjectURL(objectUrl);
+        link.remove();
+      }
+    }
+
+    async function discardDownload(response) {
+      try { await response.body?.cancel(); } catch (_) { /* The stream may already be closed. */ }
+    }
+
     async function downloadResult(url, run = null, stillCurrent = null) {
       const stale = () => (run && run !== activeRun) || (stillCurrent && !stillCurrent());
       const response = await apiFetch(url);
-      if (stale()) return;
+      if (stale()) return discardDownload(response);
       const header = response.headers.get("X-A23-Export-Summary");
       let warning = null;
       if (header) {
@@ -5162,16 +5184,14 @@
       const disposition = response.headers.get("Content-Disposition") || "";
       const encoded = disposition.match(/filename\*=UTF-8''([^;]+)/i);
       const plain = disposition.match(/filename="([^"]+)"/i);
-      const anchor = document.createElement("a");
-      anchor.download = encoded ? decodeURIComponent(encoded[1]) : plain ? plain[1] : "Extraction_Results";
+      let filename = plain?.[1] || "Extraction_Results";
+      if (encoded) {
+        try { filename = decodeURIComponent(encoded[1]); } catch (_) { /* Keep the fallback filename. */ }
+      }
       const blob = await response.blob();
       if (stale()) return;
       if (header || (run && !url.includes("/download/"))) showExportNotice(warning);
-      anchor.href = URL.createObjectURL(blob);
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      setTimeout(() => URL.revokeObjectURL(anchor.href), 60000);
+      downloadBlob(blob, filename);
     }
 
     const body = document.body;
@@ -13237,22 +13257,20 @@
         return request(v,ui.msg("正在生成报告…","Preparing report…"),"export",async () => {
           const {snapshot,revision} = v.data;
           const response = await apiFetch(endpoint + "export",body(v,{snapshot,revision,format}));
-          if (!current(v)) return;
+          if (!current(v)) return discardDownload(response);
           if (!response.ok) {
             const detail = (await response.json().catch(() => null))?.detail;
             throw Object.assign(new Error(typeof detail === "string" ? detail : ""),{status:response.status});
           }
           const type = format === "csv" ? "text/csv" : "application/json";
           if (response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !== type ||
-              !/^attachment\b/i.test(response.headers.get("Content-Disposition") || "")) throw invalid();
+              !/^attachment\b/i.test(response.headers.get("Content-Disposition") || "")) {
+            await discardDownload(response);
+            throw invalid();
+          }
           const blob = await response.blob();
           if (!current(v)) return;
-          const link = document.createElement("a");
-          link.download = "duplicate-review." + format;
-          link.href = URL.createObjectURL(blob);
-          document.body.appendChild(link);
-          try { link.click(); }
-          finally { link.remove(); setTimeout(() => URL.revokeObjectURL(link.href),60000); }
+          downloadBlob(blob, "duplicate-review." + format);
           v.message = ui.msg("已开始下载全部重复组。","Download started for all duplicate groups.");
         });
       }
@@ -14293,11 +14311,8 @@
       });
       action("Export", () => {
         const set = validated();
-        const link = document.createElement("a");
-        link.download = "rules-" + set.name.replace(/[\\/:*?"<>|]/g, "_") + ".json";
-        link.href = URL.createObjectURL(new Blob([JSON.stringify(set)], {type:"application/json"}));
-        document.body.appendChild(link);
-        try { link.click(); } finally { link.remove(); setTimeout(() => URL.revokeObjectURL(link.href), 1000); }
+        const filename = "rules-" + set.name.replace(/[\\/:*?"<>|]/g, "_") + ".json";
+        downloadBlob(new Blob([JSON.stringify(set)], {type:"application/json"}), filename, 1000);
         status(ui.msg("规则集已导出。", "Rule set exported."));
       });
       action("Import", () => el("ImportFile").click());
@@ -15360,15 +15375,8 @@
       const [format, targets] = JSON.parse(rule.schema);
       const data = { version: 1, format, targets, name: rule.name, choices: rule.choices };
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
-      const link = document.createElement("a");
-      link.download = "mapping-" + (rule.name || format).replace(/[\\/:*?"<>|]/g, "_") + ".json";
-      link.href = URL.createObjectURL(blob);
-      document.body.appendChild(link);
-      try { link.click(); }
-      finally {
-        link.remove();
-        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-      }
+      const filename = "mapping-" + (rule.name || format).replace(/[\\/:*?"<>|]/g, "_") + ".json";
+      downloadBlob(blob, filename, 1000);
     }
 
     function manageMappingRule(action, imported = null) {
@@ -16745,8 +16753,6 @@
     updateTraceSearchControls();
     resetProgressView();
   </script>
-<script defer src="https://static.cloudflareinsights.com/beacon.min.js/v833ccba57c9e4d2798f2e76cebdd09a11778172276447" integrity="sha512-57MDmcccJXYtNnH+ZiBwzC4jb2rvgVCEokYN+L/nLlmO8rfYT/gIpW2A569iJ/3b+0UEasghjuZH/ma3wIs/EQ==" data-cf-beacon='{"version":"2024.11.0","token":"7939e04a4baf43c8b86a560f74aac60e","server_timing":{"name":{"cfCacheStatus":true,"cfEdge":true,"cfExtPri":true,"cfL4":true,"cfOrigin":true,"cfSpeedBrain":true},"location_startswith":null}}' crossorigin="anonymous"></script>
-<script defer src="https://static.cloudflareinsights.com/beacon.min.js/v833ccba57c9e4d2798f2e76cebdd09a11778172276447" integrity="sha512-57MDmcccJXYtNnH+ZiBwzC4jb2rvgVCEokYN+L/nLlmO8rfYT/gIpW2A569iJ/3b+0UEasghjuZH/ma3wIs/EQ==" data-cf-beacon='{"version":"2024.11.0","token":"e36302e0d2054d8eac5404d2e1aee074","r":1,"server_timing":{"name":{"cfCacheStatus":true,"cfEdge":true,"cfExtPri":true,"cfL4":true,"cfOrigin":true,"cfSpeedBrain":true},"location_startswith":null}}' crossorigin="anonymous"></script>
 
 <script>
 (function () {
@@ -17786,7 +17792,6 @@
 })();
 </script>
 
-<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/v31edd6df95cf4e85bb4c19e7a9bdbcba1788362987495" integrity="sha512-iIg7k2xntmwu6/uSb5tpc/hySgZc4eoL31yB29W6tJFo2akwjPWcEqnCEdJvGexCL0KEQwVYv5BlowfhVz26hg==" data-cf-beacon='{"version":"2024.11.0","token":"7939e04a4baf43c8b86a560f74aac60e","spa":2}' crossorigin="anonymous"></script>
 
 
 <!-- 文档定位可信度行筛选：独立附加逻辑，不改动原有定位、搜索、编辑、分页和导出逻辑 -->
@@ -18022,7 +18027,6 @@
 })();
 </script>
 
-<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/v31edd6df95cf4e85bb4c19e7a9bdbcba1788362987495" integrity="sha512-iIg7k2xntmwu6/uSb5tpc/hySgZc4eoL31yB29W6tJFo2akwjPWcEqnCEdJvGexCL0KEQwVYv5BlowfhVz26hg==" data-cf-beacon='{"version":"2024.11.0","token":"7939e04a4baf43c8b86a560f74aac60e","spa":2}' crossorigin="anonymous"></script>
 </body>
 </html>
 

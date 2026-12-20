@@ -23,7 +23,6 @@ import csv
 import hashlib
 import html
 import json
-import math
 import re
 import shutil
 import threading
@@ -70,14 +69,15 @@ def _checked(path: Path) -> Path:
 def _json_dump(path: Path, data: Any) -> None:
     path = _checked(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    stream = NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False)
-    tmp = Path(stream.name)
+    tmp = None
     try:
-        with stream:
+        with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as stream:
+            tmp = Path(stream.name)
             json.dump(data, stream, ensure_ascii=False, indent=2)
         tmp.replace(path)
     finally:
-        tmp.unlink(missing_ok=True)
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def _safe_name(name: str) -> str:
@@ -224,7 +224,6 @@ def build_source_blocks(source_text: str, max_blocks: int = 5000) -> list[dict[s
             continue
         lead = len(line) - len(line.lstrip())
         start = line_start + lead
-        end = start + len(stripped)
         # 长行按中文句号等标点切分，避免证据块过长；短行直接作为一块。
         pieces = [stripped]
         if len(stripped) > 260:

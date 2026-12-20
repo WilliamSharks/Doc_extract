@@ -1,8 +1,10 @@
 """Source-only Windows release checks. Never import the builder or open dist/."""
 import ast
+from email.message import Message
 import importlib.util
 from pathlib import Path
 import re
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -105,6 +107,66 @@ class WindowsPackConsistencyTests(unittest.TestCase):
                     'fastapi==0.0.1 ' + fastapi.split()[1], fastapi.replace('sha256:', 'md5:')):
             with self.subTest(line=bad), self.assertRaises(verify.Invalid):
                 verify.check_requirements_lock(self.files['requirements.txt'], self.lock.replace(fastapi, bad))
+
+    def test_product_imports_have_windows_distributions(self):
+        pins = verify.check_requirements_lock(self.files['requirements.txt'], self.lock)
+        local = {Path(name).parts[0].removesuffix('.py') for name in self.files if name.endswith('.py')}
+        aliases = {'docx': 'python-docx', 'dotenv': 'python-dotenv', 'multipart': 'python-multipart'}
+        target = tuple(map(int, verify.TARGET_ENV['python_version'].split('.')))
+        imported = set()
+        for name, source in self.files.items():
+            if not name.endswith('.py'):
+                continue
+            for node in ast.walk(ast.parse(source, filename=name, feature_version=target)):
+                if isinstance(node, ast.Import):
+                    imported.update(alias.name.split('.')[0] for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and not node.level:
+                    imported.add(node.module.split('.')[0])
+        external = imported - local - sys.stdlib_module_names
+        packages = {verify.canonicalize_name(aliases.get(name, name)) for name in external}
+        self.assertEqual(packages - pins.keys(), set())
+
+    def test_windows_metadata_matches_lock_and_target_markers_without_wheels(self):
+        requirements = (b'uvicorn[standard]>=0.42,<1; sys_platform == "win32"\n'
+                        b'uvloop; sys_platform != "win32"\n')
+        metadata, wheels = {}, {}
+        lines = [f'# CPython {verify.VERSION} / Windows amd64 / PyPI wheel SHA-256',
+                 '# requirements.txt sha256 ' + verify.digest(requirements)]
+        for name in sorted(verify.WINDOWS_DEPENDENCIES | {'uvicorn'}):
+            msg, wheel = Message(), Message()
+            msg['Name'] = name
+            msg['Version'] = '0.42.0' if name == 'uvicorn' else '1.0'
+            msg['Requires-Python'] = '>=3.12,<3.13'
+            wheel['Tag'] = 'cp312-cp312-win_amd64' if name == 'httptools' else 'py3-none-any'
+            metadata[name], wheels[name] = msg, wheel
+            lines.append(f"{name}=={msg['Version']} --hash=sha256:{verify.digest(name.encode())}")
+        for name in verify.WINDOWS_DEPENDENCIES:
+            metadata['uvicorn']['Requires-Dist'] = name + '; extra == "standard" and platform_system == "Windows"'
+        metadata['uvicorn']['Requires-Dist'] = 'uvloop; sys_platform != "win32"'
+        lock = '\n'.join(lines)
+
+        def check(shipped=lock):
+            return verify.verify_dependencies(metadata, wheels, requirements, lock=shipped)
+
+        self.assertEqual(check(), len(lines) - 2)
+        for name in ('uvicorn', 'watchfiles'):
+            original = metadata[name]['Version']
+            metadata[name].replace_header('Version', '0.43.0')
+            with self.subTest(name=name), self.assertRaisesRegex(verify.Invalid, '依赖锁不符 ' + name):
+                check()
+            # Without a shipped lock, the refresh path still validates the
+            # Windows dependency closure against the direct requirement range.
+            self.assertEqual(check(None), len(lines) - 2)
+            metadata[name].replace_header('Version', original)
+        with self.assertRaisesRegex(verify.Invalid, '锁定清单'):
+            check(lock + '\nextra==1.0 --hash=sha256:' + '0' * 64)
+        wheels['httptools'].replace_header('Tag', 'cp312-cp312-manylinux_2_17_x86_64')
+        with self.assertRaisesRegex(verify.Invalid, '标签'):
+            check()
+        wheels['httptools'].replace_header('Tag', 'cp312-cp312-win_amd64')
+        metadata['uvicorn'].replace_header('Requires-Python', '>=3.13')
+        with self.assertRaisesRegex(verify.Invalid, '不支持 CPython'):
+            check()
 
     def test_original_runtime_pins_and_private_data_exclusions(self):
         pins = verify.original_runtime()

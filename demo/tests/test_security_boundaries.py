@@ -64,8 +64,7 @@ class SecurityBoundaryTests(unittest.TestCase):
     def test_chunked_multipart_overflow_closes_an_already_spooled_file(self):
         # TestClient may coalesce chunks. Feed the parser two separate messages
         # so the rejection happens after a temporary file has been allocated.
-        stream = tempfile.SpooledTemporaryFile(max_size=1, dir=self.root)
-        self.addCleanup(stream.close)
+        stream = self.enterContext(tempfile.SpooledTemporaryFile(max_size=1, dir=self.root))
         head = b'--sample\r\nContent-Disposition: form-data; name="file"; filename="x.txt"\r\n\r\n'
         chunks = iter((head + b'x'*1024, b'y'*(1024*1024)))
         sent = []

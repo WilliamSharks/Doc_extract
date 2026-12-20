@@ -88,6 +88,20 @@ def source_text_digest(data):
     return digest(data.replace(b'\r\n', b'\n'))
 
 
+def target_requirements(data):
+    """Interpret direct markers for the embedded interpreter, not the build host."""
+    for line in data.decode('utf-8').splitlines():
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        try:
+            req = Requirement(line)
+        except ValueError:
+            raise Invalid('requirements.txt 含无效的依赖声明') from None
+        need(not req.url, '依赖必须来自 PyPI')
+        if not req.marker or req.marker.evaluate(dict(TARGET_ENV, extra='')):
+            yield req
+
+
 def check_requirements_lock(requirements, lock):
     """Check the shipped Windows lock without resolving dependencies or loading wheels."""
     lines = lock.splitlines()
@@ -110,13 +124,11 @@ def check_requirements_lock(requirements, lock):
         except InvalidVersion:
             raise Invalid(f'Windows 依赖锁版本无效 {name}') from None
     need(WINDOWS_DEPENDENCIES <= pinned.keys() and 'uvloop' not in pinned, 'Windows 平台依赖不完整')
-    for line in requirements.decode('utf-8').splitlines():
-        if not line.strip() or line.startswith('#'):
-            continue
-        req = Requirement(line)
+    for req in target_requirements(requirements):
         name = canonicalize_name(req.name)
-        need(not req.url and name in pinned and req.specifier.contains(pinned[name], prereleases=True),
+        need(name in pinned and req.specifier.contains(pinned[name], prereleases=True),
              f'Windows 依赖锁缺少符合要求的版本 {name}')
+    return pinned
 
 
 def safe_name(name):
@@ -221,7 +233,7 @@ def original_runtime():
     return pins
 
 
-def verify_dependencies(metadata, wheels, requirements):
+def verify_dependencies(metadata, wheels, requirements, *, lock=None):
     installed = {}
     for directory, msg in metadata.items():
         name = canonicalize_name(msg['Name'] or '')
@@ -233,7 +245,7 @@ def verify_dependencies(metadata, wheels, requirements):
             need(SpecifierSet(msg['Requires-Python']).contains(VERSION), f'依赖不支持 CPython {VERSION} {name}')
         installed[name] = version, [Requirement(s) for s in msg.get_all('Requires-Dist', [])]
     need(metadata.keys() == wheels.keys(), 'WHEEL 和 METADATA 不配对')
-    queue = deque(Requirement(s) for s in requirements.decode().splitlines() if s.strip() and not s.startswith('#'))
+    queue = deque(target_requirements(requirements))
     checked = set()
     while queue:
         req = queue.popleft()
@@ -250,6 +262,11 @@ def verify_dependencies(metadata, wheels, requirements):
     need(set(installed) == {name for name, _ in checked}, '含依赖闭包以外的包')
     need(WINDOWS_DEPENDENCIES <= installed.keys()
          and 'uvloop' not in installed, 'Windows 平台依赖不完整')
+    if lock is not None:
+        pinned = check_requirements_lock(requirements, lock)
+        need(installed.keys() == pinned.keys(), 'Windows 已安装依赖与锁定清单不符')
+        for name, (version, _) in installed.items():
+            need(version == pinned[name], f'Windows 已安装版本与依赖锁不符 {name}')
     return len(installed)
 
 
@@ -319,7 +336,10 @@ def inspect(entries, source):
              f'缺少依赖子包 {package}')
     for path in hashes:
         need(not any(str(p) in hashes for p in PurePosixPath(path).parents), '文件与目录重名')
-    count = verify_dependencies(meta, wheels, source['requirements.txt'])
+    # A refreshed local resolution can be built without a shipped lock. In
+    # that mode pip verifies the generated hashes and we still check closure.
+    lock = REQUIREMENTS_LOCK.read_text(encoding='utf-8') if REQUIREMENTS_LOCK.exists() else None
+    count = verify_dependencies(meta, wheels, source['requirements.txt'], lock=lock)
     need(meta.keys() == records.keys(), '依赖缺少 wheel RECORD')
     check_records(records, hashes)
     return hashes, dirs, count

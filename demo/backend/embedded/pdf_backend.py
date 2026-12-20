@@ -5,12 +5,24 @@
 from backend.llm_gateway import resolve_backend_engine as _a23_resolve_backend_engine, task_error_message
 from backend.template_matching import align_rows
 
-# The legacy monolith intentionally shared a number of helpers by directly
-# referring to ``excel_*`` globals. Import those prefixed names into this module
-# so the extraction preserves that exact dependency without duplicating helpers.
+# Declare parser dependencies explicitly so a missing helper fails at import.
 from . import excel_backend as _excel_shared
+from .excel_backend import (
+    excel__decode_json_container, excel__model_json_text, excel__read_file_for_langchain,
+    excel__repair_json_syntax, excel_cleanup_uploaded_files_for_task, excel_coerce_rows_to_template,
+    excel_collect_placeholders_from_workbook, excel_detect_field_mode, excel_detect_structured_rows,
+    excel_extract_date_range_from_requirement, excel_extract_template_headers_from_workbook,
+    excel_get_batch_result, excel_has_derived_or_ratio_semantics, excel_is_conflicting_label_match,
+    excel_is_mapping_conflicted, excel_is_metric_like_label, excel_is_task_cancelled,
+    excel_is_time_like_label, excel_normalize_date_text, excel_normalize_label,
+    excel_parse_possible_list_value, excel_reorder_rows_by_headers, excel_safe_remove_file,
+    excel_sort_rows_by_source_order, excel_template_source_rows, excel_union_row_columns,
+    excel_unique_non_empty, excel_upsert_batch_result,
+)
+
+# Keep other historical excel_* exports available to external importers.
 for _shared_name in dir(_excel_shared):
-    if _shared_name.startswith("excel_"):
+    if _shared_name.startswith("excel_") and _shared_name not in globals():
         globals()[_shared_name] = getattr(_excel_shared, _shared_name)
 del _shared_name
 
@@ -20,22 +32,25 @@ from backend import file_storage as storage
 from backend.parser import DocumentReadError
 from backend.llm_gateway import build_openai_client, public_task_result, redact_model_text, task_result_json, task_status_response
 from backend.model_endpoint import ModelRequestError, model_request_errors
-from fastapi.responses import FileResponse as pdf_FileResponse, Response as pdf_Response
+from fastapi.responses import Response as pdf_Response
 from sqlalchemy.orm import Session as pdf_Session
-from sqlalchemy import text as pdf_text
+import sqlalchemy as _sqlalchemy
 from typing import List as pdf_List, Dict as pdf_Dict, Any as pdf_Any, Tuple as pdf_Tuple, Union as pdf_Union
 import openpyxl as pdf_openpyxl
 import os as pdf_os
-import docx as pdf_docx
 import uuid as pdf_uuid
 import json as pdf_json
 import pandas as pdf_pd
 import re as pdf_re
-import time as pdf_time
 import logging as pdf_logging
 import html as pdf_html
 from backend.database import create_parse_tasks, update_task, get_db as pdf_get_db, ParseTask as pdf_ParseTask
 from backend.llm_controller import analyze_document as pdf__primary_analyze_document
+# Compatibility attributes re-exported by main.py.
+pdf_text = _sqlalchemy.text
+pdf_FileResponse = _excel_shared.excel_FileResponse
+pdf_time = _excel_shared.excel_time
+pdf_docx = _excel_shared.excel_docx
 pdf_app = create_app(title='Smart Document Extraction - PDF API')
 pdf_logger = pdf_logging.getLogger(__name__)
 pdf_JsonType = pdf_Union[dict, list]
