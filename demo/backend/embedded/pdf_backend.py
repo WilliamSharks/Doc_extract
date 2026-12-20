@@ -15,10 +15,10 @@ for _shared_name in dir(_excel_shared):
 del _shared_name
 
 from fastapi import UploadFile as pdf_UploadFile, File as pdf_File, Form as pdf_Form, Depends as pdf_Depends, HTTPException as pdf_HTTPException, BackgroundTasks as pdf_BackgroundTasks
-from backend.api_security import create_app
+from backend.api_security import create_app, validate_save
 from backend import file_storage as storage
 from backend.parser import DocumentReadError
-from backend.llm_gateway import build_openai_client, public_task_result, redact_model_text, task_result_json
+from backend.llm_gateway import build_openai_client, public_task_result, redact_model_text, task_result_json, task_status_response
 from backend.model_endpoint import ModelRequestError, model_request_errors
 from fastapi.responses import FileResponse as pdf_FileResponse, Response as pdf_Response
 from sqlalchemy.orm import Session as pdf_Session
@@ -1984,20 +1984,12 @@ async def pdf_get_task_result(task_id: str, db: pdf_Session=pdf_Depends(pdf_get_
     task = db.query(pdf_ParseTask).filter(pdf_ParseTask.task_id == task_id).first()
     if not task:
         raise pdf_HTTPException(status_code=404, detail='Task not found.')
-    if task.status == 'queued':
-        return {'status': 'queued', 'message': 'Waiting for a parsing slot.'}
-    if task.status in ['uploaded', 'processing']:
-        return {'status': 'processing', 'message': 'The model is processing the document. Please wait...'}
-    elif task.status == 'timed_out':
-        return {'status': task.status, 'message': storage.TASK_TIMEOUT_MESSAGE,
-                'details': public_task_result(task.result_json, error=True)}
-    elif task.status in ('error', 'interrupted'):
-        message = 'The service stopped before processing finished. Retry extraction.' if task.status == 'interrupted' else 'Parsing failed'
-        return {'status': task.status, 'message': message, 'details': public_task_result(task.result_json, error=True)}
-    else:
-        result_data = pdf_json.loads(public_task_result(task.result_json))
-        result_data['status'] = task.status
-        return result_data
+    response = task_status_response(task.status, task.result_json)
+    if response is not None:
+        return response
+    result_data = pdf_json.loads(public_task_result(task.result_json))
+    result_data['status'] = task.status
+    return result_data
 
 @pdf_app.post('/task/{task_id}/cancel')
 async def pdf_cancel_task(task_id: str, db: pdf_Session=pdf_Depends(pdf_get_db), queued_only: bool=False):
@@ -2006,6 +1998,7 @@ async def pdf_cancel_task(task_id: str, db: pdf_Session=pdf_Depends(pdf_get_db),
 
 @pdf_app.post('/save')
 async def pdf_save_result(data: dict, db: pdf_Session=pdf_Depends(pdf_get_db)):
+    validate_save(data)
     task_id = data.get('task_id')
     task = db.query(pdf_ParseTask).filter(pdf_ParseTask.task_id == task_id).first()
     if not task:
@@ -2027,6 +2020,7 @@ async def pdf_save_batch_result_deprecated():
 
 @pdf_app.post('/batch/save')
 async def pdf_save_batch_aggregate(data: dict, db: pdf_Session=pdf_Depends(pdf_get_db)):
+    validate_save(data, batch=True)
     batch_id = str(data.get('batch_id', '')).strip()
     task_ids = data.get('task_ids', [])
     if not batch_id:
@@ -2045,149 +2039,28 @@ async def pdf_save_batch_aggregate(data: dict, db: pdf_Session=pdf_Depends(pdf_g
 
 @pdf_app.get('/export/excel')
 async def pdf_export_excel(task_id: str, db: pdf_Session=pdf_Depends(pdf_get_db)):
-    task = db.query(pdf_ParseTask).filter(pdf_ParseTask.task_id == task_id).first()
-    if not task or not task.result_json:
-        raise pdf_HTTPException(status_code=404, detail='Task not found or no data available for export.')
-    saved_data = pdf_json.loads(task.result_json)
-    if saved_data.get('mode') == 'rows':
-        df = pdf_pd.DataFrame(saved_data.get('rows', []))
-    else:
-        fields = saved_data.get('fields', {})
-        flat_data = {key: info.get('value', '') for key, info in fields.items() if isinstance(info, dict)}
-        df = pdf_pd.DataFrame([flat_data])
-    output_path = pdf_test_file_path(f'Smart_Extraction_Results_{task_id}.xlsx')
-    df.to_excel(output_path, index=False)
-    return pdf_FileResponse(output_path, filename=pdf_os.path.basename(output_path))
+    return await _excel_shared.excel_export_excel(task_id, db)
 
 @pdf_app.get('/export/excel/batch')
 async def pdf_batch_export_excel(batch_id: str, db: pdf_Session=pdf_Depends(pdf_get_db)):
-    batch_id = str(batch_id).strip()
-    if not batch_id:
-        raise pdf_HTTPException(status_code=400, detail='Missing batch_id.')
-    batch = pdf_get_batch_result(db, batch_id)
-    if not batch or not batch.get('result_json'):
-        raise pdf_HTTPException(status_code=404, detail='Batch results not found.')
-    saved_data = pdf_json.loads(batch['result_json'])
-    if saved_data.get('mode') == 'rows':
-        df = pdf_pd.DataFrame(saved_data.get('rows', []))
-    else:
-        fields = saved_data.get('fields', {})
-        flat_data = {key: info.get('value', '') for key, info in fields.items() if isinstance(info, dict)}
-        df = pdf_pd.DataFrame([flat_data])
-    if df.empty:
-        raise pdf_HTTPException(status_code=404, detail='No data available for export.')
-    output_path = pdf_test_file_path(f'Batch_Export_{str(pdf_uuid.uuid4())[:8]}.xlsx')
-    df.to_excel(output_path, index=False)
-    return pdf_FileResponse(output_path, filename=pdf_os.path.basename(output_path))
+    from backend.result_exports import DOWNLOAD_HEADERS
+
+    response = await _excel_shared.excel_batch_export_excel(batch_id, db)
+    response.headers.update(DOWNLOAD_HEADERS)
+    return response
 
 @pdf_app.post('/autofill')
 async def pdf_auto_fill_template(task_id: str=pdf_Form(...), template_file: pdf_UploadFile=pdf_File(...), db: pdf_Session=pdf_Depends(pdf_get_db)):
-    task = db.query(pdf_ParseTask).filter(pdf_ParseTask.task_id == task_id).first()
-    if not task or not task.result_json:
-        raise pdf_HTTPException(status_code=404, detail='Task not found or results not ready.')
-    saved_data = pdf_json.loads(task.result_json)
-    name = storage.safe_filename(template_file.filename)
-    prefix = f'temp_{task_id}_{pdf_uuid.uuid4().hex[:8]}'
-    user_template_path = storage.save_upload(template_file, prefix, storage.TEMPLATE_TYPES)
-    try:
-        ext = pdf_os.path.splitext(name)[1].lower()
-        output_filename = f'{task_id}_Filled_{name}'
-        output_path = str(storage.history_path(output_filename))
-        if ext == '.xlsx':
-            if saved_data.get('mode') == 'rows' and saved_data.get('rows'):
-                fill_result = pdf_autofill_excel_flex(user_template_path, output_path, saved_data, engine_name='DeepSeek')
-            elif saved_data.get('mode') == 'rows' and saved_data.get('preview_rows'):
-                fallback_payload = {'mode': 'rows', 'columns': saved_data.get('columns') or saved_data.get('template_headers') or [], 'rows': saved_data.get('preview_rows', [])}
-                fill_result = pdf_autofill_excel_flex(user_template_path, output_path, fallback_payload, engine_name='DeepSeek')
-            else:
-                fields = saved_data.get('fields', {})
-                flat_data = {k: v.get('value', '') if isinstance(v, dict) else v for k, v in fields.items()}
-                fill_result = pdf_autofill_excel_flex(user_template_path, output_path, {'mode': 'fields', 'flat_data': flat_data}, engine_name='DeepSeek')
-            if fill_result['placeholder_hits'] == 0 and fill_result['header_hits'] == 0:
-                raise pdf_HTTPException(status_code=400, detail={'message': 'No placeholders or matching column headers found in the template.', 'diagnostics': fill_result})
-        elif ext == '.docx':
-            if saved_data.get('mode') == 'rows':
-                raise pdf_HTTPException(status_code=400, detail='This DOCX template requires field data. Row data is unsupported.')
-            fields = saved_data.get('fields', {})
-            flat_data = {k: v.get('value', '') if isinstance(v, dict) else v for k, v in fields.items()}
-            doc = pdf_docx.Document(user_template_path)
-            replace_hits = 0
-            for para in doc.paragraphs:
-                for key, val in flat_data.items():
-                    placeholder = f'{{{key}}}'
-                    if placeholder in para.text:
-                        para.text = para.text.replace(placeholder, str(val))
-                        replace_hits += 1
-            for table in doc.tables:
-                for row in table.rows:
-                    for cell in row.cells:
-                        for key, val in flat_data.items():
-                            placeholder = f'{{{key}}}'
-                            if placeholder in cell.text:
-                                cell.text = cell.text.replace(placeholder, str(val))
-                                replace_hits += 1
-            if replace_hits == 0:
-                raise pdf_HTTPException(status_code=400, detail='No {field} placeholders found in the DOCX template.')
-            doc.save(output_path)
-        else:
-            raise pdf_HTTPException(status_code=400, detail='Select an .xlsx or .docx template.')
-    finally:
-        pdf_safe_remove_file(user_template_path)
-    return {'message': 'Template filled successfully.', 'download_url': f'/download/{output_filename}'}
+    # Use the same XLSX and DOCX writers as the unified API. Keep this
+    # compatibility endpoint's two-key response and never use preview rows.
+    result = await _excel_shared.excel_auto_fill_template(task_id, template_file, db)
+    return {'message': result['message'], 'download_url': result['download_url']}
 
 @pdf_app.post('/autofill/batch')
 async def pdf_batch_auto_fill_template(task_ids: str=pdf_Form(...), template_file: pdf_UploadFile=pdf_File(...), db: pdf_Session=pdf_Depends(pdf_get_db)):
-    id_list = [t.strip() for t in task_ids.split(',') if t.strip()]
-    if not id_list:
-        raise pdf_HTTPException(status_code=400, detail='No task IDs provided.')
-    task_results = []
-    for t_id in id_list:
-        task = db.query(pdf_ParseTask).filter(pdf_ParseTask.task_id == t_id).first()
-        if task and task.result_json:
-            task_results.append(pdf_json.loads(task.result_json))
-    if not task_results:
-        raise pdf_HTTPException(status_code=404, detail='No valid extracted data found.')
-    batch_task_id = str(pdf_uuid.uuid4())[:8]
-    clean_template_name = storage.safe_filename(template_file.filename)
-    output_filename = f'Combined_Results_{batch_task_id}_{clean_template_name}'
-    output_path = str(storage.history_path(output_filename))
-    user_template_path = storage.save_upload(template_file, f'batch_{batch_task_id}', {'.xlsx'})
-    try:
-        _, ext = pdf_os.path.splitext(clean_template_name)
-        ext = ext.lower()
-        if ext != '.xlsx':
-            raise pdf_HTTPException(status_code=400, detail='Batch templates must be .xlsx files.')
-        template_info = pdf_extract_template_headers_from_workbook(user_template_path)
-        template_fields = template_info.get('headers', [])
-        if any((item.get('mode') == 'rows' for item in task_results)):
-            merged_rows: pdf_List[pdf_Dict[str, pdf_Any]] = []
-            preprocess_diagnostics: pdf_List[pdf_Dict[str, pdf_Any]] = []
-            for item in task_results:
-                if item.get('mode') != 'rows':
-                    continue
-                source_rows = item.get('rows', [])
-                source_columns = item.get('columns', []) or pdf_union_row_columns(source_rows)
-                normalized = pdf_normalize_rows_for_template(rows=source_rows, columns=source_columns, template_fields=template_fields, engine_name='DeepSeek')
-                merged_rows.extend(normalized.get('normalized_rows', []))
-                preprocess_diagnostics.append(normalized.get('diagnostics', {}))
-            if not merged_rows:
-                raise pdf_HTTPException(status_code=400, detail={'message': 'No rows were generated for the template.', 'template_fields': template_fields, 'preprocess': preprocess_diagnostics})
-            fill_result = pdf_autofill_excel_flex(user_template_path, output_path, {'mode': 'rows', 'rows': merged_rows, 'columns': template_fields}, engine_name='DeepSeek')
-            fill_result['preprocess'] = preprocess_diagnostics
-        else:
-            merged_flat_data = {}
-            for item in task_results:
-                fields = item.get('fields', {})
-                for k, v in fields.items():
-                    val = v.get('value', '') if isinstance(v, dict) else v
-                    if val and str(val).strip() not in ['', 'None']:
-                        merged_flat_data[k] = val
-            fill_result = pdf_autofill_excel_flex(user_template_path, output_path, {'mode': 'fields', 'flat_data': merged_flat_data}, engine_name='DeepSeek')
-        if fill_result.get('placeholder_hits', 0) == 0 and fill_result.get('header_hits', 0) == 0:
-            raise pdf_HTTPException(status_code=400, detail={'message': 'No placeholders or matching column headers found in the template.', 'diagnostics': fill_result, 'template_fields': template_fields})
-    finally:
-        pdf_safe_remove_file(user_template_path)
-    return {'message': 'Results combined and template filled successfully.', 'download_url': f'/download/{output_filename}'}
+    from .docx_backend import docx_batch_auto_fill_template
+
+    return await docx_batch_auto_fill_template(task_ids, template_file, db)
 
 @pdf_app.get('/download/{filename}')
 async def pdf_download_file(filename: str):

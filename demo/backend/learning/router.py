@@ -18,6 +18,9 @@ router = APIRouter(prefix="/learning", tags=["system-learning"])
 def _public_sample(item: dict, include_text: bool = False, include_all_provenance: bool = False) -> dict:
     data = dict(item or {})
     source = dict(data.get("source") or {})
+    source.pop("stored_file", None)
+    if isinstance(data.get("target_file"), dict):
+        data["target_file"] = {key: value for key, value in data["target_file"].items() if key != "stored_file"}
     text = str(source.get("text") or "")
     if include_text:
         source["text"] = text
@@ -49,15 +52,20 @@ def _save_upload_temp(upload: UploadFile, allowed) -> Path:
 
 @router.get("/settings")
 async def get_learning_settings():
-    return learning_service.settings()
+    try:
+        return learning_service.settings()
+    except (LearningError, ValueError, TypeError, OverflowError, OSError):
+        raise HTTPException(400, "Invalid reference settings.") from None
 
 
 @router.post("/settings")
 async def save_learning_settings(payload: dict = Body(...)):
     try:
         return learning_service.update_settings(payload or {})
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    except (LearningError, ValueError, TypeError, OverflowError):
+        raise HTTPException(400, "Invalid reference settings.") from None
+    except OSError:
+        raise HTTPException(500, "Could not save the reference sample.") from None
 
 
 @router.get("/stats")
@@ -167,8 +175,10 @@ async def review_learning_evidence(sample_id: str, payload: dict = Body(...)):
             candidate_index=(int(payload["candidate_index"]) if payload.get("candidate_index") is not None else None),
         )
         return _public_sample(item, include_text=False, include_all_provenance=True)
-    except (LearningError, ValueError, TypeError) as exc:
+    except LearningError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except (ValueError, TypeError, OverflowError):
+        raise HTTPException(400, "Invalid review parameters.") from None
 
 
 @router.post("/samples/{sample_id}/review/complete")

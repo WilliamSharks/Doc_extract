@@ -9,6 +9,7 @@ import os
 import ntpath
 from pathlib import Path, PureWindowsPath
 import re
+import stat
 import uuid
 from tempfile import mkstemp
 import threading
@@ -36,16 +37,40 @@ _UPLOAD_MIME_TYPES = {
 }
 
 
+def _positive_limit(key, default, maximum):
+    value = os.getenv(key, '')
+    if re.fullmatch(r'[1-9][0-9]{0,9}', value) and int(value) <= maximum:
+        return int(value)
+    return default
+
+
 def max_upload_bytes():
-    return int(os.getenv('A23_MAX_UPLOAD_BYTES', 20 * 1024 * 1024))
+    return _positive_limit('A23_MAX_UPLOAD_BYTES', 20 * 1024 * 1024, 512 * 1024 * 1024)
 
 
 def max_batch_files():
-    return int(os.getenv('A23_MAX_BATCH_FILES', 20))
+    return _positive_limit('A23_MAX_BATCH_FILES', 20, 1000)
+
+
+def directory_ok(path):
+    """Check all components before resolving a configured path or descending into it."""
+    if '..' in path.parts:
+        return False
+    for part in (*reversed(path.parents), path):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            continue
+        if (not stat.S_ISDIR(info.st_mode) or part.is_symlink()
+                or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            return False
+    return True
 
 
 def history_dir():
     configured = Path(os.getenv('HISTORY_FILE_DIR') or 'test_files')
+    if not directory_ok(PROJECT_ROOT / configured):
+        raise HTTPException(409, 'Invalid history file path.')
     base = (PROJECT_ROOT / configured).resolve()
     if PROJECT_ROOT.is_relative_to(base):
         raise ValueError('The history directory cannot contain the project root.')
@@ -58,16 +83,33 @@ def history_dir():
 def safe_filename(value):
     name = str(value or '').strip()
     reserved = ntpath.isreserved(name) if hasattr(ntpath, 'isreserved') else PureWindowsPath(name).is_reserved()
-    if (not name or name.startswith('.') or name.endswith('.') or len(name.encode()) > 255
+    if (not name or name.startswith('.') or name.endswith('.') or re.search(r'[\ud800-\udfff]', name)
+            or len(name.encode()) > 255
             or re.search(r'[/\\<>:"|?*\x00-\x1f\x7f]', name) or reserved):
         raise HTTPException(400, 'Invalid file name.')
     return name
 
 
 def anchored_path(directory, filename):
-    base = Path(directory).resolve()
+    base = Path(directory)
+    if not directory_ok(base):
+        raise HTTPException(400, 'Invalid file path.')
+    return _child_path(base.resolve(), filename)
+
+
+def _child_path(base, filename):
+    """Accept one ordinary, singly linked child in an already checked directory."""
     candidate = base / safe_filename(filename)
-    if candidate.is_symlink() or not candidate.resolve().is_relative_to(base):
+    if candidate.name != filename:
+        raise HTTPException(400, 'Invalid file name.')
+    try:
+        info = candidate.lstat()
+    except FileNotFoundError:
+        return candidate
+    except OSError:
+        raise HTTPException(400, 'Invalid file path.') from None
+    if (candidate.is_symlink() or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
         raise HTTPException(400, 'Invalid file path.')
     return candidate
 
@@ -75,7 +117,7 @@ def anchored_path(directory, filename):
 def history_path(filename, *, existing=False):
     from backend.storage_cleanup import is_database_file
 
-    path = anchored_path(history_dir(), filename)
+    path = _child_path(history_dir(), filename)
     if is_raw_debug_file(path.name) or is_database_file(path):
         raise HTTPException(404, 'File not found.')
     if existing and not path.is_file():
@@ -97,7 +139,7 @@ def history_files(*, include_raw=False):
         if not include_raw and is_raw_debug_file(item.name):
             continue
         try:
-            path = anchored_path(base, item.name)
+            path = _child_path(base, item.name)
         except HTTPException:
             continue
         if path.is_file() and not is_database_file(path, reserved):
@@ -147,10 +189,36 @@ def stored_history_path(value):
                         or (PROJECT_ROOT / path.parent).resolve() == base)
     if not valid_parent or '..' in path.parts:
         raise HTTPException(400, 'Invalid history file path.')
-    candidate = anchored_path(base, path.name)
-    if is_database_file(candidate):
+    candidate = _child_path(base, path.name)
+    if is_raw_debug_file(candidate.name) or is_database_file(candidate):
         raise HTTPException(400, 'Invalid history file path.')
     return candidate
+
+
+_OFFICE_BYTES = 256 * 1024 * 1024
+_OFFICE_PARTS = 4096
+
+
+def validate_office_archive(source, extension):
+    """Bound the package before the Office libraries materialize XML or shared strings."""
+    member = 'word/document.xml' if extension == '.docx' else 'xl/workbook.xml'
+    try:
+        with ZipFile(source) as archive:
+            archive.getinfo('[Content_Types].xml')
+            archive.getinfo(member)
+            parts = archive.infolist()
+            if (len(parts) > _OFFICE_PARTS or sum(item.file_size for item in parts) > _OFFICE_BYTES
+                    or any(item.file_size > _OFFICE_BYTES // 2 for item in parts)):
+                raise HTTPException(413, 'The expanded Office document exceeds the safety limit.')
+            names = set()
+            for item in parts:
+                name = item.orig_filename
+                if (item.flag_bits & 1 or not name or name.startswith('/') or '\\' in name
+                        or ':' in name or '\x00' in name or '..' in name.split('/') or name in names):
+                    raise ValueError
+                names.add(name)
+    except (BadZipFile, KeyError, UnicodeError, ValueError, NotImplementedError):
+        raise HTTPException(415, 'The file contents do not match the Office document type.') from None
 
 
 def validate_upload(upload, allowed=SOURCE_TYPES):
@@ -171,13 +239,7 @@ def validate_upload(upload, allowed=SOURCE_TYPES):
     try:
         header = stream.read(1024)
         if ext in TEMPLATE_TYPES:
-            member = 'word/document.xml' if ext == '.docx' else 'xl/workbook.xml'
-            try:
-                with ZipFile(stream) as archive:
-                    archive.getinfo('[Content_Types].xml')
-                    archive.getinfo(member)
-            except (BadZipFile, KeyError, UnicodeError, ValueError):
-                raise HTTPException(415, 'The file contents do not match the Office document type.') from None
+            validate_office_archive(stream, ext)
         elif ext == '.pdf':
             if not header.startswith(b'%PDF-'):
                 raise HTTPException(415, 'The file contents do not match the PDF format.')

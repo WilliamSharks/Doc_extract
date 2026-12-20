@@ -4054,6 +4054,81 @@ test('first paged check binds active rules on an edit-only save and never sends 
   assert.equal(p.evaluate('currentResults[0].result.revision.rules_key'),key);
 });
 
+test('cross-file summary posts only saved versions, pages matches and locates both rows without losing drafts', async () => {
+  const p = await serverPreview(['one','two']);
+  await p.reply('/task/one/result',pagedRows());
+  await p.reply('/task/two/result',pagedRows(0,{version:3}));
+  assert.equal(p.requests.length,0);
+  await p.click('resultPageEdit');
+  typePageValue(p,1,'Name','local only');
+  await p.click('resultPageDuplicates');
+  assert.deepEqual(JSON.parse(p.requests[0].body),{items:[{task_id:'one',version:2},{task_id:'two',version:3}],offset:0,limit:10});
+  const match = {task_id:'two',row:304,match_task_id:'one',match_row:1};
+  const page = {offset:0,limit:10,files:2,skipped:0,total:11,rows:Array(10).fill(match)};
+  await p.reply('/results/duplicates',page);
+  assert.match(p.field('duplicateCounts').textContent,/11 duplicate rows/);
+  await p.click('duplicateNext');
+  assert.equal(JSON.parse(p.requests[0].body).offset,10);
+  await p.reply('/results/duplicates',{...page,offset:10,rows:[match]});
+  assert.equal(p.field('duplicateRange').textContent,'11–11 / 11');
+  await p.select('languageSelect','zh');
+  assert.match(p.field('duplicateRows').innerHTML,/第 305 行.*首次出现于.*第 2 行/);
+  p.field('duplicateRows').dataset={side:'copy',pair:'0'};
+  await p.click('duplicateRows');
+  assert.deepEqual(Object.fromEntries(p.requests[0].searchParams),{offset:'300',limit:'10',version:'3'});
+  await p.reply('/task/two/result/page',pagedRows(300,{version:3}));
+  assert.match(p.grid(),/data-located="1".*City 304/);
+  p.field('duplicateRows').dataset={side:'first',pair:'0'};
+  await p.click('duplicateRows');
+  await tick();
+  assert.match(p.grid(),/data-located="1".*local only/);
+  assert.equal(p.requests.length,0);
+  await p.click('resultPageSave');
+  assert.equal(JSON.parse(p.requests[0].body).items[0].changes[0].value,'local only');
+  await p.reply('/results/revisions',{items:[{task_id:'one',revision:{version:3,rules_key:'',confirmed:[],pending:[1]}}]});
+  assert.ok(p.field('duplicatePanel').classes.has('hidden'));
+});
+
+test('duplicate lookup rejects invalid coordinates, ignores obsolete responses and points to the changed file', async () => {
+  const p = await serverPreview(['one','two']);
+  await p.reply('/task/one/result',pagedRows());
+  await p.reply('/task/two/result',pagedRows());
+  await p.click('resultPageDuplicates');
+  await p.click('resultPageDuplicates');
+  const page = {offset:0,limit:10,files:2,skipped:0,total:1,rows:[{task_id:'two',row:305,match_task_id:'one',match_row:0}]};
+  await p.reply('/results/duplicates',page);
+  assert.ok(p.field('duplicatePanel').classes.has('hidden'));
+  await p.click('resultPageDuplicates');
+  await p.reply('/results/duplicates',page);
+  assert.match(p.field('duplicateStatus').textContent,/Incomplete result page/);
+  assert.equal(p.field('duplicateRows').innerHTML,'');
+  await p.click('duplicateRefresh');
+  await p.reply('/results/duplicates',Object.assign(new Error('changed'),{status:409,staleIndex:1}));
+  assert.equal(p.field('resultPageFile').value,'1');
+  assert.match(p.field('resultPageStatus').textContent,/changed on the server/);
+  assert.ok(p.field('duplicatePanel').classes.has('hidden'));
+  assert.equal(p.requests.length,0);
+});
+
+test('API failure notices suppress raw server pages, paths and credentials in both languages', async () => {
+  const p = await openPage('http://localhost/');
+  const win = p.evaluate('window');
+  for (const text of ['Traceback (most recent call last) ...', JSON.stringify({detail:'Failed on C:\\private\\x.txt'}),
+    JSON.stringify({detail:{message:'Bearer secret'}}), JSON.stringify({detail:'Failure in /home/private/test'})]) {
+    win.apiFetch = async () => ({ok:false,status:500,text:async()=>text});
+    const e = await p.evaluate('apiJson("/storage/cleanup").catch(error => error)');
+    win.cause = e;
+    assert.doesNotMatch(e.message,/Traceback|private|secret/);
+    for (const language of ['en','zh']) {
+      await p.select('languageSelect',language);
+      assert.match(p.evaluate('ui.text(ui.reason(cause))'),language === 'zh' ? /请求失败/ : /Request failed/);
+    }
+  }
+  assert.equal(p.evaluate('downloadUrlLooksLikeKind("/download/file%23%25.xlsx","xlsx")'),true);
+  assert.equal(p.evaluate('downloadUrlLooksLikeKind("/download/broken%.xlsx","xlsx")'),false);
+  assert.equal(p.evaluate('downloadUrlLooksLikeKind("https://other.invalid/file.xlsx","xlsx")'),false);
+});
+
 test('server messages and location labels switch between English and Chinese', async () => {
   const page = await openPage('http://localhost/');
   const message = 'ui.text("Task not found.")';

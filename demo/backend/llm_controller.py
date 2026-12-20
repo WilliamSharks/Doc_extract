@@ -745,7 +745,7 @@ def _run_chunk(deadline, stopped, *args):
 
 
 def analyze_document(file_path, engine="DeepSeek", user_requirement="请提取文档的核心关键信息"):
-    print(f"1. Reading file: {file_path}")
+    print("1. Reading file...")
     document_text = extract_all_text(file_path)
     if document_text.startswith(READ_ERROR):
         raise RuntimeError(document_text)
@@ -760,8 +760,8 @@ def analyze_document(file_path, engine="DeepSeek", user_requirement="请提取�
             with ProcessPoolExecutor(max_workers=max(1, PARA_CPU_WORKERS)) as pool:
                 future = pool.submit(_prepare_chunks, document_text)
                 chunks = future.result()
-        except Exception as e:
-            print(f"Warning: Parallel preprocessing failed ({e}). Using a single process.")
+        except Exception:
+            print("Warning: Parallel preprocessing failed. Using a single process.")
             chunks = _prepare_chunks(document_text)
     else:
         chunks = _prepare_chunks(document_text)

@@ -3,13 +3,13 @@
 from backend.llm_gateway import resolve_backend_engine as _a23_resolve_backend_engine, task_error_message
 
 from fastapi import UploadFile as excel_UploadFile, File as excel_File, Form as excel_Form, Depends as excel_Depends, HTTPException as excel_HTTPException, BackgroundTasks as excel_BackgroundTasks
-from backend.api_security import create_app
+from backend.api_security import checked_task_ids, create_app, validate_save
 from backend import file_storage as storage
 from backend.template_matching import apply_mapping, align_rows, detail_rows, is_blank, mapping_preview, match_headers, restore_measures
 from backend.parser import (
     DocumentReadError, TEXT_EXTENSIONS, read_docx_file, read_text_file, require_document_text, word_row_values,
 )
-from backend.llm_gateway import public_task_result, redact_model_text, task_result_json
+from backend.llm_gateway import public_task_result, redact_model_text, task_result_json, task_status_response
 from backend.model_endpoint import MODEL_MAX_RETRIES, model_http_client, ModelRequestError, model_request_errors, model_request_timeout, validate_base_url
 from fastapi.responses import FileResponse as excel_FileResponse, Response as excel_Response
 from sqlalchemy.orm import Session as excel_Session
@@ -1183,7 +1183,15 @@ def excel_apply_table_format_instructions_to_workbook(wb, user_requirement: str=
     return {'applied': True, 'applied_cells': applied_cells, 'auto_fit': bool(config.get('auto_fit')), 'auto_fit_result': auto_fit_result, 'rules': config.get('rules', [])}
 
 def excel_save_dataframe_to_excel_with_format(df: excel_pd.DataFrame, output_path: str, user_requirement: str='', format_config: excel_Dict[str, excel_Any]=None) -> excel_Dict[str, excel_Any]:
-    with excel_pd.ExcelWriter(output_path, engine='openpyxl') as writer:
+    from backend.excel_template import _validate_value
+    from backend.result_exports import atomic_output
+
+    for name in df.columns:
+        _validate_value(name)
+    for row in df.itertuples(index=False, name=None):
+        for value in row:
+            _validate_value(str(value) if isinstance(value, (list, dict)) else value)
+    with atomic_output(output_path) as stream, excel_pd.ExcelWriter(stream, engine='openpyxl') as writer:
         df.to_excel(writer, index=False)
         wb = writer.book
         # Result exports contain data only. A leading "=" in a corrected
@@ -2398,6 +2406,7 @@ def _write_template_records(ws, records, engine_name, mapping=None):
 
 def excel_autofill_excel_flex(template_path: str, output_path: str, payload: dict, engine_name: str,
                               *, mapping=None, sheet_name='') -> dict:
+    from backend.result_exports import atomic_output
     wb = excel_open_template_workbook(template_path)
     try:
         ws = _template_worksheet(wb, sheet_name)
@@ -2408,9 +2417,9 @@ def excel_autofill_excel_flex(template_path: str, output_path: str, payload: dic
             format_config=payload.get('format_instructions'), header_row_index=diagnostics['template_header_row_index'],
             sheet_name=ws.title)
         try:
-            wb.save(output_path)
+            with atomic_output(output_path) as stream:
+                wb.save(stream)
         except Exception as exc:
-            excel_safe_remove_file(output_path)
             raise excel_HTTPException(500, 'The filled workbook could not be saved. Check disk space and try again.') from exc
         return diagnostics
     finally:
@@ -2718,42 +2727,24 @@ async def excel_get_task_result(task_id: str, db: excel_Session=excel_Depends(ex
     task = result_revisions.load_result(db, task_id, original=original)
     if not task:
         raise excel_HTTPException(status_code=404, detail='Task not found.')
-    if task.status == 'queued':
-        return {'status': 'queued', 'message': 'Waiting for a parsing slot.'}
-    if task.status in ['uploaded', 'processing']:
-        return {'status': 'processing', 'message': 'The model is processing the document. Please wait...'}
-    elif task.status == 'timed_out':
-        return {'status': task.status, 'message': storage.TASK_TIMEOUT_MESSAGE,
-                'details': public_task_result(task.result_json, error=True)}
-    elif task.status in ('error', 'interrupted'):
-        message = 'The service stopped before processing finished. Retry extraction.' if task.status == 'interrupted' else 'Parsing failed'
-        return {'status': task.status, 'message': message, 'details': public_task_result(task.result_json, error=True)}
-    elif task.status == excel_CANCELLED_STATUS:
-        try:
-            result_data = excel_json.loads(public_task_result(task.result_json))
-        except (ValueError, TypeError, RecursionError):
-            result_data = None
-        if not isinstance(result_data, dict):
-            result_data = {}
-        result_data['status'] = excel_CANCELLED_STATUS
-        result_data.setdefault('cancelled', True)
-        result_data.setdefault('message', 'Task stopped by the user.')
-        return result_data
-    else:
-        try:
-            result_data = excel_json.loads(public_task_result(task.result_json))
-        except (ValueError, TypeError, RecursionError):
-            result_data = None
-        if not isinstance(result_data, dict) or not result_data:
-            message = 'The saved result is missing or damaged. Retry extraction for this file.'
-            return {'status': 'error', 'message': message, 'details': excel_json.dumps({'error': message})}
-        excel_cleanup_uploaded_files_by_task_id(task_id, db=db)
-        result_data['status'] = task.status
-        result_revisions.attach(result_data, task)
-        return result_data
+    response = task_status_response(task.status, task.result_json)
+    if response is not None:
+        return response
+    try:
+        result_data = excel_json.loads(public_task_result(task.result_json))
+    except (ValueError, TypeError, RecursionError):
+        result_data = None
+    if not isinstance(result_data, dict) or not result_data:
+        message = 'The saved result is missing or damaged. Retry extraction for this file.'
+        return {'status': 'error', 'message': message, 'details': excel_json.dumps({'error': message})}
+    excel_cleanup_uploaded_files_by_task_id(task_id, db=db)
+    result_data['status'] = task.status
+    result_revisions.attach(result_data, task)
+    return result_data
 
 @excel_app.post('/save')
 async def excel_save_result(data: dict, db: excel_Session=excel_Depends(excel_get_db)):
+    validate_save(data)
     task_id = data.get('task_id')
     task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
     if not task:
@@ -2772,6 +2763,7 @@ async def excel_save_batch_result_deprecated():
 
 @excel_app.post('/batch/save')
 async def excel_save_batch_aggregate(data: dict, db: excel_Session=excel_Depends(excel_get_db)):
+    validate_save(data, batch=True)
     batch_id = str(data.get('batch_id', '')).strip()
     task_ids = data.get('task_ids', [])
     if not batch_id:
@@ -2787,10 +2779,11 @@ async def excel_save_batch_aggregate(data: dict, db: excel_Session=excel_Depends
 
 @excel_app.get('/export/excel')
 async def excel_export_excel(task_id: str, db: excel_Session=excel_Depends(excel_get_db)):
+    from backend.result_exports import DOWNLOAD_HEADERS
     task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
-    if not task or not task.result_json:
+    if not task or task.status not in ('parsed', 'completed') or not task.result_json:
         raise excel_HTTPException(status_code=404, detail='Task not found or no data available for export.')
-    saved_data = excel_json.loads(task.result_json)
+    saved_data = excel_template_record(task_id, db)
     if saved_data.get('mode') == 'rows':
         rows = detail_rows(excel_get_full_rows_or_error(saved_data))
         if rows is None:
@@ -2800,14 +2793,19 @@ async def excel_export_excel(task_id: str, db: excel_Session=excel_Depends(excel
                 for name, value in row.items():
                     if isinstance(value, dict) and 'value' in value:
                         row[name] = value['value']
-        df = excel_pd.DataFrame(rows)
+        columns = saved_data.get('columns') or saved_data.get('template_headers') or None
+        if columns is not None and (not isinstance(columns, list) or not all(isinstance(c, str) for c in columns)):
+            raise excel_HTTPException(409, 'The saved result is missing or damaged. Retry extraction for this file.')
+        df = excel_pd.DataFrame(rows, columns=columns)
     else:
         fields = saved_data.get('fields', {})
+        if not isinstance(fields, dict):
+            raise excel_HTTPException(409, 'The saved result is missing or damaged. Retry extraction for this file.')
         flat_data = {key: info.get('value', '') if isinstance(info, dict) else info for key, info in fields.items()}
         df = excel_pd.DataFrame([flat_data])
     output_path = str(storage.history_path(f'Smart_Extraction_Results_{task_id}.xlsx'))
     excel_save_dataframe_to_excel_with_format(df, output_path, user_requirement=str(saved_data.get('user_requirement', '') or ''), format_config=saved_data.get('format_instructions'))
-    return excel_FileResponse(output_path, filename=excel_os.path.basename(output_path))
+    return excel_FileResponse(output_path, filename=excel_os.path.basename(output_path), headers=DOWNLOAD_HEADERS)
 
 @excel_app.get('/export/excel/batch')
 async def excel_batch_export_excel(batch_id: str, db: excel_Session=excel_Depends(excel_get_db)):
@@ -2826,9 +2824,12 @@ async def excel_batch_export_excel(batch_id: str, db: excel_Session=excel_Depend
         raise excel_HTTPException(409, damaged)
     if saved_data.get('mode') == 'rows':
         rows = saved_data.get('rows', [])
-        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        if not isinstance(rows, list):
             raise excel_HTTPException(409, damaged)
-        df = excel_pd.DataFrame(excel_get_full_rows_or_error(saved_data))
+        records = detail_rows(excel_get_full_rows_or_error(saved_data))
+        if records is None:
+            raise excel_HTTPException(409, damaged)
+        df = excel_pd.DataFrame(records)
     else:
         fields = saved_data.get('fields', {})
         if not isinstance(fields, dict):
@@ -2870,6 +2871,7 @@ def excel_fill_single_template(task_id, template_file, db, mapping=None, *, shee
 
 
 def _save_filled_template(payload, template_file, task_id='', *, mapping=None, sheet_name=''):
+    from backend.result_exports import download_url
     name = storage.safe_filename(template_file.filename)
     token = excel_uuid.uuid4().hex[:12]
     filename = f'{task_id}_Filled_{token}_{name}' if task_id else f'Combined_Results_{token}_{name}'
@@ -2879,7 +2881,7 @@ def _save_filled_template(payload, template_file, task_id='', *, mapping=None, s
                                        mapping=mapping, sheet_name=sheet_name)
     summary = {key: result.get(key, 0) for key in ('written_rows', 'skipped_rows', 'incomplete_rows', 'protected_cells')}
     summary['missing_fields'] = result.get('missing_fields', [])
-    response = {'message': 'Template filled successfully.', 'download_url': f'/download/{filename}',
+    response = {'message': 'Template filled successfully.', 'download_url': download_url(filename),
                 'sheet_name': result['target_sheet_name'], 'fill_summary': summary}
     if not task_id:
         response['skipped_tasks'] = result['skipped_tasks']
@@ -2887,14 +2889,15 @@ def _save_filled_template(payload, template_file, task_id='', *, mapping=None, s
 
 @excel_app.post('/autofill/batch')
 async def excel_batch_auto_fill_template(task_ids: str=excel_Form(...), template_file: excel_UploadFile=excel_File(...), db: excel_Session=excel_Depends(excel_get_db)):
-    id_list = [t.strip() for t in task_ids.split(',') if t.strip()]
+    storage.validate_upload(template_file, {'.xlsx'})
+    id_list = checked_task_ids(list(dict.fromkeys(t.strip() for t in task_ids.split(',') if t.strip())))
     if not id_list:
         raise excel_HTTPException(status_code=400, detail='No task IDs provided.')
     task_results = []
     for t_id in id_list:
         task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == t_id).first()
-        if task and task.result_json:
-            task_results.append(excel_json.loads(task.result_json))
+        if task and task.status in {'parsed', 'completed'} and task.result_json:
+            task_results.append(excel_template_record(t_id, db))
     if not task_results:
         raise excel_HTTPException(status_code=404, detail='No valid extracted data found.')
     return excel_fill_batch_template(task_results, template_file)
@@ -2910,12 +2913,10 @@ async def excel_favicon():
     return excel_Response(status_code=204)
 
 @excel_app.post('/test_file/retain_success')
-@excel_app.get('/test_file/retain_success')
 async def excel_retain_success_test_files(db: excel_Session=excel_Depends(excel_get_db)):
     return excel_retain_success_history_files(db=db)
 
 @excel_app.post('/test_file/cleanup_uploaded')
-@excel_app.get('/test_file/cleanup_uploaded')
 async def excel_cleanup_uploaded_test_files(db: excel_Session=excel_Depends(excel_get_db)):
     return excel_retain_success_history_files(db=db)
 

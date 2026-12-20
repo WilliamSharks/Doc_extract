@@ -1,7 +1,9 @@
 from backend.file_storage import history_dir, history_path
+from backend.excel_template import write_value
+from backend.result_exports import atomic_output
 import json
 
-import pandas as pd
+from openpyxl import Workbook
 
 
 DEFAULT_OUTPUT_DIR = history_dir()
@@ -17,10 +19,18 @@ def save_json_to_excel(llm_json_string, output_filename="Extraction_Results.xlsx
             return None, "No valid JSON data found."
 
         data_dict = json.loads(text[start_idx:end_idx])
-        df = pd.DataFrame([data_dict])
-
         output_path = history_path(output_filename)
-        df.to_excel(output_path, index=False)
+        if not isinstance(data_dict, dict) or output_path.suffix.lower() != ".xlsx" or len(data_dict) > 16384:
+            return None, "Excel conversion failed."
+        workbook = Workbook()
+        try:
+            for column, (name, value) in enumerate(data_dict.items(), 1):
+                write_value(workbook.active.cell(1, column), name)
+                write_value(workbook.active.cell(2, column), str(value) if isinstance(value, (list, dict)) else value)
+            with atomic_output(output_path) as stream:
+                workbook.save(stream)
+        finally:
+            workbook.close()
         return str(output_path), "Success"
-    except Exception as exc:
-        return None, f"Excel conversion failed: {exc}"
+    except Exception:
+        return None, "Excel conversion failed."

@@ -1,11 +1,44 @@
 """Stream only the selected table values, without task or document metadata."""
 import csv
+from contextlib import contextmanager
 from io import StringIO
 import json
 import math
-import re
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+import unicodedata
+from urllib.parse import quote
 
+from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
+
+
+SAVE_ERROR = "Could not save the output file. Check disk space and try again."
+DOWNLOAD_HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+
+
+def download_url(filename):
+    """Encode a single history filename, including literal # and % characters."""
+    return "/download/" + quote(filename, safe="")
+
+
+@contextmanager
+def atomic_output(path):
+    """Close the private temporary file before publishing a complete Office document."""
+    target = Path(path)
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w+b", dir=target.parent, prefix=".a23-write-", delete=False) as stream:
+            temporary = Path(stream.name)
+            yield stream
+        os.replace(temporary, target)
+        temporary = None
+    except OSError:
+        raise HTTPException(500, SAVE_ERROR) from None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def _json(value):
@@ -24,16 +57,20 @@ def invalid_value(value):
     return False
 
 
-# Spreadsheet readers may discard leading spaces, format marks or a BOM.
-# Protect strings including labels, while keeping native negative numbers numeric.
-_FORMULA = re.compile(r"^[\s\ufeff\u200b-\u200f\u2060]*[=+\-@＝＋－＠\t\r\n]")
-
-
 def _csv_cell(value):
     if isinstance(value, (list, dict)):
         return _json(value)
-    if isinstance(value, str) and _FORMULA.match(value):
-        return "'" + value
+    # Inspect just the leading marks. Preserve both the original spelling and
+    # native numbers, including negatives, when writing the CSV field.
+    if isinstance(value, str):
+        for char in value:
+            if char in "\t\r\n":
+                return "'" + value
+            if char.isspace() or unicodedata.category(char) in {"Cc", "Cf"}:
+                continue
+            if unicodedata.normalize("NFKC", char) in {"=", "+", "-", "@", "−"}:
+                return "'" + value
+            break
     return value
 
 
@@ -73,6 +110,5 @@ def download(output, columns, tables, headers):
     return StreamingResponse(_chunks(output, columns, tables), media_type=media_type, headers={
         **headers,
         "Content-Disposition": f'attachment; filename="Extraction_Results.{output}"',
-        "Cache-Control": "private, no-store",
-        "X-Content-Type-Options": "nosniff",
+        **DOWNLOAD_HEADERS,
     })

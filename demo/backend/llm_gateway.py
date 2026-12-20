@@ -49,25 +49,99 @@ def redact_model_text(text: str, config: dict) -> str:
     return text
 
 
+_PARSE_FAILED = "Parsing failed. Check the document and model settings."
+# Only fixed, user-facing diagnostics may cross the task boundary. In particular,
+# saved errors predate the current parser and may contain paths or provider bodies.
+_TASK_MESSAGES = frozenset({
+    "Could not decode the text file. Save it as UTF-8 and upload it again.",
+    "Could not read the Excel workbook. Check the file and upload it again.",
+    "Could not read the Excel template. Check the file and upload it again.",
+    "The selected worksheet was not found in the Excel template. Select a worksheet and try again.",
+    "The Excel workbook contains too many merged cells. Unmerge large ranges and upload it again.",
+    "No readable data rows found in the Excel workbook. Check the headers and data, then upload it again.",
+    "Could not read the Office document. Check the file and upload it again.",
+    "Could not read the Word document. Check the file and upload it again.",
+    "The Word document has no readable content.",
+    "Could not read the PDF. Check that it is valid and not password-protected, then upload it again.",
+    "No readable text or tables found in the PDF. Run OCR on scanned pages and upload it again.",
+    "Could not read the source file. Check the file and upload it again.",
+    "No readable text found. Upload a document with selectable text.",
+    "Unsupported file format.",
+    "The model service request timed out.",
+    "The model service request failed.",
+    "The model service did not return a valid reply.",
+    "The model returned an empty string.",
+    "The model returned no data.",
+    "The model returned invalid JSON twice. Try a more specific instruction.",
+    "Could not parse JSON from the model response.",
+    "Expected a JSON object or array.",
+    "Expected field data.",
+    "Expected row data.",
+    "The cloud API key is missing.",
+    "The model name is missing.",
+    "No model name configured.",
+    "The model service URL is missing.",
+    "The model service URL is invalid or the host is not allowed.",
+    "The primary parser failed and LangChain is unavailable.",
+    "The primary parser failed and no API key is configured for LangChain.",
+    "Parsing failed. Model settings are unavailable.",
+    "The parser stopped unexpectedly. Retry extraction.",
+    "Could not start the parser. Retry later.",
+    "Daily model request budget reached.",
+    "Daily model token budget reached.",
+    "Invalid daily model budget configuration.",
+    "Could not check model usage. Check the database.",
+    "Could not record model usage. Check the database.",
+})
+
+
+def _public_error(value):
+    if isinstance(value, str) and len(value) <= 256:
+        value = value.removeprefix("[Document read error] ")
+        if (value in _TASK_MESSAGES or re.fullmatch(r"Model service request failed \(HTTP [1-5][0-9]{2}\)\.", value)
+                or re.fullmatch(r"Model request timed out for chunk [1-9][0-9]{0,5}\.", value)):
+            return value
+    return _PARSE_FAILED
+
+
 def task_error_message(exc, engine):
-    try:
-        return redact_model_text(str(exc), model_kwargs_from_engine(engine))
-    except (ValueError, OSError, RuntimeError):
-        return "Parsing failed. Model settings are unavailable."
+    # Keep the worker signature, but never need credentials to sanitize failures.
+    return _public_error(str(exc))
 
 
 def public_task_result(raw, *, error=False):
-    text = redact_model_text(raw or "{}", {})
-    if error:
-        try:
-            details = json.loads(text)
-        except ValueError:
-            details = None
-        # Older workers stored upstream error bodies and raw previews together. Keep the
-        # original record available locally without serving those diagnostics to clients.
-        if not isinstance(details, dict) or "raw_preview" in details:
-            return json.dumps({"error": "Parsing failed"}, ensure_ascii=False)
-    return text
+    if not error:
+        return redact_model_text(raw or "{}", {})
+    from backend.file_storage import classify_error
+
+    try:
+        details = json.loads(raw) if isinstance(raw, str) and len(raw) <= 65536 else None
+    except (ValueError, RecursionError):
+        details = None
+    if not isinstance(details, dict):
+        details = {}
+    safe = {"error": _public_error(details.get("error")), "error_category": classify_error(details)}
+    if details.get("error_stage") == "background_parse":
+        safe["error_stage"] = "background_parse"
+    return json.dumps(safe)
+
+
+def task_status_response(status, raw):
+    """Only parsed and completed tasks may return their document payload."""
+    if status in ("parsed", "completed"):
+        return None
+    if status == "queued":
+        return {"status": "queued", "message": "Waiting for a parsing slot."}
+    if status in ("uploaded", "processing"):
+        return {"status": "processing", "message": "The model is processing the document. Please wait..."}
+    if status == "cancelled":
+        return {"status": "cancelled", "cancelled": True, "message": "Task stopped by the user."}
+    if status in ("timed_out", "interrupted"):
+        from backend.file_storage import TASK_TIMEOUT_MESSAGE
+        message = (TASK_TIMEOUT_MESSAGE if status == "timed_out" else
+                   "The service stopped before processing finished. Retry extraction.")
+        return {"status": status, "message": message, "details": json.dumps({"code": status, "error": message})}
+    return {"status": "error", "message": "Parsing failed", "details": public_task_result(raw, error=True)}
 
 
 def task_result_json(result, engine):
@@ -288,8 +362,12 @@ def decode_llm_config(engine_name: Any) -> Dict[str, Any] | None:
         return None
     encoded = text_value[len(LLM_CONFIG_PREFIX):].strip()
     try:
+        from backend.api_security import JsonDepth
+        if len(encoded) > 65536:
+            raise ValueError
         padding = "=" * (-len(encoded) % 4)
         raw = base64.urlsafe_b64decode((encoded + padding).encode("ascii"))
+        JsonDepth().feed(raw)
         parsed = json.loads(raw.decode("utf-8"))
         if isinstance(parsed, dict) and parsed:
             return parsed

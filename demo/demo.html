@@ -644,7 +644,8 @@
     #resultPageGrid [data-edited="1"] { background: #fff1d7; box-shadow: inset 3px 0 #b96311; }
     #resultPageGrid [data-page-cell]:focus { outline: 2px solid var(--accent); outline-offset:-2px; }
     #resultPageChanges { font-size: 13px; color: #894300; }
-    #pageReviewPanel { padding: 12px; background: #f5f9fd; border: 1px solid var(--line); border-radius: 8px; margin: 10px 0; }
+    #pageReviewPanel, #duplicatePanel { padding: 12px; background: #f5f9fd; border: 1px solid var(--line); border-radius: 8px; margin: 10px 0; }
+    #duplicateRows button { overflow-wrap: anywhere; white-space: normal; max-width: 100%; }
     #pageReviewRows { max-height: 255px; overflow: auto; }
     #pageReviewRows .quality-line { margin: 0; padding: 7px 0; border-top: 1px solid var(--line); }
     #pageReviewRows .quality-line > span { flex: 1 1 220px; overflow-wrap: anywhere; }
@@ -3278,6 +3279,7 @@
                 <span data-zh="分页结果">Paged results</span>
                 <button class="btn primary" type="button" id="resultPageEdit" data-zh="按页编辑">Edit by page</button>
                 <button class="btn" type="button" id="resultPageReview" aria-expanded="false" aria-controls="pageReviewPanel" data-zh="分页复核">Review by page</button>
+                <button class="btn hidden" type="button" id="resultPageDuplicates" aria-expanded="false" aria-controls="duplicatePanel" data-zh="跨文件查重">Check across files</button>
                 <button class="btn primary hidden" type="button" id="resultPageSave" data-zh="保存所有页的修改">Save changes across pages</button>
                 <button class="btn" type="button" id="resultPageExport" data-zh="导出完整结果">Export full results</button>
                 <button class="btn" type="button" id="resultPageCompare" aria-expanded="false" aria-controls="revisionDiffPanel" data-zh="对比已保存版本">Compare saved versions</button>
@@ -3306,6 +3308,21 @@
                 <button class="btn hidden" type="button" id="resultPageRetry" data-zh="重试">Retry</button>
               </div>
               <p id="resultPageDraft" class="hidden" data-zh="当前结果有本机草稿。点击“按页编辑”可恢复或丢弃分页草稿。包含完整复核清单的草稿需加载完整结果。">Choose Edit by page to restore or discard page drafts. Load full results for drafts with complete review lists.</p>
+              <section class="hidden" id="duplicatePanel" aria-labelledby="duplicateTitle">
+                <div class="quality-line">
+                  <strong id="duplicateTitle" data-zh="跨文件重复行">Duplicate rows across files</strong>
+                  <button class="btn" type="button" id="duplicateRefresh" data-zh="重新检查">Recheck</button>
+                  <span id="duplicateCounts"></span>
+                </div>
+                <p data-zh="仅比较已保存版本中列名一致的非空明细行。未保存的改动不参与查重。点击文件和行号可定位重复行或首次出现的位置。">Checks nonempty rows with matching column names in saved versions only. Unsaved edits are excluded. Select a file and row to jump to a duplicate or its first occurrence.</p>
+                <div role="status" id="duplicateStatus"></div>
+                <div id="duplicateRows"></div>
+                <div class="quality-line">
+                  <button class="btn" type="button" id="duplicatePrev" data-zh="上一页">Previous</button>
+                  <span id="duplicateRange"></span>
+                  <button class="btn" type="button" id="duplicateNext" data-zh="下一页">Next</button>
+                </div>
+              </section>
               <section class="hidden" id="pageReviewPanel" aria-labelledby="pageReviewTitle">
                 <div class="quality-line">
                   <strong id="pageReviewTitle" data-zh="当前文件复核">Review current file</strong>
@@ -3324,7 +3341,7 @@
                   </select>
                   <button type="button" class="btn" id="pageReviewRefresh" data-zh="重新检查">Recheck</button>
                 </div>
-                <p data-zh="按当前文件检查，包含未保存的修改。检查不会保存结果或调用模型。跨文件查重请加载完整结果。">Checks include unsaved edits in this file. They do not save results or call a model. Load full results to check duplicates across files.</p>
+                <p data-zh="按当前文件检查，包含未保存的修改。检查不会保存结果或调用模型。">Checks include unsaved edits in this file. They do not save results or call a model.</p>
                 <div id="pageReviewStatus" role="status"></div>
                 <div class="quality-line">
                   <span id="pageReviewCounts" role="status"></span>
@@ -3339,7 +3356,7 @@
               <div id="resultPageScroll" tabindex="0">
                 <div id="resultPageGrid" role="table" aria-label="Current page" data-zh-aria-label="当前页数据"></div>
               </div>
-              <p data-zh="橙色标记未保存的单元格。导出和模板填充使用全部已保存结果。跨文件复核、增删行列、AI 编辑和原文定位需加载完整结果。">Orange marks unsaved cells. Exports and templates use all saved results. Load full results for cross-file review, structural or AI edits and source lookup.</p>
+              <p data-zh="橙色标记未保存的单元格。导出和模板填充使用全部已保存结果。增删行列、AI 编辑和原文定位需加载完整结果。">Orange marks unsaved cells. Exports and templates use all saved results. Load full results for structural or AI edits and source lookup.</p>
             </section>
 
             <details id="businessPanel" class="quality-box">
@@ -4327,6 +4344,22 @@
         "读取结果分页失败，请稍后重试。": "Could not load the result page. Try again later.",
         "结果的行列结构已变化，无法安全合并。请保留本地草稿并检查最新结果。": "The result layout changed. Keep the local draft and check the latest result before merging.",
         "分页复核请求无效，请检查筛选条件和修改内容。": "Invalid result quality request.",
+        "跨文件查重请求无效，请选择 2 至 100 个不同的结果。": "Invalid duplicate check request. Select 2 to 100 different results.",
+        "跨文件查重请求过大，请减少所选文件。": "The duplicate check is too large. Select fewer results.",
+        "无法检查跨文件重复行，请稍后重试。": "Could not check duplicate rows. Try again later.",
+        "请求参数无效。": "Invalid request parameters.",
+        "任务 ID 过多，每次最多提交 1,000 个。": "Too many task IDs. Submit at most 1,000 at a time.",
+        "请求失败，请检查输入后重试。": "Request failed. Check your input and try again.",
+        "请求内容过大，请减少提交的数据。": "The request body exceeds the size limit.",
+        "JSON 格式有误或嵌套过深。": "Invalid or excessively nested JSON.",
+        "Office 文档解压后的内容超过安全限制。": "The expanded Office document exceeds the safety limit.",
+        "参考表格超过安全限制，请缩小范围。": "The reference table exceeds the safety limit.",
+        "参考样本设置无效。": "Invalid reference settings.",
+        "复核参数无效。": "Invalid review parameters.",
+        "表格过大，无法安全编辑。请缩小表格或直接导出。": "The table is too large to edit safely. Use a smaller table or export the file.",
+        "无法保存输出文件，请检查磁盘空间后重试。": "Could not save the output file. Check disk space and try again.",
+        "Excel 转换失败。": "Excel conversion failed.",
+        "请保持工作表行列数不变，以保留公式和合并单元格。": "Keep the worksheet dimensions unchanged to preserve formulas and merged cells.",
         "无法检查结果质量，请稍后重试。": "Could not check result quality. Try again later.",
         "业务规则无效，请核对规则集后重试。": "Invalid business rules. Check the rule set and try again.",
         "规则检查过于复杂，请减少正则表达式或简化写法。": "The rule check is too complex. Use fewer or simpler patterns.",
@@ -4796,6 +4829,9 @@
           return chineseMessages.has(detail) || /^AI request failed \(HTTP \d{3}\)\.$/.test(detail)
             ? detail : "AI table edit failed. Check the table and try again.";
         }
+        if (value.length > 1024 || /Traceback \(most recent call last\)|\b(?:bearer\s+\S+|api[_-]?key\s*[:=]|authorization\s*:)|(?:[a-z]:[\\/]|\\\\[^\\]|file:\/\/)|(?:^|[\s"'(])\/(?:[^/\s]+\/)+/i.test(value)) {
+          return "Request failed. Check your input and try again.";
+        }
         return value;
       }
 
@@ -5037,7 +5073,10 @@
           throw ui.error(warning.zh, warning.en);
         }
         const message = typeof detail === "string" ? detail : detail?.message;
-        if (message) throw ui.error(ui.chinese(message), ui.english(message));
+        if (typeof message === "string" && message) {
+          const safe = ui.reason(message);
+          throw ui.error(ui.chinese(safe), ui.english(safe));
+        }
         throw ui.error(`下载失败（HTTP ${response.status}）`, `Download failed (HTTP ${response.status})`);
       }
       const disposition = response.headers.get("Content-Disposition") || "";
@@ -5306,7 +5345,12 @@
     }
 
     function downloadUrlLooksLikeKind(downloadUrl, kind) {
-      const clean = decodeURIComponent(String(downloadUrl || "")).split("?")[0].split("#")[0].toLowerCase();
+      let clean;
+      try {
+        const url = new URL(downloadUrl, API_BASE);
+        if (url.origin !== API_BASE || url.username || url.password) return false;
+        clean = decodeURIComponent(url.pathname).toLowerCase();
+      } catch (_) { return false; }
       const normalized = String(kind || "").toLowerCase();
       if (normalized.startsWith("docx") || normalized === "word") return clean.endsWith(".docx");
       if (normalized === "xlsx" || normalized === "excel") return clean.endsWith(".xlsx");
@@ -5316,8 +5360,8 @@
     function assertDownloadUrlMatchesTemplate(downloadUrl, kind, templateFile) {
       if (!templateFile) return;
       if (!downloadUrlLooksLikeKind(downloadUrl, kind)) {
-        const filename = templateFile && templateFile.name ? templateFile.name : "未知模板";
-        throw ui.error(`输出模板是 ${filename}，按规则应输出 ${getExpectedOutputExtension(kind)}，但后端返回了：${downloadUrl || "空下载地址"}`, `Expected ${getExpectedOutputExtension(kind)} for ${templateFile?.name || "unknown template"}. Server returned: ${downloadUrl || "no download URL"}`);
+        const filename = templateFile.name || ui.choose("未知模板","unknown template");
+        throw ui.error(`${filename} 需要 ${getExpectedOutputExtension(kind)} 文件，下载地址无效。`, `Invalid download link. Expected ${getExpectedOutputExtension(kind)} for ${filename}.`);
       }
     }
 
@@ -7175,7 +7219,7 @@
         currentDocumentEdit.savedFilename = res.filename || "";
         currentDocumentEdit.savedDownloadUrl = res.download_url ? `${API_BASE}${res.download_url}` : "";
         if (currentDocumentEdit.savedDownloadUrl && !downloadUrlLooksLikeKind(currentDocumentEdit.savedDownloadUrl, expectedKind)) {
-          throw ui.error(`当前选择应输出为 ${expectedExtension}，但后端返回了：${currentDocumentEdit.savedDownloadUrl}`, `Expected ${expectedExtension}. Server returned: ${currentDocumentEdit.savedDownloadUrl}`);
+          throw ui.error(`下载地址无效，应输出 ${expectedExtension} 文件。`, `Invalid download link. Expected ${expectedExtension}.`);
         }
         if (currentDocumentEdit.savedDownloadUrl) {
           currentDownloadUrl = currentDocumentEdit.savedDownloadUrl;
@@ -8067,14 +8111,14 @@
       const res = await apiFetch(url, options);
       if (!res.ok) {
         const text = await res.text();
-        let message = text || ui.msg(`请求失败（HTTP ${res.status}）`, `Request failed (HTTP ${res.status})`);
+        let message = ui.msg(`请求失败（HTTP ${res.status}）`, `Request failed (HTTP ${res.status})`);
         try {
           const parsed = JSON.parse(text);
           if (parsed && typeof parsed.detail === "string") {
-            message = parsed.detail;
-          } else if (parsed?.detail?.message) {
+            message = ui.reason(parsed.detail);
+          } else if (typeof parsed?.detail?.message === "string") {
             const { message: reason, file_index: index, submitted, summary } = parsed.detail;
-            message = (summary && exportSummaryMessage(summary)) || reason;
+            message = (summary && exportSummaryMessage(summary)) || ui.reason(reason);
             if (Number.isInteger(index) && index > 0 && submitted === 0) {
               const file = options.body?.getAll?.("files")[index - 1];
               const label = file?.name || "#" + index;
@@ -8088,6 +8132,8 @@
         } catch (_) {}
         // Callers compare stable backend messages. Keep both languages for composed notices.
         const error = typeof message === "string" ? new Error(message) : ui.error(message.zh, message.en);
+        const stale = res.headers?.get?.("X-A23-Stale-Index");
+        if (res.status === 409 && /^[0-9]{1,2}$/.test(stale)) error.staleIndex = Number(stale);
         throw Object.assign(error, { status: res.status });
       }
       return res.json();
@@ -11687,6 +11733,7 @@
       let fieldRows = null, segmentSize = 0, segment = 0, visible = [], filtered = null;
       let editSequence = 0, layoutChanged = false;
       const pendingOrigins = new Set();
+      const crossFileRows = new Set();
       const fieldKey = (id, name) => JSON.stringify([id, name]);
 
       function badge(index, item) {
@@ -11723,8 +11770,10 @@
           ui.count(pending.size, "row") + " to review · " + confirmed + " confirmed");
         el("Notice").classList.toggle("hidden", !source.length);
         el("Notice").classList.toggle("pending", !!pending.size);
-        el("Summary").textContent = ui.choose("提取结果检查 · ", "Extraction checks · ") + counts;
-        el("Counts").textContent = counts;
+        const duplicates = crossFileRows.size ? ui.choose(" · 跨文件重复 " + crossFileRows.size + " 行",
+          " · " + ui.count(crossFileRows.size, "duplicate row") + " across files") : "";
+        el("Summary").textContent = ui.choose("提取结果检查 · ", "Extraction checks · ") + counts + duplicates;
+        el("Counts").textContent = counts + duplicates;
         if (segmentSize) tableRange();
         el("Panel").classList.toggle("hidden", !mounted);
         if (!mounted) {
@@ -11784,6 +11833,8 @@
         const reasons = general.issues(index).filter(issue => issue.code !== "date" || !dateOverrides.has(issue.column))
           .concat(business.issues(index));
         const manual = edited || !!prior?.manual;
+        if (reasons.some(issue => issue.code === "duplicate" && issue.matchTaskId !== taskId)) crossFileRows.add(index);
+        else crossFileRows.delete(index);
         const old = prior || (manual ? {} : null);
         if (!reasons.length && !old) return;
         const signature = JSON.stringify([schema.map(({name}) => [name, String(data[name] ?? "")]), reasons]);
@@ -11813,6 +11864,7 @@
         business = businessRules.create(records, rules);
         pending.clear();
         entries.clear();
+        crossFileRows.clear();
         pendingOrigins.clear();
         records.forEach((_, index) => updateEntry(index, previous.get(index)));
         paint();
@@ -11835,7 +11887,7 @@
         el("TablePager").classList.add("hidden");
         source = rows = baseline = bodyRows = [];
         general = business = null;
-        for (const map of [entries, pending, pendingOrigins, files, known, initial, taskData, traceRows, edits]) map.clear();
+        for (const map of [entries, pending, pendingOrigins, crossFileRows, files, known, initial, taskData, traceRows, edits]) map.clear();
         mounted = template = el("Only").checked = false;
         page = 0;
         resultRevisions.clear();
@@ -13958,6 +14010,121 @@
       }
       // The finding list and value grid have independent offsets. Only Locate
       // requests a missing value window. All row numbers are task-local.
+      // This view reads only saved versions. A file change keeps the same summary,
+      // while saving, receiving a new version or leaving the run invalidates it.
+      const duplicates = (() => {
+        const field = key => document.getElementById("duplicate" + key);
+        const valid = (v,s) => current(v) && !!s && v.duplicates === s;
+        function close(v) {
+          v.duplicates = null;
+          el("Duplicates").setAttribute("aria-expanded","false");
+          field("Panel").classList.add("hidden");
+          field("Rows").innerHTML = "";
+        }
+        function controls(v,blocked) {
+          const s = v.duplicates;
+          el("Duplicates").disabled = !s && blocked;
+          if (!s) return;
+          const data = s.data, busy = blocked || s.loading;
+          field("Rows").inert = busy;
+          field("Refresh").disabled = busy;
+          field("Prev").disabled = busy || !data?.offset;
+          field("Next").disabled = busy || !data || data.offset + data.limit >= data.total;
+        }
+        function render(v) {
+          const s = v.duplicates;
+          if (!s) return;
+          const data = s.data;
+          field("Rows").innerHTML = "";
+          field("Range").textContent = field("Counts").textContent = "";
+          if (data) {
+            field("Counts").textContent = ui.choose(
+              "检查 " + data.files + " 个明细文件，跳过 " + data.skipped + " 个字段文件，跨文件重复 " + data.total + " 行。",
+              data.files + " row files checked · " + data.skipped + " field files skipped · " + data.total + " duplicate rows");
+            if (data.total) field("Range").textContent = (data.offset+1) + "–" + (data.offset+data.rows.length) + " / " + data.total;
+            const names = currentTaskFilenames();
+            field("Rows").innerHTML = data.rows.map((entry,i) => {
+              const link = (id,row,side) => {
+                const index = v.indices.get(id);
+                const label = (names[index] || v.first[index].source_file || id) + " · " + ui.choose("第 " + (row+1) + " 行","Row " + (row+1));
+                return '<button type="button" class="btn" data-pair="' + i + '" data-side="' + side + '">' + escapeHtml(label) + '</button>';
+              };
+              return '<div class="quality-line">' + link(entry.task_id,entry.row,"copy") + ui.choose("首次出现于","First seen in") +
+                link(entry.match_task_id,entry.match_row,"first") + '</div>';
+            }).join("");
+          }
+          ui.set(field("Status"),s.message || "");
+          controls(v,resultRevisions.busy() || v.loadingAll || !!v.request || v.stale);
+        }
+        function validate(v,data,offset) {
+          const rowExists = (id,row) => {
+            const page = v.first[v.indices.get(id)];
+            return page?.mode === "rows" && Number.isSafeInteger(row) && row >= 0 && row < (page.result_page?.total ?? count(page));
+          };
+          if (data?.offset !== offset || data.limit !== 10 || !Number.isSafeInteger(data.total) || data.total < offset ||
+              !Number.isSafeInteger(data.files) || data.files < 0 || data.files > v.items.length ||
+              data.skipped !== v.items.length-data.files || !Array.isArray(data.rows) ||
+              data.rows.length !== Math.min(data.limit,data.total-offset) ||
+              data.rows.some(r => !r || !rowExists(r.task_id,r.row) || !rowExists(r.match_task_id,r.match_row) ||
+                v.indices.get(r.task_id) <= v.indices.get(r.match_task_id))) throw invalid();
+        }
+        async function query(v,offset=0) {
+          if (!current(v) || v.loadingAll || v.request || v.stale || resultRevisions.busy() || v.duplicates?.loading) return;
+          const s = v.duplicates = {loading:true,message:ui.msg("正在跨文件查重…","Checking across files…")};
+          const items = v.items.map(({task_id},i) => ({task_id,version:revisionOf(v.first[i])}));
+          field("Panel").classList.remove("hidden");
+          el("Duplicates").setAttribute("aria-expanded","true");
+          render(v);
+          try {
+            const data = await apiJson(API_BASE + "/results/duplicates",{method:"POST",cache:"no-store",
+              headers:{"Content-Type":"application/json"},body:JSON.stringify({items,offset,limit:10})});
+            if (!valid(v,s)) return;
+            validate(v,data,offset);
+            s.data = data;
+            s.message = "";
+          } catch (error) {
+            if (!valid(v,s)) return;
+            if (error.status === 409 && Number.isInteger(error.staleIndex) && v.items[error.staleIndex]) {
+              conflict(v,error.staleIndex);
+              return;
+            }
+            s.message = ui.failure("跨文件查重失败","Could not check across files",error);
+          } finally {
+            if (valid(v,s)) { s.loading = false; render(v); }
+          }
+        }
+        field("Rows").addEventListener("click", async event => {
+          const v = view, s = v?.duplicates;
+          if (!valid(v,s) || !s.data || v.stale || v.request || v.loadingAll || resultRevisions.busy()) return;
+          const {pair,side} = event.target.dataset;
+          const entry = s.data.rows[Number(pair)];
+          if (!entry || !["first","copy"].includes(side)) return;
+          const index = v.indices.get(side === "first" ? entry.match_task_id : entry.task_id);
+          const row = side === "first" ? entry.match_row : entry.row;
+          if (v.index !== index) select(v,index);
+          if (!v.page || v.stale) return;
+          const offset = Math.floor(row/v.limit)*v.limit;
+          if (v.offset !== offset) await load(v,offset);
+          if (!valid(v,s) || v.index !== index || v.offset !== offset || v.stale) return;
+          if (v.review) v.review.located = null;
+          s.located = row;
+          v.left = 0;
+          draw(v);
+          el("Grid").querySelector?.('[data-located="1"]')?.scrollIntoView?.({block:"center"});
+        });
+        el("Duplicates").addEventListener("click", () => {
+          if (!current(view) || view.items.length < 2) return;
+          if (view.duplicates) { close(view); draw(view); }
+          else void query(view);
+        });
+        field("Refresh").addEventListener("click",() => query(view));
+        for (const [key,sign] of [["Prev",-1],["Next",1]]) field(key).addEventListener("click",() => {
+          const data = view?.duplicates?.data;
+          if (data && !field(key).disabled) void query(view,data.offset + sign*data.limit);
+        });
+        return {close,render,controls};
+      })();
+
       const review = (() => {
         const field = key => document.getElementById("pageReview" + key);
         const valid = (v,s) => current(v) && !!s && v.review === s;
@@ -14101,6 +14268,7 @@
             v.left = Math.floor(Math.max(0,names.indexOf(column))/width)*width;
           } else column = fieldOrder(page)[row - (page.result_page?.offset || 0)];
           s.located = row;
+          if (v.duplicates) v.duplicates.located = null;
           draw(v);
           const cell = Array.from(el("Grid").querySelectorAll("[data-page-cell]")).find(node =>
             node.dataset.pageCell === coord(row,column));
@@ -14262,6 +14430,7 @@
       }
       function saved(response, drafts, fresh = null) {
         const v = view;
+        duplicates.close(v);
         const updates = new Map(response.map(({task_id,revision},i) => [task_id,{revision,changes:drafts[i].changes}]));
         const jobs = new Map((activeRun?.jobs || []).map(job => [job.task_id,job]));
         for (const id of (fresh || updates).keys()) {
@@ -14299,6 +14468,7 @@
       }
       function clear() {
         if (view) review.close(view);
+        if (view) duplicates.close(view);
         if (view?.editing) {
           revisionDrafts.flush();
           resultRevisions.clear();
@@ -14327,6 +14497,7 @@
         el("Edit").disabled = blocked;
         el("Review").disabled = blocked && !v.review;
         review.controls(v,blocked);
+        duplicates.controls(v,blocked);
         el("File").disabled = busy || v.loadingAll || v.items.length === 1;
         el("Grid").inert = blocked;
         el("Export").disabled = busy || v.loadingAll || !!v.request;
@@ -14378,7 +14549,7 @@
         el("Grid").innerHTML = '<div role="row"><div role="columnheader">#</div>' +
           names.map((name,i) => '<div role="columnheader">' + escapeHtml(name) +
             (extra && v.left + i >= declared ? ' *' : '') + '</div>').join("") + '</div>' +
-          rows.map((row, i) => '<div role="row"' + (v.review?.located === offset+i ? ' data-located="1"' : '') +
+          rows.map((row, i) => '<div role="row"' + ((v.review?.located ?? v.duplicates?.located) === offset+i ? ' data-located="1"' : '') +
             '><div role="rowheader">' + (offset + i + 1) + '</div>' +
             (vertical ? '<div role="cell">' + escapeHtml(row) + '</div>' + valueHtml(v,offset+i,row,page.fields[row]) :
               names.map(name => valueHtml(v, offset+i, name, row && Object.hasOwn(row, name) ? row[name] : null)).join("")) +
@@ -14388,6 +14559,7 @@
       }
       function select(v, index) {
         review.close(v);
+        if (v.duplicates) v.duplicates.located = null;
         resetRevisionComparison(true);
         v.index = index;
         el("File").value = String(index);
@@ -14426,11 +14598,13 @@
         previewPanel.classList.add("result-readonly");
         el("Panel").classList.remove("hidden");
         el("Simple").classList.remove("hidden");
+        el("Duplicates").classList.toggle("hidden", v.items.length < 2);
         el("Draft").classList.toggle("hidden", !revisionDrafts.hasAny(currentResults));
         select(v, 0);
         return true;
       }
       function conflict(v, index) {
+        duplicates.close(v);
         v.conflicts.add(index);
         if (index !== v.index) return select(v, index);
         v.stale = true;
@@ -14474,6 +14648,7 @@
             if (page.result_page != null) checkPage(page);
             else if (count(page) == null) throw invalid();
             v.first[v.index] = page;
+            duplicates.close(v);
             v.items[v.index].result = page;
             v.checkedRules.delete(v.items[v.index].task_id);
             v.conflicts.delete(v.index);
@@ -14584,7 +14759,7 @@
       el("Export").addEventListener("click", () => handleOutputDownload("auto"));
       for (const id of ["languageSelect","llmGatewayLanguageSelect"]) {
         document.getElementById(id).addEventListener("change", () => {
-          if (current(view)) { draw(view); review.draw(view); }
+          if (current(view)) { draw(view); review.draw(view); duplicates.render(view); }
         });
       }
       return {begin, clear, complete, active:() => current(view), selected:() => view.items[view.index],
@@ -14832,7 +15007,9 @@
         if (!file.size || file.size > 2 * 1024 * 1024) throw new Error();
         const data = JSON.parse(await file.text());
         if (mappingReview !== view || !mappingIsCurrent(view) || view.run.exporting) return;
-        if (data?.version !== 1 || !validRuleName(data.name) || !Array.isArray(data.targets) ||
+        if (data?.version !== 1 || !["docx","xlsx"].includes(data.format) ||
+            Object.keys(data).some(key => !["version","name","format","targets","choices"].includes(key)) ||
+            !validRuleName(data.name) || !Array.isArray(data.targets) ||
             !data.targets.every(t => typeof t === "string") || !validRuleChoices(data.choices)) throw new Error();
         if (JSON.stringify([data.format, data.targets.sort()]) !== view.schema || !compatibleChoices(view, data.choices)) {
           ui.set(mappingUI("Message"), ui.msg("模板类型、目标字段或来源字段不兼容，未导入。",
@@ -16753,7 +16930,7 @@
     const res = await apiFetch(`${apiBase()}${path}`, options);
     const text = await res.text();
     let data = {};
-    try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { detail: text }; }
+    try { data = text ? JSON.parse(text) : {}; } catch (_) { throw new Error("Request failed. Check your input and try again."); }
     if (!res.ok) throw new Error(typeof data.detail === "string" ? ui.reason(data.detail) : "Invalid request. Check your input and try again.");
     return data;
   }

@@ -21,6 +21,7 @@ from sqlalchemy import delete, insert, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend import database, file_storage as storage
+from backend.file_storage import directory_ok as _directory_ok
 from backend.database import BatchResult, ParseBatch, ParseTask, ParseTaskOwner, SessionLocal, StorageCleanupAudit
 
 
@@ -40,7 +41,7 @@ _ID = r"(?:[0-9a-f]{8}|[0-9a-f]{12}|[0-9a-f]{32})"
 _IDS = re.compile(rf"(?<![0-9a-f]){_ID}(?![0-9a-f])")
 _UPLOAD = re.compile(rf"({_ID})_(.+)")
 _TEMPLATE = re.compile(rf"(?:(?:batch_template|batch)_[0-9a-f]{{8}}|(?:template|temp)_{_ID}_[0-9a-f]{{8}})_.+")
-_WORD_TEMP = re.compile(r"\.word-[a-z0-9_]{8}")
+_WORD_TEMP = re.compile(r"\.(?:word|a23-write)-[a-z0-9_]{8}")
 _LEARNING_TEMP = re.compile(r"a23_learning_[a-z0-9_]{8}\.[a-z]+")
 _RESULT = re.compile(
     rf"(?:(?:smart_extraction_results|extraction_results|batch_export|批量导出汇总)_{_ID}"
@@ -136,20 +137,6 @@ def _database_usage(paths):
 
 def _link(info):
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-
-
-def _directory_ok(path):
-    """Check each component before resolving a configured path or descending into it."""
-    if ".." in path.parts:
-        return False
-    for part in (*reversed(path.parents), path):
-        try:
-            info = part.lstat()
-        except FileNotFoundError:
-            continue
-        if _link(info) or not stat.S_ISDIR(info.st_mode) or part.is_symlink():
-            return False
-    return True
 
 
 def _root():

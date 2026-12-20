@@ -84,6 +84,12 @@ Set `A23_USAGE_RETENTION_DAYS` to 30 through 3650 days (default 90). At startup 
 
 Uploads, exports, and file history default to `test_files/` in the application root. `HISTORY_FILE_DIR` accepts an absolute path or a subdirectory relative to that root. The default limits are 20 MiB per file and 20 source files per batch. Use `A23_MAX_UPLOAD_BYTES` and `A23_MAX_BATCH_FILES` to adjust the respective limits.
 
+Use a dedicated history directory without links or Windows junctions. Upload limits accept positive integers up to 512 MiB per file and 1,000 files. Office uploads also have a limit of 4,096 archive entries, 128 MiB per expanded part and 256 MiB expanded in total. Remove encryption or split a larger document before uploading. The table editor and reference results allow up to 1,000,000 cells when expanding a table.
+
+`A23_MAX_JSON_BYTES` limits non-multipart request bodies to 32 MiB by default. It accepts 1,024 through 67,108,864 bytes. Empty or invalid limits use the defaults. JSON requests may contain up to 64 nested objects or arrays. Smaller limits for revisions and duplicate checks still apply.
+
+Excel exports and edits write incoming formula-like text as text. Existing formulas in trusted workbooks can still run when you open them. Use templates from a trusted source. Editing a document retains supported text and table formatting and removes active HTML and external resources.
+
 The default SQLite database is `A23_data.db` in the application root. To use a different database, set `A23_DATABASE_URL` before starting the service. `A23_SQLITE_TIMEOUT` controls the normal SQLite lock wait in seconds. Leave it blank for 30 seconds or set a finite positive number.
 
 ```bash
@@ -138,7 +144,12 @@ Set `A23_RESULT_PAGE_SIZE` to 10–200 rows or fields before starting the servic
 2. Choose **Review by page** to check the selected file. **Only show rows needing review** starts enabled. Filter by issue type or page through matching rows. **Locate** opens the matching cell, including its column group. **Locate first match** shows the earlier occurrence of a duplicate.
 3. Correct a value and choose **Recheck**. The service checks the file with your unsaved edits, without saving or calling a model. Choose **Confirm review** to accept a row. Clear the pending filter to see confirmed rows and use **Reopen** to cancel a confirmation. Editing a confirmed row reopens it.
 4. Choose **Save changes across pages** to submit changed cells and review decisions across the batch. If another editor saved changes, compare and merge your edits. When you have no edits to that file, choose **Load latest version**.
-5. Choose **Load full results** for cross-file duplicate checks, replacing an existing review rule set, changing the layout or AI editing. The browser asks to save outstanding edits first. Source lookup and opening a filled template for editing also load complete results for all files. Allow extra time and memory for this step.
+5. In a paged batch, choose **Check across files** to compare saved results. Select a row or its first occurrence to see that page. Save outstanding edits and run the check again to include them. A changed version prompts a reload or merge. This check never confirms or deletes rows.
+6. Choose **Load full results** to replace an existing review rule set, change the layout or use AI editing. The browser asks to save outstanding edits first. Source lookup and opening a filled template for editing also load complete results for all files. Allow extra time and memory for this step.
+
+Cross-file summaries accept 2–100 results with at most 1,000,000 detail rows in total. They skip field-only files, empty rows, source metadata and rows with complex cell values. Columns may be reordered. Names are compared without case distinctions. Values retain case after trimming and Unicode normalization. Each matching row in a later file counts once, even if several earlier rows match. The full editor also counts cross-file matches during local checks.
+
+`A23_QUALITY_CACHE_MIB` sets the shared SQLite review index budget per service process. The default is 16 MiB. Set an integer from 1 to 128, or 0 to disable caching. Changing pages or filters can reuse the index for the same snapshot, rules and edits. Saving, restoring, rolling back, changing rules or switching database connections can require a new scan. Large indexes fall back to scanning without dropping findings.
 
 `A23_QUALITY_PAGE_SIZE` sets the number of matching rows per review page (5–50, default 10). The file totals include all pending and confirmed rows. The filtered count and navigation apply to the current selection. If a row has more than 20 reasons, the list flags the omission and includes a reason matching the filter.
 
@@ -248,6 +259,8 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `backend/revision_history.py`, `backend/revision_diffs.py` | Retained versions, rollback, cell comparisons and change downloads |
 | `backend/result_pages.py`, `backend/revision_merge.py` | Version-checked preview pages and three-way merge planning |
 | `backend/result_quality.py`, `backend/quality_rules.py` | File-level quality checks, filtered review pages and business rules |
+| `backend/quality_index.py`, `backend/batch_duplicates.py` | Bounded SQLite review indexes and paged cross-file matches |
+| `backend/editor_html.py` | Passive document markup and table expansion limits |
 | `backend/revision_windows.py` | SQLite updates and historical reads for sparse edits to large row tables |
 | `backend/editor_settings.py` | Validated browser draft retention and capacity settings |
 | `backend/model_endpoint.py`, `backend/model_limits.py` | Model transport, request concurrency, spacing and bounded retries |

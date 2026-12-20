@@ -23,11 +23,16 @@ DEFAULT_DATABASE_PATH = PROJECT_ROOT / "A23_data.db"
 SQLALCHEMY_DATABASE_URL = os.getenv("A23_DATABASE_URL", f"sqlite:///{DEFAULT_DATABASE_PATH.as_posix()}")
 
 _engine_kwargs = {}
-if make_url(SQLALCHEMY_DATABASE_URL).get_backend_name() == "sqlite":
+_database_url = make_url(SQLALCHEMY_DATABASE_URL)
+if _database_url.get_backend_name() == "sqlite":
     timeout = float(os.getenv("A23_SQLITE_TIMEOUT") or "30")
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("A23_SQLITE_TIMEOUT must be a finite positive number.")
     _engine_kwargs["connect_args"] = {"check_same_thread": False, "timeout": timeout}
+    # SQLite data_version is connection-local. Reuse the most recent idle file
+    # connection on sequential review pages even after a concurrent batch.
+    if _database_url.database not in (None, "", ":memory:") and _database_url.query.get("mode") != "memory":
+        _engine_kwargs["pool_use_lifo"] = True
 engine = create_engine(SQLALCHEMY_DATABASE_URL, hide_parameters=True, **_engine_kwargs)
 if engine.dialect.name == "sqlite":
     @event.listens_for(engine, "connect")

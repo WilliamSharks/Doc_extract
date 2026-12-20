@@ -340,6 +340,49 @@ async function checkCompaction(api, saved) {
   assert.deepEqual(await api('/usage/today'), spent);
 }
 
+async function checkCrossFile(api, apiFetch, task_id, preview, rows) {
+  const result = '/task/'+task_id+'/result';
+  // Drive the page's real duplicate controls over HTTP. The summary exposes
+  // coordinates only, and selecting a match fetches one bounded result page.
+  const other = new FormData();
+  other.append('file', new Blob(['other'], {type:'text/plain'}), 'other.txt');
+  const id = (await api('/upload', {method:'POST',body:other})).task_id;
+  await api('/save', jsonPost({task_id:id,mode:'rows',columns:['amount','city'],rows:rows.slice().reverse()}));
+  const tab = await openPage(origin);
+  const calls = [];
+  async function request(input, options) {
+    const url = new URL(input,origin);
+    calls.push(url.pathname);
+    const reply = await apiFetch(input,options);
+    assert.match(reply.headers.get('cache-control'),/no-store/);
+    assert.equal(reply.headers.get('x-content-type-options'),'nosniff');
+    if (url.pathname === '/results/duplicates' && reply.ok) {
+      const body = await reply.clone().json();
+      assert.equal(body.total,450);
+      assert.equal(body.rows.length,10);
+      assert.doesNotMatch(JSON.stringify(body),/City |amount|\.txt|result_json/);
+    }
+    return reply;
+  }
+  const samples = [{task_id,result:preview},{task_id:id,result:await api('/task/'+id+'/result',{headers:{'X-A23-Preview':'1'}})}];
+  Object.assign(tab.evaluate('window'),{samples,apiFetch:request});
+  tab.evaluate('currentResults = samples');
+  revisionPage(tab,tab.evaluate('apiJson'));
+  tab.evaluate('renderResults()');
+  await clickAndSettle(tab,'resultPageDuplicates',()=>tab.field('duplicateRange').textContent === '1–10 / 450');
+  await clickAndSettle(tab,'duplicateNext',()=>tab.field('duplicateRange').textContent === '11–20 / 450');
+  tab.field('duplicateRows').dataset={pair:'0',side:'first'};
+  await tab.click('duplicateRows');
+  const deadline = Date.now()+5000;
+  while (!tab.field('resultPageGrid').innerHTML.includes('data-located="1"')) {
+    if (Date.now() > deadline) assert.fail('duplicate location not loaded');
+    await new Promise(resolve=>setTimeout(resolve,10));
+  }
+  assert.match(tab.field('resultPageGrid').innerHTML,/data-located="1".*City 439/);
+  assert.deepEqual(calls,['/results/duplicates','/results/duplicates',result+'/page']);
+  return {tab,id};
+}
+
 async function checkLargeResult(api, apiFetch, draftPolicy) {
   // Seed a real uploaded task without spending model requests. Both tabs start
   // from the same version and edit cells on two different pages.
@@ -358,6 +401,8 @@ async function checkLargeResult(api, apiFetch, draftPolicy) {
   const page = result + '/page?offset=298&limit=4&version=';
   assert.deepEqual((await api(page + '0')).rows, rows.slice(298, 302));
 
+  const {tab: summary, id} = await checkCrossFile(api, apiFetch, task_id, preview, rows);
+
   const first = {task_id, version: 0, review_delta: {confirmed: [3, 299]}, changes: [
     {row: 3, field: 'city', value: 'Server edit'}, {row: 299, field: 'amount', value: 4242}
   ]};
@@ -366,6 +411,11 @@ async function checkLargeResult(api, apiFetch, draftPolicy) {
   ]};
   const post = (item, status) => api('/results/revisions', jsonPost({items: [item]}), status);
   await post(first);
+  await clickAndSettle(summary,'duplicateRefresh',()=>summary.field('duplicatePanel').classes.has('hidden'));
+  assert.match(summary.field('resultPageStatus').textContent,/changed on the server/);
+  const updated = await api('/results/duplicates',jsonPost({items:[{task_id,version:1},{task_id:id,version:0}],limit:1}));
+  assert.equal(updated.total,448);
+  assert.equal(updated.rows.length,1);
   await post(second, 409);
   await api(page + '0', undefined, 409);
   const plan = (await api('/results/revisions/plan', jsonPost({items: [second]}))).items[0];
@@ -678,12 +728,17 @@ async function run() {
     assert.equal(denied.status, 401);
     await denied.json();
   }
-  for (const path of ['/storage/vacuum', '/results/revisions', '/results/revisions/plan', '/results/restore', '/results/rollback']) {
+  for (const path of ['/storage/vacuum', '/results/revisions', '/results/revisions/plan', '/results/restore', '/results/rollback', '/results/duplicates']) {
     const unauthorized = await localFetch(path, {method: 'POST'});
     assert.equal(unauthorized.status, 401);
     await unauthorized.json();
   }
   const {api, quality, business, apiFetch, draftPolicy} = await loadApi();
+  const privateValue = 'C:\\private\\test.txt';
+  const invalid = await api('/batches?offset='+encodeURIComponent(privateValue),undefined,422);
+  assert.deepEqual(invalid,{detail:'Invalid request parameters.'});
+  const deep = await api('/results/duplicates',{method:'POST',body:'['.repeat(65)+']'.repeat(65)},400);
+  assert.equal(deep.detail,'Invalid or excessively nested JSON.');
   const form = new FormData();
   form.append('file', new Blob(['document'], { type: 'text/plain' }), 'smoke.txt');
   const { task_id: id } = await api('/upload', { method: 'POST', body: form });

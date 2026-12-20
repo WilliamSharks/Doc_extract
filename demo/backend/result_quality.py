@@ -12,15 +12,15 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from backend import quality_rules, result_pages, result_revisions as revisions
-from backend.database import ResultRevision
+from backend import quality_index, quality_rules, result_pages, result_revisions as revisions
+from backend.database import ParseTask, ResultRevision
 
 
 _INVALID = 'Invalid result quality request.'
 _FAILED = 'Could not check result quality. Try again later.'
-_CODES = {'', 'missing', 'empty', 'amount', 'number', 'date', 'duplicate', 'business', 'manual'}
+_CODES = quality_index.CODES
 _KEYS = {'version', 'offset', 'limit', 'pending_only', 'code', 'changes', 'review_delta', 'rules_key', 'rules'}
-_MAX_ISSUES = 20
+_MAX_ISSUES = quality_index.MAX_ISSUES
 
 
 def page_size():
@@ -34,7 +34,7 @@ async def read_request(request):
     try:
         return await revisions.read_request(request)
     except HTTPException as exc:
-        if exc.status_code == 400:
+        if exc.status_code == 400 and exc.detail == revisions._INVALID:
             raise HTTPException(400, _INVALID) from None
         raise
 
@@ -182,7 +182,7 @@ def _decisions(db, item, count):
     return confirmed, pending, explicit, changed
 
 
-def _check(db, item, offset, limit, rules, code, pending_only):
+def _check(db, item, offset, limit, rules, code, pending_only, builder=None):
     task_id, version = item['task_id'], item['version']
     page = result_pages.read_page(db, task_id, version=version, limit=0)
     count = page['result_page']['total']
@@ -242,33 +242,53 @@ def _check(db, item, offset, limit, rules, code, pending_only):
         done = i in confirmed
         approved += done
         awaiting += not done
+        if builder is not None:
+            builder.add(i, done, issues)
         if pending_only and done:
             continue
-        match = next((issue for issue in issues if issue['code'] == code), None) if code else None
-        if code and not match:
+        if code and not any(issue['code'] == code for issue in issues):
             continue
         total += 1
         if not offset < total <= offset + limit:
             continue
-        record = dict(row=i, confirmed=done, issues=issues[:_MAX_ISSUES])
-        if len(issues) > _MAX_ISSUES:
-            record['truncated'] = True
-            if match and match not in record['issues']:
-                record['issues'][-1] = match
-        rows.append(record)
+        rows.append(quality_index.record(i, done, issues, code))
     return dict(version=version, offset=offset, limit=limit, total=total, pending=awaiting,
                 confirmed=approved, rules_changed=changed, rows=rows)
 
 
+def _cache_key(connection, item, definitions, rules):
+    stamp = quality_index.snapshot_stamp(connection)
+    if stamp is None:
+        return None
+    # The browser's persistent rules_key alone cannot identify the rules.
+    # Include the validated task/version, edits, decisions and actual definitions.
+    data = json.dumps([item, definitions, rules.work_left], sort_keys=True, separators=(',', ':'))
+    return 'quality', stamp, hashlib.sha256(data.encode()).digest()
+
+
 def check(db, task_id, payload):
     item, offset, limit, rules = _parameters(task_id, payload)
-    begin = False
+    owned = False
     try:
-        connection = db.connection()
-        begin = connection.dialect.name == 'sqlite' and not connection.connection.driver_connection.in_transaction
-        if begin:
-            connection.exec_driver_sql('BEGIN')
-        result = _check(db, item, offset, limit, rules, payload.get('code', ''), payload.get('pending_only', False))
+        connection, owned = quality_index.read_snapshot(db)
+        code, pending_only = payload.get('code', ''), payload.get('pending_only', False)
+        builder = None
+        # Do not index caller-owned transactions, which may later roll back.
+        budget = quality_index.capacity_bytes() if owned else 0
+        if budget:
+            key = _cache_key(connection, item, payload.get('rules', []), rules)
+            if key is not None:
+                cached = quality_index.cache_get(key)
+                if cached is not None:
+                    head = db.execute(select(ParseTask.status, ResultRevision.version)
+                                      .outerjoin(ResultRevision, ResultRevision.task_id == ParseTask.task_id)
+                                      .where(ParseTask.task_id == task_id)).first()
+                    if head and head.status in ('parsed', 'completed') and (head.version or 0) == item['version']:
+                        return quality_index.page(cached, item['version'], offset, limit, rules, code, pending_only)
+                builder = quality_index.Builder(rules, budget)
+        result = _check(db, item, offset, limit, rules, code, pending_only, builder)
+        if builder is not None:
+            builder.store(key, result['rules_changed'])
         if connection.dialect.name != 'sqlite':
             # On READ COMMITTED backends a writer may commit between projections.
             latest = db.scalar(select(ResultRevision.version).where(ResultRevision.task_id == task_id))
@@ -280,5 +300,5 @@ def check(db, task_id, payload):
     except (ValueError, TypeError, RecursionError, ArithmeticError):
         raise HTTPException(409, result_pages._INCOMPLETE) from None
     finally:
-        if begin:
+        if owned:
             db.rollback()

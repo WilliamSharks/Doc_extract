@@ -152,6 +152,10 @@ def parse_mapping(raw):
         return result
 
     try:
+        from backend.api_security import JsonDepth
+        if not isinstance(raw, str) or len(raw) > 1024 * 1024:
+            raise ValueError
+        JsonDepth().feed(raw.encode())
         mapping = json.loads(raw, object_pairs_hook=unique_keys)
     except (ValueError, TypeError, RecursionError):
         raise HTTPException(400, INVALID_MAPPING) from None

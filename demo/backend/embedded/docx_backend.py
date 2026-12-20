@@ -15,11 +15,11 @@ for _shared_name in dir(_excel_shared):
 del _shared_name
 
 from fastapi import UploadFile as docx_UploadFile, File as docx_File, Form as docx_Form, Depends as docx_Depends, HTTPException as docx_HTTPException, BackgroundTasks as docx_BackgroundTasks
-from backend.api_security import create_app
+from backend.api_security import checked_task_ids, create_app, validate_save
 from backend import file_storage as storage, template_matching, word_template
 from backend.template_matching import match_headers, normalize_header
 from backend.parser import DocumentReadError, word_row_values
-from backend.llm_gateway import public_task_result, redact_model_text, task_result_json
+from backend.llm_gateway import public_task_result, redact_model_text, task_result_json, task_status_response
 from backend.model_endpoint import MODEL_MAX_RETRIES, model_http_client, ModelRequestError, model_request_errors, model_request_timeout, validate_base_url
 from fastapi.responses import FileResponse as docx_FileResponse, Response as docx_Response
 from sqlalchemy.orm import Session as docx_Session
@@ -143,14 +143,17 @@ def docx_build_batch_id(task_ids: docx_List[str]) -> str:
     return docx_hashlib.md5(raw.encode('utf-8')).hexdigest() if raw else ''
 
 def docx_get_batch_summary_path(batch_id: str) -> str:
-    safe_batch_id = docx_re.sub('[^A-Za-z0-9_-]', '_', str(batch_id).strip())
+    safe_batch_id = str(batch_id).strip()
+    if not docx_re.fullmatch('[A-Za-z0-9_-]{1,128}', safe_batch_id):
+        raise docx_HTTPException(400, 'Invalid request parameters.')
     docx_BATCH_SUMMARY_DIR.mkdir(exist_ok=True)
     return str(storage.anchored_path(docx_BATCH_SUMMARY_DIR, f'{safe_batch_id}.json'))
 
 def docx_save_batch_summary(batch_id: str, payload: docx_Dict[str, docx_Any]) -> None:
     path = docx_get_batch_summary_path(batch_id)
-    with open(path, 'w', encoding='utf-8') as f:
-        docx_json.dump(payload, f, ensure_ascii=False)
+    from backend.result_exports import atomic_output
+    with atomic_output(path) as stream:
+        stream.write(docx_json.dumps(payload, ensure_ascii=False).encode())
 
 def docx_load_batch_summary(batch_id: str) -> docx_Dict[str, docx_Any]:
     path = docx_get_batch_summary_path(batch_id)
@@ -2202,33 +2205,17 @@ async def docx_get_task_result(task_id: str, db: docx_Session=docx_Depends(docx_
     task = db.query(docx_ParseTask).filter(docx_ParseTask.task_id == task_id).first()
     if not task:
         raise docx_HTTPException(status_code=404, detail='Task not found.')
-    if task.status == 'queued':
-        return {'status': 'queued', 'message': 'Waiting for a parsing slot.'}
-    if task.status in ['uploaded', 'processing']:
-        return {'status': 'processing', 'message': 'The model is processing the document. Please wait...'}
-    elif task.status == 'timed_out':
-        return {'status': task.status, 'message': storage.TASK_TIMEOUT_MESSAGE,
-                'details': public_task_result(task.result_json, error=True)}
-    elif task.status in ('error', 'interrupted'):
-        message = 'The service stopped before processing finished. Retry extraction.' if task.status == 'interrupted' else 'Parsing failed'
-        return {'status': task.status, 'message': message, 'details': public_task_result(task.result_json, error=True)}
-    elif task.status == docx_CANCELLED_STATUS:
-        try:
-            result_data = docx_json.loads(public_task_result(task.result_json))
-        except Exception:
-            result_data = {}
-        result_data['status'] = docx_CANCELLED_STATUS
-        result_data.setdefault('cancelled', True)
-        result_data.setdefault('message', 'Task stopped by the user.')
-        return result_data
-    else:
-        docx_cleanup_uploaded_files_by_task_id(task_id, db=db)
-        result_data = docx_json.loads(public_task_result(task.result_json))
-        result_data['status'] = task.status
-        return result_data
+    response = task_status_response(task.status, task.result_json)
+    if response is not None:
+        return response
+    docx_cleanup_uploaded_files_by_task_id(task_id, db=db)
+    result_data = docx_json.loads(public_task_result(task.result_json))
+    result_data['status'] = task.status
+    return result_data
 
 @docx_app.post('/save')
 async def docx_save_result(data: dict, db: docx_Session=docx_Depends(docx_get_db)):
+    validate_save(data)
     task_id = data.get('task_id')
     task = db.query(docx_ParseTask).filter(docx_ParseTask.task_id == task_id).first()
     if not task:
@@ -2243,6 +2230,7 @@ async def docx_save_result(data: dict, db: docx_Session=docx_Depends(docx_get_db
 
 @docx_app.post('/save/batch')
 async def docx_save_batch_result(data: dict, db: docx_Session=docx_Depends(docx_get_db)):
+    validate_save(data, batch=True)
     task_ids = docx_normalize_task_ids(data.get('task_ids', []))
     if not task_ids:
         raise docx_HTTPException(status_code=400, detail='No task IDs provided.')
@@ -2263,41 +2251,44 @@ async def docx_save_batch_result(data: dict, db: docx_Session=docx_Depends(docx_
 
 @docx_app.get('/export/excel')
 async def docx_export_excel(task_id: str, db: docx_Session=docx_Depends(docx_get_db)):
-    task = db.query(docx_ParseTask).filter(docx_ParseTask.task_id == task_id).first()
-    if not task or not task.result_json:
-        raise docx_HTTPException(status_code=404, detail='Task not found or no data available for export.')
-    saved_data = docx_json.loads(task.result_json)
-    if saved_data.get('mode') == 'rows':
-        df = docx_pd.DataFrame(docx_get_full_rows_or_error(saved_data))
-    else:
-        fields = saved_data.get('fields', {})
-        flat_data = {key: info.get('value', '') for key, info in fields.items() if isinstance(info, dict)}
-        df = docx_pd.DataFrame([flat_data])
-    output_path = str(storage.history_path(f'Smart_Extraction_Results_{task_id}.xlsx'))
-    docx_save_dataframe_to_excel_with_format(df, output_path, user_requirement=str(saved_data.get('user_requirement', '') or ''), format_config=saved_data.get('format_instructions'))
-    return docx_FileResponse(output_path, filename=docx_os.path.basename(output_path))
+    return await _excel_shared.excel_export_excel(task_id, db)
+
+
+def _docx_batch_records(task_ids, db):
+    """Both legacy batch routes use ordered task IDs and omit unavailable results."""
+    ids = checked_task_ids(list(dict.fromkeys(item.strip() for item in task_ids.split(',') if item.strip())))
+    if not ids:
+        raise docx_HTTPException(400, 'No task IDs provided.')
+    for task_id in ids:
+        task = db.get(docx_ParseTask, task_id)
+        if task and task.status in {'parsed', 'completed'} and task.result_json:
+            yield task.file_name, _excel_shared.excel_template_record(task_id, db)
 
 @docx_app.get('/export/excel/batch')
 async def docx_batch_export_excel(task_ids: str, db: docx_Session=docx_Depends(docx_get_db)):
-    id_list = [t.strip() for t in task_ids.split(',') if t.strip()]
-    if not id_list:
-        raise docx_HTTPException(status_code=400, detail='No task IDs provided.')
-    frames = []
-    source_files = []
-    for t_id in id_list:
-        task = db.query(docx_ParseTask).filter(docx_ParseTask.task_id == t_id).first()
-        if not task or not task.result_json:
-            continue
-        saved_data = docx_json.loads(task.result_json)
+    from backend.result_exports import DOWNLOAD_HEADERS
+
+    # This legacy route includes the original filename as an additional column.
+    frames, source_files, requirements = [], [], []
+    for filename, saved_data in _docx_batch_records(task_ids, db):
         if saved_data.get('mode') == 'rows':
-            df = docx_pd.DataFrame(docx_get_full_rows_or_error(saved_data))
+            rows = template_matching.detail_rows(docx_get_full_rows_or_error(saved_data))
+            columns = saved_data.get('columns') or saved_data.get('template_headers') or None
+            if rows is None or (columns is not None and (
+                    not isinstance(columns, list) or not all(isinstance(key, str) for key in columns))):
+                raise docx_HTTPException(409, word_template.INVALID_DATA)
         else:
             fields = saved_data.get('fields', {})
-            flat_data = {key: info.get('value', '') for key, info in fields.items() if isinstance(info, dict)}
-            df = docx_pd.DataFrame([flat_data])
+            if not isinstance(fields, dict):
+                raise docx_HTTPException(409, word_template.INVALID_DATA)
+            rows, columns = [fields], None
+        df = docx_pd.DataFrame([
+            {key: value.get('value', '') if isinstance(value, dict) else value for key, value in row.items()}
+            for row in rows], columns=columns)
         if not df.empty:
-            source_files.append(task.file_name)
+            source_files.append(filename)
             frames.append(df)
+            requirements.append(str(saved_data.get('user_requirement') or ''))
     if not frames:
         raise docx_HTTPException(status_code=404, detail='No data available yet. Parsing may still be in progress.')
     source_label = 'Source file'
@@ -2305,11 +2296,12 @@ async def docx_batch_export_excel(task_ids: str, db: docx_Session=docx_Depends(d
         source_label += ' (input)'
     for frame, filename in zip(frames, source_files):
         frame.insert(0, source_label, filename)
-    output_path = str(storage.history_path(f'Batch_Export_{str(docx_uuid.uuid4())[:8]}.xlsx'))
-    combined_df = docx_pd.concat(frames, ignore_index=True)
-    combined_requirement = '\n'.join((str(docx_json.loads(task.result_json).get('user_requirement', '') or '') for task in [db.query(docx_ParseTask).filter(docx_ParseTask.task_id == t_id).first() for t_id in id_list] if task and task.result_json))
-    docx_save_dataframe_to_excel_with_format(combined_df, output_path, user_requirement=combined_requirement, format_config=docx_parse_table_format_instructions(combined_requirement))
-    return docx_FileResponse(output_path, filename=docx_os.path.basename(output_path))
+    output_path = str(storage.history_path(f'Batch_Export_{docx_uuid.uuid4().hex[:8]}.xlsx'))
+    combined_requirement = '\n'.join(requirements)
+    _excel_shared.excel_save_dataframe_to_excel_with_format(
+        docx_pd.concat(frames, ignore_index=True), output_path, user_requirement=combined_requirement,
+        format_config=docx_parse_table_format_instructions(combined_requirement))
+    return docx_FileResponse(output_path, filename=docx_os.path.basename(output_path), headers=DOWNLOAD_HEADERS)
 
 def docx__prepare_word_template(task_id, template_file, db, *, allow_unmatched):
     storage.validate_upload(template_file, {'.docx'})
@@ -2437,66 +2429,29 @@ def docx__write_word_template(doc, rows, count, tables, targets, mapping, output
         raise docx_HTTPException(422, word_template.UNREADABLE) from None
     if not stats.hits:
         raise docx_HTTPException(400, word_template.NO_MATCH)
+    from backend.result_exports import download_url
     word_template.save_template(doc, storage.history_path(output_filename))
-    return {'message': 'Template filled successfully.', 'download_url': f'/download/{output_filename}',
+    return {'message': 'Template filled successfully.', 'download_url': download_url(output_filename),
             'fill_summary': stats.summary(count)}, written
 
 @docx_app.post('/autofill/batch')
 async def docx_batch_auto_fill_template(task_ids: str=docx_Form(...), template_file: docx_UploadFile=docx_File(...), db: docx_Session=docx_Depends(docx_get_db)):
-    id_list = [t.strip() for t in task_ids.split(',') if t.strip()]
-    if not id_list:
-        raise docx_HTTPException(status_code=400, detail='No task IDs provided.')
-    task_results = []
-    for t_id in id_list:
-        task = db.query(docx_ParseTask).filter(docx_ParseTask.task_id == t_id).first()
-        if task and task.result_json:
-            task_results.append(docx_json.loads(task.result_json))
-    if not task_results:
+    storage.validate_upload(template_file, {'.xlsx'})
+    records = [record for _, record in _docx_batch_records(task_ids, db)]
+    if not records:
         raise docx_HTTPException(status_code=404, detail='No valid extracted data found.')
-    batch_task_id = str(docx_uuid.uuid4())[:8]
-    clean_template_name = storage.safe_filename(template_file.filename)
-    output_filename = f'Combined_Results_{batch_task_id}_{clean_template_name}'
-    output_path = str(storage.history_path(output_filename))
-    user_template_path = storage.save_upload(template_file, f'batch_{batch_task_id}', {'.xlsx'})
-    try:
-        _, ext = docx_os.path.splitext(clean_template_name)
-        ext = ext.lower()
-        if ext != '.xlsx':
-            raise docx_HTTPException(status_code=400, detail='Batch templates must be .xlsx files.')
-        template_info = docx_extract_template_headers_from_workbook(user_template_path)
-        template_fields = template_info.get('headers', [])
-        merged_rows: docx_List[docx_Dict[str, docx_Any]] = []
-        for item in task_results:
-            if item.get('mode') == 'rows':
-                merged_rows.extend(item.get('rows', []))
-        if merged_rows:
-            fill_result = docx_autofill_excel_flex(user_template_path, output_path, {'mode': 'rows', 'rows': merged_rows, 'columns': template_fields}, engine_name='DeepSeek')
-        else:
-            merged_flat_data = {}
-            for item in task_results:
-                fields = item.get('fields', {})
-                for k, v in fields.items():
-                    val = v.get('value', '') if isinstance(v, dict) else v
-                    if val and str(val).strip() not in ['', 'None']:
-                        merged_flat_data[k] = val
-            fill_result = docx_autofill_excel_flex(user_template_path, output_path, {'mode': 'fields', 'flat_data': merged_flat_data}, engine_name='DeepSeek')
-        if fill_result.get('placeholder_hits', 0) == 0 and fill_result.get('header_hits', 0) == 0:
-            raise docx_HTTPException(status_code=400, detail={'message': 'No placeholders or matching column headers found in the template.', 'diagnostics': fill_result, 'template_fields': template_fields})
-    finally:
-        docx_safe_remove_file(user_template_path)
-    return {'message': 'Results combined and template filled successfully.', 'download_url': f'/download/{output_filename}'}
+    result = _excel_shared.excel_fill_batch_template(records, template_file)
+    return {'message': 'Results combined and template filled successfully.', 'download_url': result['download_url']}
 
 @docx_app.get('/favicon.ico')
 async def docx_favicon():
     return docx_Response(status_code=204)
 
 @docx_app.post('/test_file/retain_success')
-@docx_app.get('/test_file/retain_success')
 async def docx_retain_success_test_files(db: docx_Session=docx_Depends(docx_get_db)):
     return docx_retain_success_history_files(db=db)
 
 @docx_app.post('/test_file/cleanup_uploaded')
-@docx_app.get('/test_file/cleanup_uploaded')
 async def docx_cleanup_uploaded_test_files(db: docx_Session=docx_Depends(docx_get_db)):
     return docx_retain_success_history_files(db=db)
 

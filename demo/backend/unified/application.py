@@ -378,6 +378,7 @@ def normalize_label(text) -> str:
 
 def _normalize_task_ids_value(value) -> list[str]:
     """Normalize old front-end task_ids payload/query into a stable list."""
+    from backend.api_security import checked_task_ids
     if isinstance(value, str):
         raw_items = value.split(",")
     elif isinstance(value, (list, tuple, set)):
@@ -393,7 +394,7 @@ def _normalize_task_ids_value(value) -> list[str]:
             continue
         seen.add(task_id)
         out.append(task_id)
-    return out
+    return checked_task_ids(out)
 
 
 def _find_batch_id_by_task_ids(db: Session, task_ids_value) -> str:
@@ -587,7 +588,13 @@ def _iter_docx_body_blocks(document):
 
 
 def _docx_to_editable_html(file_path: Path) -> str:
-    doc = docx.Document(str(file_path))
+    from backend import editor_html, file_storage, word_template
+    file_storage.validate_office_archive(file_path, ".docx")
+    try:
+        with file_path.open("rb") as stream:
+            doc = docx.Document(stream)
+    except Exception:
+        raise HTTPException(422, word_template.UNREADABLE) from None
     parts = []
 
     for block in _iter_docx_body_blocks(doc):
@@ -598,7 +605,7 @@ def _docx_to_editable_html(file_path: Path) -> str:
                 continue
             parts.append(_paragraph_to_editable_html(block))
 
-    return "\n".join(parts) or "<p><br></p>"
+    return editor_html.fragment("\n".join(parts)) or "<p><br></p>"
 
 def _openpyxl_color_to_css(color) -> str:
     if not color:
@@ -698,8 +705,10 @@ def _xlsx_to_editable_html_payload(file_path: Path, sheet_name: str = "") -> dic
     the page.  The important part is that callers must know whether the HTML is
     only a preview, so they can block saving that partial HTML as a full file.
     """
-    # read_only=False is intentional: the preview/editor must preserve styles from the xlsx.
-    wb = openpyxl.load_workbook(str(file_path), data_only=not sheet_name, read_only=False)
+    from backend import editor_html, file_storage
+    file_storage.validate_office_archive(file_path, ".xlsx")
+    # Keep the original coordinates and formulas on the implicit first sheet too.
+    wb = _excel_backend.excel_open_template_workbook(file_path)
     try:
         ws = _excel_backend._template_worksheet(wb, sheet_name)
         rows_html = []
@@ -707,20 +716,17 @@ def _xlsx_to_editable_html_payload(file_path: Path, sheet_name: str = "") -> dic
         total_cols = ws.max_column or 0
         max_rows = min(total_rows, EXCEL_SOURCE_PREVIEW_ROWS) if EXCEL_SOURCE_PREVIEW_ROWS > 0 else total_rows
         max_cols = min(total_cols, EXCEL_SOURCE_PREVIEW_COLS) if EXCEL_SOURCE_PREVIEW_COLS > 0 else total_cols
+        editor_html.check_size(max_rows, max_cols)
 
         for row in ws.iter_rows(min_row=1, max_row=max_rows, max_col=max_cols):
             cells = []
-            row_has_value = False
             for cell in row:
                 value_text = _xlsx_cell_display_text(cell)
-                if str(value_text).strip():
-                    row_has_value = True
-                style_text = _xlsx_cell_style_to_css(cell)
+                style_text = _html_escape(editor_html.style(html.unescape(_xlsx_cell_style_to_css(cell))))
                 style_attr = f' style="{style_text}"' if style_text else ""
                 tag = "td"
                 cells.append(f"<{tag}{style_attr}>{_html_escape(value_text)}</{tag}>")
-            if row_has_value or sheet_name:
-                rows_html.append(f"<tr>{''.join(cells)}</tr>")
+            rows_html.append(f"<tr>{''.join(cells)}</tr>")
 
         preview_limited = max_rows < total_rows or max_cols < total_cols
         preview_note = ""
@@ -756,13 +762,14 @@ def _xlsx_to_editable_html_payload(file_path: Path, sheet_name: str = "") -> dic
 
 
 def _plain_or_html_file_to_editable_html(file_path: Path) -> str:
+    from backend import editor_html
     try:
         text = read_text_file(file_path)
     except DocumentReadError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if "<html" in text.lower() or "<body" in text.lower():
         match = re.search(r"<body[^>]*>(.*?)</body>", text, flags=re.I | re.S)
-        return match.group(1).strip() if match else text
+        return editor_html.fragment(match.group(1).strip() if match else text)
     paragraphs = [_html_escape(line) for line in text.splitlines()]
     return "\n".join(f"<p>{line or '<br>'}</p>" for line in paragraphs) or "<p><br></p>"
 
@@ -1197,6 +1204,13 @@ async def check_result_quality(task_id: str, request: Request, response: Respons
         raise
 
 
+@app.post("/results/duplicates")
+async def check_duplicate_rows(request: Request, db: Session = Depends(main_excel.get_db)):
+    from backend import batch_duplicates
+    payload = await batch_duplicates.read_request(request)
+    return await run_in_threadpool(batch_duplicates.check, db, payload)
+
+
 @app.post("/task/{task_id}/cancel")
 async def cancel_task(task_id: str, db: Session = Depends(main_excel.get_db), queued_only: bool = False):
     return await main_excel.cancel_task(task_id=task_id, db=db, queued_only=queued_only)
@@ -1334,18 +1348,19 @@ async def export_docx(task_id: str, db: Session = Depends(main_excel.get_db)):
     task = db.query(main_excel.ParseTask).filter(main_excel.ParseTask.task_id == task_id).first()
     if not task or not task.result_json:
         raise HTTPException(status_code=404, detail="Task not found or results not ready.")
-    try:
-        saved_data = json.loads(task.result_json)
-    except Exception:
-        saved_data = {}
+    saved_data, reason = _export_task_data(task)
+    if reason:
+        raise HTTPException(409, "The saved result is missing or damaged. Retry extraction for this file.")
 
     output_path = history_path(f"Extraction_Results_{task_id}.docx")
     document = docx.Document()
     _add_result_table_to_docx(document, saved_data)
-    document.save(str(output_path))
+    with result_exports.atomic_output(output_path) as stream:
+        document.save(stream)
     return FileResponse(
         str(output_path),
         filename=output_path.name,
+        headers=result_exports.DOWNLOAD_HEADERS,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     )
 
@@ -1426,7 +1441,7 @@ def _export_task_data(task) -> tuple[dict | None, str]:
 
 
 def _export_headers(summary: dict) -> dict:
-    return {EXPORT_SUMMARY_HEADER: json.dumps(summary, separators=(",", ":"))}
+    return {**result_exports.DOWNLOAD_HEADERS, EXPORT_SUMMARY_HEADER: json.dumps(summary, separators=(",", ":"))}
 
 
 def _batch_export_data(task_ids: str, db: Session) -> tuple[list[tuple[int, str, dict]], dict]:
@@ -1471,7 +1486,8 @@ async def export_docx_batch(task_ids: str, db: Session = Depends(main_excel.get_
 
     batch_id = uuid.uuid4().hex[:8]
     output_path = history_path(f"Batch_Export_{batch_id}.docx")
-    document.save(str(output_path))
+    with result_exports.atomic_output(output_path) as stream:
+        document.save(stream)
     return FileResponse(
         str(output_path),
         filename=output_path.name,
@@ -1574,10 +1590,8 @@ def _export_task_ids_to_excel_response(task_ids: str, db: Session):
                 if line[-1] is None:
                     line[-1] = openpyxl.cell.WriteOnlyCell(sheet, value="")
                 sheet.append(line)
-        workbook.save(output_path)
-    except Exception:
-        output_path.unlink(missing_ok=True)
-        raise
+        with result_exports.atomic_output(output_path) as stream:
+            workbook.save(stream)
     finally:
         workbook.close()
         # On failed writes openpyxl leaves the worksheet XML until process exit.
@@ -1640,7 +1654,9 @@ async def export_excel_batch(
         # for legacy exports but never let it shadow an edit or a restoration.
         if ids and has_revisions(db, ids):
             return _export_task_ids_to_excel_response(task_ids=','.join(ids), db=db)
-        return await main_excel.batch_export_excel(batch_id=resolved_batch_id, db=db)
+        response = await main_excel.batch_export_excel(batch_id=resolved_batch_id, db=db)
+        response.headers.update(result_exports.DOWNLOAD_HEADERS)
+        return response
 
     if task_ids:
         # Fallback: aggregate current task results directly, so the front-end does
@@ -1697,7 +1713,7 @@ class _FirstTableHTMLParser(HTMLParser):
         tag = tag.lower()
         if self.done or not self.in_table:
             return
-        if tag in {"td", "th"} and self.current_cell is not None:
+        if tag in {"td", "th"} and self.current_cell is not None and self.current_row is not None:
             text_value = "".join(self.current_cell)
             text_value = re.sub(r"[ \t\r\f\v]+", " ", text_value)
             text_value = re.sub(r"\n\s*", "\n", text_value).strip()
@@ -1720,8 +1736,9 @@ class _FirstTableHTMLParser(HTMLParser):
 
 
 def _html_table_to_rows_and_styles(body_html: str, *, keep_blank_rows=False) -> tuple[list[list[str]], list[list[dict]]]:
+    from backend import editor_html
     parser = _FirstTableHTMLParser(keep_blank_rows=keep_blank_rows)
-    parser.feed(str(body_html or ""))
+    parser.feed(editor_html.fragment(str(body_html or "")))
     parser.close()
     rows = parser.rows
     styles = parser.styles
@@ -1730,6 +1747,7 @@ def _html_table_to_rows_and_styles(body_html: str, *, keep_blank_rows=False) -> 
     max_cols = max((len(row) for row in rows), default=0)
     if max_cols <= 0:
         raise HTTPException(status_code=400, detail="Cannot save an empty table.")
+    editor_html.check_size(len(rows), max_cols)
     normalized_rows = [row + [""] * (max_cols - len(row)) for row in rows]
     normalized_styles = []
     for idx, style_row in enumerate(styles):
@@ -1910,11 +1928,13 @@ def _build_style_grid(rows: list[list[str]], style_updates: list[dict] | None, b
 
 
 def _rows_to_editable_table_html(rows: list[list[str]], style_updates: list[dict] | None = None, base_styles: list[list[dict]] | None = None) -> str:
+    from backend import editor_html
     escaped_rows = []
     normalized_rows = []
     max_cols = max((len(row) for row in rows), default=0)
+    editor_html.check_size(len(rows), max_cols)
     for row in rows:
-        normalized_rows.append([str(cell or "") for cell in list(row) + [""] * (max_cols - len(row))])
+        normalized_rows.append([str(cell) if cell is not None else "" for cell in list(row) + [""] * (max_cols - len(row))])
 
     style_grid = _build_style_grid(normalized_rows, style_updates, base_styles=base_styles)
     for row_idx, row in enumerate(normalized_rows):
@@ -1922,6 +1942,7 @@ def _rows_to_editable_table_html(rows: list[list[str]], style_updates: list[dict
         rendered_cells = []
         for col_idx, cell in enumerate(row):
             css = _style_dict_to_css(style_grid[row_idx][col_idx]) if row_idx < len(style_grid) and col_idx < len(style_grid[row_idx]) else ""
+            css = editor_html.style(css)
             style_attr = f' style="{_html_escape(css)}"' if css else ""
             rendered_cells.append(f"<{tag}{style_attr}>{_html_escape(cell)}</{tag}>")
         escaped_rows.append(f"<tr>{''.join(rendered_cells)}</tr>")
@@ -1935,6 +1956,7 @@ def _rows_to_editable_table_html(rows: list[list[str]], style_updates: list[dict
 
 
 def _coerce_ai_table_rows(value, fallback_rows: list[list[str]]) -> list[list[str]]:
+    from backend import editor_html
     if not isinstance(value, list):
         return fallback_rows
     rows: list[list[str]] = []
@@ -1947,6 +1969,7 @@ def _coerce_ai_table_rows(value, fallback_rows: list[list[str]]) -> list[list[st
     if not rows:
         return fallback_rows
     max_cols = max((len(row) for row in rows), default=0)
+    editor_html.check_size(len(rows), max_cols)
     return [row + [""] * (max_cols - len(row)) for row in rows]
 
 
@@ -2404,22 +2427,12 @@ def _apply_inline_style_to_xlsx_cell(cell, style_text: str) -> None:
                 cell.fill = PatternFill(fill_type="solid", fgColor=fill_color)
 
 
-def _assert_not_saving_partial_xlsx_preview(rows, source_filename: str = "", sheet_name: str = "") -> None:
+def _assert_not_saving_partial_xlsx_preview(rows, ws) -> None:
     """Prevent partial editor previews from overwriting/exporting as full XLSX files."""
-    if not source_filename or not source_filename.lower().endswith(".xlsx"):
-        return
-
-    source_path = _resolve_history_file(source_filename)
     submitted_rows = len(rows)
     submitted_cols = max((len(row) for row in rows), default=0)
-
-    wb = openpyxl.load_workbook(str(source_path), read_only=True, data_only=True)
-    try:
-        ws = _excel_backend._template_worksheet(wb, sheet_name)
-        total_rows = ws.max_row or 0
-        total_cols = ws.max_column or 0
-    finally:
-        wb.close()
+    total_rows = ws.max_row or 0
+    total_cols = ws.max_column or 0
 
     row_preview_was_limited = EXCEL_SOURCE_PREVIEW_ROWS > 0 and total_rows > EXCEL_SOURCE_PREVIEW_ROWS
     col_preview_was_limited = EXCEL_SOURCE_PREVIEW_COLS > 0 and total_cols > EXCEL_SOURCE_PREVIEW_COLS
@@ -2445,14 +2458,16 @@ def _assert_not_saving_partial_xlsx_preview(rows, source_filename: str = "", she
 
 
 def _save_html_table_as_xlsx(body_html: str, source_filename: str = "", sheet_name: str = "") -> str:
-    rows, cell_styles = _html_table_to_rows_and_styles(body_html, keep_blank_rows=bool(sheet_name))
-    _assert_not_saving_partial_xlsx_preview(rows, source_filename, sheet_name)
+    from backend import editor_html, file_storage
+    retained = source_filename.lower().endswith(".xlsx")
+    rows, cell_styles = _html_table_to_rows_and_styles(body_html, keep_blank_rows=retained or bool(sheet_name))
     source_path = None
     if source_filename:
         source_path = _resolve_history_file(source_filename)
 
     if source_path and source_path.suffix.lower() == ".xlsx":
-        wb = openpyxl.load_workbook(str(source_path))
+        file_storage.validate_office_archive(source_path, ".xlsx")
+        wb = _excel_backend.excel_open_template_workbook(source_path)
     else:
         wb = openpyxl.Workbook()
 
@@ -2461,8 +2476,15 @@ def _save_html_table_as_xlsx(body_html: str, source_filename: str = "", sheet_na
         target_rows = len(rows)
         target_cols = max((len(row) for row in rows), default=0)
 
-        if sheet_name and len(wb.worksheets) > 1 and (ws.max_row, ws.max_column) != (target_rows, target_cols):
-            raise HTTPException(409, "Keep the worksheet dimensions unchanged to preserve references between sheets.")
+        if retained:
+            _assert_not_saving_partial_xlsx_preview(rows, ws)
+            editor_html.check_size(ws.max_row, ws.max_column)
+            if (ws.max_row, ws.max_column) != (target_rows, target_cols):
+                if len(wb.worksheets) > 1:
+                    raise HTTPException(409, "Keep the worksheet dimensions unchanged to preserve references between sheets.")
+                shrinking = target_rows < ws.max_row or target_cols < ws.max_column
+                if shrinking and (ws.merged_cells.ranges or any(cell.data_type == "f" for cell in ws._cells.values())):
+                    raise HTTPException(409, "Keep the worksheet dimensions unchanged to preserve formulas and merged cells.")
         if ws.max_row > target_rows:
             ws.delete_rows(target_rows + 1, ws.max_row - target_rows)
         if ws.max_column > target_cols:
@@ -2471,12 +2493,10 @@ def _save_html_table_as_xlsx(body_html: str, source_filename: str = "", sheet_na
         for row_idx, row in enumerate(rows, start=1):
             for col_idx, value in enumerate(row, start=1):
                 cell = ws.cell(row=row_idx, column=col_idx)
-                if sheet_name and (isinstance(cell, openpyxl.cell.cell.MergedCell) or cell.data_type == "f"):
+                if isinstance(cell, openpyxl.cell.cell.MergedCell) or cell.data_type == "f":
                     continue
-                if not sheet_name or value != _xlsx_cell_display_text(cell):
-                    cell.value = value
-                    if sheet_name and value.startswith("="):
-                        cell.data_type = "s"
+                if not retained or value != _xlsx_cell_display_text(cell):
+                    write_value(cell, value)
                 try:
                     style_text = cell_styles[row_idx - 1][col_idx - 1].get("style", "")
                 except Exception:
@@ -2485,7 +2505,8 @@ def _save_html_table_as_xlsx(body_html: str, source_filename: str = "", sheet_na
 
         output_filename = _table_edit_output_filename(source_filename)
         output_path = history_path(output_filename)
-        wb.save(str(output_path))
+        with result_exports.atomic_output(output_path) as stream:
+            wb.save(stream)
         return output_filename
     finally:
         wb.close()
@@ -2648,7 +2669,8 @@ def _save_html_table_as_new_docx(body_html: str, source_filename: str = "") -> s
 
     output_filename = _table_edit_docx_output_filename(source_filename)
     output_path = history_path(output_filename)
-    document.save(str(output_path))
+    with result_exports.atomic_output(output_path) as stream:
+        document.save(stream)
     return output_filename
 
 
@@ -2673,8 +2695,11 @@ def _save_html_table_as_docx(body_html: str, source_filename: str = "") -> str:
                 raise
 
     if source_path and source_path.suffix.lower() == ".docx":
+        from backend import file_storage
+        file_storage.validate_office_archive(source_path, ".docx")
         try:
-            document = docx.Document(str(source_path))
+            with source_path.open("rb") as stream:
+                document = docx.Document(stream)
         except Exception as exc:
             raise HTTPException(status_code=500, detail="Could not open the original DOCX file.") from exc
 
@@ -2690,7 +2715,8 @@ def _save_html_table_as_docx(body_html: str, source_filename: str = "") -> str:
 
         output_filename = _table_edit_docx_output_filename(source_filename)
         output_path = history_path(output_filename)
-        document.save(str(output_path))
+        with result_exports.atomic_output(output_path) as stream:
+            document.save(stream)
         return output_filename
 
     return _save_html_table_as_new_docx(body_html, source_filename)
@@ -2707,7 +2733,7 @@ async def get_table_edit_source(filename: str, sheet_name: str = ""):
     return {
         "filename": target.name,
         "file_type": "xlsx",
-        "download_url": f"/download/{target.name}",
+        "download_url": result_exports.download_url(target.name),
         **payload,
     }
 
@@ -2783,14 +2809,14 @@ async def save_table_edit(payload: dict = Body(...)):
         return {
             "message": "Edited table saved as a Word document.",
             "filename": output_filename,
-            "download_url": f"/download/{output_filename}",
+            "download_url": result_exports.download_url(output_filename),
         }
 
     output_filename = _save_html_table_as_xlsx(body_html, source_filename, str(payload.get("sheet_name") or ""))
     return {
         "message": "Edited table saved as an Excel workbook.",
         "filename": output_filename,
-        "download_url": f"/download/{output_filename}",
+        "download_url": result_exports.download_url(output_filename),
     }
 
 
@@ -2805,7 +2831,7 @@ async def get_document_edit_source(filename: str, sheet_name: str = ""):
             "filename": target.name,
             "file_type": ext.lstrip("."),
             "html": editable_html,
-            "download_url": f"/download/{target.name}",
+            "download_url": result_exports.download_url(target.name),
             "preview_limited": False,
         }
     elif ext == ".xlsx":
@@ -2813,7 +2839,7 @@ async def get_document_edit_source(filename: str, sheet_name: str = ""):
         return {
             "filename": target.name,
             "file_type": ext.lstrip("."),
-            "download_url": f"/download/{target.name}",
+            "download_url": result_exports.download_url(target.name),
             **payload,
         }
     elif ext in {".doc", ".html", ".htm", ".txt"}:
@@ -2822,7 +2848,7 @@ async def get_document_edit_source(filename: str, sheet_name: str = ""):
             "filename": target.name,
             "file_type": ext.lstrip("."),
             "html": editable_html,
-            "download_url": f"/download/{target.name}",
+            "download_url": result_exports.download_url(target.name),
             "preview_limited": False,
         }
     else:
@@ -2832,22 +2858,24 @@ async def get_document_edit_source(filename: str, sheet_name: str = ""):
 @app.post("/document/edit/save")
 async def save_document_edit(payload: dict = Body(...)):
     """Save editor HTML as a Word-compatible result file in test_files."""
+    from backend import editor_html
     source_filename = str(payload.get("source_filename") or "").strip()
     if source_filename:
         _resolve_history_file(source_filename)
 
-    body_html = str(payload.get("html") or "").strip()
+    body_html = editor_html.fragment(str(payload.get("html") or "")).strip()
     if not body_html:
         raise HTTPException(status_code=400, detail="Cannot save an empty document.")
 
     output_filename = _history_output_filename(source_filename)
     output_path = history_path(output_filename)
-    output_path.write_text("\ufeff" + _wrap_word_compatible_html(body_html), encoding="utf-8")
+    with result_exports.atomic_output(output_path) as stream:
+        stream.write(("\ufeff" + _wrap_word_compatible_html(body_html)).encode("utf-8"))
 
     return {
         "message": "Edited document saved.",
         "filename": output_filename,
-        "download_url": f"/download/{output_filename}",
+        "download_url": result_exports.download_url(output_filename),
     }
 
 

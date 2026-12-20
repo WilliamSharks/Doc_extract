@@ -13,6 +13,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from contextlib import ExitStack, closing
+from tempfile import NamedTemporaryFile
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Iterable
@@ -29,6 +31,7 @@ import time
 import uuid
 
 from backend.parser import DocumentReadError, read_text_file
+from backend.file_storage import directory_ok
 
 try:
     import openpyxl
@@ -55,11 +58,26 @@ class LearningError(RuntimeError):
     pass
 
 
+def _checked(path: Path) -> Path:
+    from fastapi import HTTPException
+    from backend.file_storage import anchored_path
+    try:
+        return anchored_path(path.parent, path.name)
+    except (HTTPException, OSError):
+        raise LearningError("Invalid file path.") from None
+
+
 def _json_dump(path: Path, data: Any) -> None:
+    path = _checked(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    stream = NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False)
+    tmp = Path(stream.name)
+    try:
+        with stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _safe_name(name: str) -> str:
@@ -122,6 +140,20 @@ def _read_text_file(path: Path) -> str:
         raise LearningError(str(exc)) from exc
 
 
+_MAX_CELLS = 1_000_000
+_LARGE = "The reference table exceeds the safety limit."
+
+
+def _bounded_rows(sheet, remaining):
+    if (sheet.max_row or 1) * (sheet.max_column or 1) > remaining[0]:
+        raise LearningError(_LARGE)
+    for row in sheet.iter_rows(values_only=True):
+        remaining[0] -= max(len(row), 1)
+        if remaining[0] < 0:
+            raise LearningError(_LARGE)
+        yield row
+
+
 def extract_source_text(path: Path) -> str:
     ext = path.suffix.lower()
     if ext in {".txt", ".md", ".json", ".py", ".csv"}:
@@ -135,7 +167,8 @@ def extract_source_text(path: Path) -> str:
     if ext == ".docx":
         if docx is None:
             raise LearningError("Reading a reference DOCX document requires python-docx.")
-        d = docx.Document(str(path))
+        with path.open("rb") as stream:
+            d = docx.Document(stream)
         parts: list[str] = []
         for p in d.paragraphs:
             t = str(p.text or "").strip()
@@ -151,17 +184,15 @@ def extract_source_text(path: Path) -> str:
     if ext == ".xlsx":
         if openpyxl is None:
             raise LearningError("Reading a reference XLSX document requires openpyxl.")
-        wb = openpyxl.load_workbook(str(path), data_only=True, read_only=True)
         parts: list[str] = []
-        try:
+        with path.open("rb") as stream, closing(openpyxl.load_workbook(stream, data_only=True, read_only=True)) as wb:
+            remaining = [_MAX_CELLS]
             for ws in wb.worksheets:
                 parts.append(f"[Sheet] {ws.title}")
-                for row in ws.iter_rows(values_only=True):
+                for row in _bounded_rows(ws, remaining):
                     values = [_cell_text(v) for v in row]
                     if any(values):
                         parts.append(" | ".join(values))
-        finally:
-            wb.close()
         return "\n".join(parts)
     if ext == ".pdf":
         try:
@@ -254,6 +285,8 @@ def _matrix_to_rows(matrix: list[list[str]]) -> dict[str, Any]:
         used[base] = used.get(base, 0) + 1
         headers.append(base if used[base] == 1 else f"{base}_{used[base]}")
     rows: list[dict[str, str]] = []
+    if len(headers) * (len(matrix) - header_idx - 1) > _MAX_CELLS:
+        raise LearningError(_LARGE)
     for raw in matrix[header_idx + 1:]:
         vals = list(raw[:len(headers)]) + [""] * max(0, len(headers) - len(raw))
         if not any(str(v).strip() for v in vals):
@@ -269,11 +302,11 @@ def extract_target_table(path: Path) -> dict[str, Any]:
     if ext == ".xlsx":
         if openpyxl is None:
             raise LearningError("Reading reference results in XLSX format requires openpyxl.")
-        wb = openpyxl.load_workbook(str(path), data_only=True, read_only=True)
-        try:
+        with path.open("rb") as stream, closing(openpyxl.load_workbook(stream, data_only=True, read_only=True)) as wb:
             best: tuple[int, str, list[list[str]]] | None = None
+            remaining = [_MAX_CELLS]
             for ws in wb.worksheets:
-                matrix = [[_cell_text(v) for v in row] for row in ws.iter_rows(values_only=True)]
+                matrix = [[_cell_text(v) for v in row] for row in _bounded_rows(ws, remaining)]
                 non_empty = sum(1 for row in matrix for v in row if str(v).strip())
                 if best is None or non_empty > best[0]:
                     best = (non_empty, ws.title, matrix)
@@ -282,30 +315,43 @@ def extract_target_table(path: Path) -> dict[str, Any]:
             payload = _matrix_to_rows(best[2])
             payload["sheet_name"] = best[1]
             return payload
-        finally:
-            wb.close()
     if ext == ".csv":
-        return _matrix_to_rows(list(csv.reader(_read_text_file(path).splitlines())))
+        matrix = []
+        remaining = _MAX_CELLS
+        for row in csv.reader(_read_text_file(path).splitlines()):
+            remaining -= max(len(row), 1)
+            if remaining < 0:
+                raise LearningError(_LARGE)
+            matrix.append(row)
+        return _matrix_to_rows(matrix)
     if ext == ".docx":
         if docx is None:
             raise LearningError("Reading reference results in DOCX format requires python-docx.")
-        d = docx.Document(str(path))
+        with path.open("rb") as stream:
+            d = docx.Document(stream)
         if not d.tables:
             raise LearningError("No table found in the reference DOCX file.")
         best_table = max(d.tables, key=lambda t: len(t.rows) * (len(t.columns) if t.rows else 0))
+        if len(best_table.rows) * len(best_table.columns) > _MAX_CELLS:
+            raise LearningError(_LARGE)
         return _matrix_to_rows([[_cell_text(c.text) for c in row.cells] for row in best_table.rows])
     if ext == ".json":
-        data = json.loads(_read_text_file(path))
-        if isinstance(data, dict) and isinstance(data.get("rows"), list):
-            rows = [r for r in data["rows"] if isinstance(r, dict)]
-            columns = [str(c) for c in (data.get("columns") or [])]
-            if not columns and rows:
-                columns = list(dict.fromkeys(k for r in rows for k in r.keys()))
-            return {"columns": columns, "rows": [{c: _cell_text(r.get(c, "")) for c in columns} for r in rows]}
-        if isinstance(data, list) and data and all(isinstance(r, dict) for r in data):
-            columns = list(dict.fromkeys(k for r in data for k in r.keys()))
-            return {"columns": columns, "rows": [{c: _cell_text(r.get(c, "")) for c in columns} for r in data]}
-        raise LearningError("Reference JSON must contain a rows array or be an array of objects.")
+        from backend.api_security import JsonDepth
+        try:
+            text = _read_text_file(path)
+            JsonDepth().feed(text.encode())
+            data = json.loads(text)
+        except (ValueError, RecursionError):
+            raise LearningError("Invalid or excessively nested JSON.") from None
+        rows = data.get("rows") if isinstance(data, dict) else data
+        fields = (data.get("columns") or []) if isinstance(data, dict) else []
+        if (not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows)
+                or not isinstance(fields, list) or any(isinstance(c, (dict, list)) for c in fields)):
+            raise LearningError("Reference JSON must contain a rows array or be an array of objects.")
+        columns = [str(c) for c in fields] or list(dict.fromkeys(k for row in rows for k in row))
+        if len(rows) * max(1, len(columns)) > _MAX_CELLS:
+            raise LearningError(_LARGE)
+        return {"columns": columns, "rows": [{c: _cell_text(r.get(c, "")) for c in columns} for r in rows]}
     raise LearningError(f"Unsupported reference results format: {ext or 'unknown'}")
 
 
@@ -743,6 +789,8 @@ class LearningService:
         self._sample_versions: dict[str, tuple[int, int]] = {}
         self._match_feature_cache: dict[str, tuple[tuple[int, int] | None, set[str], set[str]]] = {}
         for p in (self.root, self.originals, self.targets, self.samples_dir):
+            if not directory_ok(p):
+                raise LearningError("Invalid file path.")
             p.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
@@ -765,7 +813,7 @@ class LearningService:
         return data
 
     def settings(self) -> dict[str, Any]:
-        stamp = self._path_stamp(self.settings_path)
+        stamp = self._path_stamp(_checked(self.settings_path))
         with self._lock:
             if self._settings_cache is not None and self._settings_cache[0] == stamp:
                 return dict(self._settings_cache[1])
@@ -775,7 +823,7 @@ class LearningService:
                 try:
                     stored = json.loads(self.settings_path.read_text(encoding="utf-8"))
                     if isinstance(stored, dict):
-                        data.update(stored)
+                        data.update({k: v for k, v in stored.items() if k in DEFAULT_SETTINGS})
                 except Exception:
                     pass
             data = self._normalize_settings(data)
@@ -794,10 +842,10 @@ class LearningService:
             return data
 
     def _sample_path(self, sample_id: str) -> Path:
-        sid = re.sub(r"[^0-9a-zA-Z_\-]", "", str(sample_id or ""))
-        if not sid:
+        sid = str(sample_id or "")
+        if not re.fullmatch(r"[0-9a-zA-Z_-]{1,128}", sid):
             raise LearningError("Invalid sample_id.")
-        return self.samples_dir / f"{sid}.json"
+        return _checked(self.samples_dir / f"{sid}.json")
 
     def _upgrade_sample(self, item: dict[str, Any], *, save: bool = False) -> dict[str, Any]:
         changed = False
@@ -839,6 +887,11 @@ class LearningService:
         return item
 
     def _load_sample_file(self, path: Path) -> dict[str, Any] | None:
+        try:
+            if self._sample_path(path.stem) != path:
+                return None
+        except LearningError:
+            return None
         stamp = self._path_stamp(path)
         if stamp is None:
             self._sample_cache.pop(path, None)
@@ -851,7 +904,7 @@ class LearningService:
                 loaded = json.loads(path.read_text(encoding="utf-8"))
             except Exception:
                 return None
-            if not isinstance(loaded, dict):
+            if not isinstance(loaded, dict) or loaded.get("sample_id") != path.stem:
                 return None
             item = self._upgrade_sample(loaded, save=True)
             # An upgrade may rewrite the file; cache the post-upgrade stamp.
@@ -906,10 +959,8 @@ class LearningService:
         sample_id = "ls_" + uuid.uuid4().hex[:12]
         safe_source = f"{sample_id}_{_safe_name(source_name or source_path.name)}"
         safe_target = f"{sample_id}_{_safe_name(target_name or target_path.name)}"
-        stored_source = self.originals / safe_source
-        stored_target = self.targets / safe_target
-        shutil.copy2(source_path, stored_source)
-        shutil.copy2(target_path, stored_target)
+        stored_source = _checked(self.originals / safe_source)
+        stored_target = _checked(self.targets / safe_target)
         now = time.strftime("%Y-%m-%d %H:%M:%S")
         requested_status = "verified" if str(status).lower() == "verified" else "candidate"
         provenance = build_provenance(source_text, target)
@@ -928,7 +979,7 @@ class LearningService:
                 "file_name": source_name or source_path.name,
                 "stored_file": str(stored_source.relative_to(self.project_root)).replace("\\", "/"),
                 "file_type": source_path.suffix.lower().lstrip("."),
-                "sha256": _file_hash(stored_source),
+                "sha256": _file_hash(source_path),
                 "text": source_text,
             },
             "target": target,
@@ -946,14 +997,19 @@ class LearningService:
             "target_file": {
                 "file_name": target_name or target_path.name,
                 "stored_file": str(stored_target.relative_to(self.project_root)).replace("\\", "/"),
-                "sha256": _file_hash(stored_target),
+                "sha256": _file_hash(target_path),
             },
             "created_at": now,
             "updated_at": now,
             "version": 2,
         }
-        with self._lock:
+        with self._lock, ExitStack() as rollback:
+            for src, dst in ((source_path, stored_source), (target_path, stored_target)):
+                with src.open("rb") as source, dst.open("xb") as output:
+                    rollback.callback(dst.unlink, missing_ok=True)
+                    shutil.copyfileobj(source, output)
             _json_dump(self._sample_path(sample_id), sample)
+            rollback.pop_all()
         return sample
 
     def set_status(self, sample_id: str, status: str) -> dict[str, Any]:
@@ -1065,15 +1121,17 @@ class LearningService:
         with self._lock:
             item = self.get_sample(sample_id)
             if delete_files:
-                for rel in [item.get("source", {}).get("stored_file"), item.get("target_file", {}).get("stored_file")]:
-                    if not rel:
-                        continue
-                    try:
-                        path = (self.project_root / rel).resolve()
-                        if self.root in path.parents and path.exists():
-                            path.unlink()
-                    except Exception:
-                        pass
+                files = []
+                for key, directory in (("source", self.originals), ("target_file", self.targets)):
+                    rel = item.get(key, {}).get("stored_file")
+                    if rel:
+                        path = self.project_root / rel
+                        if (path.parent != directory or not path.name.startswith(sample_id + "_")
+                                or path.name != path.name.strip()):
+                            raise LearningError("Invalid file path.")
+                        files.append(_checked(path))
+                for stored in files:
+                    stored.unlink(missing_ok=True)
             path = self._sample_path(sample_id)
             if path.exists():
                 path.unlink()

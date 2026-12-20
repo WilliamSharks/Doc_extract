@@ -315,11 +315,35 @@ class _Totals:
         return bucket
 
 
+def _messages(rule):
+    """Static per-rule messages, also used to resolve numeric issue IDs on a cache hit."""
+    kind = rule['type']
+    if kind == 'subtotal':
+        yield '汇总无法核对，请检查汇总数值与明细。', 'Cannot verify the summary. Check the summary and detail values.'
+        yield '汇总与明细之和不符，超出允许误差。', 'The summary differs from the detail sum beyond the allowed tolerance.'
+    elif kind == 'required':
+        yield '此字段必填。', 'A value is required.'
+        yield '文档缺少此必填字段。', 'Required field is missing from this document.'
+    elif kind == 'sum':
+        yield '请检查合计及各项数值。', 'Check the total and each component.'
+        yield '合计与各项之和不符，超出允许误差。', 'The total differs from the component sum beyond the allowed tolerance.'
+    elif kind == 'range':
+        bounds = f"{rule.get('min', '−∞')} … {rule.get('max', '+∞')}"
+        yield f'请输入范围内的数值（{bounds}）。', f'Enter a number in range ({bounds}).'
+    elif kind == 'date':
+        fmt = rule['format']
+        yield f'请使用有效日期格式 {fmt}', f'Use a valid date in {fmt} format.'
+    elif kind == 'regex':
+        yield '格式与指定的正则规则不符。', 'The value does not match the specified pattern.'
+
+
 class RuleSet:
     """One instance per document. Feed horizontal rows once, in document order."""
 
     def __init__(self, rules):
         self.rules = rules
+        self.catalog = [[dict(column=r['column'], code='business', zh=zh, en=en)
+                         for zh, en in _messages(r)] for r in rules]
         self.date_columns = {r['column'] for r in rules if r['type'] == 'date'}
         self._totals = {i: _Totals() for i, rule in enumerate(rules) if rule['type'] == 'subtotal'}
         self._first = True
@@ -375,8 +399,8 @@ class RuleSet:
         for index, rule in enumerate(self.rules):
             kind, column = rule['type'], rule['column']
 
-            def warn(zh, en):
-                found.append(dict(column=column, code='business', zh=zh, en=en))
+            def warn(reason=0):
+                found.append(self.catalog[index][reason].copy())
 
             if kind == 'subtotal':
                 bucket = markers.get(index)
@@ -384,13 +408,13 @@ class RuleSet:
                     continue
                 actual = amount(column)
                 if bucket.invalid or not bucket.seen or actual is None:
-                    warn('汇总无法核对，请检查汇总数值与明细。', 'Cannot verify the summary. Check the summary and detail values.')
+                    warn()
                 elif abs(bucket.amount - actual) > rule['tolerance']:
-                    warn('汇总与明细之和不符，超出允许误差。', 'The summary differs from the detail sum beyond the allowed tolerance.')
+                    warn(1)
                 continue
             if columns is not None and column not in columns:
                 if first and kind == 'required':
-                    warn('文档缺少此必填字段。', 'Required field is missing from this document.')
+                    warn(1)
                 continue
             raw = read(column)
             if kind == 'sum':
@@ -398,23 +422,21 @@ class RuleSet:
                     continue
                 values, actual = [amount(name) for name in rule['parts']], amount(column)
                 if actual is None or None in values:
-                    warn('请检查合计及各项数值。', 'Check the total and each component.')
+                    warn()
                 elif abs(sum(values) - actual) > rule['tolerance']:
-                    warn('合计与各项之和不符，超出允许误差。', 'The total differs from the component sum beyond the allowed tolerance.')
+                    warn(1)
             elif not raw:
                 if kind == 'required':
-                    warn('此字段必填。', 'A value is required.')
+                    warn()
             elif kind == 'range':
                 value = amount(column)
                 if (value is None or ('min' in rule and value < rule['min'])
                         or ('max' in rule and value > rule['max'])):
-                    bounds = f"{rule.get('min', '−∞')} … {rule.get('max', '+∞')}"
-                    warn(f'请输入范围内的数值（{bounds}）。', f'Enter a number in range ({bounds}).')
+                    warn()
             elif kind == 'date' and not _valid_date(raw, rule['format']):
-                fmt = rule['format']
-                warn(f'请使用有效日期格式 {fmt}', f'Use a valid date in {fmt} format.')
+                warn()
             elif kind == 'regex' and not rule['matcher'].matches(raw, self):
-                warn('格式与指定的正则规则不符。', 'The value does not match the specified pattern.')
+                warn()
         return found
 
 
