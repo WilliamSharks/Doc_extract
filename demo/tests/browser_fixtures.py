@@ -20,12 +20,36 @@ def duplicate_sheet(prefix, note, decoy):
     return office_bytes(book)
 
 
+def finance_sheet(payments):
+    """Only C-7 / 01 / CNY / +113 matches. Keep other currencies and credits distinct."""
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["Contract No", "Installment", "CCY", "Net Amount", "Tax Rate", "Tax Amount",
+                  "Gross Amount", "Contract Total", "Original", "Refund", "After Refund"])
+    if payments:
+        sheet.append(["C-7", "01", "USD", 100, "13%", 13, 113, 113, 226, 113, 113])
+        sheet.append(["C-7", "01", "RMB", 100, "13%", 13, 113, 226])
+        sheet.append(["C-7", "02", "CNY", "(100)", "13%", "(13)", "(113)", 226, 226, "(113)", 113])
+        sheet.append(["C-7", "04", "CNY", 100, "13%", 13, 113, 226])  # Short by 113.
+    else:
+        sheet.append(["C-7", "01", "CNY", 100, "13%", 13, 113, 113, 226, 113, 113])
+        sheet.append(["C-7", "02", "CNY", 100, "13%", 13, 113, 113])
+        # The reversal was added instead of deducted from the original 226.
+        sheet.append(["C-7", "03", "CNY", "(100)", "13%", "(13)", "(113)", 113, 226, "(113)", 339])
+        sheet.append(["C-7", "01", "EUR", 100, "13%", 13, 113, 113])
+        sheet.append(["FX-9", "01", "USD", "€100", "13%", 13, 113, 113])
+        sheet.append(["TX-1", "01", "CNY", 100, "13%", "13.01", "113.01", "113.01"])
+    return office_bytes(book)
+
+
 def inputs(case):
     if case == "dpi":
         return {"FIXTURE": b""}
     if case == "duplicates":
         return {"FIXTURE": duplicate_sheet("A", "left-note", 20),
                 "SECOND": duplicate_sheet("B", "right-note", 21)}
+    if case == "finance":
+        return {"FIXTURE": finance_sheet(False), "SECOND": finance_sheet(True)}
     if case == "template":
         source = Workbook()
         source.active.title = "Ledger"

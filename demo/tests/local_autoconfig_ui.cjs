@@ -3235,6 +3235,70 @@ test('quality checks explain missing fields, malformed values, empty and repeate
   assert.deepEqual(p.calls.map(r => r.route), [sessionPath, statusPath]);
 });
 
+test('financial golden cases agree across paged and full editors, including half cents and credits', async () => {
+  const fixture = require('./finance_cases.json');
+  const p = await openPage('http://localhost/');
+  const rules = p.evaluate('businessRules'), general = p.evaluate('resultQuality');
+  const issue = reason => reason ? [fixture.messages[reason]] : [];
+  const messages = (engine, i) => Array.from(engine.issues(i), item => [item.zh, item.en]);
+  for (const [type, Currency, Base, Delta, Result, tolerance, reason] of fixture.lines) {
+    const rule = {type, column:'Result', base:'Base', [type === 'tax' ? 'rate' : type]:'Delta', tolerance};
+    const data = {Currency, Base, Delta, Result};
+    const check = rules.create([{taskId:'t', data}], [rule]);
+    assert.deepEqual(messages(check, 0), issue(reason), JSON.stringify(data));
+    const vertical = general.records([{task_id:'t',result:{fields:data}}]);
+    assert.deepEqual(messages(rules.create(vertical, [rule]), 3), issue(reason));
+  }
+  const discount = {type:'discount', column:'Net', base:'Base', discount:'折扣额'};
+  const rows = general.records([{task_id:'t',result:{mode:'rows',rows:[{Base:20,折扣额:'50%',Net:10,CCY:'USD'}]}}]);
+  assert.equal(general.create(rows,[discount]).issues(0).length,0);
+  const v = general.records([{task_id:'v',result:{fields:{Base:100,Rate:'13%',Tax:13,CCY:'USD'}}}]);
+  const tax = rules.create(v,[{type:'tax',base:'Base',rate:'Rate',column:'Tax'}]);
+  assert.ok(tax.update(1,{...v[1],data:{Rate:'12%'}}).has(2));
+  assert.deepEqual(messages(tax,2),issue('tax'));
+  assert.ok(tax.update(3,{...v[3],data:{CCY:''}}).has(2));
+  assert.deepEqual(messages(tax,2),issue('currency'));
+});
+
+test('installments isolate documents and currencies and move terminal warnings on incremental edits', async () => {
+  const fixture = require('./finance_cases.json');
+  const p = await openPage('http://localhost/');
+  const rules = p.evaluate('businessRules'), general = p.evaluate('resultQuality');
+  const rule = {type:'installments',column:'Contract Total',contract:'Contract No',payment:'Paid'};
+  const rows = general.records([{task_id:'a',result:{mode:'rows',rows:fixture.contracts.map(
+    ([id,CCY,Paid,total])=>({'Contract No':id,CCY,Paid,'Contract Total':total}))}},
+    {task_id:'b',result:{mode:'rows',rows:[{'Contract No':'A',CCY:'USD',Paid:400,'Contract Total':400}]}}]);
+  const engine = rules.create(rows,[rule]);
+  const issues = i => Array.from(engine.issues(i), item => [item.zh,item.en]);
+  fixture.contracts.forEach((row,i)=>assert.deepEqual(issues(i),row[4] ? [fixture.messages[row[4]]] : [],String(i)));
+  assert.deepEqual(issues(rows.length-1),[]);
+  assert.equal(general.create(rows,[rule]).issues(3).length,0);
+  function edit(i, data) {
+    rows[i] = {...rows[i],data:{...rows[i].data,...data}};
+    const affected = engine.update(i,rows[i]);
+    const rebuilt = rules.create(rows,[rule]);
+    for (let j=0;j<rows.length;j++) assert.deepEqual(issues(j),Array.from(rebuilt.issues(j), x=>[x.zh,x.en]),String(j));
+    return Array.from(affected).sort((a,b)=>a-b);
+  }
+  assert.deepEqual(edit(1,{Paid:70}),[1,5]);
+  assert.deepEqual(issues(5),[]);
+  assert.deepEqual(edit(5,{CCY:'CNY'}),[1,5,6]);
+  assert.deepEqual(issues(1),[fixture.messages.installments]);
+  assert.deepEqual(issues(6),[fixture.messages.installments]);
+  assert.deepEqual(edit(5,{CCY:'USD'}),[1,5,6]);
+  assert.deepEqual(edit(7,{'Contract Total':60}),[7]);
+  assert.deepEqual(issues(7),[]);
+  assert.deepEqual(edit(18,{Paid:40}),[18,19]);
+  assert.deepEqual(issues(19),[fixture.messages.installments]);
+  edit(18,{Paid:'bad'});
+  assert.deepEqual(issues(19),[]);
+  const missing = rules.create([{taskId:'missing',data:{'Contract No':'1',Paid:100,CCY:'USD'}}],[rule]);
+  assert.equal(missing.issues(0)[0].en, fixture.messages.total[1]);
+  edit(3,{'Contract No':'B'});
+  edit(3,{Paid:'bad'});
+  edit(0,{CCY:'EUR'});
+});
+
 test('invoice checks distinguish tax amounts, currency conflicts and installment credits across edits',async()=>{
   const p = await openPage('http://localhost/');
   const business = p.evaluate('businessRules');
@@ -6245,4 +6309,84 @@ test('duplicate review always uses saved columns and row numbers even after loca
   assert.equal(p.rows.length,1);
   assert.equal(p.headers[0].textContent,'local renamed header');
   assert.equal(p.evaluate('resultRevisions.dirty()'),true);
+});
+
+test('financial rule form saves all four checks, reloads exact columns and keeps edits separate from active rules', async () => {
+  const p = await openPage('http://localhost/');
+  const rules = [
+    {type:'tax',column:'Tax',base:'Base <A>',rate:'VAT',tolerance:0},
+    {type:'discount',column:'Price',base:'List',discount:'Rebate',tolerance:0.02},
+    {type:'refund',column:'Net',base:'Original',refund:'Reversal',tolerance:0},
+    {type:'installments',column:'Total',contract:'合同 ID',payment:'Paid',tolerance:0.01},
+  ];
+  p.type('businessName','Invoice checks');
+  for (const rule of rules) {
+    p.select('businessType',rule.type);
+    for (const id of ['businessOperandFields','businessToleranceFields','businessCurrencyHint']) {
+      assert.equal(p.field(id).classes.has('hidden'),false);
+    }
+    p.type('businessColumn',rule.column);
+    p.type('businessOperand1',rule.base ?? rule.contract);
+    p.type('businessOperand2',rule.rate ?? rule.discount ?? rule.refund ?? rule.payment);
+    if (rule.tolerance) p.type('businessTolerance',String(rule.tolerance));
+    await p.click('businessAdd');
+    assert.equal(p.field('businessStatus').classes.has('failed'),false);
+    assert.ok(p.field('businessOperandFields').classes.has('hidden'));
+    assert.equal(p.field('businessOperand2').value,'');
+  }
+  await p.click('businessSave');
+  assert.deepEqual(JSON.parse(p.local.getItem(businessStorage)),{sets:[{version:1,name:'Invoice checks',rules}],active:null});
+  assert.match(p.field('businessList').innerHTML,/Base &lt;A&gt;.*VAT.*Rebate.*Reversal.*合同 ID.*Paid/);
+  await p.click('businessNew');
+  await p.click('businessLoad');
+  await p.click('businessApply');
+  const restored = await openPage('http://localhost/',{savedStorage:p.local});
+  assert.equal(restored.evaluate('activeBusinessRules().length'),4);
+  editBusinessList(restored,{edit:'3'});
+  assert.equal(restored.field('businessColumn').value,'Total');
+  assert.equal(restored.field('businessOperand1').value,'合同 ID');
+  assert.equal(restored.field('businessOperand2').value,'Paid');
+  assert.equal(restored.field('businessTolerance').value,'0.01');
+  restored.type('businessOperand2','Revised');
+  await restored.click('businessAdd');
+  assert.match(restored.field('businessList').innerHTML,/Revised/);
+  assert.equal(restored.evaluate('activeBusinessRules()[3].payment'),'Paid');
+});
+
+test('financial rule form translates field roles, calculation hints and validation without discarding input', async () => {
+  const p = await openPage('http://localhost/');
+  for (const [type,target,first,second,en,zh] of [
+    ['tax','税额列','未税金额列','税率列',/13% or 0\.13.*0\.01/,/13% 或 0\.13.*舍入尾差/],
+    ['discount','折后净额列','折前金额列','折扣额或折扣百分比列',/nonnegative.*two decimals/,/非负.*四舍五入/],
+    ['refund','退款后净额列','原额列','退款金额列',/absolute refund amount/,/绝对值.*负数红冲/],
+    ['installments','合同总额列','合同编号列','当期付款额列',/contract ID and currency.*last row/,/合同编号和币种.*末行/],
+  ]) {
+    p.select('businessType',type);
+    assert.equal(p.field('businessOperand1').value,'');
+    p.type('businessOperand1','Reference');
+    assert.match(p.field('businessHint').textContent,en);
+    assert.match(p.field('businessCurrencyHint').textContent,/currency column/);
+    p.select('languageSelect','zh');
+    assert.deepEqual(['Target','Operand1Label','Operand2Label'].map(id=>p.field('business'+id).textContent),
+      [target,first,second]);
+    assert.match(p.field('businessHint').textContent,zh);
+    assert.match(p.field('businessCurrencyHint').textContent,/币种缺失或冲突/);
+    assert.equal(p.field('businessOperand1').value,'Reference');
+    p.select('languageSelect','en');
+  }
+  await p.click('businessSave');
+  assert.match(p.field('businessStatus').textContent,/current rule/);
+  p.type('businessColumn','Total');
+  p.type('businessOperand2','Reference');
+  await p.click('businessAdd');
+  assert.match(p.field('businessStatus').textContent,/distinct fields/);
+  p.select('languageSelect','zh');
+  assert.match(p.field('businessStatus').textContent,/互不相同/);
+  p.type('businessOperand2','Paid');
+  p.type('businessTolerance','-1');
+  await p.click('businessAdd');
+  assert.match(p.field('businessStatus').textContent,/非负/);
+  p.select('languageSelect','en');
+  assert.match(p.field('businessStatus').textContent,/nonnegative/);
+  assert.equal(p.local.getItem(businessStorage),null);
 });

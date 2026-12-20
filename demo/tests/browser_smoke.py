@@ -50,7 +50,7 @@ def run_browser(binary, root, origin, downloads, case):
                    '--disable-crashpad-for-testing',
                    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
                    f'--proxy-server=http://127.0.0.1:{sink.getsockname()[1]}', '--proxy-bypass-list=<-loopback>;' + origin]
-        if case in ('usability', 'keyboard', 'ime', 'dpi'):
+        if case in ('usability', 'keyboard', 'ime', 'dpi', 'finance'):
             from tests.browser_keys import run_with_keys
             html = run_with_keys(command + ['--window-size=1024,768'], root, env, origin)
         else:
@@ -73,7 +73,7 @@ def run_browser(binary, root, origin, downloads, case):
 
 SCRIPTS = {'export': '', 'draft': 'browser_revisions.js', 'conflict': 'browser_revisions.js',
            'batch': 'browser_batch.js', 'quality': 'browser_quality.js',
-           'duplicates': 'browser_duplicates.js', 'template': 'browser_template.js',
+           'duplicates': 'browser_duplicates.js', 'finance': 'browser_finance.js', 'template': 'browser_template.js',
            'usability': 'browser_usability.js', 'keyboard': 'browser_keyboard.js', 'ime': 'browser_ime.js',
            'dpi': 'browser_dpi.js'}
 
@@ -120,7 +120,7 @@ def check_requests(case, responses, tasks, reads, protected):
     if failures != ({('/results/revisions', 409): 1} if case == 'conflict' else {}):
         raise RuntimeError(f'{case}: unexpected HTTP errors {failures}')
     loads = {'export': 2, 'draft': 3, 'quality': 2, 'duplicates': 2}.get(case, 1)
-    batch = case in ('batch', 'duplicates')
+    batch = case in ('batch', 'duplicates', 'finance')
     single = not batch and case != 'dpi'
     exact = {'/': loads, '/auth/local-session': loads, '/llm/config/status': loads,
              '/source/sheets': int(single), '/upload': int(single), '/llm/parse': int(single),
@@ -132,6 +132,9 @@ def check_requests(case, responses, tasks, reads, protected):
     if case == 'duplicates':
         exact.update({'/results/duplicates/groups': 3, '/results/duplicates/detail': 2,
                       '/results/duplicates/decide': 2, '/results/duplicates/export': 2})
+    if case == 'finance':
+        exact.update({'/results/duplicates/groups': 2, '/results/duplicates/detail': 1,
+                      '/results/duplicates/decide': 0, '/results/duplicates/export': 0})
     if case == 'template':
         exact.update({'/autofill/sheets': 1, '/autofill/preview': 3, '/autofill': 1, '/download/*': 1})
     if case in ('ime', 'dpi'):
@@ -149,7 +152,7 @@ def check_requests(case, responses, tasks, reads, protected):
     if case == 'batch':
         check_batch(reads)
         return
-    pages = {'conflict': 2, 'quality': 2, 'template': 0, 'duplicates': 0,
+    pages = {'conflict': 2, 'quality': 2, 'template': 0, 'duplicates': 0, 'finance': 0,
              'usability': 1, 'keyboard': 0, 'ime': 0}.get(case, 3)
     count = 1 if single else 2
     if (len(tasks) != count or responses['/task/*/result', 200] < loads * count

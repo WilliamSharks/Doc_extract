@@ -17,7 +17,9 @@ from backend import finance
 _EXTRA = {
     'required': set(), 'range': {'min', 'max'}, 'date': {'format'}, 'regex': {'pattern'},
     'sum': {'parts', 'tolerance'}, 'subtotal': {'label', 'subtotal', 'total', 'tolerance'},
+    **{kind: {*keys, 'tolerance'} for kind, keys in finance.OPERANDS.items()},
 }
+_MAX_INSTALLMENT_GROUPS = 100_000
 _FORMATS = ('YYYY-MM-DD', 'YYYY/MM/DD', 'YYYY.MM.DD', 'YYYYMMDD', 'YYYY年MM月DD日',
             'DD/MM/YYYY', 'MM/DD/YYYY')
 _SPACE = ' \t\n\r\f\v\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'
@@ -207,11 +209,16 @@ def _validate(item):
         if not _short(item.get('pattern')):
             _invalid()
         rule['pattern'] = item['pattern']
-    elif kind in ('sum', 'subtotal'):
+    elif kind in ('sum', 'subtotal') or kind in finance.OPERANDS:
         rule['tolerance'] = _limit(item.get('tolerance', 0))
         if rule['tolerance'] < 0:
             _invalid()
-        if kind == 'sum':
+        if kind in finance.OPERANDS:
+            for key in finance.OPERANDS[kind]:
+                rule[key] = _name(item.get(key))
+            if len({column, *(rule[key] for key in finance.OPERANDS[kind])}) != 3:
+                _invalid()
+        elif kind == 'sum':
             parts = item.get('parts')
             if not isinstance(parts, list) or not 1 <= len(parts) <= 16:
                 _invalid()
@@ -298,10 +305,11 @@ def numeric_parts(raw, *, money=True, percent=True, display=False):
     return raw, rate
 
 
-def _amount(raw: str) -> Decimal | None:
+def _number(raw: str) -> finance.Number | None:
     if not raw or len(raw) > 128:
         return None
-    parts = numeric_parts(unicodedata.normalize('NFKC', raw))
+    original = unicodedata.normalize('NFKC', raw)
+    parts = numeric_parts(original)
     if not parts:
         return None
     raw, rate = parts
@@ -311,8 +319,13 @@ def _amount(raw: str) -> Decimal | None:
     amount = Decimal(raw.replace(',', ''))
     if rate:
         sign, digits, exponent = amount.as_tuple()
-        return Decimal((sign, digits, exponent - 2))
-    return amount
+        amount = Decimal((sign, digits, exponent - 2))
+    return finance.Number(amount, rate, finance.amount_currency(original))
+
+
+def _amount(raw: str) -> Decimal | None:
+    number = _number(raw)
+    return number.value if number else None
 
 
 @dataclass
@@ -354,7 +367,10 @@ class _Totals:
 def _messages(rule):
     """Static per-rule messages, also used to resolve numeric issue IDs on a cache hit."""
     kind = rule['type']
-    if kind == 'subtotal':
+    if kind in finance.OPERANDS:
+        for reason in finance.REASONS[kind]:
+            yield finance.MESSAGES[reason]
+    elif kind == 'subtotal':
         yield '汇总无法核对，请检查汇总数值与明细。', 'Cannot verify the summary. Check the summary and detail values.'
         yield '汇总与明细之和不符，超出允许误差。', 'The summary differs from the detail sum beyond the allowed tolerance.'
     elif kind == 'required':
@@ -383,16 +399,72 @@ class RuleSet:
         self.catalog = [[dict(column=r['column'], code='business', zh=zh, en=en)
                          for zh, en in _messages(r)] for r in rules]
         self.date_columns = {r['column'] for r in rules if r['type'] == 'date'}
+        self.discounts = {r['discount'] for r in rules if r['type'] == 'discount'}
         self._totals = {i: _Totals() for i, rule in enumerate(rules) if rule['type'] == 'subtotal'}
         self._money = {i for i, rule in enumerate(rules)
                        if rule['type'] in ('sum', 'subtotal') and finance.money_rule(rule)}
+        self._financial = any(rule['type'] in finance.OPERANDS and rule['type'] != 'installments' for rule in rules)
+        self.installments = {i: rule for i, rule in enumerate(rules) if rule['type'] == 'installments'}
+        self._installment_issues = {}
+        self._row = 0
         self._currency_names = None
         self._first = True
         self.work_left = _MAX_PATTERN_WORK
 
+    def prepare_installments(self, records, columns):
+        """Aggregate interleaved contracts before returning pages in source order."""
+        active = {i: rule for i, rule in self.installments.items()
+                  if rule['column'] in columns or {rule['contract'], rule['payment']} <= columns}
+        if not active:
+            return
+        names = finance.currency_columns(columns)
+        groups, incomplete = {}, set()
+        # Store a small integer per finding instead of the names, text or amounts.
+        issues = self._installment_issues
+        with localcontext() as context:
+            context.prec = 2048
+            for row, data in enumerate(records):
+                unit = finance.row_currency(data, names)
+                for index, rule in active.items():
+                    column, payment = rule['column'], rule['payment']
+                    contract = _text(data.get(rule['contract']))
+                    raw, declared = _text(data.get(payment)), _text(data.get(column))
+                    if not (contract or raw or declared):
+                        continue
+                    paid, total = _number(raw), _number(declared)
+                    valid_id = contract and len(contract) <= 128 and len(contract.encode('utf-16-le')) <= 256
+                    if not valid_id or not paid or paid.percent or (declared and (not total or total.percent)):
+                        issues[row, index] = 0
+                    else:
+                        amounts = [(payment, paid)]
+                        if total:
+                            amounts.append((column, total))
+                        currency = finance.common_unit(unit, amounts)
+                        if not currency:
+                            issues[row, index] = 1
+                        else:
+                            key = index, contract, currency
+                            if key not in groups:
+                                groups[key] = finance.Installments()
+                            groups[key].add(row, paid.value, total.value if total else None)
+                    # Never report a shortfall from a knowingly incomplete ledger.
+                    # The invalid payment itself already carries the actionable issue.
+                    if (row, index) in issues and valid_id and unit:
+                        incomplete.add((index, contract, unit))
+                    if len(groups) + len(issues) > _MAX_INSTALLMENT_GROUPS:
+                        raise HTTPException(413, 'Too many installment groups or invalid entries. Split the file or use fewer rules.')
+            for key, group in groups.items():
+                if key in incomplete:
+                    continue
+                index = key[0]
+                reason = group.issue(active[index]['tolerance'])
+                if reason:
+                    issues[group.last, index] = finance.REASONS['installments'].index(reason)
+
     def row(self, data, columns=None):
         found = self._check(data, columns, self._first, vertical=False)
         self._first = False
+        self._row += 1
         return found
 
     def fields(self, data):
@@ -415,20 +487,24 @@ class RuleSet:
             return self._issues(data, columns, first, vertical)
 
     def _issues(self, data, columns, first, vertical):
-        found, texts, amounts = [], {}, {}
+        found, texts, numbers = [], {}, {}
 
         def read(name):
             if name not in texts:
                 texts[name] = _text(data.get(name))
             return texts[name]
 
+        def number(name):
+            if name not in numbers:
+                numbers[name] = _number(read(name))
+            return numbers[name]
+
         def amount(name):
-            if name not in amounts:
-                amounts[name] = _amount(read(name))
-            return amounts[name]
+            parsed = number(name)
+            return parsed.value if parsed else None
 
         unit = ''
-        if self._money:
+        if self._money or self._financial:
             # Paged rows share one schema. Standalone checks can have sparse or varying keys.
             if columns is not None and self._currency_names is None:
                 self._currency_names = finance.currency_columns(columns)
@@ -440,8 +516,9 @@ class RuleSet:
                 return ''
             result = unit
             for part in (rule['column'], *rule.get('parts', ())):
-                if amount(part) is not None:
-                    result = finance.combine(result, finance.amount_currency(read(part)))
+                parsed = number(part)
+                if parsed:
+                    result = finance.combine(result, parsed.unit)
             return result
 
         # First collect markers so row-wise sum rules can skip summary lines
@@ -472,12 +549,21 @@ class RuleSet:
                 elif abs(bucket.amount - actual) > rule['tolerance']:
                     warn(1)
                 continue
+            if kind == 'installments':
+                issue = self._installment_issues.get((self._row, index))
+                if not vertical and issue is not None:
+                    warn(issue)
+                continue
             if columns is not None and column not in columns:
                 if first and kind == 'required':
                     warn(1)
                 continue
             raw = read(column)
-            if kind == 'sum':
+            if kind in finance.OPERANDS:
+                reason = finance.line_issue(rule, read, number, unit)
+                if reason:
+                    warn(finance.REASONS[kind].index(reason))
+            elif kind == 'sum':
                 if (not raw or column in summaries) and not any(read(name) for name in rule['parts']):
                     continue
                 values, actual = [amount(name) for name in rule['parts']], amount(column)

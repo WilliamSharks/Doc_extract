@@ -1,4 +1,5 @@
 """Read-only quality checks on one version of an extraction, with optional local edits."""
+from contextlib import closing
 from datetime import date
 import hashlib
 from itertools import islice
@@ -121,7 +122,7 @@ def _valid_number(value, money):
     return bool(_NUMBER.fullmatch(raw)) and math.isfinite(float(raw.replace(',', '')))
 
 
-def _inspect(data, schema, required, date_columns, signatures, row):
+def _inspect(data, schema, required, rules, signatures, row):
     """Never build a dense row for a sparse table. Column positions are stable within one task."""
     values, invalid = {}, []
     comparable = True
@@ -136,9 +137,11 @@ def _inspect(data, schema, required, date_columns, signatures, row):
             continue
         values[position] = value
         if kind == 'date':
-            if name not in date_columns and not _valid_date(value):
+            if name not in rules.date_columns and not _valid_date(value):
                 invalid.append((position, name, kind))
         elif kind and not _valid_number(value, kind == 'amount'):
+            if kind == 'amount' and name in rules.discounts and value.endswith('%') and _valid_number(value, False):
+                continue
             invalid.append((position, name, kind))
     if not values and signatures is not None:
         return [{'code': 'empty', 'column': ''}]
@@ -214,32 +217,51 @@ def _check(db, item, offset, limit, rules, code, pending_only, builder=None):
         records = ({key: val} for key, val in values.items())
     else:
         schema, required = _schema(names)
-        records = (overlay(i, data) for i, data in enumerate(result_pages.iter_rows(db, task_id)))
+        if rules.installments:
+            # A contract total can be declared once. Preserve explicit required markers.
+            totals = {rule['column'] for rule in rules.installments.values()}
+            required = [(pos, name) for pos, name in required if name not in totals or
+                        re.search(r'\*|必填|\brequired\b', _text(name).lower(), re.ASCII)]
+
+        def projected():
+            with closing(result_pages.iter_rows(db, task_id)) as source:
+                for i, data in enumerate(source):
+                    yield overlay(i, data)
+
+        # The final payment may be on any page. Use the same read snapshot and
+        # edit overlay for both passes without retaining the full table.
+        if rules.installments:
+            with closing(projected()) as payments:
+                rules.prepare_installments(payments, columns)
+        records = projected()
     signatures = None if vertical else {}
     rows = []
     total = awaiting = approved = 0
-    for i, data in enumerate(records):
-        if vertical:
-            schema, required = _schema(data)
-        issues = _inspect(data, schema, required, rules.date_columns, signatures, i)
-        issues.extend(business.get(names[i], []) if vertical else rules.row(data, columns))
-        if not issues:
-            if i not in confirmed and i not in pending:
+    # Exceptions may retain the stack past session teardown. Close the cursor
+    # here even when a rule's complexity budget aborts a partially read page.
+    with closing(records):
+        for i, data in enumerate(records):
+            if vertical:
+                schema, required = _schema(data)
+            issues = _inspect(data, schema, required, rules, signatures, i)
+            issues.extend(business.get(names[i], []) if vertical else rules.row(data, columns))
+            if not issues:
+                if i not in confirmed and i not in pending:
+                    continue
+                issues = [{'code': 'manual', 'column': ''}]
+            done = i in confirmed
+            approved += done
+            awaiting += not done
+            if builder is not None:
+                builder.add(i, done, issues)
+            if pending_only and done:
                 continue
-            issues = [{'code': 'manual', 'column': ''}]
-        done = i in confirmed
-        approved += done
-        awaiting += not done
-        if builder is not None:
-            builder.add(i, done, issues)
-        if pending_only and done:
-            continue
-        if code and not any(issue['code'] == code for issue in issues):
-            continue
-        total += 1
-        if not offset < total <= offset + limit:
-            continue
-        rows.append(quality_index.record(i, done, issues, code))
+            if code and not any(issue['code'] == code for issue in issues):
+                continue
+            total += 1
+            if not offset < total <= offset + limit:
+                continue
+            rows.append(quality_index.record(i, done, issues, code))
     return dict(version=version, offset=offset, limit=limit, total=total, pending=awaiting,
                 confirmed=approved, rules_changed=changed, rows=rows)
 

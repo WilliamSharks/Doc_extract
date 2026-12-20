@@ -40,7 +40,7 @@ PRODUCT_FILES = (*ROOT_FILES, *(f'backend/{m}.py' for m in MODULES), 'learning_d
 # Prevent flattened tests and tools even if those source directories are absent.
 # Apply this only to the product manifest. Wheels may use the same basenames.
 LOCAL_TEST_SCRIPTS = {'isolated_runtime.py', 'local_autoconfig_ui.cjs', 'local_http_smoke.cjs',
-                      'review_fixture.cjs', 'benchmark_core.py'}
+                      'review_fixture.cjs', 'benchmark_core.py', 'finance_cases.json'}
 # Public, blank deployment settings only. Compatibility aliases and parser tuning
 # knobs are not template entries. Some have different semantics when set to "".
 PUBLIC_SETTINGS = frozenset('''
@@ -202,7 +202,7 @@ def read_product():
     for name in PRODUCT_FILES:
         leaf = PurePosixPath(name).name.casefold()
         need(leaf not in LOCAL_TEST_SCRIPTS and not leaf.startswith(('test_', 'browser_')),
-             f'产品清单含本地测试脚本 {name}')
+             f'产品清单含本地测试脚本或样本 {name}')
     modules = {path.relative_to(SOURCE).as_posix() for path in (SOURCE/'backend').rglob('*.py')}
     modules.update(path.name for path in SOURCE.glob('*.py'))
     expected = modules | {name for name in ROOT_FILES if not name.endswith('.py')} | {'learning_data/README.txt'}

@@ -46,8 +46,9 @@ class WindowsPackConsistencyTests(unittest.TestCase):
         # a checkout containing only the product files and Windows build inputs.
         scripts = {path.relative_to(verify.SOURCE).as_posix()
                    for folder in ('tests', 'tools') for path in (verify.SOURCE / folder).rglob('*')
-                   if path.suffix.casefold() in {'.py', '.js', '.cjs', '.mjs'} and path.is_file()}
+                   if path.suffix.casefold() in {'.py', '.js', '.cjs', '.mjs', '.json'} and path.is_file()}
         self.assertTrue({'tests/browser_smoke.py', 'tests/local_http_smoke.cjs', 'tests/test_pack_consistency.py',
+                         'tests/browser_finance.js', 'tests/test_business_scale.py', 'tests/finance_cases.json',
                          'tests/isolated_runtime.py', 'tools/benchmark_core.py'} <= scripts)
         for script in sorted(scripts):
             leaf = Path(script).name

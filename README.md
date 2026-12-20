@@ -246,6 +246,17 @@ The full editor checks rules in the browser. **Review by page** asks for permiss
 
 You can require fields, set inclusive numeric bounds, check sums across fields, validate subtotals and totals per file, require a calendar format or match a full value against a restricted regular expression. A custom date format such as `DD/MM/YYYY` takes precedence over the default year-first check on that column. Add a required rule for optional fields that must have values. Totals use decimal arithmetic and an absolute tolerance, default zero. Set a label column and matching marker text to identify subtotal and total rows. Detail groups restart after a subtotal. Keep all amounts in the same units.
 
+For financial checks, choose the result column and two source columns. Supply a currency for each row in **Currency** or **CCY**, or identify the currency on each amount or its header. Missing or conflicting currencies trigger review. There is no exchange-rate conversion. Each rule accepts an absolute tolerance in the currency of the row, inclusive and zero by default.
+
+| Check | What to enter | How to interpret a finding |
+| --- | --- | --- |
+| Tax amount | Tax, pre-tax amount and rate (`13%` or `0.13`) | Multiply and round to two decimal places, with ties away from zero. Outside tolerance, a difference up to 0.01 is flagged as possible rounding. A larger difference gets a separate warning. |
+| Discount | Net amount, original amount and discount | Deduct a nonnegative amount or a percentage such as `10%`. Round a percentage-based net to two decimal places. |
+| Refund | Net amount, original amount and refund | Both `12.50` and `(12.50)` reduce 100 to 87.50. A discount or refund larger than the original triggers review. |
+| Installment payments | Contract total, contract ID and payment for this row | In each file, sum signed payments by exact contract ID and currency, including interleaved rows. Negative payments reduce the sum. Supply the total at least once per group. Repeated declarations must agree. Check the last row of the group for discrepancies. |
+
+Apply the installment rule to a complete payment ledger. It compares the current sum with the full contract value, including any balance still due. It does not infer a due date or remove repeated payments. The other three checks also work on a single document's field list.
+
 **Export JSON** and **Import JSON** transfer rule definitions. Imported rules require explicit application. Do not include sensitive data in rule definitions. A browser can keep up to 20 named sets with 32 rules each. Imports are limited to 64 KiB. This example requires an invoice number and checks its format and the total.
 
 ```json
@@ -332,6 +343,7 @@ Run these commands from `demo/` in the source tree. The portable package omits t
 python -B -W default -m unittest discover -s tests -v
 python -B -W default -m unittest tests.test_offline_acceptance tests.test_business_benchmark -v
 python -B -W default -m tests.test_batch_soak -v
+python -B -W default -m tests.test_business_scale -v
 node tests/local_autoconfig_ui.cjs
 python tools/benchmark_core.py
 ```
@@ -342,6 +354,8 @@ The second command reruns the generated-document tests included in discovery. Th
 
 A second batch contains ten installment and credit entries in CNY, USD and EUR. It checks a one-cent tax discrepancy, duplicate group membership, corrected downloads and separate per-currency formulas. The Word tests reopen generated documents to compare text, borders, styles and page fields.
 
+The separate `tests.test_business_scale` command prints stage timings, sampled peak RSS and native Windows handle counts for a warmed-up 384-row run. Append `--large` for 1,200 rows. It uploads two generated workbooks, verifies duplicate decisions and checks both filled templates and four batch export formats over loopback HTTP. The desktop applications stay closed.
+
 The third command prints samples for one warm-up and three measured rounds, with two concurrent batches per round. Append `--long` for twelve measured rounds or `--rounds 50` for a longer run (3–100). Each round checks downloads, cleanup, SQLite locks, pooled connections, Python allocations, open files and empty temporary directories. It creates reclaimable test pages in a disposable database, checks file sizes before and after compaction and verifies the write-ahead log is empty. Retained records take space. Windows reports the process working set (RSS) and native handle count. Linux reads RSS from `/proc` when available. Unsupported counters show as unavailable. Samples taken between rounds can miss short peaks and slow leaks.
 
 Discovery includes golden tests with explicit expected values for nested Word tables with merges and revisions, Excel sheets with hidden tabs, grouped headers and missing formula caches, and PDF tables spanning pages. They check missing, repeated and reordered PDF headers, ambiguous grids, source locations, repeated margins, identical body text, page counters and page-specific warnings for scans, blank pages, split rows and borderless layouts.
@@ -351,6 +365,7 @@ On Windows, run `python -B -W default tests/browser_smoke.py` from `demo/` separ
 - `export`, `draft`, `conflict` and `batch` check language switching, sheet selection, paged editing, recovery and discard, merge choices and queued cancellation with selective retries. The downloaded XLSX must preserve all 305 row IDs and store the formula-like edit as text.
 - `quality` filters exceptions, corrects and confirms a record on page 24, then checks the saved review after reload.
 - `duplicates` compares two fields across files, saves keep and ignore decisions, reloads and reads both reports from disk. Checks cover CSV formula protection and the exact public fields in JSON.
+- `finance` applies financial rules to two workbooks, checks bilingual findings for currency conflicts, installment balances, tax rounding and refunds, then verifies that only the intended same-currency payment matches across files.
 - `template` selects the target sheet, corrects a mapping, saves and reapplies a named rule, then verifies the downloaded workbook's values and cross-sheet formula.
 - `usability` checks uploads and result controls at 1024 × 768 and 390 × 844 CSS pixels, including long filenames and horizontal scrolling inside the table. It uses real browser key events to navigate, edit and cancel changes, then verifies the saved values in the test database. It requires an installed browser that supports the Chromium debugging pipe. No debugging port is opened.
 - `keyboard` uses the same private pipe to check focus, forward and reverse navigation, multiline edits and cancellation in the full editor. It checks the review filter and reads saved values back from SQLite.

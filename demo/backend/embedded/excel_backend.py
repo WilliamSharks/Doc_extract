@@ -761,15 +761,15 @@ def excel__trace_score_source_row_for_result_row(source_row: excel_Dict[str, exc
             score -= 120
     except Exception:
         pass
-    header_norms = [str(c.get('header_norm') or '') for c in cells if c.get('header_norm')]
+    header_norms = {str(c.get('header_norm') or '') for c in cells if c.get('header_norm')}
     cell_norms = [str(c.get('norm') or '') for c in cells if c.get('norm')]
-    if header_norms and cell_norms and (sum((1 for n in cell_norms if n in set(header_norms))) >= max(2, len(cell_norms) // 2)):
+    if header_norms and cell_norms and (sum(1 for n in cell_norms if n in header_norms) >= max(2, len(cell_norms) // 2)):
         score -= 80
     score -= missing_identity_count * 45
     score -= max(0, missing_strong_count - 2) * 10
     return (score, {'hit_count': hit_count, 'strong_hit_count': strong_hit_count, 'identity_hit_count': identity_hit_count, 'weak_hit_count': weak_hit_count})
 
-def excel__trace_find_row_selector(cell_index: excel_Dict[str, excel_Any], row: excel_Dict[str, excel_Any], columns: excel_List[str]) -> excel_Dict[str, excel_Any]:
+def excel__trace_find_row_selector(cell_index: excel_Dict[str, excel_Any], row: excel_Dict[str, excel_Any], columns: excel_List[str], *, source_rows=None) -> excel_Dict[str, excel_Any]:
     """Find the physical source row for an extracted result row.
 
     This returns a row selector such as ``Sheet1!135`` or ``t0-r134``. The front
@@ -789,7 +789,8 @@ def excel__trace_find_row_selector(cell_index: excel_Dict[str, excel_Any], row: 
         pairs.append({'field': str(col), 'value': excel_text, 'col_index': idx})
     if not pairs:
         return {'selector': '', 'confidence': 0}
-    source_rows = excel__trace_source_rows_from_index(cell_index)
+    if source_rows is None:
+        source_rows = excel__trace_source_rows_from_index(cell_index)
     if not source_rows:
         return {'selector': '', 'confidence': 0}
     best: excel_Dict[str, excel_Any] | None = None
@@ -843,6 +844,41 @@ def excel__trace_append_item(items: excel_List[excel_Dict[str, excel_Any]], item
             safe_item[optional_key] = excel__trace_clip(item.get(optional_key, ''), 1000) if optional_key in {'row_label', 'row_context', 'field_context'} else item.get(optional_key)
     items.append(safe_item)
 
+def excel__aligned_trace_rows(result, rows, columns, source_rows):
+    """Trust a native row offset only with one complete, unfiltered physical sheet.
+
+    Verify every populated cell against its own header and displayed value. A
+    skipped blank row, merged value or different header must not shift locations.
+    """
+    sheets = result.get('sheets')
+    date_filter = result.get('date_filter') or {}
+    if (result.get('source_file_type') != 'excel' or result.get('mode') != 'rows'
+            or result.get('sheet_count') != 1 or not isinstance(sheets, list) or len(sheets) != 1
+            or not isinstance(sheets[0], dict) or result.get('truncated')
+            or not isinstance(date_filter, dict) or date_filter.get('applied')):
+        return {}
+    sheet = sheets[0]
+    header = sheet.get('header_row_index')
+    if (not isinstance(header, int) or header < 1 or sheet.get('headers') != columns or sheet.get('truncated')
+            or sheet.get('row_count') != len(rows) or sheet.get('source_row_count') != len(rows)):
+        return {}
+    aligned = {}
+    for source in source_rows:
+        if source['sheet'] != sheet.get('sheet_name') or not isinstance(source['row'], int):
+            continue
+        index = source['row'] - header - 1
+        if not 0 <= index < len(rows) or not isinstance(rows[index], dict):
+            continue
+        cells = source['cells']
+        selectors = {cell['header']: cell['selector'] for cell in cells if cell.get('header') and cell.get('selector')}
+        if len(selectors) != len(cells):
+            continue
+        values = {label: value for label, value in rows[index].items() if value != ''}
+        if values == {cell['header']: str(cell.get('value', '')).strip() for cell in cells}:
+            aligned[index] = (source, selectors)
+    return aligned
+
+
 def excel_build_trace_items_for_result(result_data: excel_Dict[str, excel_Any], source_filename: str, cell_index: excel_Dict[str, str]) -> excel_List[excel_Dict[str, excel_Any]]:
     items: excel_List[excel_Dict[str, excel_Any]] = []
     if not isinstance(result_data, dict):
@@ -876,10 +912,14 @@ def excel_build_trace_items_for_result(result_data: excel_Dict[str, excel_Any], 
                         if key not in seen:
                             seen.append(key)
             columns = seen
+        source_rows = excel__trace_source_rows_from_index(cell_index)
+        aligned = excel__aligned_trace_rows(result_data, rows, columns, source_rows)
         for row_idx, row in enumerate(rows):
             if not isinstance(row, dict):
                 continue
-            row_match = excel__trace_find_row_selector(cell_index, row, columns)
+            source, selectors = aligned.get(row_idx, (None, {}))
+            row_match = excel__trace_find_row_selector(cell_index, row, columns,
+                                                        source_rows=(source,) if source else source_rows)
             block_match = excel__trace_find_block_for_result_row(cell_index, row, columns)
             source_row_selector = str(row_match.get('selector') or '')
             source_row_confidence = row_match.get('confidence', 0)
@@ -905,7 +945,9 @@ def excel_build_trace_items_for_result(result_data: excel_Dict[str, excel_Any], 
                 value = row.get(col, '')
                 if value is None or str(value).strip() == '':
                     continue
-                source_selector = excel__trace_find_selector(cell_index, value, row_context=row_context, field_context=col, row_label=row_label, col_index=col_idx)
+                source_selector = (selectors[col] if col in selectors else
+                                   excel__trace_find_selector(cell_index, value, row_context=row_context,
+                                                              field_context=col, row_label=row_label, col_index=col_idx))
                 item_block = block_match if source_block else excel__trace_find_value_block_selector(cell_index, value, row_context=row_context, field_context=col, row_label=row_label)
                 excel__trace_append_item(items, {
                     'id': f'r{row_idx}-c{col_idx}', 'field': col, 'value': value, 'quote': '', 'search_text': value,

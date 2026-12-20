@@ -164,6 +164,19 @@ class FillStats:
     filled: set = field(default_factory=set)
     overrides: dict = field(default_factory=dict)
     bytes_written: int = 0
+    _schema: tuple = field(default=(), init=False, repr=False)
+    _token_keys: dict = field(default_factory=dict, init=False, repr=False)
+
+    def token_key(self, name, record):
+        # Repeated rows share field names, never values. A new schema can turn
+        # a unique alias into an ambiguous one, so drop all previous decisions.
+        schema = tuple(record)
+        if schema != self._schema:
+            self._schema = schema
+            self._token_keys.clear()
+        if name not in self._token_keys:
+            self._token_keys[name] = match_headers([name], schema).get(name)
+        return self._token_keys[name]
 
     def reserve(self, size):
         self.bytes_written += size
@@ -375,7 +388,7 @@ def replace_text_in_paragraph(paragraph, flat_data, stats=None):
             continue
         # apply_mapping already resolved automatic aliases and reserved manual
         # sources. Matching the projected keys again could undo that decision.
-        key = name if stats.overrides else match_headers([name], flat_data).get(name)
+        key = name if stats.overrides else stats.token_key(name, flat_data)
         value = stats.value(name, flat_data, key)
         if value is not None:
             edits.append((match.start(), match.end(), value))
@@ -488,6 +501,8 @@ def _formula_texts(tr):
 
 
 def _header_mapping(labels, fields, *, projected=False):
+    if not labels:
+        return {}
     # Both sides of an exact duplicate heading are unsafe to fill.
     counts = Counter(labels.values())
     names = [s for s, count in counts.items() if count == 1]
@@ -631,9 +646,15 @@ def check_detail_placeholders(doc, tables):
         raise HTTPException(400, LAYOUT_CONFLICT)
 
 
+def _editable_text(cell):
+    if _protected(cell._tc) or cell._tc.vMerge is not None or cell.tables:
+        return None
+    text = cell.text
+    return None if text.lstrip().startswith(("=", "＝")) else text
+
+
 def _locked(cell):
-    return (_protected(cell._tc) or cell._tc.vMerge is not None or bool(cell.tables)
-            or cell.text.lstrip().startswith(("=", "＝")))
+    return _editable_text(cell) is None
 
 
 def _fill_row(row, target, record, stats):
@@ -647,16 +668,17 @@ def _fill_row(row, target, record, stats):
                 raise HTTPException(400, MERGE_CONFLICT)
             stats.protected += 1
             continue
-        if _locked(cell):
+        text = _editable_text(cell)
+        if text is None:
             stats.protected += 1
             stats.blocked_values += int(col in mapping and not is_blank(record.get(mapping[col])))
             continue
-        if any(_tokens(cell.text)):
+        if any(_tokens(text)):
             for para in cell.paragraphs:
                 replace_text_in_paragraph(para, record, stats)
             continue
         label = labels.get(col)
-        if not label or cell.text.strip():
+        if not label or text.strip():
             continue
         value = stats.value(label, record, mapping.get(col))
         if value is None:
@@ -713,13 +735,10 @@ def write_rows(table, target, rows, stats):
             break
         labels = {}
         for col, cell in _cells(row):
-            if _locked(cell) or not cell.text.strip() or any(_tokens(cell.text)):
+            text = _editable_text(cell)
+            if not text or not text.strip() or any(_tokens(text)):
                 continue
-            key = columns.get(col)
-            if key:
-                labels[key] = cell.text.strip()
-            else:
-                labels[None] = cell.text.strip()
+            labels[columns.get(col) or None] = text.strip()
         if labels:
             if existing or None in labels:
                 break

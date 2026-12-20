@@ -1,6 +1,8 @@
 """Offline business-rule checks for streamed rows and vertical field results."""
 from copy import deepcopy
 from decimal import localcontext
+import json
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -25,6 +27,35 @@ def _regex(pattern):
 
 
 class QualityRuleTests(unittest.TestCase):
+    def test_financial_golden_rows_and_bilingual_messages_match_vertical_results(self):
+        cases = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))
+        with localcontext() as context:
+            context.prec = 6
+            for kind, ccy, base, operand, result, tolerance, reason in cases['lines']:
+                with self.subTest(kind=kind, currency=ccy, value=operand, result=result):
+                    second = 'rate' if kind == 'tax' else kind
+                    rule = dict(type=kind, column='Result', base='Base', tolerance=tolerance, **{second: 'Delta'})
+                    data = dict(Currency=ccy, Base=base, Delta=operand, Result=result)
+                    check = compile_rules([rule])
+                    expected = []
+                    if reason:
+                        zh, en = cases['messages'][reason]
+                        expected.append(dict(column='Result', code='business', zh=zh, en=en))
+                    self.assertEqual(check.row(data), expected)
+                    self.assertEqual(check.fields(data), {'Result': expected} if expected else {})
+
+    def test_currency_evidence_in_headers_and_duplicate_or_missing_operands(self):
+        rule = dict(type='refund', base='原额 (USD)', refund='退款 (USD)', column='净额 (USD)')
+        data = {'原额 (USD)': '100', '退款 (USD)': -10, '净额 (USD)': 90}
+        self.assertEqual(compile_rules([rule]).row(data), [])
+        issue, = compile_rules([rule]).row(dict(data, CCY='EUR'))
+        self.assertIn('币种', issue['zh'])
+        for invalid in (dict(rule, refund=rule['column']), dict(rule, tolerance=-0.01),
+                        dict(rule, refund=rule['base']), dict(type='tax', column='T', rate='R'),
+                        dict(type='installments', column='T', contract='C', payment='C'),
+                        dict(type='discount', base='B', column='D', discount='X', extra=1)):
+            self.assertInvalid([invalid])
+
     def assertInvalid(self, rules):
         with self.assertRaises(HTTPException) as caught:
             compile_rules(rules)

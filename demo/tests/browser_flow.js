@@ -158,6 +158,7 @@
       case "usability": return usabilityFlow(bytes);
       case "quality": return qualityFlow();
       case "duplicates": return duplicatesFlow(bytes);
+      case "finance": return financeFlow(bytes);
       case "template": return templateFlow(bytes);
       case "draft": return draftFlow();
       case "conflict": return conflictFlow();

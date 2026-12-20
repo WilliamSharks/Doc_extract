@@ -128,6 +128,47 @@ class ResultQualityTests(unittest.TestCase):
         self.assertEqual([row['row'] for row in edited['rows']], [0])
         self.assertEqual(self.check(code='date')['rows'][0]['row'], 3)
 
+    def test_interleaved_contracts_currency_isolation_paging_cache_and_drafts(self):
+        cases = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))
+        columns = ['Contract No', 'CCY', 'Paid', 'Contract Total']
+        rows = [dict(zip(columns, entry[:4], strict=True)) for entry in cases['contracts']]
+        self.put(dict(mode='rows', columns=columns, rows=rows))
+        rule = dict(type='installments', column=columns[3], contract=columns[0], payment=columns[2])
+        expected = [(i, cases['messages'][entry[4]]) for i, entry in enumerate(cases['contracts']) if entry[4]]
+        for offset in (0, 2, 4, 6, 0):
+            result = self.check(code='business', rules=[rule], offset=offset, limit=2)
+            self.assertEqual(result['total'], len(expected))
+            actual = []
+            for item in result['rows']:
+                issue, = (issue for issue in item['issues'] if issue['code'] == 'business')
+                actual.append((item['row'], [issue['zh'], issue['en']]))
+            self.assertEqual(actual, expected[offset:offset + 2])
+        # USD is short by 20, EUR over by 20. Summing the two would conceal both.
+        result = self.check(code='business', rules=[rule], changes=[dict(row=1, field='Paid', value=70)])
+        self.assertEqual([r['row'] for r in result['rows']], [i for i, _ in expected if i != 5])
+        self.assertEqual(self.check(code='business', rules=[rule])['total'], len(expected))
+        self.assertEqual([r['row'] for r in self.check(code='missing', rules=[rule])['rows']], [16])
+        required = dict(type='required', column=columns[3])
+        self.assertIn(3, [r['row'] for r in self.check(code='business', rules=[rule, required])['rows']])
+        with patch('backend.quality_rules._MAX_INSTALLMENT_GROUPS', 1):
+            limited = self.check(status=413, rules=[dict(rule, tolerance=0.001)])
+            self.assertIn('Split the file', limited['detail'])
+        self.put(dict(mode='rows', rows=[{'Contract No': '1', 'CCY': 'USD', 'Paid': 100}]), task='missing')
+        missing = self.check(task='missing', code='business', rules=[rule])
+        self.assertEqual(missing['rows'][0]['issues'][0]['en'], cases['messages']['total'][1])
+
+    def test_financial_rules_allow_percentage_discounts_and_classify_tax_difference(self):
+        rules = [dict(type='discount', base='Original', discount='折扣额', column='Net'),
+                 dict(type='tax', base='Net', rate='Rate', column='Tax Amount')]
+        rows = [dict(Original=20, 折扣额='50%', Net=10, Rate='13%', CCY='CNY', **{'Tax Amount': tax})
+                for tax in (1.3, 1.29, 1.32)]
+        self.put(dict(mode='rows', rows=rows))
+        result = self.check(rules=rules)
+        self.assertEqual([row['row'] for row in result['rows']], [1, 2])
+        self.assertIn('尾差', result['rows'][0]['issues'][0]['zh'])
+        self.assertIn('Tax exceeds', result['rows'][1]['issues'][0]['en'])
+        self.assertEqual(self.check(rules=[rules[0], dict(rules[1], tolerance=0.01)])['total'], 1)
+
     def test_filtered_summary_checks_still_include_off_page_details(self):
         rows = [{'Line': str(i), 'Value': 1} for i in range(200)]
         rows.extend([{'Line': 'Subtotal', 'Value': '201'}, {'Line': 'Total', 'Value': '201'}])

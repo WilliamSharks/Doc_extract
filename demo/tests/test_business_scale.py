@@ -1,0 +1,395 @@
+"""Two synthetic settlement ledgers over a private loopback server.
+
+Run python -B -W default -m tests.test_business_scale -v for measurements.
+Append --large to raise the measured batch from 384 to 1,200 detail rows.
+"""
+import argparse
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import csv
+from decimal import Decimal
+import gc
+from io import BytesIO, StringIO
+import json
+import os
+import sys
+import tempfile
+from threading import Event, Lock
+import time
+import unittest
+from unittest.mock import patch
+
+from docx import Document
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from openpyxl import Workbook, load_workbook
+
+from tests import test_offline_acceptance as acceptance
+from tests.isolated_runtime import load_test_app, offline_network
+from tests.test_batch_soak import open_files, process_probe
+from tests.test_business_benchmark import LEDGER, PAYMENTS
+from backend import quality_index
+
+
+_ROWS = 384
+_MIB = 1024 * 1024
+_MASK = "#,##0.00;(#,##0.00)"
+_CURRENCIES = ("CNY", "USD", "EUR")
+_DETAIL = "分期明细"
+_GROUPED = (*PAYMENTS[:3], *(f"结算 / {name}" for name in PAYMENTS[3:]))
+
+
+def ledgers(count):
+    """Only the first CNY debit per contract is repeated across both files."""
+    files, expected = [], []
+    for label, entries in (
+        ("合同", [(1, "CNY", 1), (2, "CNY", 1), (1, "USD", -1), (2, "EUR", 1)]),
+        ("结算", [(1, "CNY", 1), (2, "USD", 1), (1, "USD", 1), (2, "EUR", -1)]),
+    ):
+        book = Workbook()
+        sheet = book.active
+        sheet.append(LEDGER)
+        for i in range(count // 8):
+            key = f"CT-{i:05}"
+            for index, (period, currency, sign) in enumerate(entries):
+                net = sign * (1000 + i)
+                amounts = [Decimal(net * rate) / 100 for rate in (100, 13, 113)]
+                sheet.append([key, period, currency, *amounts])
+                row = i * len(entries) + index + 2
+                sheet.cell(row, 2).number_format = "00"
+                for col in (4, 5, 6):
+                    sheet.cell(row, col).number_format = _MASK
+                text = [f"({-x:,.2f})" if x < 0 else f"{x:,.2f}" for x in amounts]
+                expected.append((key, f"{period:02}", currency, *text))
+        files.append(("files", (label + ".xlsx", acceptance.office_bytes(book))))
+    return files, expected
+
+
+def excel_template():
+    book = Workbook()
+    summary = book.active
+    summary.title = "各币种汇总"
+    sheet = book.create_sheet(_DETAIL)
+    sheet.append([*PAYMENTS[:3], "结算", None, None, "差额"])
+    sheet.append([None, None, None, *PAYMENTS[3:]])
+    for ref in ("A1:A2", "B1:B2", "C1:C2", "D1:F1", "G1:G2", "A4:F4"):
+        sheet.merge_cells(ref)
+    for col in "DEF":
+        sheet[col + "3"].number_format = _MASK
+    sheet["G3"] = "=ROUND((F3-D3-E3)*'参数'!$A$1,2)"
+    sheet["A4"], sheet["G4"] = "合计", "=COUNTA(A3:A3)"
+    for currency in _CURRENCIES:
+        summary.append([currency, f'=SUMIF(分期明细!C3:C3,"{currency}",分期明细!F3:F3)'])
+    summary.append(["条数", "='分期明细'!$G$4"])
+    rates = book.create_sheet("参数")
+    rates["A1"], rates.sheet_state = 1, "hidden"
+    return acceptance.office_bytes(book)
+
+
+def word_template():
+    doc = Document()
+    doc.sections[0].header.paragraphs[0].text = "离线分期对账"
+    table = doc.add_table(4, len(LEDGER))
+    table.style = "Table Grid"
+    for col, name in enumerate(PAYMENTS[:3]):
+        table.cell(0, col).merge(table.cell(1, col)).text = name
+    table.cell(0, 3).merge(table.cell(0, 5)).text = "结算"
+    for col, name in enumerate(PAYMENTS):
+        if col >= 3:
+            table.cell(1, col).text = name
+        p = table.cell(2, col).paragraphs[0]
+        p.add_run("{{" + name[:1]).bold = True
+        p.add_run(name[1:] + "}}")
+    table.cell(3, 0).merge(table.cell(3, 4)).text = "合计"
+    field = OxmlElement("w:fldSimple")
+    field.set(qn("w:instr"), "=COUNT(ABOVE)")
+    table.cell(3, 5).paragraphs[0]._p.append(field)
+    return acceptance.office_bytes(doc)
+
+
+class ProcessWindow:
+    """Sample current RSS and native handles, including short-lived HTTP work."""
+    def __init__(self):
+        self.probe = process_probe()
+        self.baseline = self.probe()
+        self.peak = list(self.baseline)
+        self.samples = 0
+        self.stop = Event()
+        self.lock = Lock()
+
+    def sample(self):
+        with self.lock:
+            for i, value in enumerate(self.probe()):
+                if value is not None and self.peak[i] is not None:
+                    self.peak[i] = max(self.peak[i], value)
+            self.samples += 1
+
+    def poll(self):
+        while not self.stop.wait(0.01):
+            self.sample()
+
+
+class BusinessScaleUnitTests(unittest.TestCase):
+    def test_token_reuse_is_local_to_the_ordered_schema(self):
+        from backend import word_template as word
+
+        token = "{{含税金额}}"
+        doc = Document()
+        stats = word.FillStats()
+        records = [
+            ({"ID": "A", "Gross Amount": "100"}, "100"),
+            ({"ID": "B", "Gross Amount": "200"}, "200"),
+            ({"Gross Amount": "300", "ID": "C"}, "300"),
+            ({"ID": "D"}, token),
+            ({"Gross Amount": "400", "价税合计": "500"}, token),
+            ({"Gross Amount": "600", "含税金额": "700"}, "700"),
+        ]
+        with patch.object(word, "match_headers", wraps=word.match_headers) as matches:
+            for record, expected in records:
+                p = doc.add_paragraph(token)
+                word.replace_text_in_paragraph(p, record, stats)
+                self.assertEqual(p.text, expected)
+            self.assertEqual(matches.call_count, 5)
+            stats.overrides = {"含税金额": ""}
+            p = doc.add_paragraph(token)
+            word.replace_text_in_paragraph(p, records[-1][0], stats)
+            self.assertEqual(p.text, token)
+            self.assertEqual(matches.call_count, 5)
+
+    def test_repeated_amounts_use_physical_rows_and_columns(self):
+        self.enterContext(offline_network())
+        load_test_app()
+        from backend.embedded import excel_backend as excel
+
+        book = Workbook()
+        sheet = book.active
+        sheet.title = "分期 #1"
+        sheet.append(LEDGER)
+        for i, (key, period, code, amount) in enumerate((
+            ("CT-A", 1, "CNY", 100), ("CT-A", 1, "CNY", 100),
+            ("CT-A", 2, "USD", -100), ("CT-B", 1, "EUR", 0),
+        ), 2):
+            sheet.append((key, period, code, amount, 0, amount))
+            sheet.cell(i, 2).number_format = "00"
+            for col in (4, 5, 6):
+                sheet.cell(i, col).number_format = _MASK
+        source = acceptance.office_bytes(book)
+        filename = "分期.xlsx"
+        result = excel.excel_extract_excel_rows(BytesIO(source))
+        index = excel.excel__build_xlsx_trace_source(BytesIO(source), filename)["cell_index"]
+        score = excel.excel__trace_score_source_row_for_result_row
+        locate = excel.excel__trace_find_selector
+        with patch.object(excel, score.__name__, wraps=score) as scores, \
+                patch.object(excel, locate.__name__, wraps=locate) as searches:
+            items = excel.excel_build_trace_items_for_result(result, filename, index)
+            self.assertEqual(scores.call_count, 4)
+            searches.assert_not_called()
+        self.assertEqual([(i["field"], i["source_selector"], i["source_row_selector"]) for i in items],
+                         [(field, f"分期 #1!{letter}{n}", f"分期 #1!{n}") for n in range(2, 6)
+                          for field, letter in zip(LEDGER, "ABCDEF", strict=True)])
+        self.assertEqual([i["value"] for i in items[3::6]], ["100.00", "100.00", "(100.00)", "0.00"])
+        # A row offset must not be trusted after filtering, a blank row, or a change of schema.
+        for reason, variant in (
+            ("filtered", dict(result, date_filter={"applied": True})),
+            ("skipped row", dict(result, sheets=[dict(result["sheets"][0], source_row_count=5)])),
+            ("different headers", dict(result, columns=list(reversed(LEDGER)))),
+        ):
+            with self.subTest(reason=reason), patch.object(excel, locate.__name__, wraps=locate) as search:
+                actual = excel.excel_build_trace_items_for_result(variant, filename, index)
+                self.assertEqual(search.call_count, len(items))
+                legacy = dict(variant, source_file_type="legacy")
+                self.assertEqual(actual, excel.excel_build_trace_items_for_result(legacy, filename, index))
+
+
+class BusinessScaleTests(unittest.TestCase):
+    api = acceptance.OfflineAcceptanceTests.api
+    settle = acceptance.OfflineAcceptanceTests.settle
+
+    def setUp(self):
+        self.enterContext(patch.object(quality_index, "_entries", OrderedDict()))
+        self.enterContext(patch.object(quality_index, "_used", 0))
+        acceptance.OfflineAcceptanceTests.setUp(self)
+        self.scratch = self.history.parent / "scratch"
+        self.scratch.mkdir()
+        self.enterContext(patch.object(tempfile, "tempdir", str(self.scratch)))
+        self.enterContext(patch.dict(os.environ, {key: str(self.scratch) for key in ("TEMP", "TMP", "TMPDIR")}))
+        self.client.timeout = 45
+        self.templates = [("合同.xlsx", excel_template()), ("对账.docx", word_template())]
+
+    def model(self, request):
+        self.calls.append("unexpected")
+        self.fail("The two native XLSX inputs must not call a model")
+
+    def check_groups(self, ids, count):
+        prefix = "/results/duplicates/"
+        # Deliberately omit Currency. Amount-based matching must still isolate it.
+        query = dict(items=[dict(task_id=t, version=0) for t in ids], fields=[LEDGER[i] for i in (0, 1, 5)])
+        groups = count // 8
+        for offset in range(0, groups, 40):
+            result = self.api(prefix + "groups", json=dict(query, offset=offset, limit=40))
+            self.assertEqual((result["total"], result["rows"]), (groups, 2 * groups))
+            self.assertEqual([(g["row"], g["size"]) for g in result["groups"]],
+                             [(4 * i, 2) for i in range(offset, min(groups, offset + 40))])
+        scope = dict(query, snapshot=result["snapshot"])
+        last = dict(scope, group=groups - 1)
+        detail = self.api(prefix + "detail", json=last)
+        self.assertEqual([(row["task_id"], row["row"]) for row in detail["rows"]],
+                         [(t, 4 * (groups - 1)) for t in ids])
+        changes = [dict(index=0, status="keep"), dict(index=1, status="ignore")]
+        decision = self.api(prefix + "decide", json=dict(last, revision=0, changes=changes))
+        self.assertEqual((decision["kept"], decision["ignored"]), (1, 1))
+        report = self.api(prefix + "export", json=dict(scope, revision=1, format="json"))
+        self.assertEqual(len(report["records"]), 2 * groups)
+        self.assertEqual([r["status"] for r in report["records"][-2:]], ["keep", "ignore"])
+
+    def check_book(self, stream, expected):
+        with closing(load_workbook(stream)) as book:
+            last = 2 + len(expected)
+            sheet = book[_DETAIL]
+            self.assertEqual(sheet.max_row, last + 1)
+            self.assertIn(f"A{last + 1}:F{last + 1}", sheet.merged_cells)
+            self.assertEqual(sheet[f"G{last + 1}"].value, f"=COUNTA(A3:A{last})")
+            self.assertEqual(book["参数"].sheet_state, "hidden")
+            self.assertEqual(list(book["各币种汇总"].values), [
+                *((code, f'=SUMIF(分期明细!C3:C{last},"{code}",分期明细!F3:F{last})') for code in _CURRENCIES),
+                ("条数", "='分期明细'!$G$" + str(last + 1))])
+            data = sheet.iter_rows(min_row=3, max_row=last)
+            for i, (cells, values) in enumerate(zip(data, expected, strict=True), 3):
+                self.assertEqual(tuple(c.value for c in cells[:3]), values[:3])
+                self.assertEqual(cells[6].value, f"=ROUND((F{i}-D{i}-E{i})*'参数'!$A$1,2)")
+                for cell, text in zip(cells[3:6], values[3:], strict=True):
+                    self.assertEqual((cell.number_format, cell.data_type), (_MASK, "n"))
+                    number = Decimal(text.replace(",", "").replace("(", "-").rstrip(")"))
+                    self.assertEqual(Decimal(str(cell.value)), number)
+
+    def check_doc(self, stream, expected):
+        doc = Document(stream)
+        self.assertEqual(doc.sections[0].header.paragraphs[0].text, "离线分期对账")
+        table = doc.tables[0]
+        self.assertEqual(table.style.name, "Table Grid")
+        self.assertEqual(len(table.rows), len(expected) + 3)
+        self.assertEqual(table.rows[-1]._tr.xpath(".//w:fldSimple/@w:instr"), ["=COUNT(ABOVE)"])
+        for row, values in zip(table.rows[2:-1], expected, strict=True):
+            cells = row.cells
+            self.assertEqual(tuple(c.text for c in cells), values)
+            self.assertTrue(cells[0].paragraphs[0].runs[0].bold)
+
+    def check_template(self, params, pair, expected):
+        name, template = pair
+        excel = name.endswith(".xlsx")
+        data = dict(params, sheet_name=_DETAIL) if excel else params
+        files = {"template_file": (name, template)}
+        preview = self.api("/autofill/preview", files=files, data=data)
+        self.assertEqual([t["target"] for t in preview["targets"]], list(_GROUPED if excel else PAYMENTS))
+        if excel:
+            data["mapping"] = json.dumps(dict(zip(_GROUPED[3:], LEDGER[3:], strict=True)))
+        output = self.api("/autofill/batch", files=files, data=data)
+        self.assertEqual(output["fill_summary"]["written_rows"], len(expected))
+        response = self.client.get(output["download_url"]).raise_for_status()
+        self.assertIn("attachment", response.headers["content-disposition"])
+        with BytesIO(response.content) as stream:
+            (self.check_book if excel else self.check_doc)(stream, expected)
+
+    def check_exports(self, params, batch, expected):
+        # A review decision must never silently remove rows from other downloads.
+        result = self.api("/export/json", params=params)
+        self.assertEqual(result["columns"], list(LEDGER))
+        self.assertEqual([tuple(r[k] for k in LEDGER) for r in result["rows"]], expected)
+        text = self.client.get("/export/csv", params=params).raise_for_status().content.decode("utf-8-sig")
+        self.assertEqual([tuple(row) for row in csv.reader(StringIO(text))], [LEDGER, *expected])
+        params = dict(params, batch_id=batch)
+        response = self.client.get("/export/excel/batch", params=params).raise_for_status()
+        with BytesIO(response.content) as stream, closing(load_workbook(stream, read_only=True)) as book:
+            self.assertEqual(list(book.active.values), [LEDGER, *expected])
+        response = self.client.get("/export/docx/batch", params=params).raise_for_status()
+        with BytesIO(response.content) as stream:
+            tables = Document(stream).tables
+            self.assertEqual(len(tables), 2)
+            half = len(expected) // 2
+            for table, source in zip(tables, (expected[:half], expected[half:]), strict=True):
+                self.assertEqual([tuple(c.text for c in row.cells) for row in table.rows], [LEDGER, *source])
+
+    def workflow(self, files, expected, monitor=None):
+        started = step = time.perf_counter()
+        elapsed = {}
+
+        def mark(label):
+            nonlocal step
+            if monitor:
+                monitor.sample()
+            now = time.perf_counter()
+            elapsed[label], step = now - step, now
+
+        batch = self.api("/llm/parse/batch", files=files)["batch_id"]
+        tasks = self.settle("/batches/" + batch)["tasks"]
+        self.assertEqual([job["status"] for job in tasks], ["parsed", "parsed"], tasks)
+        ids = [t["task_id"] for t in tasks]
+        params = {"task_ids": ",".join(ids)}
+        mark("parse")
+        self.check_groups(ids, len(expected))
+        mark("duplicates")
+        for pair in self.templates:
+            self.check_template(params, pair, expected)
+            mark(pair[0][-4:])
+        self.check_exports(params, batch, expected)
+        mark("exports")
+        elapsed["total"] = step - started
+        return elapsed
+
+    def check_idle(self):
+        deadline = time.monotonic() + 3
+        while self.engine.pool.checkedout() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(self.engine.pool.checkedout(), 0)
+        self.assertEqual(self.calls, [])
+        for folder in (self.scratch, self.history / ".a23-temp"):
+            if folder.exists():
+                self.assertEqual(list(folder.iterdir()), [])
+        gc.collect()
+
+    def test_two_ledgers_through_real_http(self):
+        self.workflow(*ledgers(8))  # warm readers, writers, SQLite and the connection pool
+        files, expected = ledgers(_ROWS)
+        self.assertEqual(len(expected), _ROWS)
+        self.check_idle()
+        initial = open_files(self.history.parent)
+        monitor = ProcessWindow()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            sampler = pool.submit(monitor.poll)
+            try:
+                elapsed = self.workflow(files, expected, monitor)
+            finally:
+                monitor.stop.set()
+                sampler.result(timeout=5)
+        self.check_idle()
+        final = monitor.probe()
+        self.assertFalse(open_files(self.history.parent) - initial)
+        rss, handles = zip(monitor.baseline, monitor.peak, final)
+        if __name__ == "__main__":
+            print("Rows", _ROWS, "samples", monitor.samples)
+            print("Elapsed seconds", {k: round(v, 3) for k, v in elapsed.items()})
+            print("RSS MiB (baseline, sampled peak, after GC)",
+                  [round(x / _MIB, 2) for x in rss] if None not in rss else "unavailable")
+            print("Windows handles (baseline, sampled peak, after GC)",
+                  list(handles) if None not in handles else "unavailable")
+        self.assertGreater(monitor.samples, 5)
+        self.assertLess(elapsed["total"], 30 if _ROWS == 384 else 90, elapsed)
+        if sys.platform == "win32":
+            self.assertNotIn(None, rss)
+            self.assertNotIn(None, handles)
+        if None not in rss:
+            self.assertLess(rss[1] - rss[0], (96 if _ROWS == 384 else 192) * _MIB, rss)
+            self.assertLess(rss[2] - rss[0], (48 if _ROWS == 384 else 96) * _MIB, rss)
+        if None not in handles:
+            self.assertLessEqual(handles[1] - handles[0], 64, handles)
+            self.assertLessEqual(handles[2] - handles[0], 16, handles)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--large", action="store_true")
+    options, rest = parser.parse_known_args(sys.argv[1:])
+    if options.large:
+        _ROWS = 1200
+    unittest.main(argv=[sys.argv[0], *rest])
