@@ -19,9 +19,9 @@ _EXTRA = {
     'sum': {'parts', 'tolerance'}, 'subtotal': {'label', 'subtotal', 'total', 'tolerance'},
     **{kind: {*keys, 'tolerance'} for kind, keys in finance.OPERANDS.items()},
 }
-_EXTRA['tax'].add('rounding')
-_EXTRA['discount'].add('rounding')
-_EXTRA['installments'].update(finance.SCHEDULE_FIELDS, ['as_of'])
+for _kind in ('tax', 'discount'):
+    _EXTRA[_kind].update(('rounding', 'precision'))
+_EXTRA['installments'].update(finance.SCHEDULE_FIELDS, ['as_of', 'grace_days'])
 _MAX_INSTALLMENT_GROUPS = 100_000
 _FORMATS = ('YYYY-MM-DD', 'YYYY/MM/DD', 'YYYY.MM.DD', 'YYYYMMDD', 'YYYY年MM月DD日',
             'DD/MM/YYYY', 'MM/DD/YYYY')
@@ -192,6 +192,27 @@ def _limit(value) -> Decimal:
     return Decimal(str(value))
 
 
+def _integer(value, maximum):
+    # JSON 1 and 1.0 are the same number in the browser. Never coerce bool or text.
+    if type(value) not in (int, float) or not 0 <= value <= maximum or int(value) != value:
+        _invalid()
+    return int(value)
+
+
+def _precision(mapping):
+    if not isinstance(mapping, dict) or len(mapping) > 32:
+        _invalid()
+    normalized = {}
+    for key, value in mapping.items():
+        if not isinstance(key, str) or not re.fullmatch('[a-zA-Z]{3}', key):
+            _invalid()
+        code = finance.currency_code(key)
+        if code in normalized:
+            _invalid()
+        normalized[code] = _integer(value, 4)
+    return dict(sorted(normalized.items()))
+
+
 def _validate(item):
     kind = item.get('type') if isinstance(item, dict) else None
     if not isinstance(kind, str) or kind not in _EXTRA or item.keys() - {'type', 'column'} - _EXTRA[kind]:
@@ -226,6 +247,8 @@ def _validate(item):
                     _invalid()
                 if mode != 'HALF_UP':
                     rule['rounding'] = mode
+            if 'precision' in item and (precision := _precision(item['precision'])):
+                rule['precision'] = precision
             if kind == 'installments':
                 for key in finance.SCHEDULE_FIELDS:
                     if key in item:
@@ -236,6 +259,8 @@ def _validate(item):
                     if not isinstance(value, str) or not _valid_date(value, 'YYYY-MM-DD'):
                         _invalid()
                     rule['as_of'] = value
+                if grace := _integer(item.get('grace_days', 0), 365):
+                    rule['grace_days'] = grace
             if len(set(fields)) != len(fields):
                 _invalid()
         elif kind == 'sum':
@@ -367,7 +392,8 @@ def _payment_entry(data, rule, fields, day, unit, raw, declared):
     values = {name: number.value for name, number in amounts}
     entry = finance.classify_payment(
         values.get(rule['payment']), values.get(fields.get('planned')),
-        _text(data.get(fields.get('status'))), _text(data.get(fields.get('due'))), day, rule['tolerance'])
+        _text(data.get(fields.get('status'))), _text(data.get(fields.get('due'))), day, rule['tolerance'],
+        rule.get('grace_days', 0))
     if entry is None:
         return None, '', None, 'schedule'
     return entry, currency, values.get(rule['column']), None
@@ -495,7 +521,7 @@ class RuleSet:
                             groups[key] = finance.Installments()
                         groups[key].add(row, entry, total)
                         if entry.overdue:
-                            reason = 'overdue'
+                            reason = 'grace' if rule.get('grace_days') and _text(data.get(fields.get('due'))) else 'overdue'
                     if reason:
                         issues[row, index] = finance.REASONS['installments'].index(reason)
                     # Never report a shortfall from a knowingly incomplete ledger.

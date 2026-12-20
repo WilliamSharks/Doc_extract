@@ -31,12 +31,14 @@ class QualityRuleTests(unittest.TestCase):
         cases = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))
         with localcontext() as context:
             context.prec = 6
-            for kind, ccy, base, operand, result, tolerance, reason, *modes in cases['lines'] + cases['precision']:
+            for kind, ccy, base, operand, result, tolerance, reason, *options in cases['lines'] + cases['precision']:
                 with self.subTest(kind=kind, currency=ccy, value=operand, result=result):
                     second = 'rate' if kind == 'tax' else kind
                     rule = dict(type=kind, column='Result', base='Base', tolerance=tolerance, **{second: 'Delta'})
-                    if modes:
-                        rule['rounding'], = modes
+                    if options:
+                        rule['rounding'] = options[0]
+                    if len(options) == 2:
+                        rule['precision'] = options[1]
                     data = dict(Currency=ccy, Base=base, Delta=operand, Result=result)
                     check = compile_rules([rule])
                     expected = []
@@ -70,6 +72,28 @@ class QualityRuleTests(unittest.TestCase):
         for extra in (dict(as_of='2026-02-29'), dict(as_of='20260101'), dict(due='ID'),
                       dict(planned='Paid'), dict(status='s', due='s'), dict(rounding='HALF_UP')):
             self.assertInvalid([{**schedule, **extra}])
+
+    def test_precision_and_grace_normalization_reject_malformed_or_duplicate_definitions(self):
+        tax = dict(type='tax', column='Tax', base='Base', rate='Rate')
+        plan = dict(type='installments', column='Total', contract='ID', payment='Paid')
+        one, two = compile_rules([dict(tax, precision={'usd': 0, 'rmb': 4}), dict(plan, grace_days=365)]).rules
+        self.assertEqual(one['precision'], {'CNY': 4, 'USD': 0})
+        self.assertEqual(two['grace_days'], 365)
+        many = {'A' + chr(65 + i // 26) + chr(65 + i % 26): 1 for i in range(33)}
+        for bad in (None, [], 'USD=2', many, {'Usd': 1, 'USD': 0}, {'rmb': 4, 'CNY': 0},
+                    {'US': 2}, {'EUR ': 2}, {'ＵＳＤ': 4}, {'__proto__': 2}):
+            self.assertInvalid([dict(tax, precision=bad)])
+        many.pop('ABG')
+        self.assertEqual(len(compile_rules([dict(tax, precision=many)]).rules[0]['precision']), 32)
+        for bad in (-1, 1.5, True, None, '2', [], {}, 366, float('nan'), float('inf')):
+            self.assertInvalid([dict(plan, grace_days=bad)])
+            self.assertInvalid([dict(tax, precision={'JPY': bad})])
+        self.assertInvalid([dict(tax, precision={'USD': 5})])
+        self.assertInvalid([dict(plan, precision={})])
+        self.assertInvalid([dict(tax, grace_days=0)])
+        self.assertInvalid([plan, dict(plan, grace_days=0)])
+        self.assertInvalid([tax, dict(tax, precision={})])
+        self.assertInvalid([dict(tax, precision={'RMB': 4}), dict(tax, precision={'cny': 4})])
 
     def assertInvalid(self, rules):
         with self.assertRaises(HTTPException) as caught:

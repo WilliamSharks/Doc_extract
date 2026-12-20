@@ -1,6 +1,8 @@
 """Exercise the real startup migration on disposable, pre-upgrade SQLite files."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from datetime import date
+import json
 from pathlib import Path
 import shutil
 import sqlite3
@@ -8,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tests.isolated_runtime import TEST_ROOT, offline_network
 
@@ -113,6 +116,74 @@ class SchemaUpgradeTests(unittest.TestCase):
                              "WHERE name='ix_usage_retry_of'").fetchone()
         self.assertEqual(partial, (1,))
         self.assertEqual(db.execute('PRAGMA integrity_check').fetchall(), [('ok',)])
+
+    def test_saved_v1_review_survives_upgrade_day_change_delta_and_rollback(self):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from tests.isolated_runtime import api_client, load_test_app
+
+        # Frozen pre-upgrade JSON and the rule key emitted by the 3a7b4c6 editor.
+        sample = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))['legacy_review']
+        rows = sample['rows']
+        result = json.dumps(dict(mode='rows', columns=list(rows[0]), rows=rows), ensure_ascii=False)
+        rule, = sample['set']['rules']
+        key = sample['rules_key']
+        state = dict(confirmed=[0, 3], pending=[1], rules_key=key, history=[
+            dict(at='2028-02-29T10:00:00+00:00', action='save', changed=0, confirmed=2, samples=[])])
+        raw = json.dumps(state)
+        with self.connection() as db:
+            db.executescript(_ORIGINAL + '''
+                CREATE TABLE result_revisions (
+                    task_id VARCHAR NOT NULL PRIMARY KEY, version INTEGER NOT NULL,
+                    original_json TEXT NOT NULL, metadata_json TEXT NOT NULL, legacy_only INTEGER NOT NULL);
+            ''')
+            db.execute("INSERT INTO parse_tasks(task_id,status,result_json) VALUES('ledger','completed',?)", (result,))
+            db.execute("INSERT INTO result_revisions VALUES('ledger',2,?,?,0)", (result, raw))
+        self.restart()
+        self.restart()
+        app = load_test_app().app
+        from backend import batch_history, database, quality_rules, storage_cleanup
+        engine = create_engine('sqlite:///' + self.path.as_posix(), connect_args={'check_same_thread': False})
+        self.addCleanup(engine.dispose)
+        factory = sessionmaker(bind=engine)
+        for module in (database, batch_history, storage_cleanup):
+            self.enterContext(patch.object(module, 'SessionLocal', factory))
+        client = self.enterContext(api_client(app))
+
+        def check(day, version=2, **options):
+            with patch.object(quality_rules, 'date') as clock:
+                clock.today.return_value = day
+                page = client.post('/task/ledger/result/quality', json={
+                    'version': version, 'rules_key': key, 'rules': [rule], **options}).raise_for_status().json()
+            return page
+
+        before, after = date(2028, 2, 29), date(2028, 3, 1)
+        first = check(before, code='business')
+        self.assertEqual((first['confirmed'], first['pending'], first['total']), (2, 1, 1))
+        self.assertEqual(first['rows'][0]['row'], 3)
+        current = check(after, code='business')
+        self.assertFalse(current['rules_changed'])
+        self.assertEqual([(r['row'], r['confirmed']) for r in current['rows']], [(0, True), (2, False), (3, True)])
+        self.assertEqual([r['row'] for r in check(after, pending_only=True)['rows']], [1, 2])
+        self.assertTrue(check(after, rules_key='different', rules=[dict(rule, grace_days=1)])['rules_changed'])
+        self.assertEqual(check(after, rules=[dict(rule, grace_days=0)], code='business'), current)
+        with self.connection() as db:
+            self.assertEqual(db.execute('SELECT version,original_json,metadata_json FROM result_revisions').fetchone(),
+                             (2, result, raw))
+
+        def submit(action, version, **changes):
+            payload = dict(task_id='ledger', version=version, **changes)
+            reply = client.post('/results/' + action, json={'items': [payload]}).raise_for_status()
+            return reply.json()['items'][0]['revision']
+
+        saved = submit('revisions', 2, rules_key=key, review_delta={'confirmed': [2]})
+        self.assertEqual((saved['confirmed'], saved['pending']), ([0, 2, 3], [1]))
+        restored = submit('rollback', 3, target_version=2)
+        for field in ('confirmed', 'pending', 'rules_key'):
+            self.assertEqual(restored[field], state[field])
+        self.assertEqual(check(after, version=4, code='business'), dict(current, version=4))
+        with self.connection() as db:
+            self.assertEqual(db.execute('PRAGMA integrity_check').fetchone(), ('ok',))
 
     def test_blank_settings_choose_defaults_in_an_isolated_application_directory(self):
         # Run the real module from an empty application root. A blank URL must

@@ -100,6 +100,25 @@ class QualityIndexTests(unittest.TestCase):
         self.assertTrue(actual[1]['rows'][0]['truncated'])
         self.assertIn('12345678', actual[4]['rows'][0]['issues'][-1]['en'])
 
+    def test_financial_overrides_share_only_equivalent_review_indexes(self):
+        self.put(dict(rows=[dict(CCY='CNY', Base='1.005', Rate='10%', Tax='0.1005',
+                                 ID='A', Paid=0, Total=100, Planned=100, Due='2028-02-29')]))
+        tax = dict(type='tax', base='Base', rate='Rate', column='Tax', precision={'rmb': 4})
+        schedule = dict(type='installments', column='Total', contract='ID', payment='Paid',
+                        as_of='2028-03-01', grace_days=2)
+
+        def issues(a, b):
+            page = self.check(code='business', rules_key='fixed', rules=[a, b])
+            return [x['column'] for row in page['rows'] for x in row['issues'] if x['code'] == 'business']
+
+        with patch.object(result_pages, 'iter_rows', wraps=result_pages.iter_rows) as scan:
+            self.assertEqual(issues(tax, schedule), [])
+            self.assertEqual(issues(dict(tax, precision={'CNY': 4}, rounding='HALF_UP'), schedule), [])
+            self.assertEqual(scan.call_count, 2)
+            self.assertEqual(issues(dict(tax, precision={}), schedule), ['Tax'])
+            self.assertEqual(issues(tax, dict(schedule, grace_days=1)), ['Total'])
+            self.assertEqual(scan.call_count, 6)
+
     def test_rule_definitions_drafts_and_decisions_never_share_different_candidates(self):
         self.put(dict(rows=[{'A': 3}, {'A': 6}]))
 

@@ -1,5 +1,8 @@
 {
   "messages": {
+    "rounding1": ["税额相差不超过 0.1 个货币单位，请核对一位小数的舍入方式。","Tax differs by up to 0.1 currency units. Check one-decimal rounding."],
+    "rounding4": ["税额相差不超过 0.0001 个货币单位，请核对四位小数的舍入方式。","Tax differs by up to 0.0001 currency units. Check four-decimal rounding."],
+    "grace": ["付款宽限期已满，本期仍有欠付金额。请核对实付额及付款状态。","The grace period has ended with an unpaid balance. Check the payment and status."],
     "rounding0": ["税额相差不超过 1 个货币单位，请核对整数舍入方式。","Tax differs by up to one currency unit. Check whole-unit rounding."],
     "rounding3": ["税额相差不超过 0.001 个货币单位，请核对三位小数的舍入方式。","Tax differs by up to 0.001 currency units. Check three-decimal rounding."],
     "overdue": ["本期已到期，仍有欠付金额。请核对实付额及付款状态。","This installment is due and has an unpaid balance. Check its payment and status."],
@@ -71,7 +74,45 @@
     ["discount", "JPY", 5, "50%", 2, 0, null, "HALF_EVEN"],
     ["discount", "KWD", "1.005", "50%", "0.502", 0, null, "HALF_EVEN"],
     ["discount", "KWD", "1.005", "50%", "0.502", 0, "discount"],
-    ["discount", "EUR", "0.05", "50%", 0.03, 0, "discount", "HALF_EVEN"]
+    ["discount", "EUR", "0.05", "50%", 0.03, 0, "discount", "HALF_EVEN"],
+    ["tax", "USD", 125, "10%", 13, 0, null, "HALF_UP", {"usd":0,"JPY":2}],
+    ["tax", "JPY", 125, "10%", 12.5, 0, null, "HALF_UP", {"usd":0,"jpy":2}],
+    ["tax", "KRW", 125, "10%", 12.5, 0, "rounding0", "HALF_UP", {"usd":0,"JPY":2}],
+    ["tax", "USD", "1.5", "10%", 0.2, 0, null, "HALF_UP", {"USD":1}],
+    ["tax", "USD", "2.5", "10%", 0.2, 0, null, "HALF_EVEN", {"USD":1}],
+    ["tax", "KWD", "2.5", "10%", 0.2, 0, "rounding1", "HALF_UP", {"KWD":1}],
+    ["tax", "RMB", "1.0005", "10%", "0.1001", 0, null, "HALF_UP", {"CNY":4}],
+    ["tax", "人民币", "1.0005", "10%", 0.1, 0, null, "HALF_EVEN", {"rmb":4}],
+    ["tax", "BHD", "(1.0005)", "10%", "-0.1", 0, "rounding4", "HALF_UP", {"BHD":4}],
+    ["tax", "EUR", "1.0005", "10%", "0.1003", 0.0001, "tax", "HALF_UP", {"EUR":4}],
+    ["tax", "EUR", "1.0005", "10%", "0.1002", 0.0001, null, "HALF_UP", {"EUR":4}],
+    ["tax", "CHF", 1.005, "10%", 0.101, 0, null, "HALF_UP", {"CHF":3}],
+    ["tax", "USD", "1 EUR", "10%", 0, 0, "currency", "HALF_EVEN", {"USD":0}],
+    ["discount", "CNY", "1.0001", "50%", 0.5001, 0, null, "HALF_UP", {"CNY":4}],
+    ["discount", "CNY", "1.0001", "50%", 0.5001, 0, "discount", "HALF_EVEN", {"CNY":4}],
+    ["discount", "EUR", "1.0001", "0.3", "0.7001", 0, null, "HALF_UP", {"EUR":0}]
+  ],
+  "grace_schedule": [
+    ["a", "USD", 20, 100, 100, "2028-02-29", "部分结清", null],
+    ["a", "CNY", 20, 100, 100, "2028-02-28", "Part-paid", "grace"],
+    ["b", "JPY", 60, 100, 60, "2028-02-25", "Paid in full", null],
+    ["b", "JPY", "", "", 40, "2028-02-29", "待付款", null],
+    ["c", "KWD", 0, 20, 20, "2028-02-28", "Awaiting Payment", "grace"],
+    ["d", "USD", 0, 20, 20, "2028-02-29", "已逾期未付", null],
+    ["e", "USD", 0, 20, 20, "", "in arrears", "overdue"],
+    ["f", "CNY", "", 100, 100, "2028-03-01", "尚未支付", null],
+    ["g", "EUR", "", 100, 100, "2028-03-02", "Not Due Yet", null],
+    ["h", "BHD", 0, 100, 100, "2028/03/03", "即将到期", null],
+    ["i", "JPY", 10, 10, 10, "2028-03-08", "已付清", null],
+    ["j", "USD", 0, 20, 15, "2028-02-29", "Pending Payment", "coverage"],
+    ["k", "EUR", 0, 20, 20, "2028-02-30", "待结算", "schedule"],
+    ["l", "KWD", 0, 20, 20, "2028-03-02", "Payment overdue", "schedule"],
+    ["m", "USD", 0, 10, 10, "2028-02-27", "已撤销", "schedule"],
+    ["n", "CNY", 10, 10, 10, "2028-02-27", "Fully settled", null],
+    ["o", "USD", 0, 100, 100, "2028-02-28T23:15-05:00", "unpaid", "grace"],
+    ["p", "CNY", 100, 100, 100, "2028年2月1日", "已全额支付", null],
+    ["q", "CNY", 1, 10, 10, "2028-02-28", "partial payment", "grace"],
+    ["r", "USD", 0, 20, 20, "2028-02-29", "past due", null]
   ],
   "schedule": [
     ["A", "JPY", "¥60", 100, 60, "2026-06-01", "已付", null],
@@ -107,6 +148,20 @@
     ["Z", "EUR", "", 20, 20, "2026-06-30T23:00+08:00", "", "overdue"],
     ["", "JPY", "", "", 20, "2026-07-01", "待付", "payment"]
   ],
+  "legacy_review": {
+    "rules_key": "v1_7l24wb_1ygqhwz",
+    "set": {
+      "version": 1,
+      "name": "Rolling installments",
+      "rules": [{"type":"installments","column":"Total","contract":"ID","payment":"Paid","tolerance":0}]
+    },
+    "rows": [
+      {"ID":"A","CCY":"JPY","Paid":0,"Total":100,"Planned":100,"Due":"2028-03-01","Status":"Scheduled"},
+      {"ID":"B","CCY":"USD","Paid":100,"Total":100,"Planned":100,"Due":"2028-02-28","Status":"Paid"},
+      {"ID":"C","CCY":"KWD","Paid":0,"Total":100,"Planned":100,"Due":"2028-03-01","Status":"Unpaid"},
+      {"ID":"D","CCY":"CNY","Paid":0,"Total":100,"Planned":100,"Due":"2028-02-29","Status":"待付"}
+    ]
+  },
   "contracts": [
     ["A", "CNY", 70, 100, null],
     ["A", "USD", "50", 100, null],

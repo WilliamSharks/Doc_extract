@@ -3241,9 +3241,10 @@ test('financial golden cases agree across paged and full editors, including half
   const rules = p.evaluate('businessRules'), general = p.evaluate('resultQuality');
   const issue = reason => reason ? [fixture.messages[reason]] : [];
   const messages = (engine, i) => Array.from(engine.issues(i), item => [item.zh, item.en]);
-  for (const [type, Currency, Base, Delta, Result, tolerance, reason, rounding] of [...fixture.lines, ...fixture.precision]) {
+  for (const [type, Currency, Base, Delta, Result, tolerance, reason, rounding, precision] of [...fixture.lines, ...fixture.precision]) {
     const rule = {type, column:'Result', base:'Base', [type === 'tax' ? 'rate' : type]:'Delta', tolerance};
     if (rounding) rule.rounding = rounding;
+    if (precision) rule.precision = precision;
     const data = {Currency, Base, Delta, Result};
     const check = rules.create([{taskId:'t', data}], [rule]);
     assert.deepEqual(messages(check, 0), issue(reason), JSON.stringify(data));
@@ -3287,6 +3288,33 @@ test('schedule checks use the same cutoff, per-currency balances and bilingual m
     const rebuilt = rules.create(rows,[rule]);
     rows.forEach((_,j) => assert.deepEqual(issues(j),issues(j,rebuilt),String(j)));
   }
+});
+
+test('grace periods use calendar days, preserve the total and recheck edited installments', async () => {
+  const fixture = require('./finance_cases.json');
+  const p = await openPage('http://localhost/');
+  const rules = p.evaluate('businessRules');
+  const rule = {type:'installments',column:'Total',contract:'Contract',payment:'Paid',as_of:'2028-03-01',grace_days:2};
+  const rows = fixture.grace_schedule.map(([Contract,Currency,Paid,Total,Planned,Due,Status]) =>
+    ({taskId:'f',data:{Contract,Currency,Paid,Total,Planned,Due,Status}}));
+  const engine = rules.create(rows,[rule]);
+  const check = (i, reason) => assert.deepEqual(Array.from(engine.issues(i), x => [x.zh,x.en]),
+    reason ? [fixture.messages[reason]] : [],String(i));
+  fixture.grace_schedule.forEach((row,i) => check(i,row[7]));
+  function edit(i, updates) {
+    rows[i] = {...rows[i],data:{...rows[i].data,...updates}};
+    engine.update(i,rows[i]);
+  }
+  edit(0,{Due:'2028-02-28'});
+  check(0,'grace');
+  edit(0,{Status:'Paid in full',Paid:100});
+  check(0,null);
+  edit(2,{Paid:59,Planned:59});
+  check(3,'coverage');
+  edit(3,{Planned:41});
+  check(3,null);
+  edit(3,{Due:'2028-02-28'});
+  check(3,'grace');
 });
 
 test('installments isolate documents and currencies and move terminal warnings on incremental edits', async () => {
@@ -3686,6 +3714,37 @@ test('review decisions reopen under a different business rule set and structural
   assert.match(p.field('revisionStatus').textContent,/Only original value cells/);
   p.select('languageSelect','zh');
   assert.match(p.field('revisionStatus').textContent,/仅可回写/);
+});
+
+test('legacy approvals survive recheck across leap day and reload of a rolling installment rule', async () => {
+  const {set,rules_key,rows} = require('./finance_cases.json').legacy_review;
+  const local = storage([[businessStorage,JSON.stringify({sets:[set],active:set})]]);
+  const revision = {version:2,confirmed:[0,3],pending:[1],rules_key,history:[]};
+  const docs = [{task_id:'ledger',result:{mode:'rows',rows,revision}}];
+  let date = [2028,1,29];
+  const beforeGateway = win => {
+    win.Date = class extends Date {
+      constructor(...args) { super(...(args.length ? args : date)); }
+    };
+  };
+  const open = () => reviewEditor(structuredClone(docs),{savedStorage:local,beforeGateway});
+  const p = await open();
+  assert.equal(p.evaluate('businessRules.key(activeBusinessRules())'),rules_key);
+  assert.match(p.field('qualitySummary').textContent,/1 row to review · 2 confirmed/);
+  assert.equal((p.list().match(/has an unpaid balance/g)||[]).length,1);
+  date = [2028,2,1];
+  await p.click('qualityRecheck');
+  for (const page of [p,await open()]) {
+    assert.match(page.field('qualitySummary').textContent,/2 rows to review · 2 confirmed/);
+    assert.equal((page.list().match(/has an unpaid balance/g)||[]).length,3);
+    assert.equal(page.evaluate('qualityReview.badge(0)'),'');
+    assert.match(page.list(), /Confirmed · ledger · Row 1/);
+    assert.match(page.evaluate('qualityReview.badge(2)'),/Review/);
+    page.select('languageSelect','zh');
+    assert.match(page.list(),/仍有欠付金额/);
+  }
+  p.edit(0,2,'50');
+  assert.match(p.evaluate('qualityReview.badge(0)'),/Review/);
 });
 
 test('configured day-first dates override the year-first check, with rules bound to the saved decision', async () => {
@@ -6503,4 +6562,151 @@ test('financial rule form round-trips payment schedule fields and lets users ret
   assert.match(restored.field('businessList').innerHTML,/核对日 “今天”/);
   restored.select('languageSelect','en');
   assert.match(restored.field('businessList').innerHTML,/As of “today”/);
+});
+
+const legacyFinancialSet = {
+  version:1, name:'Legacy v1', rules:[
+    {type:'required',column:'ID'},
+    {type:'tax',column:'Tax',base:'Price',rate:'Rate',rounding:'HALF_EVEN',tolerance:0},
+    {type:'discount',column:'Net',base:'Price',discount:'Percent',tolerance:0.01},
+    {type:'installments',column:'Total',contract:'ID',payment:'Paid',due:'Deadline',status:'State',
+      planned:'Planned',as_of:'2026-06-30',tolerance:0}
+  ]
+};
+
+async function exportFinancialSet(p) {
+  let output;
+  p.evaluate('window').downloadBlob = blob => { output = blob; };
+  await p.click('businessExport');
+  assert.equal(output?.type,'application/json');
+  return output.text();
+}
+
+test('legacy v1 financial JSON and browser storage preserve the exact review key and export order', async () => {
+  // Export and review key from the pre-upgrade editor at 3a7b4c6.
+  const raw = JSON.stringify(legacyFinancialSet);
+  const previous = JSON.stringify({sets:[legacyFinancialSet],active:legacyFinancialSet});
+  for (const source of ['stored','import']) {
+    const local = storage(source === 'stored' ? [[businessStorage,previous]] : []);
+    const p = await openPage('http://localhost/',{savedStorage:local});
+    if (source === 'import') {
+      await importBusiness(p,raw);
+      assert.equal(p.evaluate('activeBusinessRules().length'),0);
+      await p.click('businessSave');
+      await p.click('businessApply');
+    }
+    assert.equal(p.evaluate('businessRules.key(activeBusinessRules())'),'v1_14kwdi6_kwjx7i');
+    assert.equal(await exportFinancialSet(p),raw);
+    assert.equal(local.getItem(businessStorage),previous);
+    const explicitDefaults = structuredClone(legacyFinancialSet);
+    explicitDefaults.rules[1].precision = {};
+    explicitDefaults.rules[3].grace_days = 0;
+    await importBusiness(p,explicitDefaults);
+    assert.equal(await exportFinancialSet(p),raw);
+  }
+});
+
+test('financial precision and payment grace survive form edits, language changes, reload and JSON transfer', async () => {
+  const p = await openPage('http://localhost/');
+  await importBusiness(p,legacyFinancialSet);
+  const custom = structuredClone(legacyFinancialSet);
+  for (const i of [1,2]) {
+    editBusinessList(p,{edit:String(i)});
+    assert.equal(p.field('businessPrecision').value,'');
+    assert.match(p.field('businessPrecisionHint').textContent,/32 unique.*0–4/);
+    p.type('businessPrecision','usd = 4，jpy=1, RMB=0');
+    p.select('languageSelect','zh');
+    assert.match(p.field('businessPrecisionLabel').textContent,/自定义币种小数位/);
+    assert.match(p.field('businessPrecisionHint').textContent,/32.*0–4/);
+    assert.equal(p.field('businessPrecision').value,'usd = 4，jpy=1, RMB=0');
+    await p.click('businessAdd');
+    assert.match(p.field('businessList').innerHTML,/自定义小数位 CNY=0, JPY=1, USD=4/);
+    p.select('languageSelect','en');
+    custom.rules[i].precision = {CNY:0, JPY:1, USD:4};
+  }
+  editBusinessList(p,{edit:'3'});
+  assert.equal(p.field('businessPrecision').value,'');
+  assert.match(p.field('businessGraceDaysHint').textContent,/0–365.*due date/);
+  p.type('businessGraceDays','365');
+  p.select('languageSelect','zh');
+  assert.match(p.field('businessGraceDaysLabel').textContent,/宽限天数/);
+  assert.match(p.field('businessGraceDaysHint').textContent,/到期日.*宽限天数.*欠付/);
+  await p.click('businessAdd');
+  assert.match(p.field('businessList').innerHTML,/宽限天数 365/);
+  p.select('languageSelect','en');
+  assert.match(p.field('businessList').innerHTML,/Decimal places CNY=0.*Grace period \(days\) 365/);
+  custom.rules[3].grace_days = 365;
+  await p.click('businessSave');
+  await p.click('businessApply');
+  const fresh = await openPage('http://localhost/',{savedStorage:p.local});
+  const raw = await exportFinancialSet(fresh);
+  assert.deepEqual(JSON.parse(raw),custom);
+  const other = await openPage('http://localhost/');
+  await importBusiness(other,raw);
+  await other.click('businessApply');
+  assert.deepEqual(JSON.parse(other.local.getItem(businessStorage)).active,custom);
+  assert.equal(other.evaluate('businessRules.key(activeBusinessRules())'),fresh.evaluate('businessRules.key(activeBusinessRules())'));
+  assert.notEqual(other.evaluate('businessRules.key(activeBusinessRules())'),'v1_14kwdi6_kwjx7i');
+  for (const i of [1,2,3]) {
+    editBusinessList(other,{edit:String(i)});
+    const id = i === 3 ? 'businessGraceDays' : 'businessPrecision';
+    assert.equal(other.field(id).value, i === 3 ? '365' : 'CNY=0, JPY=1, USD=4');
+    other.type(id,i === 3 ? '0' : '');
+    await other.click('businessAdd');
+  }
+  assert.equal(await exportFinancialSet(other),JSON.stringify(legacyFinancialSet));
+});
+
+test('financial forms reject invalid digits, repeated codes and non-integer days without losing drafts', async () => {
+  const p = await openPage('http://localhost/');
+  for (const [type,id,values] of [
+    ['tax','businessPrecision',['US=0','USD=1,','JPY=-1','USD=5','JPY=1.0','JPY=1, jpy=0','CNY=2, rmb=1']],
+    ['installments','businessGraceDays',['-1','366','1e1','2.0','NaN']]
+  ]) {
+    p.select('businessType',type);
+    p.type(id,values[0]);
+    await p.click('businessSave');
+    assert.match(p.field('businessStatus').textContent,/current rule/);
+    p.type('businessColumn','Total');
+    p.type('businessOperand1','Base');
+    p.type('businessOperand2','Payment');
+    for (const bad of values) {
+      p.type(id,bad);
+      await p.click('businessAdd');
+      const status = p.field('businessStatus');
+      assert.ok(status.classes.has('failed'),bad);
+      assert.equal(p.field(id).value,bad);
+      assert.match(status.textContent,/[A-Za-z]/);
+      p.select('languageSelect','zh');
+      assert.match(status.textContent,/[一-鿿]/);
+      p.select('languageSelect','en');
+    }
+    await p.click('businessCancel');
+  }
+  assert.equal(p.local.getItem(businessStorage),null);
+});
+
+test('financial imports enforce precision and grace bounds and do not overwrite active v1 rules', async () => {
+  const p = await openPage('http://localhost/');
+  await importBusiness(p,legacyFinancialSet);
+  await p.click('businessSave');
+  await p.click('businessApply');
+  const before = p.local.getItem(businessStorage);
+  const codes = Object.fromEntries(Array.from({length:32},(_,i)=>['A'+(i<26?'A':'B')+String.fromCharCode(65+i%26),i%5]));
+  const [,tax,,schedule] = legacyFinancialSet.rules;
+  const invalid = [
+    ...[null,[],false,2,{USD:false},{JPY:'3'},{UsD:3,USD:4},{RMB:2,cny:3},{ABC:1.5},{CNY:-1},{JPY:5},
+      {A1B:1},{...codes,ZZZ:2}].map(precision=>({...tax,precision})),
+    ...[null,true,'0',-1,366,1.5].map(grace_days=>({...schedule,grace_days})),
+    {...tax,grace_days:3},{...schedule,precision:{USD:2}}
+  ];
+  for (const rule of invalid) {
+    await importBusiness(p,{name:'Invalid',version:1,rules:[rule]});
+    assert.ok(p.field('businessStatus').classes.has('failed'),JSON.stringify(rule));
+    assert.equal(p.local.getItem(businessStorage),before);
+    assert.equal(p.field('businessName').value,legacyFinancialSet.name);
+  }
+  await importBusiness(p,{name:'Precision',version:1,rules:[{...tax,precision:codes}]});
+  assert.deepEqual(JSON.parse(await exportFinancialSet(p)).rules[0].precision,codes);
+  assert.equal(p.local.getItem(businessStorage),before);
 });

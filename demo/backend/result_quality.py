@@ -247,15 +247,18 @@ def _check(db, item, offset, limit, rules, code, pending_only, builder=None):
                 confirmed=approved, rules_changed=changed, rows=rows)
 
 
-def _cache_key(connection, item, definitions, rules):
+def _cache_key(connection, item, rules):
     stamp = quality_index.snapshot_stamp(connection)
     if stamp is None:
         return None
     # The browser's persistent rules_key alone cannot identify the rules.
-    # Include the validated task/version, edits, decisions and actual definitions.
-    # A schedule can become due without a revision to the document.
+    # Use canonical definitions so omitted defaults and equivalent currency
+    # aliases share an index. The regex source is sufficient without its matcher.
+    definitions = [{k: v for k, v in rule.items() if k != 'matcher'} for rule in rules.rules]
+    # Day rollover can end a grace period. Invalidate computed findings without
+    # changing the persistent rules_key or the human decisions stored with it.
     day = rules.today.isoformat() if rules.today else None
-    data = json.dumps([item, definitions, rules.work_left, day], sort_keys=True, separators=(',', ':'))
+    data = json.dumps([item, definitions, rules.work_left, day], default=str, sort_keys=True, separators=(',', ':'))
     return 'quality', stamp, hashlib.sha256(data.encode()).digest()
 
 
@@ -269,7 +272,7 @@ def check(db, task_id, payload):
         # Do not index caller-owned transactions, which may later roll back.
         budget = quality_index.capacity_bytes() if owned else 0
         if budget:
-            key = _cache_key(connection, item, payload.get('rules', []), rules)
+            key = _cache_key(connection, item, rules)
             if key is not None:
                 cached = quality_index.cache_get(key)
                 if cached is not None:

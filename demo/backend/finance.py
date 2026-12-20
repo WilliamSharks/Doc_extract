@@ -81,6 +81,12 @@ def amount_currency(raw, *, row_unit=''):
 OPERANDS = {'tax': ('base', 'rate'), 'discount': ('base', 'discount'),
             'refund': ('base', 'refund'), 'installments': ('contract', 'payment')}
 MESSAGES = {
+    'rounding1': ('税额相差不超过 0.1 个货币单位，请核对一位小数的舍入方式。',
+                   'Tax differs by up to 0.1 currency units. Check one-decimal rounding.'),
+    'rounding4': ('税额相差不超过 0.0001 个货币单位，请核对四位小数的舍入方式。',
+                   'Tax differs by up to 0.0001 currency units. Check four-decimal rounding.'),
+    'grace': ('付款宽限期已满，本期仍有欠付金额。请核对实付额及付款状态。',
+               'The grace period has ended with an unpaid balance. Check the payment and status.'),
     'rounding0': ('税额相差不超过 1 个货币单位，请核对整数舍入方式。',
                    'Tax differs by up to one currency unit. Check whole-unit rounding.'),
     'rounding3': ('税额相差不超过 0.001 个货币单位，请核对三位小数的舍入方式。',
@@ -117,14 +123,14 @@ MESSAGES = {
                 'Enter valid amounts. A discount can be a nonnegative amount or a percentage.'),
 }
 REASONS = {
-    'tax': ('invalid', 'currency', 'rounding', 'tax', 'rounding0', 'rounding3'),
+    'tax': ('invalid', 'currency', 'rounding', 'tax', 'rounding0', 'rounding3', 'rounding1', 'rounding4'),
     'discount': ('values', 'currency', 'excess', 'discount'),
     'refund': ('values', 'currency', 'excess', 'refund'),
-    'installments': ('payment', 'currency', 'total', 'installments', 'overdue', 'schedule', 'coverage', 'overpaid'),
+    'installments': ('payment', 'currency', 'total', 'installments', 'overdue', 'schedule', 'coverage', 'overpaid', 'grace'),
 }
 ROUNDING = {'HALF_UP': ROUND_HALF_UP, 'HALF_EVEN': ROUND_HALF_EVEN}
-_QUANTUM = {'JPY': Decimal(1), 'KRW': Decimal(1), 'KWD': Decimal('0.001'), 'BHD': Decimal('0.001')}
-_DEFAULT_QUANTUM = Decimal('0.01')
+_PLACES = {'JPY': 0, 'KRW': 0, 'KWD': 3, 'BHD': 3}
+_QUANTA = tuple(Decimal((0, (1,), -places)) for places in range(5))
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,7 +183,8 @@ def line_issue(rule, read, number, row_unit):
     unit = common_unit(row_unit, amounts)
     if not unit:
         return 'currency'
-    quantum = _QUANTUM.get(unit, _DEFAULT_QUANTUM)
+    places = rule.get('precision', {}).get(unit, _PLACES.get(unit, 2))
+    quantum = _QUANTA[places]
     rounding = ROUNDING[rule.get('rounding', 'HALF_UP')]
     if kind == 'tax':
         expected = (original.value * change.value).quantize(quantum, rounding=rounding)
@@ -191,7 +198,7 @@ def line_issue(rule, read, number, row_unit):
     if difference <= rule['tolerance']:
         return None
     if kind == 'tax' and difference <= quantum:
-        return 'rounding' if quantum == _DEFAULT_QUANTUM else 'rounding0' if quantum == 1 else 'rounding3'
+        return 'rounding' if places == 2 else f'rounding{places}'
     return kind
 
 
@@ -201,11 +208,21 @@ SCHEDULE_FIELDS = {
     'planned': set('计划额 计划金额 本期应付 本期应付金额 应付金额 应付额 本期计划额 planned plannedamount scheduledamount amountdue'.split()),
 }
 _STATES = {
-    'paid': set('已付 已支付 已付款 已结清 已完成 结清 paid settled completed fullypaid'.split()),
-    'due': set('到期 已到期 逾期 已逾期 已到期未付 到期未付 逾期未付 欠付 到期欠付 overdue due pastdue'.split()),
-    'future': set('未到期 尚未到期 未到期计划 notdue notyetdue upcoming future'.split()),
-    'pending': set('待付 未付 待支付 未支付 未付款 计划 计划中 pending planned scheduled unpaid outstanding'.split()),
-    'partial': set('部分付款 部分支付 部分已付 部分付 partial partiallypaid'.split()),
+    'paid': set('已付 已支付 已付款 已结清 已完成 结清 paid settled completed fullypaid '
+                 '已付清 付清 已全额支付 已全额付款 已结算 已收款 已到账 已支付全款 已清偿 '
+                 '已结款 paidinfull paidoff fullysettled settledinfull paymentreceived paymentcomplete paymentcompleted cleared'.split()),
+    'due': set('到期 已到期 逾期 已逾期 已到期未付 到期未付 逾期未付 欠付 到期欠付 overdue due pastdue '
+                '已逾期未付 到期未支付 到期未付款 已到期未付款 已到期未支付 逾期未付款 逾期未支付 逾期欠付 已拖欠 '
+                '拖欠 到期应付 pastdueunpaid overdueunpaid inarrears delinquent paymentoverdue pastduedate dueandunpaid'.split()),
+    'future': set('未到期 尚未到期 未到期计划 notdue notyetdue upcoming future '
+                   '未届期 尚未届期 未到付款日 未到期未付 即将到期 未来应付 '
+                   'notdueyet duesoon futuredue upcomingpayment notmatured'.split()),
+    'pending': set('待付 未付 待支付 未支付 未付款 计划 计划中 pending planned scheduled unpaid outstanding '
+                    '待付款 待结算 待支付款 未结清 未结算 尚未支付 尚未付款 尚未付 待收款 未付清 '
+                    '计划付款 计划支付 awaitingpayment pendingpayment paymentpending notpaid unpaidbalance tobepaid open'.split()),
+    'partial': set('部分付款 部分支付 部分已付 部分付 partial partiallypaid '
+                    '部分付清 已部分支付 已部分付款 已付部分 部分结清 部分结算 部分已付款 部分已支付 '
+                    '部分到账 partpaid partlypaid partialpayment partiallysettled paidinpart partiallycompleted'.split()),
 }
 _STATUS = {word: state for state, words in _STATES.items() for word in words}
 
@@ -255,7 +272,7 @@ class Payment:
     overdue: bool = False
 
 
-def classify_payment(actual, planned, status, due, as_of, tolerance):
+def classify_payment(actual, planned, status, due, as_of, tolerance, grace_days=0):
     """Separate actuals from outstanding amounts without guessing a missing plan."""
     state = _STATUS.get(label(status)) if status else ''
     day = calendar_day(due) if due else None
@@ -288,8 +305,11 @@ def classify_payment(actual, planned, status, due, as_of, tolerance):
     if not due_now and not future and state != 'pending' and outstanding:
         return None
     if due_now:
+        # Grace delays the warning only. Keep the full balance in the contract.
+        # Subtract calendar days to avoid overflow near the year 9999.
+        warn = day is None or (as_of - day).days >= grace_days
         return Payment(paid, due=outstanding, unknown_balance=unknown,
-                       overdue=unknown or outstanding > tolerance)
+                       overdue=warn and (unknown or outstanding > tolerance))
     return Payment(paid, future=outstanding, unknown_balance=unknown)
 
 

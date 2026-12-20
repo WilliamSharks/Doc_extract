@@ -2,6 +2,7 @@
 from collections import defaultdict
 from contextlib import closing
 import csv
+from itertools import islice
 import json
 import os
 import re
@@ -10,7 +11,7 @@ from fastapi import HTTPException
 from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
-from backend import (batch_duplicates, duplicate_retention, quality_index, quality_rules, result_exports,
+from backend import (batch_duplicates, duplicate_retention, finance, quality_index, quality_rules, result_exports,
                      result_pages, result_quality, revision_diffs)
 from backend.database import DuplicateDecision as Decision, DuplicateReview as Review, write_with_retry
 
@@ -85,15 +86,92 @@ def _counts(db, snapshot, group=None):
     return dict(kept=counts.get('keep', 0), ignored=counts.get('ignore', 0))
 
 
+def _source(db, index):
+    """Prefer an existing review, even one with every decision explicitly reset."""
+    scopes = (index.snapshot, *index.earlier)
+    query = select(Review.snapshot, Review.revision, Review.superseded_at.is_(None).label('active'))
+    rows = {r.snapshot: r for r in db.execute(query.where(Review.snapshot.in_(scopes)))}
+    for scope in scopes:
+        if scope in rows:
+            if scope != index.snapshot and not rows[scope].active:
+                break  # Never resurrect an even older, unlinked review.
+            return scope, rows[scope].revision
+    return index.snapshot, 0
+
+
+def _project(db, tasks, fields, index, scope, cache):
+    """Read-only recovery. Retain one status byte per member, never any document text."""
+    stamp = quality_index.snapshot_stamp(db.connection()) if cache else None
+    key = ('legacy-duplicates', stamp, index.snapshot, scope) if stamp else None
+    existing = quality_index.cache_get(key) if key else None
+    if existing is not None:
+        return existing
+    markers = bytearray(index.rows)
+    query = (select(Decision.group_number, Decision.member, Decision.status)
+             .where(Decision.snapshot == scope).order_by(Decision.group_number, Decision.member))
+    with db.execute(query.execution_options(yield_per=256)) as cursor:
+        valid = (r for r in cursor if type(r.group_number) is int and type(r.member) is int)
+        row = next(valid, None)
+        if row is not None:
+            for source, start, size in index.compatible_groups(db, tasks, fields, scope):
+                while row and row.group_number < source:
+                    row = next(valid, None)
+                while row and row.group_number == source:
+                    if 0 <= row.member < size and row.status in ('keep', 'ignore'):
+                        markers[start + row.member] = _STATUS.index(row.status)
+                    row = next(valid, None)
+                if not row:
+                    break
+    result = bytes(markers)
+    if key:
+        quality_index.cache_put(key, result)
+    return result
+
+
+def _prepare_upgrade(db, tasks, fields, payload):
+    # Do the extra legacy scan before reserving a writer. The write path
+    # rechecks the current snapshot, source digest and optimistic revision.
+    if not payload['revision'] or not any(finance.AMOUNT.fullmatch(finance.field_key(f)) for f in fields):
+        return None
+    _, owned = quality_index.read_snapshot(db)
+    try:
+        if db.scalar(select(Review.revision).where(Review.snapshot == payload['snapshot'])) is not None:
+            return None
+        index = batch_duplicates.group_index(db, tasks, fields, use_cache=owned)
+        scope, revision = _source(db, index)
+        if index.snapshot != payload['snapshot'] or revision != payload['revision'] or scope == index.snapshot:
+            raise HTTPException(409, _CONFLICT)
+        return scope, _project(db, tasks, fields, index, scope, owned)
+    finally:
+        db.rollback()
+
+
+def _inherited(index):
+    for group in range(index.total):
+        start = index.position(group)
+        for member in range(index.size(group)):
+            marker = index.recovered[start + member]
+            if marker:
+                yield dict(snapshot=index.snapshot, group_number=group, member=member, status=_STATUS[marker])
+
+
 def _summary(db, tasks, index):
+    markers = index.recovered
+    counts = (_counts(db, index.snapshot) if markers is None
+              else dict(kept=markers.count(1), ignored=markers.count(2)))
     return dict(files=index.files, skipped=len(tasks)-index.files, total=index.total, rows=index.rows,
-                **_counts(db, index.snapshot))
+                **counts)
 
 
 def _groups(db, tasks, index, revision, offset, limit):
     stop = min(offset + limit, index.total)
     counts = defaultdict(dict)
-    if offset < stop:
+    if index.recovered is not None:
+        for number in range(offset, stop):
+            start = index.position(number)
+            marks = index.recovered[start:start + index.size(number)]
+            counts[number] = {'keep': marks.count(1), 'ignore': marks.count(2)}
+    elif offset < stop:
         query = (select(Decision.group_number, Decision.status, func.count())
                  .where(Decision.snapshot == index.snapshot, Decision.group_number.between(offset, stop-1))
                  .group_by(Decision.group_number, Decision.status))
@@ -168,9 +246,12 @@ def _detail(db, tasks, fields, index, revision, group, offset, limit):
                 limited |= omitted
     if len(values) != len(coordinates):
         raise HTTPException(409, _CONFLICT)
-    states = dict(db.execute(select(Decision.member, Decision.status).where(
-        Decision.snapshot == index.snapshot, Decision.group_number == group,
-        Decision.member.in_(list(coordinates)))).all())
+    if index.recovered is not None:
+        states = {i: _STATUS[index.recovered[index.position(group) + i]] for i in coordinates}
+    else:
+        states = dict(db.execute(select(Decision.member, Decision.status).where(
+            Decision.snapshot == index.snapshot, Decision.group_number == group,
+            Decision.member.in_(list(coordinates)))).all())
 
     def member(i):
         file, row = coordinates[i]
@@ -192,8 +273,14 @@ def _decide(db, index, revision, group, changes, tasks, fields):
         _invalid()
     scope = index.snapshot
     context = duplicate_retention.metadata(tasks, fields)
-    if revision == 0:
-        db.execute(insert(Review).values(snapshot=scope, revision=1, **context))
+    copied = 0
+    if revision == 0 or index.recovered is not None:
+        db.execute(insert(Review).values(snapshot=scope, revision=revision+1, **context))
+        if index.recovered is not None:
+            inherited = _inherited(index)
+            while chunk := list(islice(inherited, 256)):
+                db.execute(insert(Decision), chunk)
+                copied += len(chunk)
     else:
         claim = db.execute(update(Review).where(Review.snapshot == scope, Review.revision == revision)
                            .values(revision=revision+1, **context))
@@ -208,12 +295,18 @@ def _decide(db, index, revision, group, changes, tasks, fields):
     if marked:
         db.execute(insert(Decision), marked)
     result = dict(snapshot=scope, revision=revision+1, group=group, **_counts(db, scope, group))
-    writes = 1 + retired + removed + len(marked) if min(retired, removed) >= 0 else 0
+    writes = 1 + retired + copied + removed + len(marked) if min(retired, removed) >= 0 else 0
     return result, index, writes
 
 
 def _records(db, index):
     """Merge the ordered sparse decisions with packed coordinates in one pass."""
+    if index.recovered is not None:
+        for group in range(index.total):
+            for member, (file, row) in enumerate(index.members(group)):
+                yield dict(group=group+1, task=file+1, row=row+1,
+                           status=_STATUS[index.recovered[index.position(group) + member]])
+        return
     query = (select(Decision.group_number, Decision.member, Decision.status)
              .where(Decision.snapshot == index.snapshot)
              .order_by(Decision.group_number, Decision.member).execution_options(yield_per=256))
@@ -274,9 +367,16 @@ def handle(db, action, payload):
             scope = index.snapshot
             if action != 'groups' and payload['snapshot'] != scope:
                 raise HTTPException(409, _CONFLICT)
-            revision = db.scalar(select(Review.revision).where(Review.snapshot == scope)) or 0
+            source, revision = _source(db, index)
             if action in ('export', 'decide') and revision != payload['revision']:
                 raise HTTPException(409, _CONFLICT)
+            if source != scope:
+                if writing:
+                    if not prepared or prepared[0] != source:
+                        raise HTTPException(409, _CONFLICT)
+                    index.recovered = prepared[1]
+                else:
+                    index.recovered = _project(db, tasks, fields, index, source, owned)
             group = payload.get('group')
             if group is not None and group >= index.total:
                 _invalid()
@@ -295,6 +395,7 @@ def handle(db, action, payload):
     try:
         if not writing:
             return run()
+        prepared = _prepare_upgrade(db, tasks, fields, payload)
         result, index, writes = write_with_retry(db, run)
         index.reuse_after_decision(writes)
         return result

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Excel parsing functions and internal compatibility routes for the unified API."""
 from contextlib import closing
+from io import StringIO
 import math
 
 from backend.llm_gateway import resolve_backend_engine as _a23_resolve_backend_engine, task_error_message
@@ -201,31 +202,47 @@ def excel__trace_effective_limit(total: int, configured: int) -> int:
 def excel__trace_item_limit_reached(items: excel_List[excel_Dict[str, excel_Any]]) -> bool:
     return excel_TRACE_ITEM_LIMIT > 0 and len(items) >= excel_TRACE_ITEM_LIMIT
 
+_TRACE_TRUNCATED = ('<div class="trace-source-truncated">Only part of this document is shown. '
+                    'Results and exports remain complete. To expand the preview, increase '
+                    'TRACE_DOCUMENT_HTML_LIMIT. Avoid setting it to 0 for large files.</div>')
+
+
 def excel__trace_append_limited(parts: excel_List[str], html_text: str) -> bool:
     if excel_TRACE_DOCUMENT_HTML_LIMIT > 0:
         current_len = sum((len(p) for p in parts))
         if current_len + len(html_text) > excel_TRACE_DOCUMENT_HTML_LIMIT:
-            parts.append('<div class="trace-source-truncated">Only part of this document is shown. Results and exports remain complete. To expand the preview, increase TRACE_DOCUMENT_HTML_LIMIT. Avoid setting it to 0 for large files.</div>')
+            parts.append(_TRACE_TRUNCATED)
             return False
     parts.append(html_text)
     return True
 
 def excel__build_xlsx_trace_source(file_path: str, source_filename: str, *, native=False) -> excel_Dict[str, excel_Any]:
-    """Build an HTML preview plus a rich cell index for accurate provenance locating.
+    """Index only rendered rows. Physical records need no value-search index."""
+    cell_index = {'__cells__': []}
+    if native:
+        cell_index['__native__'] = {}
+    # StringIO.tell() counts characters like the old sum of all preceding
+    # fragment lengths, without scanning the entire preview for every new row.
+    parts = StringIO()
 
-    The previous index kept only the first selector for a normalized value. That is
-    unsafe for tables where values such as 0, 5, 7, city names, or dates repeat.
-    This version stores every candidate cell with its row context, so selector
-    resolution can score value + row context instead of returning the first match.
-    """
-    cell_index: excel_Dict[str, excel_Any] = {'__cells__': []}
-    parts: excel_List[str] = [f'<div class="trace-source-document trace-source-xlsx" data-source-file="{excel__trace_escape(source_filename)}">', f'<div class="trace-source-title">{excel__trace_escape(source_filename)}</div>']
+    def append(fragment):
+        if excel_TRACE_DOCUMENT_HTML_LIMIT > 0 and parts.tell() + len(fragment) > excel_TRACE_DOCUMENT_HTML_LIMIT:
+            parts.write(_TRACE_TRUNCATED)
+            return False
+        parts.write(fragment)
+        return True
+
+    filename = excel__trace_escape(source_filename)
+    parts.write(f'<div class="trace-source-document trace-source-xlsx" data-source-file="{filename}">'
+                f'<div class="trace-source-title">{filename}</div>')
     # Avoid materializing merged cells on sheets that were excluded from extraction.
     with office_source(file_path) as stream, closing(excel_openpyxl.load_workbook(
             stream, data_only=True, read_only=True, keep_links=False)) as wb:
         sheets = excel_layout.selected_sheets(wb, diagnose=False)
         for ws in sheets[:excel__trace_effective_limit(len(sheets), excel_TRACE_XLSX_MAX_SHEETS)]:
-            if not excel__trace_append_limited(parts, f'<section class="trace-source-sheet" data-source-sheet="{excel__trace_escape(ws.title)}"><h3>{excel__trace_escape(ws.title)}</h3><table class="trace-source-table"><tbody>'):
+            title = excel__trace_escape(ws.title)
+            if not append(f'<section class="trace-source-sheet" data-source-sheet="{title}">'
+                          f'<h3>{title}</h3><table class="trace-source-table"><tbody>'):
                 break
             max_rows = excel__trace_effective_limit(ws.max_row or 1048576, excel_TRACE_XLSX_MAX_ROWS)
             max_cols = excel__trace_effective_limit(ws.max_column or 16384, excel_TRACE_XLSX_MAX_COLS)
@@ -234,43 +251,49 @@ def excel__build_xlsx_trace_source(file_path: str, source_filename: str, *, nati
                 # spans for their fallback, never expand merged grids.
                 spans, _ = excel_layout.inspect_sheet(ws, diagnose=False)
                 cell_index.setdefault('__spans__', {})[ws.title] = spans
-            header_by_col: excel_Dict[int, str] = {}
+            headers = {}
             for probe in ws.iter_rows(min_row=1, max_row=min(max_rows, 12), max_col=max_cols):
                 values = [excel__source_text(excel_layout.source_value(c)) for c in probe]
-                non_empty = [v for v in values if v]
-                if len(non_empty) >= 2:
-                    header_by_col = {idx + 1: value for idx, value in enumerate(values) if value}
+                if sum(bool(value) for value in values) >= 2:
+                    headers = {i: (v, excel__trace_norm(v)) for i, v in enumerate(values, 1) if v}
                     break
+            if native:
+                rendered = {}
+                cell_index['__native__'][ws.title] = headers, rendered
             for row_index, row in enumerate(ws.iter_rows(min_row=1, max_row=max_rows, max_col=max_cols), 1):
-                row_values = ['' if cell.value is None else str(excel_layout.source_value(cell)) for cell in row]
-                row_non_empty = [excel_text.strip() for excel_text in row_values if str(excel_text).strip()]
-                row_has_value = bool(row_non_empty)
-                if not row_has_value:
+                values = tuple('' if cell.value is None else str(excel_layout.source_value(cell)) for cell in row)
+                row_text = ' '.join(value.strip() for value in values if value.strip())
+                if not row_text:
                     continue
-                row_text = ' '.join(row_non_empty)
                 row_norm = excel__trace_norm(row_text)
-                row_cells = []
-                records = []
+                tag = 'th' if row_index == 1 else 'td'
+                cells, records = [], []
                 # EmptyCell has no address. Enumerate the physical positions so
                 # blank leading cells keep the following selectors aligned.
-                for column, excel_text in enumerate(row_values, 1):
-                    selector = f'{ws.title}!{excel_openpyxl.utils.get_column_letter(column)}{row_index}'
-                    norm = excel__trace_norm(excel_text)
-                    header_text = header_by_col.get(column, '')
-                    if norm:
-                        records.append({'selector': selector, 'value': str(excel_text), 'norm': norm, 'row_text': row_text, 'row_norm': row_norm, 'sheet': ws.title, 'row': row_index, 'col': column, 'header': header_text, 'header_norm': excel__trace_norm(header_text)})
-                    tag = 'th' if row_index == 1 else 'td'
-                    row_cells.append(f'<{tag} data-source-cell="{excel__trace_escape(selector)}" data-source-sheet="{excel__trace_escape(ws.title)}" data-source-row="{row_index}" data-source-col="{column}" data-source-norm="{excel__trace_escape(norm)}">{excel__trace_escape(excel_text)}</{tag}>')
-                if not excel__trace_append_limited(parts, f'''<tr data-source-row="{excel__trace_escape(ws.title)}!{row_index}" data-source-row-norm="{excel__trace_escape(row_norm)}">{''.join(row_cells)}</tr>'''):
+                for column, value in enumerate(values, 1):
+                    address = f'{excel_openpyxl.utils.get_column_letter(column)}{row_index}'
+                    norm = excel__trace_norm(value)
+                    if norm and not native:
+                        header, header_norm = headers.get(column, ('', ''))
+                        records.append({'selector': f'{ws.title}!{address}', 'value': value, 'norm': norm,
+                                        'row_text': row_text, 'row_norm': row_norm, 'sheet': ws.title,
+                                        'row': row_index, 'col': column, 'header': header, 'header_norm': header_norm})
+                    cells.append(f'<{tag} data-source-cell="{title}!{address}" data-source-sheet="{title}" '
+                                 f'data-source-row="{row_index}" data-source-col="{column}" '
+                                 f'data-source-norm="{excel__trace_escape(norm)}">{excel__trace_escape(value)}</{tag}>')
+                if not append(f'<tr data-source-row="{title}!{row_index}" data-source-row-norm="{excel__trace_escape(row_norm)}">'
+                              f'{"".join(cells)}</tr>'):
                     break
-                # A row rejected by the preview byte limit cannot be a navigation target.
-                for record in records:
-                    cell_index.setdefault(record['norm'], record['selector'])
-                cell_index['__cells__'].extend(records)
-            if not excel__trace_append_limited(parts, '</tbody></table></section>'):
+                if native:
+                    rendered[row_index] = values
+                else:
+                    for record in records:
+                        cell_index.setdefault(record['norm'], record['selector'])
+                    cell_index['__cells__'].extend(records)
+            if not append('</tbody></table></section>'):
                 break
-    parts.append('</div>')
-    return {'html': ''.join(parts), 'cell_index': cell_index, 'type': 'xlsx'}
+    parts.write('</div>')
+    return {'html': parts.getvalue(), 'cell_index': cell_index, 'type': 'xlsx'}
 
 def excel__build_docx_trace_source(file_path: str, source_filename: str) -> excel_Dict[str, excel_Any]:
     """Build DOCX preview with stable paragraph/block anchors plus table-cell indexes.
@@ -708,14 +731,18 @@ def excel__trace_score_source_row_for_result_row(source_row: excel_Dict[str, exc
     field_header_hit_count = 0
     missing_identity_count = 0
     missing_strong_count = 0
+    identity_count = strong_count = 0
     for pair in pairs:
         value = pair.get('value')
         value_norm = excel__trace_norm(value)
-        if not value_norm or value_norm in {'—', '-', 'none', 'null'}:
-            continue
         field = pair.get('field', '')
         is_identity = excel__trace_is_identity_field_name(field)
         is_weak = excel__trace_is_weak_locator_value(value)
+        if not is_weak:
+            strong_count += 1
+            identity_count += int(is_identity)
+        if not value_norm or value_norm in {'—', '-', 'none', 'null'}:
+            continue
         matched_cells = [c for c in cells if excel__trace_cell_value_matches(value_norm, str(c.get('norm') or ''))]
         if not matched_cells:
             if is_identity and (not is_weak):
@@ -734,7 +761,7 @@ def excel__trace_score_source_row_for_result_row(source_row: excel_Dict[str, exc
         best_cell_bonus = 0
         for cell in matched_cells:
             cell_score = base
-            if excel__trace_norm(value) == str(cell.get('norm') or ''):
+            if value_norm == str(cell.get('norm') or ''):
                 cell_score += 12
             header_score = excel__trace_field_similarity_score(field, cell.get('header', ''))
             if header_score:
@@ -747,19 +774,17 @@ def excel__trace_score_source_row_for_result_row(source_row: excel_Dict[str, exc
                 pass
             best_cell_bonus = max(best_cell_bonus, cell_score)
         score += best_cell_bonus
-    identity_pairs = [p for p in pairs if excel__trace_is_identity_field_name(p.get('field')) and (not excel__trace_is_weak_locator_value(p.get('value')))]
-    strong_pairs = [p for p in pairs if not excel__trace_is_weak_locator_value(p.get('value'))]
     if hit_count == 0:
         return (-1, {'hit_count': hit_count})
-    if identity_pairs and identity_hit_count == 0:
+    if identity_count and identity_hit_count == 0:
         return (-1, {'hit_count': hit_count, 'identity_hit_count': identity_hit_count})
-    if len(identity_pairs) >= 2 and identity_hit_count < min(2, len(identity_pairs)) and (weak_hit_count < 3):
+    if identity_count >= 2 and identity_hit_count < 2 and weak_hit_count < 3:
         return (-1, {'hit_count': hit_count, 'identity_hit_count': identity_hit_count})
-    if strong_pairs and strong_hit_count == 0:
+    if strong_count and strong_hit_count == 0:
         return (-1, {'hit_count': hit_count, 'strong_hit_count': strong_hit_count})
-    if len(strong_pairs) >= 3 and strong_hit_count < 2:
+    if strong_count >= 3 and strong_hit_count < 2:
         return (-1, {'hit_count': hit_count, 'strong_hit_count': strong_hit_count})
-    if not strong_pairs and hit_count < 3:
+    if not strong_count and hit_count < 3:
         return (-1, {'hit_count': hit_count})
     score += hit_count * 8
     score += strong_hit_count * 20
@@ -893,9 +918,13 @@ class _ExcelTraceIndex:
     """Per-preview physical locations and a bounded fallback for copied/legacy rows."""
     _CANDIDATE_LIMIT = 64
 
-    def __init__(self, sources, result, spans):
+    def __init__(self, sources, result, spans, compact=None):
+        self.compact = compact
         self.rows = {s['selector']: s for s in sources}
-        self.cells = {(s['sheet'], s['row'], cell.get('col')): cell for s in sources for cell in s['cells']}
+        # Keep column lookups local to the row instead of allocating a
+        # (sheet, row, column) tuple for every populated cell in the workbook.
+        for source in sources:
+            source['by_col'] = {cell.get('col'): cell for cell in source['cells']}
         self.postings = None
         self.sheet_fields = {}
         self.columns = {}
@@ -922,7 +951,8 @@ class _ExcelTraceIndex:
         line = self.rows.get(f'{title}!{header}', {})
         columns = {c['col']: str(c['value']).strip() for c in line.get('cells', ())}
         for left, top, right, bottom in spans:
-            cell = self.cells.get((title, top + 1, left + 1))
+            source = self.rows.get(f'{title}!{top + 1}')
+            cell = source and source['by_col'].get(left + 1)
             if not cell:
                 continue
             parent = str(cell['value']).strip()
@@ -935,22 +965,52 @@ class _ExcelTraceIndex:
             elif right == left + 1 and top + 1 > header:
                 for number in range(top + 2, bottom + 1):
                     detail = self.rows.get(f'{title}!{number}')
-                    key = (title, number, left + 1)
-                    if detail and key not in self.cells:
-                        self.cells[key] = cell
+                    if detail and left + 1 not in detail['by_col']:
+                        detail['by_col'][left + 1] = cell
                         detail['cells'].append(cell)
         positions = sorted(columns)
         if excel__unique_source_headers([columns[n] for n in positions]) == labels:
             self.columns[title] = dict(zip(labels, positions))
 
+    def _rendered(self, row):
+        # Only rows selected for tracing need cell scoring data.
+        # A filtered-out merge anchor may still supply the physical cell.
+        headers, rendered = self.compact.get(row.sheet, ({}, {}))
+        values = rendered.get(row.number)
+        if not values:
+            return None, {}
+        selectors, inherited = {}, {}
+        anchors = row.anchors or {}
+        for field, column in row.positions.items():
+            number = anchors.get(field, row.number)
+            cells = rendered.get(number, ())
+            if column <= len(cells) and cells[column - 1].strip() == row.get(field) and excel__trace_norm(row[field]):
+                selectors[field] = f'{row.sheet}!{excel_openpyxl.utils.get_column_letter(column)}{number}'
+                if number != row.number:
+                    # Score the same visible merge anchors as the JSON path.
+                    inherited[column] = cells[column - 1]
+        if not selectors:
+            return None, {}
+        cells = []
+        for column, value in enumerate(values, 1):
+            norm = excel__trace_norm(inherited.get(column, value))
+            if norm:
+                header, header_norm = headers.get(column, ('', ''))
+                cells.append({'norm': norm, 'col': column, 'header': header, 'header_norm': header_norm})
+        return {'selector': f'{row.sheet}!{row.number}', 'row': row.number, 'cells': cells,
+                'row_norm': ''.join(cell['norm'] for cell in cells)}, selectors
+
     def physical(self, row):
+        if self.compact is not None:
+            return self._rendered(row)
         source = self.rows.get(f'{row.sheet}!{row.number}')
         if not source:
             return None, {}
         selectors = {}
         anchors = row.anchors or {}
         for field, column in row.positions.items():
-            cell = self.cells.get((row.sheet, anchors.get(field, row.number), column))
+            anchor = self.rows.get(f'{row.sheet}!{anchors[field]}') if field in anchors else source
+            cell = anchor and anchor['by_col'].get(column)
             if cell and str(cell.get('value', '')).strip() == row.get(field):
                 selectors[field] = cell['selector']
         return (source, selectors) if selectors else (None, {})
@@ -962,16 +1022,25 @@ class _ExcelTraceIndex:
             for source in self.rows.values():
                 for cell in source['cells']:
                     norm = cell.get('norm')
-                    if norm:
-                        self.postings.setdefault(norm, {})[source['selector']] = source
+                    if not norm:
+                        continue
+                    bucket = self.postings.setdefault(norm, [])
+                    if bucket is None or (bucket and bucket[-1] is source):
+                        continue
+                    if len(bucket) >= self._CANDIDATE_LIMIT:
+                        # Very common values (e.g. zeros) cannot drive lookup.
+                        # Keep a marker so they still count for exact matches.
+                        self.postings[norm] = None
+                    else:
+                        bucket.append(source)
         return self.postings
 
     def field_selector(self, field, value, quote):
         norm = excel__trace_norm(value)
         bucket = self._values().get(norm)
-        if not bucket or len(bucket) > self._CANDIDATE_LIMIT:
+        if not bucket:
             return ''
-        cells = [cell for s in bucket.values() for cell in s['cells'] if cell.get('norm') == norm]
+        cells = [cell for s in bucket for cell in s['cells'] if cell.get('norm') == norm]
         return excel__trace_find_selector({'__cells__': cells}, value, row_context=quote, field_context=field, unique=True)
 
     def candidates(self, row, columns):
@@ -979,27 +1048,26 @@ class _ExcelTraceIndex:
         scope = [(field, row[field]) for field, names in self.sheet_fields.items()
                  if isinstance(row.get(field), str) and row[field] in names]
         label, sheet = scope[0] if len(scope) == 1 else (None, None)
-        buckets = [values[value] for col in columns if col != label
-                   and (value := excel__trace_norm(row.get(col))) in values]
+        norms = [value for col in columns if col != label
+                 and (value := excel__trace_norm(row.get(col))) in values]
         # Start at a distinguishing value. Never rank an arbitrary prefix of
         # thousands of identical amounts; absent evidence is safer than a guess.
-        smallest = min(buckets, key=len, default={})
-        if len(smallest) > self._CANDIDATE_LIMIT:
-            return ()
+        smallest = min((values[n] for n in norms if values[n]), key=len, default=())
         pool = []
-        for source in smallest.values():
+        for source in smallest:
             title, number = source['sheet'], source['row']
             if (sheet is not None and title != sheet) or number <= self.headers.get(title, 0):
                 continue
             # The original row can be outside the rendered window. A nearby
             # sibling with a matching date or subtotal must not stand in for it.
             if title in self.columns and not all(
-                str(self.cells.get((title, number, col), {}).get('value', '')).strip() == excel__source_text(row[field])
+                str(source['by_col'].get(col, {}).get('value', '')).strip() == excel__source_text(row[field])
                 for field, col in self.columns[title].items() if field in row
             ):
                 continue
             pool.append(source)
-        exact = [s for s in pool if all(s['selector'] in bucket for bucket in buckets)]
+        expected = set(norms)
+        exact = [s for s in pool if expected.issubset(c.get('norm') for c in s['cells'])]
         return exact or pool
 
     def complete(self, source, row):
@@ -1018,7 +1086,7 @@ class _ExcelTraceIndex:
             if not norm:
                 continue
             if positions is not None:
-                cell = self.cells.get((source['sheet'], source['row'], positions.get(field)))
+                cell = source['by_col'].get(positions.get(field))
                 if cell and cell.get('norm') == norm:
                     selected[field] = cell['selector']
                 continue
@@ -1063,8 +1131,12 @@ def excel_build_trace_items_for_result(result_data: excel_Dict[str, excel_Any], 
     rows = result_data.get('rows') or result_data.get('preview_rows') or []
     source_rows = excel__trace_source_rows_from_index(cell_index)
     xlsx = None
-    if source_rows and (result_data.get('source_file_type') == 'excel' or str(source_filename).lower().endswith('.xlsx')):
-        xlsx = _ExcelTraceIndex(source_rows, result_data, cell_index.get('__spans__', {}))
+    compact = cell_index.get('__native__') if isinstance(cell_index, dict) else None
+    if not isinstance(compact, dict):
+        compact = None
+    if (source_rows or compact is not None) and (
+            result_data.get('source_file_type') == 'excel' or str(source_filename).lower().endswith('.xlsx')):
+        xlsx = _ExcelTraceIndex(source_rows, result_data, cell_index.get('__spans__', {}), compact)
     if isinstance(result_data.get('fields'), dict):
         for field_name, info in result_data.get('fields', {}).items():
             if excel__trace_item_limit_reached(items):
@@ -1106,7 +1178,7 @@ def excel_build_trace_items_for_result(result_data: excel_Dict[str, excel_Any], 
                 row_match, selectors = xlsx.locate(cell_index, row, columns, aligned.get(row_idx, (None, {})))
             else:
                 row_match = excel__trace_find_row_selector(cell_index, row, columns, source_rows=source_rows)
-            block_match = excel__trace_find_block_for_result_row(cell_index, row, columns)
+            block_match = {} if xlsx else excel__trace_find_block_for_result_row(cell_index, row, columns)
             source_row_selector = str(row_match.get('selector') or '')
             source_row_confidence = row_match.get('confidence', 0)
             source_block = str(block_match.get('selector') or '')
@@ -1134,7 +1206,7 @@ def excel_build_trace_items_for_result(result_data: excel_Dict[str, excel_Any], 
                 source_selector = (selectors.get(col, '') if xlsx else
                                    excel__trace_find_selector(cell_index, value, row_context=row_context,
                                                               field_context=col, row_label=row_label, col_index=col_idx))
-                item_block = block_match if source_block else excel__trace_find_value_block_selector(cell_index, value, row_context=row_context, field_context=col, row_label=row_label)
+                item_block = block_match if xlsx or source_block else excel__trace_find_value_block_selector(cell_index, value, row_context=row_context, field_context=col, row_label=row_label)
                 excel__trace_append_item(items, {
                     'id': f'r{row_idx}-c{col_idx}', 'field': col, 'value': value, 'quote': '', 'search_text': value,
                     'source_file': source_filename, 'source_selector': source_selector,
@@ -1155,7 +1227,8 @@ def excel_attach_trace_bundle_to_result(final_result: excel_Dict[str, excel_Any]
         return final_result
     try:
         rows = final_result.get('rows')
-        native = isinstance(rows, list) and bool(rows) and isinstance(rows[0], _ExcelSourceRow)
+        native = (isinstance(rows, list) and bool(rows) and not final_result.get('fields')
+                  and all(isinstance(row, _ExcelSourceRow) for row in rows))
         source_doc = excel_build_source_trace_document(file_path, source_filename, native=native)
         final_result['source_document'] = {'file_name': source_filename, 'file_type': source_doc.get('type', ''), 'html': source_doc.get('html', '')}
         final_result['trace_items'] = excel_build_trace_items_for_result(final_result, source_filename, source_doc.get('cell_index', {}) or {})
@@ -2206,20 +2279,24 @@ def excel_filter_rows_by_requirement_date_range(rows: excel_List[excel_Dict[str,
         date_columns = [c for c in sample_keys if excel_is_time_like_label(c)]
     if not date_columns:
         return (rows, {'applied': False, 'reason': 'no date column detected', 'start': start_text, 'end': end_text})
+    # Ledgers repeat a small set of reporting dates. Scope the cache to this
+    # filter call and bound both the number and length of retained values.
+    dates = {}
+
+    def in_range(value):
+        cache = isinstance(value, str) and len(value) <= 128
+        if cache and value in dates:
+            return dates[value]
+        normalized = excel_normalize_date_text(value)
+        dt = excel_pd.to_datetime(normalized, errors='coerce') if normalized else None
+        inside = not excel_pd.isna(dt) and start_dt <= dt <= end_dt
+        if cache and len(dates) < 256:
+            dates[value] = inside
+        return inside
+
     kept: excel_List[excel_Dict[str, excel_Any]] = []
     for row in rows:
-        matched = False
-        for col in date_columns:
-            normalized = excel_normalize_date_text(row.get(col, ''))
-            if not normalized:
-                continue
-            dt = excel_pd.to_datetime(normalized, errors='coerce')
-            if excel_pd.isna(dt):
-                continue
-            if start_dt <= dt <= end_dt:
-                matched = True
-                break
-        if matched:
+        if any(in_range(row.get(col, '')) for col in date_columns):
             kept.append(row)
     return (kept, {'applied': True, 'start': start_dt.strftime('%Y/%m/%d'), 'end': end_dt.strftime('%Y/%m/%d'), 'date_columns': date_columns, 'before_count': len(rows), 'after_count': len(kept)})
 

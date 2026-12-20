@@ -35,6 +35,9 @@ class WindowsPackConsistencyTests(unittest.TestCase):
         self.assertEqual(len(set(verify.LIBRARY_TOOLS)), len(verify.LIBRARY_TOOLS))
         self.assertIn('backend/duplicate_retention.py', self.files)
         self.assertIn('backend/finance.py', self.files)
+        for module in ('quality_rules', 'result_quality', 'batch_duplicates', 'duplicate_review',
+                       'embedded/excel_backend'):
+            self.assertIn(f'backend/{module}.py', self.files)
         self.assertIn('backend/pdf_tables.py', self.files)
         self.assertIn('backend/pdf_margins.py', self.files)
         self.assertIn('backend/pdf_layout.py', self.files)
@@ -50,8 +53,10 @@ class WindowsPackConsistencyTests(unittest.TestCase):
         self.assertTrue({'tests/browser_smoke.py', 'tests/local_http_smoke.cjs', 'tests/test_pack_consistency.py',
                          'tests/browser_finance.js', 'tests/browser_finance_pages.js',
                          'tests/test_business_scale.py', 'tests/finance_cases.json',
+                         'tests/test_duplicate_upgrade.py', 'tests/test_schema_upgrade.py',
                          'tests/isolated_runtime.py', 'tools/benchmark_core.py'} <= scripts)
-        for script in sorted(scripts | {'tests/finance_cases.json.bak'}):
+        for script in sorted(scripts | {'tests/finance_cases.json.bak', 'tests/finance_cases_v1.json',
+                                        'tests/trace-10k.json'}):
             leaf = Path(script).name
             with self.subTest(script=script):
                 archive = self.archive_metadata(script)

@@ -147,6 +147,26 @@ class ResultQualityTests(unittest.TestCase):
         self.assertEqual([x['row'] for x in page['rows'][:2]], [2, 4])
         self.assertEqual(self.check(code='missing', rules=[rule])['total'], 0)
 
+    def test_grace_schedule_messages_and_thresholds_across_leap_day(self):
+        cases = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))
+        columns = ['Contract', 'Currency', 'Paid', 'Total', 'Planned', 'Due', 'Status']
+        rows = [dict(zip(columns, entry[:7], strict=True)) for entry in cases['grace_schedule']]
+        self.put(dict(mode='rows', columns=columns, rows=rows))
+        rule = dict(type='installments', column='Total', contract='Contract', payment='Paid',
+                    as_of='2028-03-01', grace_days=2)
+        expected = [(i, cases['messages'][r[-1]]) for i, r in enumerate(cases['grace_schedule']) if r[-1]]
+        for offset in range(0, len(expected), 3):
+            page = self.check(code='business', rules=[rule], limit=3, offset=offset)
+            self.assertEqual(page['total'], len(expected))
+            self.assertEqual([(r['row'], [x['zh'], x['en']]) for r in page['rows']
+                              for x in r['issues'] if x['code'] == 'business'], expected[offset:offset+3])
+        edited = self.check(code='business', rules=[rule], changes=[dict(row=0, field='Due', value='2028-02-28')])
+        self.assertEqual(edited['rows'][0]['row'], 0)
+        self.assertEqual(edited['rows'][0]['issues'][0]['zh'], cases['messages']['grace'][0])
+        self.check(status=400, rules=[dict(rule, grace_days=366)])
+        tax = dict(type='tax', column='Tax', base='Base', rate='Rate', precision={'USD': 5})
+        self.check(status=400, rules=[tax])
+
     def test_cutoff_advances_cache_and_explicit_binding_resolves_ambiguous_columns(self):
         row = dict(合同='A', 币种='JPY', 实付='', 合同总额=100, 计划额=100, 到期日='2026-06-30', 到期日期='2026-07-01')
         self.put(dict(mode='rows', columns=list(row), rows=[row]))

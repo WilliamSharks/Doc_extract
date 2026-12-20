@@ -2,6 +2,7 @@
 
 Run python -B -W default -m tests.test_business_scale -v for measurements.
 Append --large to raise the measured batch from 384 to 1,200 detail rows.
+Use --trace-10k instead for the separate 10,000-row XLSX tracing benchmark.
 """
 import argparse
 from collections import OrderedDict
@@ -33,6 +34,7 @@ from backend import quality_index
 
 
 _ROWS = 384
+_TRACE_10K = False
 _MIB = 1024 * 1024
 _MASK = "#,##0.00;(#,##0.00)"
 _CURRENCIES = ("CNY", "USD", "EUR")
@@ -242,18 +244,26 @@ class BusinessScaleUnitTests(unittest.TestCase):
 
         # Raise the preview limits only inside this test, so every generated
         # row, including the very last one on the second sheet, is checked.
-        self.enterContext(patch.multiple(excel, excel_TRACE_XLSX_MAX_ROWS=2000, excel_TRACE_XLSX_MAX_SHEETS=2,
-                                         excel_TRACE_ITEM_LIMIT=20000, excel_TRACE_DOCUMENT_HTML_LIMIT=5_000_000))
-        raw, expected = trace_workbook(_ROWS)
+        count = 10_000 if _TRACE_10K else _ROWS
+        self.enterContext(patch.multiple(excel, excel_TRACE_XLSX_MAX_ROWS=count, excel_TRACE_XLSX_MAX_SHEETS=2,
+                                         excel_TRACE_ITEM_LIMIT=count * 4, excel_TRACE_DOCUMENT_HTML_LIMIT=count * 2000))
+        raw, expected = trace_workbook(count)
+        gc.collect()
         started = time.perf_counter()
         result = excel.excel_extract_excel_rows(BytesIO(raw))
         result["rows"], result["date_filter"] = excel.excel_filter_rows_by_requirement_date_range(
             result["rows"], result["columns"], "2026/1/2 至 2026/1/3")
         excel.excel__refresh_rows_metadata(result)
         self.assertTrue(result["date_filter"]["applied"])
-        self.assertEqual((result["source_row_count"], result["row_count"]), (_ROWS + _ROWS // 4 - 2, _ROWS // 2))
+        self.assertEqual((result["source_row_count"], result["row_count"]), (count + count // 4 - 2, count // 2))
         self.assertEqual(result["columns"], ["Source sheet", "批次", "日期", "单号", "结算 / 实收", "结算 / 应收", "零差额"])
         name = "分区合并.xlsx"
+        if _TRACE_10K:
+            print("XLSX source rows / selected / items", count, len(expected), len(expected) * 7,
+                  "read+filter seconds", round(time.perf_counter() - started, 3))
+            self.measure_trace(excel, raw, name, result, expected, native=True)
+            self.measure_trace(excel, raw, name, json.loads(json.dumps(result)), expected, native=False)
+            return
         preview = excel.excel__build_xlsx_trace_source(BytesIO(raw), name)
         index = preview["cell_index"]
 
@@ -279,14 +289,90 @@ class BusinessScaleUnitTests(unittest.TestCase):
                   "seconds (read+filter+preview, native, JSON fallback)", [round(t, 3) for t in elapsed])
         self.assertLess(sum(elapsed), 6 if _ROWS == 384 else 15)
         for items in (native, copied):
-            self.assertEqual(len(items), 7 * len(expected))
-            for i, (title, number, anchor) in enumerate(expected):
-                addresses = ["", f"{title}!A{anchor}", *(f"{title}!{col}{number}" for col in "BCDEF")]
-                group = items[i * 7:i * 7 + 7]
-                self.assertEqual([item["source_selector"] for item in group], addresses)
-                self.assertEqual([item["source_row_selector"] for item in group], [f"{title}!{number}"] * 7)
-                self.assertEqual([item["value"] for item in group],
-                                 [serialized["rows"][i][field] for field in result["columns"]])
+            self.check_trace(items, serialized, expected)
+
+    def check_trace(self, items, result, expected):
+        self.assertEqual(len(items), 7 * len(expected))
+        for i, (title, number, anchor) in enumerate(expected):
+            addresses = ["", f"{title}!A{anchor}", *(f"{title}!{col}{number}" for col in "BCDEF")]
+            group = items[i * 7:i * 7 + 7]
+            self.assertEqual([item["source_selector"] for item in group], addresses)
+            self.assertEqual([item["source_row_selector"] for item in group], [f"{title}!{number}"] * 7)
+            self.assertEqual([item["value"] for item in group],
+                             [result["rows"][i][field] for field in result["columns"]])
+
+    def measure_trace(self, excel, raw, name, result, expected, *, native):
+        # Sample one path at a time. Neither the workbook generator nor JSON
+        # serialization is part of the preview and coordinate lookup budget.
+        gc.collect()
+        monitor = ProcessWindow()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            sampler = pool.submit(monitor.poll)
+            try:
+                start = time.perf_counter()
+                preview = excel.excel__build_xlsx_trace_source(BytesIO(raw), name, native=native)
+                built = time.perf_counter()
+                monitor.sample()
+                items = excel.excel_build_trace_items_for_result(result, name, preview["cell_index"])
+                end = time.perf_counter()
+                monitor.sample()
+            finally:
+                monitor.stop.set()
+                sampler.result(timeout=5)
+        self.assertNotIn("trace-source-truncated", preview["html"])
+        self.check_trace(items, result, expected)
+        del preview, items
+        gc.collect()
+        rss, handles = zip(monitor.baseline, monitor.peak, monitor.probe())
+        print("Native" if native else "JSON fallback", "preview / lookup seconds",
+              [round(t, 3) for t in (built - start, end - built)], "samples", monitor.samples)
+        print("RSS MiB (baseline, sampled peak, after GC)",
+              [round(x / _MIB, 2) for x in rss] if None not in rss else "unavailable")
+        print("Windows handles (baseline, sampled peak, after GC)",
+              list(handles) if None not in handles else "unavailable")
+        self.assertGreater(monitor.samples, 5)
+        self.assertLess(end - start, 30)
+        if sys.platform == "win32":
+            self.assertNotIn(None, rss)
+            self.assertNotIn(None, handles)
+        if None not in rss:
+            self.assertLess(rss[1] - rss[0], (60 if native else 110) * _MIB, rss)
+            self.assertLess(rss[2] - rss[0], 48 * _MIB, rss)
+        if None not in handles:
+            self.assertLessEqual(handles[2] - handles[0], 16, handles)
+
+    def test_native_preview_defers_cell_scoring_and_preserves_coordinates(self):
+        self.enterContext(offline_network())
+        load_test_app()
+        from backend.embedded import excel_backend as excel
+
+        raw, _ = trace_workbook(40)
+        name = "明细 & 宽度.xlsx"
+        result = excel.excel_extract_excel_rows(BytesIO(raw))
+        normalize = excel.excel_normalize_date_text
+        with patch.object(excel, normalize.__name__, wraps=normalize) as dates:
+            rows, _ = excel.excel_filter_rows_by_requirement_date_range(
+                result["rows"], result["columns"], "2026/1/2 至 2026/1/3")
+            self.assertEqual(dates.call_count, 4)
+            self.assertEqual(len(rows), 20)
+            others, _ = excel.excel_filter_rows_by_requirement_date_range(
+                result["rows"], result["columns"], "2026/1/4 至 2026/1/4")
+            self.assertEqual(len(others), 10)
+            self.assertEqual(dates.call_count, 8)
+        result["rows"] = rows
+        legacy = excel.excel__build_xlsx_trace_source(BytesIO(raw), name)
+        compact = excel.excel__build_xlsx_trace_source(BytesIO(raw), name, native=True)
+        self.assertEqual(compact["html"], legacy["html"])
+        self.assertNotIn("__native__", legacy["cell_index"])
+        self.assertEqual(compact["cell_index"]["__cells__"], [])
+        reference = excel.excel_build_trace_items_for_result(result, name, legacy["cell_index"])
+        self.assertEqual(excel.excel_build_trace_items_for_result(result, name, compact["cell_index"]), reference)
+        with patch.object(excel, "excel_TRACE_ITEM_LIMIT", 8), patch.object(
+                excel, "excel__trace_score_source_row_for_result_row",
+                wraps=excel.excel__trace_score_source_row_for_result_row) as score:
+            self.assertEqual(excel.excel_build_trace_items_for_result(
+                result, name, compact["cell_index"]), reference[:8])
+            self.assertEqual(score.call_count, 2)
 
     def test_clipped_previews_and_ambiguous_legacy_rows_do_not_guess(self):
         self.enterContext(offline_network())
@@ -305,14 +391,19 @@ class BusinessScaleUnitTests(unittest.TestCase):
         self.assertTrue(all(not r["source_selector"] and not r["source_row_selector"] for r in items))
         with patch.multiple(excel, excel_TRACE_XLSX_MAX_SHEETS=1, excel_TRACE_XLSX_MAX_ROWS=4):
             clipped = excel.excel__build_xlsx_trace_source(BytesIO(raw), name)["cell_index"]
-        for payload in (result, json.loads(json.dumps(result))):
-            items = excel.excel_build_trace_items_for_result(payload, name, clipped)
+            compact = excel.excel__build_xlsx_trace_source(BytesIO(raw), name, native=True)["cell_index"]
+        for payload, cells in ((result, compact), (result, clipped), (json.loads(json.dumps(result)), clipped)):
+            items = excel.excel_build_trace_items_for_result(payload, name, cells)
             self.assertEqual(items[8]["source_selector"], "东区!A3")
             self.assertTrue(all(not r["source_selector"] and not r["source_row_selector"] for r in items[14:]))
         with patch.object(excel, "excel_TRACE_DOCUMENT_HTML_LIMIT", 500):
             clipped = excel.excel__build_xlsx_trace_source(BytesIO(raw), name)
             self.assertIn("trace-source-truncated", clipped["html"])
             self.assertEqual(clipped["cell_index"]["__cells__"], [])
+            compact = excel.excel__build_xlsx_trace_source(BytesIO(raw), name, native=True)
+            self.assertEqual(clipped["html"], compact["html"])
+            items = excel.excel_build_trace_items_for_result(result, name, compact["cell_index"])
+            self.assertTrue(all(not r["source_selector"] and not r["source_row_selector"] for r in items))
 
     def test_sheet_field_collision_and_non_selective_fallback(self):
         self.enterContext(offline_network())
@@ -528,8 +619,12 @@ class BusinessScaleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    parser.add_argument("--large", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--large", action="store_true")
+    modes.add_argument("--trace-10k", action="store_true")
     options, rest = parser.parse_known_args(sys.argv[1:])
     if options.large:
         _ROWS = 1200
-    unittest.main(argv=[sys.argv[0], *rest])
+    _TRACE_10K = options.trace_10k
+    target = "BusinessScaleUnitTests.test_multisheet_source_index_after_filtering" if _TRACE_10K else None
+    unittest.main(argv=[sys.argv[0], *rest], defaultTest=target)

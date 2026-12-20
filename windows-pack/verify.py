@@ -41,8 +41,9 @@ PRODUCT_FILES = (*ROOT_FILES, *(f'backend/{m}.py' for m in MODULES), 'learning_d
 # Apply this only to the product manifest. Wheels may use the same basenames.
 LOCAL_TEST_SCRIPTS = {'isolated_runtime.py', 'local_autoconfig_ui.cjs', 'local_http_smoke.cjs',
                       'review_fixture.cjs', 'benchmark_core.py'}
-# Covers browser_finance_pages.js and copies of the shared financial fixtures.
-LOCAL_TEST_PREFIXES = ('test_', 'browser_', 'finance_cases.')
+# Exclude flattened browser scripts, financial fixtures (including versioned
+# copies for upgrade tests) and local --trace-10k benchmark artifacts.
+LOCAL_TEST_PREFIXES = ('test_', 'browser_', 'finance_cases.', 'finance_cases_', 'trace-10k.')
 # Public, blank deployment settings only. Compatibility aliases and parser tuning
 # knobs are not template entries. Some have different semantics when set to "".
 PUBLIC_SETTINGS = frozenset('''
