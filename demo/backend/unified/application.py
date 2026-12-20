@@ -95,7 +95,7 @@ def __dir__():
 # ==================== UNIFIED PUBLIC ROUTER ====================
 from fastapi import UploadFile, File, Form, Depends, BackgroundTasks, HTTPException, Body, Request, Response, Query
 import anyio
-from backend import batch_history, model_usage, result_exports, storage_cleanup, usage_reports
+from backend import batch_history, duplicate_retention, model_usage, result_exports, storage_cleanup, usage_reports
 from backend.api_security import EXPORT_SUMMARY_HEADER, LOCAL_SESSION_COOKIE, LOCAL_SESSION_PATH, create_app
 from backend.database import BatchResult
 from backend.file_storage import (
@@ -126,16 +126,21 @@ import docx
 from backend.excel_template import MAX_ROW, ROW_LIMIT, write_value
 
 
+def _maintain_records():
+    duplicate_retention.maintain()
+    usage_reports.maintain()
+
+
 async def _daily_cleanup():
     while True:
         await anyio.sleep(24 * 60 * 60)
-        await run_in_threadpool(usage_reports.maintain)
+        await run_in_threadpool(_maintain_records)
 
 
 @asynccontextmanager
 async def _lifespan(app):
     await run_in_threadpool(batch_history.maintain_history)
-    await run_in_threadpool(usage_reports.maintain)
+    await run_in_threadpool(_maintain_records)
     async with anyio.create_task_group() as group:
         group.start_soon(_daily_cleanup)
         try:

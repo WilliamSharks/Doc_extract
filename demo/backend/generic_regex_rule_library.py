@@ -1020,18 +1020,3 @@ def build_rule_hint_summary(text: str, library: Optional[GenericRegexRuleLibrary
         "counts": {k: len(v) for k, v in categories.items() if v},
     }
     return summary
-
-
-if __name__ == "__main__":
-    sample = """
-    2020年7月27日 14:35，广东省常住人口约1.26亿，人均GDP约9.60万元，
-    当日核酸检测量约38.20万份，新增4例境外输入无症状感染者。
-    联系方式：138-0013-8000 转 23，邮箱 test@example.com，网址 https://example.com。
-    金额约 7.8 万元，预算收入 1,205.30 亿元，时间段 09:00-11:30，编号 AB-20240727-0099
-    """
-
-    lib = GenericRegexRuleLibrary()
-    result = lib.extract_candidates(sample)
-
-    import json
-    print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -247,13 +247,3 @@ def extract_all_text(file_path: str) -> str:
         return parse_xlsx_file(file_path)
     else:
         return f"{READ_ERROR} Unsupported file format: {extension}"
-
-
-if __name__ == "__main__":
-    test_file_path = "../test_files/sample.docx"
-    print(f"Testing document reader with {test_file_path}")
-    print("-" * 50)
-    result = extract_all_text(test_file_path)
-    print(result[:2000])
-    print("\n" + "-" * 50)
-    print("Test complete.")

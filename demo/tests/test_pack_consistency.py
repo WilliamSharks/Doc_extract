@@ -1,9 +1,12 @@
 """Source-only Windows release checks. Never import the builder or open dist/."""
+import ast
 import importlib.util
 from pathlib import Path
 import re
+import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from zipfile import ZipInfo
 
 
 PACK = Path(__file__).resolve().parents[2] / 'windows-pack'
@@ -26,32 +29,56 @@ class WindowsPackConsistencyTests(unittest.TestCase):
                          {'learning_data/README.txt'})
         self.assertEqual(len(self.files), len(verify.PRODUCT_FILES))
         self.assertEqual(len(set(verify.LIBRARY_TOOLS)), len(verify.LIBRARY_TOOLS))
+        self.assertIn('backend/duplicate_retention.py', self.files)
+        self.assertNotIn('CHANGELOG.md', self.files)
+        self.assertEqual({p for p in self.files if '/' not in p}, set(verify.ROOT_FILES))
 
     def test_manifest_rejects_omissions_and_duplicate_paths(self):
         files = verify.PRODUCT_FILES
-        for bad in (tuple(name for name in files if name != 'backend/storage_cleanup.py'),
-                    tuple(name for name in files if name != 'backend/model_limits.py'),
-                    tuple(name for name in files if name != 'backend/model_usage.py'),
-                    tuple(name for name in files if name != 'backend/usage_reports.py'),
-                    tuple(name for name in files if name != 'backend/database_maintenance.py'),
-                    tuple(name for name in files if name != 'backend/result_revisions.py'),
-                    tuple(name for name in files if name != 'backend/result_exports.py'),
-                    tuple(name for name in files if name != 'backend/revision_history.py'),
-                    tuple(name for name in files if name != 'backend/revision_diffs.py'),
-                    tuple(name for name in files if name != 'backend/revision_merge.py'),
-                    tuple(name for name in files if name != 'backend/result_pages.py'),
-                    tuple(name for name in files if name != 'backend/editor_settings.py'),
-                    tuple(name for name in files if name != 'backend/result_quality.py'),
-                    tuple(name for name in files if name != 'backend/quality_rules.py'),
-                    tuple(name for name in files if name != 'backend/revision_windows.py'),
-                    tuple(name for name in files if name != 'backend/batch_duplicates.py'),
-                    tuple(name for name in files if name != 'backend/duplicate_review.py'),
-                    tuple(name for name in files if name != 'backend/quality_index.py'),
-                    tuple(name for name in files if name != 'backend/editor_html.py'),
-                    files + ('main.py',), files + ('MAIN.py',)):
-            with self.subTest(size=len(bad)), patch.object(verify, 'PRODUCT_FILES', bad):
+        for omitted in (name for name in files if name.endswith('.py')):
+            bad = tuple(name for name in files if name != omitted)
+            with self.subTest(omitted=omitted), patch.object(verify, 'PRODUCT_FILES', bad):
+                with self.assertRaisesRegex(verify.Invalid, re.escape(omitted)):
+                    verify.read_product()
+        for duplicate in ('main.py', 'MAIN.py', 'backend/DUPLICATE_RETENTION.py'):
+            with self.subTest(path=duplicate), patch.object(verify, 'PRODUCT_FILES', files + (duplicate,)):
                 with self.assertRaises(verify.Invalid):
                     verify.read_product()
+
+    def test_public_configuration_is_blank_unique_and_complete(self):
+        raw = self.files['.env.example'].replace(b'\r\n', b'\n')
+        lines = raw.splitlines()
+        self.assertEqual(len(lines), len(verify.PUBLIC_SETTINGS))
+        self.assertIn(b'A23_DUPLICATE_RETENTION_DAYS=', lines)
+        for data in (raw, raw.replace(b'\n', b'\r\n'), b'\n'.join(reversed(lines))):
+            verify.product_checks({**self.files, '.env.example': data})
+        for bad in (lines[:-1], lines + lines[:1], lines[:-1] + lines[:1], lines + [b'UNLISTED='],
+                    lines + [b''], lines + [b'# comment'], lines[:-1] + [b'OPENAI_API_KEY=example'],
+                    lines[:-1] + [b'openai_api_key=']):
+            with self.subTest(entries=len(bad)), self.assertRaisesRegex(verify.Invalid, '.env.example'):
+                verify.product_checks({**self.files, '.env.example': b'\n'.join(bad) + b'\n'})
+
+    def test_public_settings_match_application_literals_and_provider_keys(self):
+        # Scan literals rather than comments. Limit the exception for legacy
+        # model selectors and dynamic provider prefixes to the gateway itself.
+        compatibility = {'A23_ACTIVE_PROVIDER', 'A23_ACTIVE_PROVIDER_TYPE', 'A23_LLM_PROVIDER',
+                         'A23_LLM_PROVIDER_TYPE', 'A23_LOCAL_PROVIDER', 'A23_LLM', 'A23_DEEPSEEK',
+                         'A23_KIMI', 'A23_LOCAL', 'A23_OPENAI'}
+        active = set()
+        for name, source in self.files.items():
+            if not name.endswith('.py'):
+                continue
+            tree = ast.parse(source, filename=name)
+            literals = {node.value for node in ast.walk(tree)
+                        if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+            if name == 'backend/llm_gateway.py':
+                literals -= compatibility
+                # The gateway constructs these names from its provider prefixes.
+                for prefix in ('DEEPSEEK', 'KIMI', 'OPENAI'):
+                    self.assertIn(prefix, literals)
+                    active.add(prefix + '_API_KEY')
+            active.update(key for key in literals if key == 'HISTORY_FILE_DIR' or re.fullmatch(r'A23_[A-Z0-9_]+', key))
+        self.assertEqual(active, verify.PUBLIC_SETTINGS)
 
     def test_pinned_text_accepts_git_line_endings_only(self):
         for name in ('.gitignore', 'requirements.txt'):
@@ -91,6 +118,80 @@ class WindowsPackConsistencyTests(unittest.TestCase):
             with self.subTest(path=name), self.assertRaises(verify.Invalid):
                 verify.check_path(name)
 
+    def test_windows_paths_preserve_unicode_spaces_and_literal_punctuation(self):
+        # Only a text fixture and ZIP metadata. No installer, product tree or ZIP is built.
+        name = '数据 示例/报价单 [1] #50% + & (中文).txt'
+        content = '表头 → 单价'.encode()
+        with tempfile.TemporaryDirectory(prefix='中文路径 [1] # +% ') as folder:
+            root = Path(folder) / verify.TITLE
+            path = root / name
+            path.parent.mkdir(parents=True)
+            path.write_bytes(content)
+            entries = [(p, read()) for p, directory, read in verify.directory_entries(root) if not directory]
+            self.assertEqual(entries, [(name, content)])
+        self.assertEqual(verify.safe_name(name), name.split('/'))
+        self.assertEqual(verify.check_path(name), name.split('/'))
+        archive = self.archive_metadata(name)
+        [(relative, directory, read)] = verify.archive_entries(archive)
+        self.assertEqual((relative, directory), (name, False))
+        archive.read.assert_not_called()
+        # A legal name still cannot introduce an unlisted document into the package.
+        with self.assertRaisesRegex(verify.Invalid, '额外文件'):
+            verify.inspect([(relative, directory, read)], self.files)
+        archive.read.assert_not_called()
+
+    @staticmethod
+    def archive_metadata(*paths):
+        root = verify.TITLE + '/'
+        entries = [ZipInfo(root), *(ZipInfo(root + name) for name in paths)]
+        archive = Mock()
+        archive.namelist.return_value = [item.filename for item in entries]
+        archive.infolist.return_value = entries
+        archive.read.side_effect = AssertionError('Unexpected read from an untrusted entry')
+        return archive
+
+    def test_rejects_unsafe_and_private_windows_paths_before_reading(self):
+        for leaf in ('..', '../其他.txt', '中文\\文件.txt', '费用.xlsx:记录', '发票.pdf.', '文件 ',
+                     'AUX .txt', 'COM¹.csv', 'lpt².中文', 'CONIN$', 'conout$.txt', 'NUL.中文',
+                     '文?件', '文*件', '文|件', '文"件', '资料\x00.txt', '数据\n.txt',
+                     '报告-qa-中文.md', '.a23_token.tmp', '工作区.sqlite3-wal', '.env.本机'):
+            name = verify.SITE + '示例/' + leaf
+            with self.subTest(leaf=leaf):
+                with self.assertRaises(verify.Invalid):
+                    verify.check_path(name)
+                archive = self.archive_metadata(name)
+                with self.assertRaises(verify.Invalid):
+                    verify.inspect(verify.archive_entries(archive), self.files)
+                archive.read.assert_not_called()
+
+    def test_case_collisions_and_repository_only_documents_are_rejected(self):
+        for name in ('CHANGELOG.md', 'changelog.MD', '变更日志.md', 'demo/CHANGELOG.md'):
+            with self.subTest(name=name):
+                with self.assertRaises(verify.Invalid):
+                    verify.product_checks({**self.files, name: b'unlisted'})
+                archive = self.archive_metadata(name)
+                with self.assertRaisesRegex(verify.Invalid, '额外文件'):
+                    verify.inspect(verify.archive_entries(archive), self.files)
+                archive.read.assert_not_called()
+        name = verify.SITE + '模块/Résumé.txt'
+        entries = [(name, False, lambda: b'fixture'), (name.upper(), False, lambda: self.fail('second file read'))]
+        with self.assertRaisesRegex(verify.Invalid, '大小写冲突'):
+            verify.inspect(entries, self.files)
+
+    def test_standard_library_checks_original_names_and_exact_import_paths(self):
+        required = ['encodings/__init__.py', 'asyncio/__init__.py', 'sqlite3/__init__.py', 'json/__init__.py']
+        with patch.object(verify.zipfile, 'ZipFile') as opened:
+            archive = opened.return_value.__enter__.return_value
+            archive.testzip.return_value = None
+            archive.infolist.return_value = [ZipInfo(name) for name in required]
+            verify.check_stdlib(b'')
+            for names in (required + ['JSON/__init__.py'], required + ['中文\x00.py'],
+                          required + ['nested//'], required[1:] + ['ENCODINGS/__init__.py']):
+                with self.subTest(last=names[-1]), self.assertRaises(verify.Invalid):
+                    archive.infolist.return_value = [ZipInfo(name) for name in names]
+                    verify.check_stdlib(b'')
+            archive.testzip.assert_called_once()
+
     def test_runtime_pins_reject_duplicates_missing_names_and_bad_hashes(self):
         pins = (PACK / 'runtime-win312.sha256').read_text(encoding='ascii')
         for name in ('python.exe', '_asyncio.pyd', '_overlapped.pyd', '_queue.pyd'):
@@ -104,19 +205,9 @@ class WindowsPackConsistencyTests(unittest.TestCase):
     def test_docs_agree_with_source_and_windows_entry_points(self):
         readme = self.files['README.md']
         self.assertEqual(readme, (PACK.parent / 'README.md').read_bytes())
-        for setting in (b'A23_MAX_CONCURRENT_TASKS', b'A23_TASK_TIMEOUT_SECONDS', b'A23_BATCH_HISTORY_LIMIT',
-                        b'A23_MODEL_MAX_CONCURRENCY', b'A23_MODEL_MIN_INTERVAL_MS', b'A23_MODEL_MAX_RETRIES',
-                        b'A23_DAILY_REQUEST_BUDGET', b'A23_DAILY_TOKEN_BUDGET',
-                        b'A23_BUDGET_WARNING_PERCENT', b'A23_USAGE_RETENTION_DAYS', b'A23_SQLITE_TIMEOUT',
-                        b'A23_REVISION_MAX_CHANGES', b'A23_REVISION_HISTORY_LIMIT',
-                        b'A23_RESULT_PAGE_SIZE', b'A23_QUALITY_PAGE_SIZE',
-                        b'A23_QUALITY_CACHE_MIB', b'A23_MAX_JSON_BYTES',
-                        b'A23_DUPLICATE_EXPORT_MAX_ROWS',
-                        b'A23_DRAFT_RETENTION_DAYS', b'A23_DRAFT_CAPACITY_KIB',
-                        b'A23_STORAGE_RETENTION_DAYS', b'A23_TEMP_RETENTION_HOURS'):
-            self.assertIn(setting + b'=', self.files['.env.example'].splitlines())
-            self.assertIn(setting, readme)
-            self.assertIn(setting, self.files['ARCHITECTURE.md'])
+        for name in ('README.md', 'ARCHITECTURE.md'):
+            documented = set(re.findall(r'\b[A-Z][A-Z_0-9]+\b', self.files[name].decode('utf-8')))
+            self.assertEqual(verify.PUBLIC_SETTINGS - documented, set(), name)
         for name in ('README.md', 'ARCHITECTURE.md', 'OPTIMIZATION_NOTES.md'):
             for path in re.findall(r'\x60(backend/[^\s\x60]+\.py)\x60', self.files[name].decode('utf-8')):
                 self.assertIn(path, self.files, name)

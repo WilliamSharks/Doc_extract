@@ -33,10 +33,23 @@ MODULES = '''__init__ api_security batch_history data_writer database database_m
 generic_regex_rule_library llm_controller llm_gateway local_config model_endpoint model_limits model_usage parser
 template_matching excel_template word_template storage_cleanup usage_reports result_revisions result_exports
 revision_history revision_diffs result_pages revision_merge editor_settings result_quality quality_rules revision_windows
-batch_duplicates duplicate_review quality_index editor_html
+batch_duplicates duplicate_review duplicate_retention quality_index editor_html
 embedded/__init__ embedded/docx_backend embedded/excel_backend embedded/pdf_backend
 learning/__init__ learning/router learning/service unified/__init__ unified/application'''.split()
 PRODUCT_FILES = (*ROOT_FILES, *(f'backend/{m}.py' for m in MODULES), 'learning_data/README.txt')
+# Public, blank deployment settings only. Compatibility aliases and parser tuning
+# knobs are not template entries. Some have different semantics when set to "".
+PUBLIC_SETTINGS = frozenset('''
+A23_API_TOKEN A23_CORS_ORIGINS A23_LLM_ALLOWED_HOSTS HISTORY_FILE_DIR
+A23_MAX_UPLOAD_BYTES A23_MAX_JSON_BYTES A23_MAX_BATCH_FILES A23_MAX_CONCURRENT_TASKS
+A23_MODEL_MAX_CONCURRENCY A23_MODEL_MIN_INTERVAL_MS A23_MODEL_MAX_RETRIES
+A23_DAILY_REQUEST_BUDGET A23_DAILY_TOKEN_BUDGET A23_BUDGET_WARNING_PERCENT A23_USAGE_RETENTION_DAYS
+A23_TASK_TIMEOUT_SECONDS A23_BATCH_HISTORY_LIMIT A23_STORAGE_RETENTION_DAYS A23_TEMP_RETENTION_HOURS
+A23_DATABASE_URL A23_SQLITE_TIMEOUT A23_REVISION_MAX_CHANGES A23_REVISION_HISTORY_LIMIT
+A23_RESULT_PAGE_SIZE A23_QUALITY_PAGE_SIZE A23_QUALITY_CACHE_MIB
+A23_DUPLICATE_EXPORT_MAX_ROWS A23_DUPLICATE_RETENTION_DAYS A23_DRAFT_RETENTION_DAYS A23_DRAFT_CAPACITY_KIB
+DEEPSEEK_API_KEY KIMI_API_KEY OPENAI_API_KEY
+'''.split())
 REQUIREMENTS_LOCK = BASE / 'requirements-win312.lock'
 WINDOWS_DEPENDENCIES = {'httptools', 'watchfiles', 'websockets', 'pyyaml', 'colorama', 'tzdata'}
 IGNORE_SHA = '9a2c87657f6f430e92f63a2aefd4216cfd8ffd92e54d92ea46e6e3fe2e5a034d'
@@ -109,8 +122,8 @@ def check_requirements_lock(requirements, lock):
 def safe_name(name):
     parts = name.split('/')
     need(all(p and p not in ('.', '..') and not p.endswith((' ', '.')) and
-             not re.search(r'[\\:"<>|?*\x00-\x1f]', p) and
-             not re.fullmatch(r'(CON|NUL|AUX|PRN|LPT[1-9]|COM[1-9])(?:\..*)?', p, re.I)
+             not re.search(r'[\\:"<>|?*\x00-\x1f\ud800-\udfff]', p) and
+             not re.fullmatch(r'(?:CON|NUL|AUX|PRN|CONIN\$|CONOUT\$|(?:LPT|COM)[1-9¹²³]) *(?:\..*)?', p, re.I)
              for p in parts), '路径不是 Windows 安全的相对路径')
     return parts
 
@@ -148,8 +161,11 @@ def check_pe(data, name, console=False):
 
 
 def product_checks(files):
-    template = files['.env.example'].decode().splitlines()
-    need(template and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=', s) for s in template), '.env.example 必须只含空变量')
+    need(set(files) == set(PRODUCT_FILES), '产品文件与清单不符')
+    template = files['.env.example'].replace(b'\r\n', b'\n').removesuffix(b'\n').split(b'\n')
+    expected = {(key + '=').encode('ascii') for key in PUBLIC_SETTINGS}
+    need(len(template) == len(expected) and set(template) == expected,
+         '.env.example 必须包含且仅包含公开配置项，每项留空并只出现一次')
     need(source_text_digest(files['.gitignore']) == IGNORE_SHA, '.gitignore 与初始规则不同')
     need(re.findall(r'<title>(.*?)</title>', files['demo.html'].decode(), re.I | re.S) == [TITLE], '页面标题不符')
     need(files['README.md'].decode().splitlines()[0] == '# ' + TITLE, 'README 主标题不符')
@@ -178,11 +194,13 @@ def read_product():
 
 def check_stdlib(data):
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        names = set()
+        names, seen = set(), set()
         for entry in archive.infolist():
-            name = entry.filename.rstrip('/')
+            need(entry.orig_filename == entry.filename, '标准库归档含截断或被改写的路径')
+            name = entry.filename.removesuffix('/')
             check_path(name)
-            need(name not in names, '标准库归档含重复路径')
+            need(name.casefold() not in seen, '标准库归档含重复路径')
+            seen.add(name.casefold())
             names.add(name)
         need({'encodings/__init__.py','asyncio/__init__.py','sqlite3/__init__.py','json/__init__.py'} <= names,
              '标准库缺少启动模块')
@@ -318,6 +336,8 @@ def archive_entries(archive):
     need(TITLE+'/' in archive.namelist(), 'ZIP 缺少顶层目录条目')
     root_count = 0
     for info in archive.infolist():
+        # zipfile can truncate at NUL or silently turn backslashes into slashes.
+        need(info.orig_filename == info.filename, 'ZIP 含截断或被改写的路径')
         mode = info.external_attr >> 16
         need(stat.S_IFMT(mode) in (0, stat.S_IFREG, stat.S_IFDIR) and not info.flag_bits & 1, 'ZIP 含链接、特殊文件或加密条目')
         need(info.filename.startswith(TITLE+'/'), 'ZIP 顶层目录名不符')

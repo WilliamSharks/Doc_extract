@@ -10,6 +10,8 @@ The top-level module still exposes `excel_*`, `docx_*`, and `pdf_*` library func
 
 ### Request and output boundaries
 
+The service uses `A23_API_TOKEN` for API access and `A23_CORS_ORIGINS` for additional allowed browser origins. `A23_MAX_UPLOAD_BYTES` limits a single file and `A23_MAX_BATCH_FILES` limits the number of uploaded sources per batch.
+
 The legacy Excel and Word adapters accept only POST for `/test_file/retain_success` and `/test_file/cleanup_uploaded`. GET on either cleanup path returns 405 to authenticated callers. The main UI uses the separate storage preview and cleanup endpoints.
 
 * `backend/api_security.py` runs before body parsing on all four apps. Public page, favicon and health reads and the loopback session bootstrap have separate rules. Private responses use `private, no-store` and `nosniff`. Downloads also carry a sandbox policy. Duplicate authentication or origin headers fail closed. Validation failures omit submitted input. Legacy failed tasks expose only approved messages and status fields.
@@ -18,6 +20,8 @@ The legacy Excel and Word adapters accept only POST for `/test_file/retain_succe
 * `backend/editor_html.py` reconstructs passive fragments from an allowlist and guards table expansion at 1,000,000 cells. New Excel text values retain text type. CSV guarding includes leading invisible characters and compatibility variants of formula prefixes. Trusted source formulas remain in the workbook. Office output writers stage files in the destination directory and replace the final file after successful writes. Abandoned `.a23-write-*` artifacts in history follow temporary retention. Cleanup still revalidates identities and references. Database compaction retains the active-worker and registration locks.
 
 ## 2. Model configuration and requests
+
+`A23_LLM_ALLOWED_HOSTS` extends the cloud provider host allowlist. The gateway supports the optional environment credentials `DEEPSEEK_API_KEY`, `KIMI_API_KEY` and `OPENAI_API_KEY`. Progress diagnostics use debug logging and exclude input text, paths and configuration references.
 
 `backend/llm_gateway.py` handles provider names, default models and endpoints, environment and local settings, per-request model references, and client creation. The shared application, table editor, and document parsers all use this gateway.
 
@@ -99,8 +103,14 @@ In a single SQLite snapshot, a private temporary database groups SHA-256 digests
 
 * `groups` returns counts, a page of group anchors, a snapshot digest and a decision revision. The digest binds task IDs and versions, normalized key fields, layouts, row counts and table contents, including non-key values. Browser preferences store up to 16 fingerprints and column positions locally. The server derives the review scope independently on every request.
 * `detail` checks the snapshot and returns one page of a zero-based group plus its first member for comparison. Both page types use the quick check's offset and limit bounds. SQLite JSON1 projects only selected positions to Python per file. The fallback reader loads that file. Sensitive fields and source evidence are excluded or masked. Display limits are 64 columns and 512 characters per value, with an omission flag.
-* `decide` accepts 1–100 distinct member indexes in one group and checks both snapshot and revision. An atomic insert or conditional update advances `duplicate_reviews` once per submission. `duplicate_decisions` stores only snapshot, group, member and `keep` or `ignore`. Resetting to `pending` deletes that member's record. The revision counter survives resets to prevent stale writes. Markers never modify the source or filter other exports. Old scopes have no automatic expiration. Stale writes and stale report requests return HTTP 409.
+* `decide` accepts 1–100 distinct member indexes in one group and checks both snapshot and revision. An atomic insert or conditional update advances `duplicate_reviews` once per submission. `duplicate_decisions` stores only snapshot, group, member and `keep` or `ignore`. Resetting to `pending` deletes that member's record. The revision counter survives resets to prevent stale writes. Markers never modify the source or filter other exports. Stale writes and stale report requests return HTTP 409.
 * `export` checks the same snapshot and revision and joins ordered decisions to coordinates. JSON contains `summary` and `records`. CSV uses a UTF-8 BOM, quoted cells, formula protection and a summary row before the member rows. Only aggregate counts, screened matching field names, one-based group, task position (including skipped files), row and status are included. `A23_DUPLICATE_EXPORT_MAX_ROWS` limits total members to 1–1,000,000 (default 1,000,000). Larger reports return HTTP 413. Like revision diffs, reports are completed before sending headers. Above 1 MiB they spill to temporary storage. The download closes the spool even on disconnect.
+
+### Duplicate review retention and upgrades
+
+SQLite startup serializes additive schema changes with `BEGIN IMMEDIATE`. Existing `duplicate_reviews` rows gain nullable `selection_hash`, `tasks_json` and `superseded_at` columns before the selection and expiry indexes are created. A digest alone cannot reconstruct the original task list. Pre-upgrade rows remain ineligible until another successful decision on that snapshot supplies the association.
+
+`backend/duplicate_retention.py` hashes the ordered task IDs and normalized rule fields, separately storing only the task IDs and result versions. A decision marks previous snapshots in the same series superseded in the same transaction. The latest review, including its reset counter, stays protected. Startup and daily maintenance remove at most 500 superseded SQLite reviews per run in pages of 100. Both last update and replacement must be older than `A23_DUPLICATE_RETENTION_DAYS` (30–3650, default 90). Cleanup requires a newer version vector for the same tasks, checks live completed versions, worker claims, retained batch indexes, retry links and saved summaries, and skips unverifiable associations. A busy SQLite snapshot retries the whole page. Each deletion commits markers and counter together. File cleanup and manual compaction remain separate.
 
 ### Browser-side result checks
 

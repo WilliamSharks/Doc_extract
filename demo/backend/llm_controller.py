@@ -1,5 +1,6 @@
 
 import json
+import logging
 import os
 import re
 import threading
@@ -44,6 +45,7 @@ JsonType = Union[dict, list]
 # The rule library contains dozens of compiled patterns. Reuse one immutable
 # default instance across requests instead of recompiling it for every chunk.
 _RULE_LIBRARY = GenericRegexRuleLibrary()
+_LOG = logging.getLogger(__name__)
 
 
 def _clean_text(text: str) -> str:
@@ -745,23 +747,20 @@ def _run_chunk(deadline, stopped, *args):
 
 
 def analyze_document(file_path, engine="DeepSeek", user_requirement="请提取文档的核心关键信息"):
-    print("1. Reading file...")
+    _LOG.debug("Reading file")
     document_text = extract_all_text(file_path)
     if document_text.startswith(READ_ERROR):
         raise RuntimeError(document_text)
 
     document_text = require_document_text(_clean_text(document_text))
-    char_count = len(document_text)
-    print(f"   Characters read: {char_count}")
-
-    print("2. Splitting the document into chunks...")
+    _LOG.debug("Preparing chunks for %d characters", len(document_text))
     if PARA_USE_PROCESS_POOL:
         try:
             with ProcessPoolExecutor(max_workers=max(1, PARA_CPU_WORKERS)) as pool:
                 future = pool.submit(_prepare_chunks, document_text)
                 chunks = future.result()
         except Exception:
-            print("Warning: Parallel preprocessing failed. Using a single process.")
+            _LOG.warning("Parallel preprocessing failed. Using a single process.")
             chunks = _prepare_chunks(document_text)
     else:
         chunks = _prepare_chunks(document_text)
@@ -769,11 +768,7 @@ def analyze_document(file_path, engine="DeepSeek", user_requirement="请提取�
     if not chunks:
         chunks = [document_text]
 
-    print(f"3. Chunks prepared: {len(chunks)}")
-    for i, chunk in enumerate(chunks, 1):
-        print(f"   - Chunk {i}: {len(chunk)} characters")
-
-    print(f"4. Processing model requests (workers={PARA_REQUEST_WORKERS})...")
+    _LOG.debug("Processing model requests (chunks=%d, workers=%d)", len(chunks), PARA_REQUEST_WORKERS)
     # Start at most one chunk per worker. Queue time must not consume another chunk's deadline.
     chunk_timeout = model_request_timeout() + 5
     executor = ThreadPoolExecutor(max_workers=PARA_REQUEST_WORKERS)
@@ -809,7 +804,7 @@ def analyze_document(file_path, engine="DeepSeek", user_requirement="请提取�
                     raise
                 except Exception as exc:
                     chunk_errors[idx] = type(exc).__name__
-                    print(f"Warning: Extraction failed for chunk {idx + 1}: {type(exc).__name__}")
+                    _LOG.warning("Extraction failed for chunk %d (%s)", idx + 1, type(exc).__name__)
     except (TimeoutError, ModelRequestError):
         stopped.set()
         raise
@@ -825,7 +820,7 @@ def analyze_document(file_path, engine="DeepSeek", user_requirement="请提取�
             ))
         raise RuntimeError("The primary parser returned no results. Trying the LangChain fallback.")
 
-    print("5. Merging and normalizing results locally...")
+    _LOG.debug("Merging and normalizing results locally")
     merged_result = _merge_json_texts_locally(raw_json_texts)
     parsed_result = _safe_parse_json(merged_result)
 

@@ -20,7 +20,7 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATABASE_PATH = PROJECT_ROOT / "A23_data.db"
-SQLALCHEMY_DATABASE_URL = os.getenv("A23_DATABASE_URL", f"sqlite:///{DEFAULT_DATABASE_PATH.as_posix()}")
+SQLALCHEMY_DATABASE_URL = os.getenv("A23_DATABASE_URL") or f"sqlite:///{DEFAULT_DATABASE_PATH.as_posix()}"
 
 _engine_kwargs = {}
 _database_url = make_url(SQLALCHEMY_DATABASE_URL)
@@ -91,6 +91,11 @@ class DuplicateReview(Base):
     snapshot = Column(String(64), primary_key=True)
     revision = Column(BigInteger, nullable=False)
     updated_at = Column(DateTime, nullable=False, default=_naive_utc_now, onupdate=_naive_utc_now)
+    # Version 19 kept just an irreversible snapshot digest. NULL means that the
+    # association cannot yet be proved and automatic cleanup must skip it.
+    selection_hash = Column(String(64))
+    tasks_json = Column(Text)
+    superseded_at = Column(DateTime)
 
 
 class DuplicateDecision(Base):
@@ -192,6 +197,12 @@ class StorageCleanupAudit(Base):
     bytes = Column(BigInteger, nullable=False)
 
 
+_REVIEW_INDEXES = (
+    Index('ix_duplicate_selection', DuplicateReview.selection_hash, DuplicateReview.superseded_at),
+    Index('ix_duplicate_expiry', DuplicateReview.superseded_at, DuplicateReview.snapshot),
+)
+
+
 _METRIC_INDEXES = (
     Index('ix_tasks_status_created', ParseTask.status, ParseTask.created_at, ParseTask.task_id),
     Index('ix_tasks_created', ParseTask.created_at, ParseTask.task_id),
@@ -210,7 +221,12 @@ def initialize_schema(bind):
         Base.metadata.create_all(conn)
         if 'retry_of' not in {c['name'] for c in inspect(conn).get_columns('task_model_usage')}:
             conn.exec_driver_sql('ALTER TABLE task_model_usage ADD COLUMN retry_of VARCHAR(64)')
-        for index in _METRIC_INDEXES:
+        columns = {col['name'] for col in inspect(conn).get_columns('duplicate_reviews')}
+        for col in (DuplicateReview.selection_hash, DuplicateReview.tasks_json, DuplicateReview.superseded_at):
+            if col.name not in columns:
+                kind = col.type.compile(dialect=conn.dialect)
+                conn.exec_driver_sql(f'ALTER TABLE duplicate_reviews ADD COLUMN {col.name} {kind}')
+        for index in (*_METRIC_INDEXES, *_REVIEW_INDEXES):
             index.create(conn, checkfirst=True)
 
 

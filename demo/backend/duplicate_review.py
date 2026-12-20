@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
-from backend import (batch_duplicates, quality_index, quality_rules, result_exports,
+from backend import (batch_duplicates, duplicate_retention, quality_index, quality_rules, result_exports,
                      result_pages, result_quality, revision_diffs, storage_cleanup)
 from backend.database import DuplicateDecision as Decision, DuplicateReview as Review, write_with_retry
 
@@ -187,18 +187,20 @@ def _detail(db, tasks, fields, index, revision, group, offset, limit):
                 rows=[member(i) for i in range(offset, min(offset + limit, size))])
 
 
-def _decide(db, index, revision, group, changes):
+def _decide(db, index, revision, group, changes, tasks, fields):
     """Compare and advance once per submission. Reset removes only the affected sparse rows."""
     if any(change['index'] >= index.size(group) for change in changes):
         _invalid()
     scope = index.snapshot
+    context = duplicate_retention.metadata(tasks, fields)
     if revision == 0:
-        db.execute(insert(Review).values(snapshot=scope, revision=1))
+        db.execute(insert(Review).values(snapshot=scope, revision=1, **context))
     else:
         claim = db.execute(update(Review).where(Review.snapshot == scope, Review.revision == revision)
-                           .values(revision=revision+1))
+                           .values(revision=revision+1, **context))
         if not claim.rowcount:
             raise HTTPException(409, _CONFLICT)
+    retired = duplicate_retention.supersede(db, scope, context['selection_hash'])
     removed = db.execute(delete(Decision).where(
         Decision.snapshot == scope, Decision.group_number == group,
         Decision.member.in_([change['index'] for change in changes]))).rowcount
@@ -207,7 +209,8 @@ def _decide(db, index, revision, group, changes):
     if marked:
         db.execute(insert(Decision), marked)
     result = dict(snapshot=scope, revision=revision+1, group=group, **_counts(db, scope, group))
-    return result, index, 1 + removed + len(marked) if removed >= 0 else 0
+    writes = 1 + retired + removed + len(marked) if min(retired, removed) >= 0 else 0
+    return result, index, writes
 
 
 def _records(db, index):
@@ -289,7 +292,7 @@ def handle(db, action, payload):
             if action == 'detail':
                 return _detail(db, tasks, fields, index, revision, group, offset, limit)
             if writing:
-                return _decide(db, index, revision, group, payload['changes'])
+                return _decide(db, index, revision, group, payload['changes'], tasks, fields)
             return _export(db, tasks, fields, index, payload['format'])
         finally:
             if owned and not writing:

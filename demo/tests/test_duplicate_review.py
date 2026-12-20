@@ -1,6 +1,7 @@
 """Duplicate review API, durability, optimistic concurrency, privacy and bounded downloads."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 import csv
 import io
 import json
@@ -156,6 +157,48 @@ class DuplicateReviewTests(unittest.TestCase):
         restored = self.groups()
         self.assertEqual(restored['revision'],0)
         self.assertNotEqual(restored['snapshot'],new['snapshot'])
+
+    def test_startup_prunes_only_superseded_unreferenced_reviews_after_a_successful_save(self):
+        review = self.groups()
+        self.decide(review, change(0, 'keep'))
+        prior = review['snapshot']
+        # Simulate pre-upgrade metadata. Only another successful decision can bind it.
+        aged = database._naive_utc_now() - timedelta(days=91)
+        with self.factory.begin() as db:
+            record = db.get(DuplicateReview, prior)
+            record.selection_hash = record.tasks_json = None
+            record.updated_at = aged
+        self.assertEqual(self.groups()['kept'], 1)
+        self.decide(self.groups(), change(1, 'ignore'))
+        self.base['fields'] = ['ID']
+        independent = self.decide(self.groups(), change(0, 'keep'))['snapshot']
+        self.base['fields'] = ['month', 'id']
+        self.client.post('/results/revisions', json={'items': [dict(
+            task_id='one', version=0, changes=[dict(row=0, field='City', value='New')])]}).raise_for_status()
+        self.items[0]['version'] = 1
+        latest = self.groups()
+        # Neither querying a new version nor a rejected decision retires its predecessor.
+        self.decide(latest, change(100, 'ignore'), expected=400)
+        with self.factory() as db:
+            prior_row = db.get(DuplicateReview, prior)
+            self.assertIsNone(prior_row.superseded_at)
+            self.assertEqual(json.loads(prior_row.tasks_json), [['one', 0], ['two', 0], ['skip', 0]])
+            self.assertNotEqual(prior_row.selection_hash, db.get(DuplicateReview, independent).selection_hash)
+        self.decide(latest, change(0, 'ignore'))
+        with self.factory.begin() as db:
+            old = db.get(DuplicateReview, prior)
+            self.assertIsNotNone(old.superseded_at)
+            old.updated_at = old.superseded_at = aged
+            db.get(DuplicateReview, latest['snapshot']).updated_at = aged
+        with api_client(self.app) as other:
+            kept = other.post(_PREFIX + 'groups', json=self.base).json()
+            self.assertEqual((kept['revision'], kept['ignored']), (1, 1))
+        with self.factory() as db:
+            self.assertIsNone(db.get(DuplicateReview, prior))
+            self.assertIsNone(db.get(DuplicateReview, independent).superseded_at)
+            self.assertCountEqual(db.scalars(select(DuplicateDecision.snapshot)), [latest['snapshot'], independent])
+            self.assertEqual(db.get(database.ResultRevision, 'one').version, 1)
+        self.decide(review, change(0, 'keep'), expected=409)
 
     def test_decision_validates_entire_request_and_rolls_back_database_failures(self):
         info = self.groups()

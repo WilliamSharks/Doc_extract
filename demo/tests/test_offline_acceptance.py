@@ -2,6 +2,7 @@
 import asyncio
 import csv
 from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
 from io import BytesIO, StringIO
 import json
 import os
@@ -12,6 +13,7 @@ from threading import Event
 import time
 import unittest
 from unittest.mock import patch
+from urllib.parse import quote, unquote
 
 from docx import Document
 import httpx
@@ -21,6 +23,11 @@ import uvicorn
 
 from tests.isolated_runtime import TEST_ROOT, load_test_app, offline_network
 from backend import database, local_config
+
+
+SOURCE_NAMES = ("票据 #50%+1.pdf", "台账 & 复核（甲）.docx", "核对表 [01] + 乙.xlsx")
+EXCEL_TEMPLATE = "汇总 #1+税率 50%（样例）.xlsx"
+WORD_TEMPLATE = "明细表 甲&乙 #1 %23.docx"
 
 
 def office_bytes(document):
@@ -83,8 +90,8 @@ def excel_form():
 
 class OfflineAcceptanceTests(unittest.TestCase):
     def setUp(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=TEST_ROOT)))
-        self.history = root / "history"
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=TEST_ROOT, prefix="中文验收 #80% + ")))
+        self.history = root / "历史文件 [甲] & 乙"
         self.enterContext(patch.dict(os.environ, {
             "HISTORY_FILE_DIR": str(self.history), "A23_MAX_CONCURRENT_TASKS": "1",
             "A23_RESULT_PAGE_SIZE": "10", "A23_MODEL_MAX_RETRIES": "0",
@@ -188,9 +195,9 @@ class OfflineAcceptanceTests(unittest.TestCase):
                                            "base_url": "http://127.0.0.1:1234/v1"})
         word = Document()
         word.add_paragraph("Ledger: A001 10 and W002 8")
-        files = [("files", ("paper.pdf", source_pdf())), ("files", ("ledger.docx", office_bytes(word))),
-                 ("files", ("checks.xlsx", source_xlsx()))]
+        files = [("files", pair) for pair in zip(SOURCE_NAMES, (source_pdf(), office_bytes(word), source_xlsx()))]
         result = self.api("/llm/parse/batch", files=files)
+        self.assertEqual([item["filename"] for item in result["tasks"]], list(SOURCE_NAMES))
         url = "/batches/" + result["batch_id"]
         self.assertTrue(result["recoverable"])
         try:
@@ -214,6 +221,7 @@ class OfflineAcceptanceTests(unittest.TestCase):
         word = retried["tasks"][1]["task_id"]
         self.assertNotEqual(word, failed)
         self.assertEqual([task["task_id"] for task in retried["tasks"]], [pdf, word, excel])
+        self.assertEqual([task["filename"] for task in retried["tasks"]], list(SOURCE_NAMES))
         self.assertEqual(self.api("/tasks", params={"q": word})["tasks"][0]["retry_of"], failed)
         self.assertEqual(retried["usage"]["requests"], 3)
         self.assertEqual(retried["usage"]["total_tokens"], 14)
@@ -295,7 +303,7 @@ class OfflineAcceptanceTests(unittest.TestCase):
             report.raise_for_status()
             self.assertIn("attachment", report.headers["content-disposition"])
             self.assertIn("no-store", report.headers["cache-control"])
-            for private in (pdf, word, "A001", "paper.pdf", "ledger.docx"):
+            for private in (pdf, word, "A001", *SOURCE_NAMES):
                 self.assertNotIn(private, report.text)
             if output == "json":
                 self.assertEqual(report.json()["records"], records)
@@ -307,17 +315,33 @@ class OfflineAcceptanceTests(unittest.TestCase):
                                  [{key: str(value) for key, value in item.items()} for item in records])
         return selection
 
+    def downloaded_file(self, result, template_name):
+        # A literal "%23" must survive as three characters, distinct from "#".
+        url = result["download_url"]
+        name = unquote(url.removeprefix("/download/"))
+        self.assertTrue(name.endswith("_" + template_name), name)
+        self.assertEqual(url, "/download/" + quote(name, safe=""))
+        response = self.client.get(url).raise_for_status()
+        headers = Message()
+        headers["Content-Disposition"] = response.headers["content-disposition"]
+        self.assertEqual(headers.get_filename(), name)
+        path = self.history / name
+        self.assertEqual(response.content, path.read_bytes())
+        source = self.api("/document/edit/source", params={"filename": name})
+        self.assertEqual((source["filename"], source["download_url"]), (name, url))
+        return path
+
     def check_templates(self, pdf, word):
         form = {"task_ids": f"{pdf},{word}", "sheet_name": "Data"}
-        files = {"template_file": ("book#1.xlsx", excel_form())}
+        files = {"template_file": (EXCEL_TEMPLATE, excel_form())}
         preview = self.api("/autofill/preview", data=form, files=files)
         self.assertEqual(preview["sheets"], ["Summary", "Data", "Rates"])
         self.assertEqual(preview["sheet_name"], "Data")
         filled = self.api("/autofill/batch", data=form, files=files)
         self.assertEqual(filled["fill_summary"]["written_rows"], 4)
-        content = self.client.get(filled["download_url"]).raise_for_status().content
+        excel_path = self.downloaded_file(filled, EXCEL_TEMPLATE)
         expected = [("A001", 12), ("P002", 0), ("A001", 10), ("W002", 8)]
-        book = load_workbook(BytesIO(content))
+        book = load_workbook(BytesIO(excel_path.read_bytes()))
         try:
             self.assertEqual(book["Summary"]["A1"].value, "='Data'!$C$6")
             self.assertEqual(list(book["Data"].values)[1:-1],
@@ -329,22 +353,64 @@ class OfflineAcceptanceTests(unittest.TestCase):
         table = document.add_table(rows=2, cols=2)
         table.cell(0, 0).text, table.cell(0, 1).text = "ID", "Amount"
         output = self.api("/autofill/batch", data={"task_ids": form["task_ids"]},
-                          files={"template_file": ("table.docx", office_bytes(document))})
-        content = self.client.get(output["download_url"]).raise_for_status().content
-        rows = Document(BytesIO(content)).tables[0].rows
+                          files={"template_file": (WORD_TEMPLATE, office_bytes(document))})
+        word_path = self.downloaded_file(output, WORD_TEMPLATE)
+        rows = Document(BytesIO(word_path.read_bytes())).tables[0].rows
         self.assertEqual([tuple(c.text for c in row.cells) for row in rows[1:]],
                          [(key, str(amount)) for key, amount in expected])
+        return excel_path, word_path
 
-    def check_storage(self, excel):
+    def check_template_cleanup(self):
+        # Use the real upload and parse queue. This workbook needs no model requests.
+        book = Workbook()
+        book.active.append(["ID", "Amount"])
+        book.active.append(["示例 + 甲", 0])
+        files = [("files", ("待提取 #1 & 50%.xlsx", office_bytes(book))),
+                 ("template_file", (EXCEL_TEMPLATE, excel_form()))]
+        task, = self.api("/llm/parse/batch", data={"sheet_name": "Data"}, files=files)["tasks"]
+        result = self.settle(f"/task/{task['task_id']}/result")
+        self.assertEqual(result["rows"], [{"ID": "示例 + 甲", "Amount": "0"}])
+        self.assertEqual(result["template_headers"], ["ID", "Amount", "Computed"])
+        # Cleanup follows the terminal task write. Wait for the worker's finally block.
+        deadline = time.monotonic() + 5
+        while any(self.history.glob("batch_template_*")):
+            if time.monotonic() > deadline:
+                self.fail("The parsing template was left behind.")
+            time.sleep(0.05)
+        self.assertEqual(self.calls, ["pdf", "docx", "docx"])
+
+    def check_storage(self, excel, excel_output, word_output):
+        listing = self.api("/test_file")
+        self.assertEqual(listing["directory"], self.history.name)
+        names = {item["filename"] for item in listing["files"]}
+        self.assertTrue({excel_output.name, word_output.name}.issubset(names))
+        self.assertFalse(any(path.name.startswith((".word-", ".a23-write-")) for path in self.history.iterdir()))
+        # Neither Unicode names nor literal URL punctuation grant access to sibling files.
+        outside = self.history.parent / WORD_TEMPLATE
+        outside.write_bytes(word_output.read_bytes())
+        for prefix in ("../", "..\\"):
+            payload = {"filename": prefix + outside.name}
+            self.api("/document/edit/source", params=payload, status=400)
+            self.api("/test_file/delete", json=payload, status=400)
+        self.assertEqual(outside.read_bytes(), word_output.read_bytes())
         edited = self.api("/table/edit/save", json={"html": "<table><tr><td>Fixture</td></tr></table>"})
         expired = self.history / edited["filename"]
+        orphan = self.history / ("batch_template_c0ffee12_" + EXCEL_TEMPLATE)
+        orphan.write_bytes(excel_form())
+        protected = self.history / f"{excel}_{SOURCE_NAMES[2]}"
         old = time.time() - 45 * 86400
-        os.utime(expired, (old, old))
+        for path in (expired, excel_output, orphan, protected):
+            os.utime(path, (old, old))
         preview = self.api("/storage/preview")
-        self.assertEqual([file["name"] for file in preview["candidates"]], [expired.name])
+        self.assertCountEqual([file["name"] for file in preview["candidates"]],
+                              [expired.name, excel_output.name, orphan.name])
         token = {"token": preview["token"]}
         cleanup = self.api("/storage/cleanup", json=token)
-        self.assertEqual((cleanup["deleted"], cleanup["failed"], expired.exists()), (1, 0, False))
+        self.assertEqual((cleanup["deleted"], cleanup["failed"]), (3, 0))
+        for path in (expired, excel_output, orphan):
+            self.assertFalse(path.exists())
+        self.assertTrue(protected.is_file())
+        self.assertEqual(outside.read_bytes(), word_output.read_bytes())
         self.api("/storage/cleanup", json=token, status=409)
         # Generate reclaimable space purely in this disposable SQLite database.
         with self.engine.begin() as db:
@@ -367,7 +433,8 @@ class OfflineAcceptanceTests(unittest.TestCase):
         self.check_reviews(excel)
         selection = self.check_duplicates(pdf, word)
         # Ignoring a duplicate is a review decision, not a deletion from template output.
-        self.check_templates(pdf, word)
-        self.check_storage(excel)
+        excel_output, word_output = self.check_templates(pdf, word)
+        self.check_template_cleanup()
+        self.check_storage(excel, excel_output, word_output)
         groups = self.api("/results/duplicates/groups", json=selection)
         self.assertEqual((groups["revision"], groups["kept"], groups["ignored"]), (1, 1, 1))

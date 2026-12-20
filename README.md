@@ -41,6 +41,8 @@ Browsers connecting over a local network require a service access token. A token
 
 The model setup page saves settings to `A23_llm_config.local.json` in the application root. Clearing the saved configuration restores the initial settings from the process environment.
 
+The optional cloud credentials are `DEEPSEEK_API_KEY`, `KIMI_API_KEY` and `OPENAI_API_KEY`. Keep the public `.env.example` template blank. Never put real credentials in source control or a support report.
+
 - Cloud model hosts must match exactly. The defaults are `api.deepseek.com`, `api.moonshot.cn`, `api.moonshot.ai`, and `api.openai.com`. Use `A23_LLM_ALLOWED_HOSTS` to add hosts.
 - Local services can use `127.0.0.1`, `localhost`, or `[::1]`. Model requests use HTTP or HTTPS with redirects disabled.
 - The default browser origins are `http://127.0.0.1:8000` and `http://localhost:8000`. Use `A23_CORS_ORIGINS` to add origins. Separate multiple values in either setting with commas.
@@ -161,7 +163,9 @@ Cross-file summaries accept 2–100 results with at most 1,000,000 detail rows i
 4. Choose **Keep**, **Ignore** or **Reset** on a member. The server saves each marker immediately. These markers leave the extraction, quality confirmations, ordinary exports and filled templates unchanged. Reopen the same saved results in the same order with the same matching rule to recover decisions. Changing the files, their revisions or the field combination starts a separate review. If another reviewer changes a marker, recheck before saving again.
 5. Download all groups as CSV or JSON. Reports contain totals, normalized matching field names and each member's group, file number, row and status (`pending`, `keep` or `ignore`). Numbers start at 1. File numbers include skipped results in the original selection. Reports omit filenames, task IDs and document values. CSV protects formula-like field names.
 
-The browser remembers up to 16 field selections as column positions and fingerprints. The server keeps the decision records until reset and retains the revision counter. Set `A23_DUPLICATE_EXPORT_MAX_ROWS` to 1–1,000,000 to limit report size by member count. The default and invalid-value fallback are 1,000,000. An oversized report is rejected in full.
+The browser remembers up to 16 field selections as column positions and fingerprints. Set `A23_DUPLICATE_EXPORT_MAX_ROWS` to 1–1,000,000 to limit report size by member count. The default and invalid-value fallback are 1,000,000. An oversized report is rejected in full.
+
+SQLite keeps the latest review for each ordered file selection and matching rule. Saving a decision on a newer result starts the older review's retention period. Set `A23_DUPLICATE_RETENTION_DAYS` to 30–3650 days (default 90, also used for invalid values). At startup and every 24 hours the service can remove up to 500 expired reviews and their markers. It preserves records associated with retained batches or saved summaries and skips uncertain links. Older databases upgrade automatically. Reviews saved before task associations were recorded remain protected until a later decision on that exact snapshot establishes the link. This cleanup leaves documents and result history intact.
 
 ### Review extracted results
 
@@ -271,6 +275,7 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `backend/result_quality.py`, `backend/quality_rules.py` | File-level quality checks, filtered review pages and business rules |
 | `backend/quality_index.py`, `backend/batch_duplicates.py` | Bounded SQLite review indexes and paged cross-file matches |
 | `backend/duplicate_review.py` | Group comparisons, versioned member decisions and safe duplicate reports |
+| `backend/duplicate_retention.py` | SQLite retention checks for superseded reviews and protected batch references |
 | `backend/editor_html.py` | Passive document markup and table expansion limits |
 | `backend/revision_windows.py` | SQLite updates and historical reads for sparse edits to large row tables |
 | `backend/editor_settings.py` | Validated browser draft retention and capacity settings |

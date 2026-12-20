@@ -5468,12 +5468,6 @@
       );
     }
 
-    function explainDocxSourceWithoutTemplate(mode) {
-      if (hasDocxSourceFile(mode) && !state[mode].styleFile) {
-        console.warn("No template selected for the .docx input. Exporting to Word via /export/docx.");
-      }
-    }
-
     function formatSize(bytes) {
       return `${(bytes / 1024).toFixed(1)} KB`;
     }
@@ -8283,7 +8277,6 @@
       run.templateName = styleFile?.name || "";
       const choice = state[mode].worksheet;
       run.sheetName = choice && choice.file === styleFile ? choice.name : "";
-      explainDocxSourceWithoutTemplate(mode);
       const prompt = getCurrentPrompt(mode) || "请根据用户要求从目标文件中提取信息并输出 JSON";
       currentBatchId = "";
 

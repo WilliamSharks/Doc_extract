@@ -233,11 +233,16 @@ class StabilityTests(unittest.TestCase):
             self.assertEqual(json.loads(request.content)['model'], 'selected')
             self.assertTrue(secrets.compare_digest(request.headers['Authorization'], 'Bearer ' + transient))
             return completion(json.dumps([{'城市': '北京', '附注': transient + ' ' + marker}]))
-        with patch.object(httpx.HTTPTransport, 'handle_request', respond), patch.object(controller, 'PARA_USE_PROCESS_POOL', False), redirect_stdout(StringIO()) as progress:
+        with patch.object(httpx.HTTPTransport, 'handle_request', respond), \
+                patch.object(controller, 'PARA_USE_PROCESS_POOL', False), redirect_stdout(StringIO()) as progress, \
+                self.assertLogs(controller.__name__, level='DEBUG') as stages:
             result = controller.analyze_document(str(path), ref, '城市')
-        self.assertIn('Chunk 1:', progress.getvalue())
-        self.assertIn('Merging and normalizing', progress.getvalue())
-        self.assertNotRegex(progress.getvalue(), r'[\u3400-\u9fff]')
+        self.assertEqual(progress.getvalue(), '')
+        log = '\n'.join(stages.output)
+        self.assertIn('chunks=1', log)
+        self.assertIn('Merging and normalizing', log)
+        self.assertNotRegex(log, r'[\u3400-\u9fff]')
+        self.assertFalse(any(value in log for value in (str(path), transient, 'chunk text', ref)))
         self.assertIn('北京', result)
         self.assertFalse(transient in result or llm_gateway.LLM_CONFIG_PREFIX in result)
 

@@ -74,11 +74,13 @@ class TaskResultPrivacyTests(unittest.TestCase):
         from backend.parser import DocumentReadError
 
         output = StringIO()
-        with redirect_stdout(output), patch.object(llm_controller, 'extract_all_text', return_value=''):
+        with redirect_stdout(output), patch.object(llm_controller, 'extract_all_text', return_value=''), \
+                self.assertLogs(llm_controller.__name__, level='DEBUG') as stages:
             with self.assertRaises(DocumentReadError):
                 llm_controller.analyze_document(r'E:\private\source.docx')
-        self.assertIn('Reading file', output.getvalue())
-        self.assertNotIn('private', output.getvalue())
+        self.assertEqual(output.getvalue(), '')
+        self.assertIn('Reading file', stages.output[0])
+        self.assertNotIn('private', str(stages.output))
 
     def test_fixed_business_errors_survive_while_diagnostic_fields_are_dropped(self):
         for message in ('Model service request failed (HTTP 429).', 'Model request timed out for chunk 12.',
