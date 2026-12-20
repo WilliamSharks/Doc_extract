@@ -804,7 +804,12 @@ def freeze_finance(items, review_date, *, stored=False):
     # frozen. Preserve selection indices without relaxing compile_rules.
     validated = [_validate(item) for item in items] if stored else compile_rules(items).rules
     rules = [effective_rule(rule, review_date) for rule in validated]
-    return dict(review_date=review_date, rules=rules) if rules else None
+    if not rules:
+        return None
+    snapshot = dict(review_date=review_date, rules=rules)
+    if not stored:
+        snapshot['engine_version'] = finance.ENGINE_VERSION
+    return snapshot
 
 
 def load_finance_snapshot(task_id, version, raw, sha256):
@@ -812,6 +817,12 @@ def load_finance_snapshot(task_id, version, raw, sha256):
     try:
         stored = json.loads(raw)
         checked = freeze_finance(stored['rules'], stored['review_date'], stored=True)
+        # Preserve the original digest of pre-versioning snapshots, including on rollback.
+        if 'engine_version' in stored:
+            engine = stored['engine_version']
+            if not isinstance(engine, str) or not re.fullmatch(r'[0-9]{1,6}(?:\.[0-9]{1,6}){2}', engine):
+                raise ValueError
+            checked['engine_version'] = engine
         if (not checked or raw != finance.rule_json(dict(task_id=task_id, version=version, **checked))
                 or finance.rule_sha256(checked) != sha256):
             raise ValueError

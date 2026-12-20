@@ -17,9 +17,15 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app, offline_network
-from backend import (batch_history, database, result_exports, result_pages, result_quality,
+from backend import (batch_history, database, finance, result_exports, result_pages, result_quality,
                      result_revisions, revision_history, storage_cleanup)
 from backend.database import ParseTask, ResultRevision
+
+
+class ReviewDay(date):
+    @classmethod
+    def today(cls):
+        return cls(2026, 7, 7)
 
 
 class ResultQualityTests(unittest.TestCase):
@@ -234,6 +240,7 @@ class ResultQualityTests(unittest.TestCase):
 
     def _audit_fixture(self):
         case = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))['audit']
+        case['expected']['engine_version'] = finance.ENGINE_VERSION
         rows = [dict(zip(case['columns'], row, strict=True)) for row in case['rows']]
         rows[0]['ID'] = {'value': 'AX', 'quote': 'private evidence'}
         rows[2]['Notes'] = 'private record'
@@ -271,6 +278,7 @@ class ResultQualityTests(unittest.TestCase):
         raw = self._report(rule, 'csv', audit=dict(version=0), offset=9, limit=2).content
         self.assertTrue(raw.startswith(b'\xef\xbb\xbf'))
         records = list(csv.DictReader(StringIO(raw.decode('utf-8-sig'))))
+        self.assertEqual({r['engine_version'] for r in records}, {finance.ENGINE_VERSION})
         self.assertEqual([r['record'] for r in records], ['summary'] + ['entry'] * 7 + ['allocation'] * 3)
         self.assertEqual({(r['version'], r['draft'], r['currency'], r['as_of']) for r in records},
                          {('0', 'false', 'CNY', '2026-07-07')})
@@ -293,11 +301,6 @@ class ResultQualityTests(unittest.TestCase):
         rule = self._audit_fixture()['rule']
         implicit = {k: v for k, v in rule.items() if k != 'as_of'}
         tax = dict(type='tax', column='Tax', base='Net', rate='Rate')
-
-        class ReviewDay(date):
-            @classmethod
-            def today(cls):
-                return cls(2026, 7, 7)
 
         with patch('backend.quality_rules.date', ReviewDay):
             for _ in range(2):
@@ -334,7 +337,8 @@ class ResultQualityTests(unittest.TestCase):
             self.assertEqual(report['audit']['entries'], details['entries'])
             csv_data = self._report(definition, 'csv', head=2, audit=selection).content
             rows = list(csv.DictReader(StringIO(csv_data.decode('utf-8-sig'))))
-            for key in ('sha256', 'source', 'as_of', 'rule', 'snapshot_sha256', 'snapshot_review_date'):
+            for key in ('sha256', 'source', 'as_of', 'rule', 'snapshot_sha256', 'snapshot_review_date',
+                        'engine_version', 'snapshot_engine_version'):
                 if key not in details:
                     self.assertNotIn(key, report['audit'])
                     self.assertNotIn(key, rows[0])
@@ -342,6 +346,132 @@ class ResultQualityTests(unittest.TestCase):
                 self.assertEqual(report['audit'][key], details[key])
                 self.assertEqual({row[key] for row in rows}, {str(details[key])})
         self.assertEqual(self._versions(), listed)
+
+    @patch('backend.quality_rules.date', ReviewDay)
+    def test_financial_snapshot_engine_diff_and_legacy_replay(self):
+        rule = self._audit_fixture()['rule']
+        tax = dict(type='tax', column='Tax', base='private column', rate='Rate', precision={'rmb': 1})
+        payment = dict(rule, as_of='2026-07-08', holidays=['2026-07-08'], workdays=['2026-07-11'],
+                       grace_days=4)
+        current = [payment, dict(tax, precision={'jpy': 0, 'KWD': 4}, rounding='HALF_EVEN')]
+        with patch.object(finance, 'ENGINE_VERSION', '0.9.0'):
+            self.revise(confirmed=[0], finance_rules=[tax, rule], finance_review_date='2026-07-06')
+        self.revise(version=1, confirmed=[0], finance_rules=current)
+        listed = self._versions()
+        self.assertEqual(listed[1]['engine_version'], '0.9.0')
+        self.assertEqual(listed[2]['engine_version'], finance.ENGINE_VERSION)
+        compare = dict(version=1, rules=current)
+        with patch.object(result_pages, 'iter_rows', side_effect=AssertionError('Read ledger')), \
+             patch.object(revision_history, 'read_snapshot', side_effect=AssertionError('Read result blob')):
+            result = self.check(version=2, compare_finance=compare)
+        self.assertNotIn('private', json.dumps(result))
+        self.assertEqual(result['snapshot_sha256'], listed[1]['sha256'])
+        self.assertEqual((result['version'], result['engine_version'], result['snapshot_engine_version']),
+                         (1, finance.ENGINE_VERSION, '0.9.0'))
+        delta = {(r['field'], r['type'], r['snapshot_rule'], r['current_rule']): (r['before'], r['after'])
+                 for r in result['changes']}
+        self.assertEqual(len(delta), len(result['changes']))
+        self.assertEqual(delta.pop(('engine_version', None, None, None)), ('0.9.0', finance.ENGINE_VERSION))
+        self.assertEqual(delta.pop(('review_date', None, None, None)), ('2026-07-06', '2026-07-07'))
+        self.assertEqual(delta, {
+            ('rounding', 'tax', 0, 1): ('HALF_UP', 'HALF_EVEN'),
+            ('precision', 'tax', 0, 1): ({'CNY': 1}, {'JPY': 0, 'KWD': 4}),
+            ('as_of', 'installments', 1, 0): ('2026-07-07', '2026-07-08'),
+            ('grace_days', 'installments', 1, 0): (2, 4),
+            ('holidays', 'installments', 1, 0): (['2026-07-06'], ['2026-07-08']),
+            ('workdays', 'installments', 1, 0): (['2026-07-04'], ['2026-07-11']),
+        })
+        audit = dict(row=0, rule=1, version=1, source='snapshot')
+        replayed = self.check(version=2, audit=audit)['audit']
+        self.assertEqual(replayed['paid'], '80')
+        self.assertEqual(replayed['snapshot_engine_version'], '0.9.0')
+        self.assertEqual(replayed['engine_version'], finance.ENGINE_VERSION)
+        # Simulate a pre-versioning row. Its original digest must remain valid.
+        with self.factory() as db:
+            row = db.get(database.FinanceRuleSnapshot, ('sample', 1))
+            raw = json.loads(row.rules_json)
+            del raw['engine_version']
+            row.rules_json = finance.rule_json(raw)
+            row.sha256 = legacy = finance.rule_sha256(dict(review_date=raw['review_date'], rules=raw['rules']))
+            db.commit()
+        self.assertNotEqual(legacy, listed[1]['sha256'])
+        self.assertIsNone(self._versions()[1]['engine_version'])
+        diff = self.check(version=2, compare_finance=compare)
+        self.assertEqual(diff['changes'][0], dict(field='engine_version', type=None, snapshot_rule=None,
+                                                  current_rule=None, before=None, after=finance.ENGINE_VERSION))
+        report = self._report(None, head=2, audit=audit).json()['audit']
+        self.assertEqual((report['snapshot_engine_version'], report['paid'], report['snapshot_sha256']),
+                         (None, '80', legacy))
+        csv_data = self._report(None, 'csv', head=2, audit=audit).content
+        rows = csv.DictReader(StringIO(csv_data.decode('utf-8-sig')))
+        self.assertEqual({(r['snapshot_engine_version'], r['engine_version']) for r in rows},
+                         {('', finance.ENGINE_VERSION)})
+        target = dict(task_id='sample', version=2, target_version=1)
+        self.client.post('/results/rollback', json={'items': [target]}).raise_for_status()
+        self.assertEqual(self._versions()[3]['sha256'], legacy)
+        self.assertIsNone(self._versions()[3]['engine_version'])
+        self.assertEqual(self.engine.pool.checkedout(), 0)
+
+    @patch('backend.quality_rules.date', ReviewDay)
+    def test_finance_diff_defaults_reordering_and_ambiguous_targets(self):
+        rule = self._audit_fixture()['rule']
+        implicit = {k: v for k, v in rule.items() if k != 'as_of'}
+        discount = dict(type='discount', column='Net', base='Gross', discount='Deduct', precision={'rmb': 2})
+        refund = dict(type='refund', column='Return', base='Original', refund='Credit')
+        self.revise(confirmed=[0], finance_rules=[rule, discount, refund])
+
+        def compare(rules):
+            return self.check(version=1, compare_finance=dict(version=1, rules=rules))['changes']
+
+        equivalent = dict(discount, precision={'CNY': 2}, rounding='HALF_UP', tolerance=0)
+        self.assertEqual(compare([equivalent, implicit, refund]), [])
+        self.assertEqual(compare([]), [
+            dict(field='rule', type=kind, snapshot_rule=i, current_rule=None, before=True, after=None)
+            for i, kind in enumerate(('installments', 'discount', 'refund'))])
+        direct = dict(type='installments', column='Total', contract='ID', payment='Paid')
+        changed = compare([direct, dict(discount, rounding='HALF_EVEN'), dict(refund, tolerance=0.01)])
+        self.assertEqual({r['field']: (r['before'], r['after']) for r in changed}, {
+            'bindings': (False, True), 'grace_days': (2, 0), 'grace_mode': ('business', 'calendar'),
+            'holidays': (['2026-07-06'], []), 'workdays': (['2026-07-04'], []), 'allocation': ('fifo', 'direct'),
+            'rounding': ('HALF_UP', 'HALF_EVEN'), 'tolerance': (0, 0.01)})
+        ambiguous = compare([rule, refund, dict(discount, tolerance=0.5), dict(discount, tolerance=0.75)])
+        self.assertEqual([(r['field'], r['snapshot_rule'], r['current_rule']) for r in ambiguous],
+                         [('rule', 1, None), ('rule', None, 2), ('rule', None, 3)])
+
+    def test_finance_diff_rejects_mixed_modes_expired_versions_and_tampering(self):
+        rule = self._audit_fixture()['rule']
+        forged = dict(rule, engine_version='0.1.0')
+        item = dict(task_id='sample', version=0, confirmed=[0], finance_rules=[forged])
+        self.assertEqual(self.client.post('/results/revisions', json=dict(items=[item])).status_code, 400)
+        self.revise(confirmed=[0], finance_rules=[rule])
+        request = dict(version=1, rules=[rule])
+        for invalid in (None, [], {}, dict(request, version=True), dict(request, rules=None),
+                        dict(request, engine_version='private'), dict(request, rules=[forged]),
+                        dict(request, rules=[dict(type='required', column='private')])):
+            with self.subTest(compare=invalid):
+                self.assertNotIn('private', str(self.check(version=1, compare_finance=invalid, status=400)))
+        for invalid in (dict(changes=[]), dict(rules=[rule]), dict(limit=1),
+                        dict(audit=dict(row=0, rule=0, source='snapshot', version=1, format='csv'))):
+            self.check(version=1, compare_finance=request, status=400, **invalid)
+        self.check(version=0, compare_finance=request, status=409)
+        self.check(version=1, compare_finance=dict(request, version=0), status=409)
+        self.check(version=1, compare_finance=dict(request, version=2), status=409)
+        self.revise(version=1, confirmed=[], finance_rules=[rule])
+        self.revise(version=2, confirmed=[], finance_rules=[rule])
+        with patch.dict(os.environ, A23_REVISION_HISTORY_LIMIT='1'):
+            self.check(version=3, compare_finance=request, status=409)
+        for value in ('9.0.0', None, '=private()', ['private']):
+            with self.factory() as db:
+                row = db.get(database.FinanceRuleSnapshot, ('sample', 1))
+                raw = dict(json.loads(row.rules_json), engine_version=value)
+                row.rules_json = finance.rule_json(raw)
+                if value != '9.0.0':
+                    # A rebuilt checksum must not allow arbitrary text in the engine label.
+                    row.sha256 = finance.rule_sha256({k: v for k, v in raw.items() if k not in ('task_id', 'version')})
+                db.commit()
+            self.assertEqual(self._versions()[1], dict(damaged=True, rules=[]))
+            self.assertNotIn('private', str(self.check(version=3, compare_finance=request, status=409)))
+            self._report(None, head=3, audit=dict(source='snapshot', version=1), status=409)
 
     def test_audit_snapshot_rejects_untrusted_and_tampered_definitions(self):
         rule = self._audit_fixture()['rule']

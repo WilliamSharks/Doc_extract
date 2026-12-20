@@ -224,7 +224,8 @@ class _InstallmentReport:
             # An invalid receipt late in the file can invalidate earlier entries.
             raise HTTPException(409, "Cannot export an incomplete installment breakdown. Check the ledger first.")
         summary = {key: audit[key] for key in _AUDIT_FIELDS}
-        provenance = {key: audit[key] for key in ("source", "sha256", "snapshot_sha256", "snapshot_review_date")
+        provenance = {key: audit[key] for key in ("source", "sha256", "snapshot_sha256", "snapshot_review_date",
+                                                 "engine_version", "snapshot_engine_version")
                       if key in audit}
         summary.update(provenance)
         if output == "csv":

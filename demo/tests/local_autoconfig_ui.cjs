@@ -3237,7 +3237,7 @@ test('quality checks explain missing fields, malformed values, empty and repeate
 
 function auditFixture() {
   const data=require('./finance_cases.json').audit;
-  return {...data,expected:{...data.expected,source:'current',sha256:'a'.repeat(64)}};
+  return {...data,expected:{...data.expected,source:'current',engine_version:'1.0.0',sha256:'a'.repeat(64)}};
 }
 
 test('installment breakdown isolates the selected file, requires consent and explains the golden ledger in both languages', async () => {
@@ -3347,11 +3347,11 @@ test('paged installment audit fetches bounded details and ignores closed or mism
   assert.equal(p.requests.length,0);
 });
 
-async function openAuditEditor({inactive=false,mismatch=false}={}) {
+async function openAuditEditor({inactive=false,mismatch=false,compare,extraRules=[],engine=null}={}) {
   const {columns,rows,rule,expected}=auditFixture();
   const localRule={...rule};
   delete localRule.as_of;
-  const active={version:1,name:'private rule set',rules:[localRule]};
+  const active={version:1,name:'private rule set',rules:[localRule,...extraRules]};
   const ledger=rows.map(values=>Object.fromEntries(columns.map((k,i)=>[k,values[i]])));
   const docs=['one','two'].map(task_id=>({task_id,result:{mode:'rows',rows:structuredClone(ledger),
     revision:{version:3,pending:[],confirmed:[]}}}));
@@ -3361,12 +3361,14 @@ async function openAuditEditor({inactive=false,mismatch=false}={}) {
   revisionPage(p,async (url,opts)=>{
     const path=new URL(url).pathname;
     if (path.endsWith('/versions')) return {version:3,versions:[{version:3,finance:{damaged:true,rules:[]}},
-      {version:1,finance:{sha256:'c'.repeat(64),review_date:'2026-07-05',rules:[summary]}},{version:0}]};
+      {version:1,finance:{sha256:'c'.repeat(64),review_date:'2026-07-05',engine_version:engine,rules:[summary]}},{version:0}]};
     const body=JSON.parse(opts.body);
     reads.push({path,body});
+    if (body.compare_finance) return compare({version:1,engine_version:expected.engine_version,snapshot_engine_version:engine,
+      snapshot_sha256:'c'.repeat(64),snapshot_review_date:'2026-07-05',review_date:'2026-07-07',changes:[]});
     const row=body.audit.row, version=body.audit.version ?? 3;
     const detail=body.audit.view==='allocations'?{view:'allocations',total:0,entries:[]}:{};
-    const saved=body.audit.source==='snapshot' ? {source:'snapshot',rule:2,as_of:summary.as_of,
+    const saved=body.audit.source==='snapshot' ? {source:'snapshot',rule:2,as_of:summary.as_of,snapshot_engine_version:engine,
       sha256:summary.sha256,snapshot_review_date:'2026-07-05',snapshot_sha256:(mismatch?'d':'c').repeat(64)} : {};
     return {version,row_count:version===1?12:8,audit:{...expected,row,...detail,...saved}};
   });
@@ -3452,9 +3454,11 @@ test('snapshot replay excludes the draft, checks the saved index and digest, and
   assert.equal(field('Fingerprint').textContent,'b'.repeat(64));
   assert.equal(field('Digest').textContent,'c'.repeat(64));
   assert.equal(field('Date').textContent,'2026-07-05');
+  assert.match(field('Engine').textContent,/Snapshot engine Not recorded.*Calculation engine 1\.0\.0/);
   await p.click('financeAuditAllocations');
   p.select('languageSelect','zh');
   assert.match(field('Summary').textContent,/2026-07-06.*v1.*当时规则快照/);
+  assert.match(field('Engine').textContent,/快照引擎 未记录.*本次计算引擎 1\.0\.0/);
   await p.click('financeAuditJson');
   assert.deepEqual(p.posts[0].body,{version:3,changes:[],rules:[],
     audit:{rule:2,row:0,version:1,source:'snapshot',format:'json'}});
@@ -3470,6 +3474,75 @@ test('snapshot replay excludes the draft, checks the saved index and digest, and
   await pick('Version','current');
   assert.equal(p.reads.at(-1).body.changes[0].value,'65');
   assert.match(field('Summary').textContent,/当前规则重算.*含未保存修改/);
+});
+
+test('financial comparison sends only active financial definitions, independent of drafts and ledger exports',async()=>{
+  const tax={type:'tax',column:'Tax',base:'Base',rate:'Rate',rounding:'HALF_EVEN',precision:{CNY:3}};
+  const change=(field,before,after,type='installments',snapshot_rule=2,current_rule=0)=>
+    ({field,before,after,type,snapshot_rule,current_rule});
+  const changes=[change('engine_version',null,'1.0.0',null,null,null),
+    change('review_date','2026-07-05','2026-07-07',null,null,null),
+    change('as_of','2026-07-06','2026-07-07'),change('grace_mode','calendar','business'),
+    change('grace_days',0,2),change('holidays',[],['2026-07-06']),change('workdays',[],['2026-07-04']),
+    change('allocation','direct','fifo'),change('rounding','HALF_UP','HALF_EVEN','tax',0,1),
+    change('precision',{},tax.precision,'tax',0,1),change('rule',true,null,'refund',1,null)];
+  const p=await openAuditEditor({extraRules:[{type:'required',column:'PrivateColumn'},tax],compare:r=>({...r,changes})});
+  const field=key=>p.field('financeAudit'+key);
+  assert.ok(field('CompareBox').classes.has('hidden'));
+  p.select('financeAuditVersion','1');
+  await tick();
+  assert.equal(p.reads.length,2);
+  assert.ok(!field('CompareBox').classes.has('hidden'));
+  const displayed=field('Summary').textContent;
+  await p.click('financeAuditCompare');
+  const body=p.reads.at(-1).body;
+  assert.deepEqual(body,{version:3,compare_finance:{version:1,rules:[p.reads[0].body.rules[0],{...tax,tolerance:0}]}});
+  assert.doesNotMatch(JSON.stringify(body),/PrivateColumn|private rule set|changes|review_delta|draft|audit/);
+  assert.match(field('DiffStatus').textContent,/Saved v1.*Not recorded.*11 changes/);
+  assert.match(field('Differences').innerHTML,/Calculation engine.*Not recorded.*1\.0\.0.*Default review date.*Installment cutoff/);
+  assert.match(field('Differences').innerHTML,/Calendar days.*Business days.*Holidays.*2026-07-06.*Make-up workdays.*2026-07-04/);
+  assert.match(field('Differences').innerHTML,/Half up.*Half even.*Default precision.*CNY 3/);
+  assert.equal(field('Summary').textContent,displayed);
+  p.select('languageSelect','zh');
+  assert.match(field('Differences').innerHTML,/计算引擎.*未记录.*核对日.*宽限天数.*节假日.*补班日.*舍入方式.*中点取偶.*币种小数位/);
+  assert.match(field('DiffStatus').textContent,/变更 11 项/);
+  assert.equal(p.reads.length,3);
+  await p.click('financeAuditCsv');
+  assert.equal(p.posts[0].body.rules.length,1);
+  assert.ok(!('compare_finance' in p.posts[0].body));
+  await p.finish();
+  await p.click('financeAuditCompare');
+  assert.equal(field('Differences').innerHTML,'');
+  assert.equal(field('Compare').getAttribute('aria-expanded'),'false');
+});
+
+test('comparison rejects stale fingerprints or invalid fields and discards a late reply on version change',async()=>{
+  let finish;
+  const p=await openAuditEditor({engine:'1.0.0',compare:r=>new Promise(resolve=>{finish=values=>resolve({...r,...values});})});
+  const field=key=>p.field('financeAudit'+key);
+  p.select('financeAuditVersion','1');
+  await tick();
+  const button=()=>p.click('financeAuditCompare');
+  for(const bad of [{snapshot_sha256:'d'.repeat(64)}, {snapshot_engine_version:'0.1.0'},
+    {changes:[{field:'holidays',type:'installments',snapshot_rule:2,current_rule:0,before:[],after:['<img src=x>']}]}]){
+    await button();
+    finish(bad);
+    await tick();
+    assert.match(field('DiffStatus').textContent,/Could not verify the snapshot/);
+    assert.equal(field('Differences').innerHTML,'');
+    await button();
+  }
+  await button();
+  finish({review_date:'2026-07-05'});
+  await tick();
+  assert.match(field('DiffStatus').textContent,/No differences found/);
+  await button();
+  await button();
+  p.select('financeAuditVersion','0');
+  finish({});
+  await tick();
+  assert.equal(field('DiffStatus').textContent,'');
+  assert.ok(field('Comparison').classes.has('hidden') && field('CompareBox').classes.has('hidden'));
 });
 
 test('saved installment details work without a local rule and refuse a mismatched replay response',async()=>{

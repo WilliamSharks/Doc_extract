@@ -3,6 +3,7 @@ import ast
 import base64
 from email.message import Message
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -455,7 +456,9 @@ class OfflineGateTests(unittest.TestCase):
         self.audit = self.enterContext(patch.object(verify, 'audit'))
         self.run = self.enterContext(patch.object(verify.subprocess, 'run'))
         self.summary = f'Ran {len(verify.OFFLINE_CASES)} tests in 0.123s\n\nOK\n'
-        self.run.return_value = Mock(returncode=0, stdout='', stderr=self.summary)
+        self.timings = ''.join(f'A23_CASE {i} passed 3141592\n' for i in range(len(verify.OFFLINE_CASES)))
+        self.run.return_value = Mock(returncode=0, stdout=self.timings, stderr=self.summary)
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch('builtins.print'))
 
     def test_offline_runs_only_selected_checks_without_build_or_user_configuration(self):
@@ -478,6 +481,7 @@ class OfflineGateTests(unittest.TestCase):
         for must_cover in ('test_product_imports_have_windows_distributions', 'test_windows_metadata_matches_lock',
                            'test_every_registered_api_requires_authentication', 'test_csv_prefixes_preserve_json',
                            'test_audit_snapshot_replay_and_current_exports', 'test_audit_snapshot_rejects_untrusted',
+                           'test_financial_snapshot_engine_diff_and_legacy_replay',
                            'test_audit_export_combines_both_views', 'test_multisheet_source_labels_preserve_user_headers'):
             self.assertTrue(any(must_cover in case for case in cases), must_cover)
         for case in cases:
@@ -532,7 +536,115 @@ class OfflineGateTests(unittest.TestCase):
             verify.main(['--offline', '--dist', 'unused'])
         self.assertEqual(rejected.exception.code, 2)
         self.audit.assert_not_called()
+        for args in ([], ['--dist', 'unused']):
+            with patch.object(sys, 'stderr'), self.assertRaises(SystemExit) as rejected:
+                verify.main([*args, '--report-json', str(self.folder / 'report.json')])
+            self.assertEqual(rejected.exception.code, 2)
+            self.audit.assert_not_called()
+            self.assertFalse((self.folder / 'report.json').exists())
         for args, directory, frozen in (([], PACK / 'dist', True), (['--dist', 'unused'], Path('unused'), False)):
             verify.main(args)
             self.audit.assert_called_with(directory / verify.TITLE, directory / verify.ZIP_NAME, require_frozen=frozen)
         self.run.assert_not_called()
+
+    def report(self, name, failed=False):
+        path = self.folder / (name + '.json')
+        args = ['--offline', '--report-json', str(path)]
+        if failed:
+            with self.assertRaises(verify.Invalid) as ctx:
+                verify.main(args)
+            self.assertNotIn('private-test', str(ctx.exception))
+        else:
+            verify.main(args)
+        self.audit.assert_not_called()
+        text = path.read_text(encoding='utf-8')
+        self.assertNotRegex(text, r'[/\\]|private-test|Bearer|Traceback|OPENAI_API_KEY')
+        data = json.loads(text)
+        self.assertEqual(data['schema_version'], 1)
+        self.assertEqual(data['status'], 'failed' if failed else 'passed')
+        self.assertRegex(data['baseline_sha256'], '^[0-9a-f]{64}$')
+        self.assertGreaterEqual(data['duration_ms'], 0)
+        self.assertEqual(set(data['checks']), set(verify.OFFLINE_CASES) | set(verify._STAGES))
+        for check in data['checks'].values():
+            self.assertIn(check['status'], {'passed', 'not_run', 'failed', 'skipped'})
+            if check['status'] == 'not_run':
+                self.assertIsNone(check['duration_ms'])
+            else:
+                self.assertGreaterEqual(check['duration_ms'], 0)
+            self.assertEqual(bool(check['reason']), check['status'] in {'failed', 'skipped'})
+        return data
+
+    def test_report_binds_inputs_not_paths_times_or_output(self):
+        self.run.return_value.stdout += 'Bearer private-test C:\\Users\\private-test\n'
+        with patch.dict(os.environ, OPENAI_API_KEY='private-test'):
+            first = self.report('报告-private-test')
+        self.assertTrue(first['baseline_complete'])
+        self.assertEqual({check['status'] for check in first['checks'].values()}, {'passed'})
+        for name in verify.OFFLINE_CASES:
+            self.assertEqual(first['checks'][name]['duration_ms'], 3.141)
+        self.run.return_value.stdout = self.timings.replace('3141592', '1')
+        baseline = first['baseline_sha256']
+        self.assertEqual(baseline, self.report('new')['baseline_sha256'])
+        files = verify.read_product()
+        files['demo.html'] += b'\n'
+        with patch.object(verify, 'read_product', return_value=files):
+            self.assertNotEqual(baseline, self.report('changed')['baseline_sha256'])
+        self.assertFalse(list(self.folder.glob('.a23-report-*')))
+
+    def test_failed_preflight_reports_sanitized_partial_baseline_and_blocks_suite(self):
+        with patch.object(verify, 'read_product', side_effect=verify.Invalid('private-test /home/private-test')):
+            failed = self.report('source', failed=True)
+        self.assertFalse(failed['baseline_complete'])
+        self.assertEqual(failed['checks']['product']['status'], 'failed')
+        self.assertEqual(failed['checks']['readme']['status'], 'not_run')
+        with patch.object(verify, 'read_product', return_value={'README.md': b'private-test'}):
+            mismatch = self.report('mismatch', failed=True)
+        self.assertEqual(mismatch['checks']['readme']['status'], 'failed')
+        self.assertEqual(mismatch['checks']['suite']['status'], 'not_run')
+        self.run.assert_not_called()
+
+    def test_report_does_not_pass_skips_errors_warnings_partial_or_duplicate_timings(self):
+        secret = r'Traceback at C:\Users\private-test, OPENAI_API_KEY=private-test'
+        fail = self.timings.replace('passed', 'failed', 1)
+        skip = self.timings.replace('passed', 'skipped', 1)
+        with patch.object(verify, 'read_product', return_value=verify.read_product()):
+            for name, status, out, err in [
+                    ('failed', 1, fail, f'FAIL: test_private-test\n{secret}'),
+                    ('skipped', 0, skip, self.summary.replace('OK', 'OK (skipped=1)')),
+                    ('warning', 0, self.timings, f'ResourceWarning: {secret}\n{self.summary}'),
+                    ('missing', 0, '', self.summary),
+                    ('duplicate', 0, self.timings * 2, self.summary)]:
+                self.run.return_value = Mock(returncode=status, stdout=out, stderr=err)
+                with self.subTest(case=name):
+                    data = self.report(name, failed=True)
+                    self.assertTrue(data['baseline_complete'])
+                    self.assertEqual(data['checks']['suite']['status'], 'failed')
+                    if name in ('failed', 'skipped'):
+                        self.assertEqual(data['checks'][verify.OFFLINE_CASES[0]]['status'], name)
+            self.run.side_effect = verify.subprocess.TimeoutExpired('private-test', 120,
+                                                                  output=b'A23_CASE 0 passed 7000\r\n')
+            checks = self.report('timeout', failed=True)['checks']
+            self.assertIn('timeout', checks['suite']['reason'])
+            self.assertEqual(checks[verify.OFFLINE_CASES[0]]['status'], 'passed')
+            self.assertEqual(checks[verify.OFFLINE_CASES[1]]['status'], 'not_run')
+
+    def test_report_never_clobbers_or_leaves_partial_files(self):
+        target = self.folder / 'result.json'
+        target.write_bytes(b'preserve me')
+        for path in (target, self.folder / 'report.log', self.folder / 'aux.json', self.folder / 'x.local.json',
+                     self.folder / 'missing' / 'a.json', self.folder / 'report:alt.json'):
+            with self.subTest(path=path), self.assertRaises(verify.Invalid):
+                verify.main(['--offline', '--report-json', str(path)])
+        self.assertEqual(target.read_bytes(), b'preserve me')
+        with patch.object(Path, 'resolve', return_value=self.folder / 'linked'), self.assertRaises(verify.Invalid):
+            verify.main(['--offline', '--report-json', str(self.folder / 'aliased.json')])
+        self.run.assert_not_called()
+        new = self.folder / 'new.json'
+        with patch.object(verify.os, 'fsync', side_effect=OSError('private-test')), self.assertRaises(verify.Invalid):
+            verify.main(['--offline', '--report-json', str(new)])
+        self.assertFalse(new.exists())
+        with patch.object(verify.os, 'fsync', side_effect=lambda _: new.write_bytes(b'other writer')):
+            with self.assertRaises(verify.Invalid):
+                verify.main(['--offline', '--report-json', str(new)])
+        self.assertEqual(new.read_bytes(), b'other writer')
+        self.assertEqual(set(self.folder.iterdir()), {target, new})

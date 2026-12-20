@@ -53,12 +53,15 @@ def inputs(case):
     if case == "finance":
         return {"FIXTURE": finance_sheet(False), "SECOND": finance_sheet(True)}
     if case == "finance-audit":
+        from backend import finance
+
         data = json.loads(Path(__file__).with_name("finance_cases.json").read_text(encoding="utf-8"))["audit"]
         book = Workbook()
         book.active.append(data["columns"])
         for row in data["rows"]:
             book.active.append(row)
-        return {"FIXTURE": office_bytes(book), "AUDIT_RULE": json.dumps(data["rule"]).encode("ascii")}
+        return {"FIXTURE": office_bytes(book), "AUDIT_RULE": json.dumps(data["rule"]).encode("ascii"),
+                "AUDIT_ENGINE": finance.ENGINE_VERSION.encode("ascii")}
     if case == "finance-pages":
         # Three paid installments and one future balance span four server pages.
         book = Workbook()
@@ -105,21 +108,25 @@ def check_reports(files):
 
 def check_audits(files):
     """v1 uses its saved cutoff. The new v0 calculation includes the next day's receipt."""
+    from backend import finance
+
     if {path.name for path in files.values()} != {"installment-audit-v1.json", "installment-audit-v0.csv"}:
         raise RuntimeError("Audit downloads did not preserve their version labels")
     case = json.loads(Path(__file__).with_name("finance_cases.json").read_text(encoding="utf-8"))["audit"]
 
-    def digest(day):
-        rule = dict(case["rule"], tolerance=0, as_of=day)
+    def digest(rule):
         return hashlib.sha256(json.dumps(rule, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     expected = {k: v for k, v in case["expected"].items() if k not in ("view", "offset", "limit", "total")}
-    expected.update(source="snapshot", sha256=digest("2026-07-07"))
+    original = dict(case["rule"], tolerance=0)
+    current = dict(original, as_of="2026-07-08", grace_days=3, holidays=["2026-07-01"], workdays=["2026-07-05"])
+    tax = dict(type="tax", column="Tax", base="Base", rate="Rate", tolerance=0)
+    expected.update(source="snapshot", sha256=digest(original), engine_version=finance.ENGINE_VERSION,
+                    snapshot_engine_version="0.9.0")
     report = json.loads(files["json"].read_text(encoding="utf-8"))
     day = report["audit"]["snapshot_review_date"]
-    snapshot = dict(rules=[dict(case["rule"], tolerance=0)], review_date=day)
-    canonical = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
-    expected.update(snapshot_review_date=day, snapshot_sha256=hashlib.sha256(canonical).hexdigest())
+    snapshot = dict(rules=[original, tax], review_date=day, engine_version="0.9.0")
+    expected.update(snapshot_review_date=day, snapshot_sha256=digest(snapshot))
     expected.update(gross="110", paid="90", unpaid="10", overdue="10", allocations=case["allocations"])
     expected["entries"][0].update(allocated="50", balance="10")
     expected["entries"][3].update(gross="80", net="80")
@@ -129,7 +136,8 @@ def check_audits(files):
     with files["csv"].open(encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
     if ([row["record"] for row in rows] != ["summary"] + ["entry"] * 7 + ["allocation"] * 4 or
-            {(r["source"], r["as_of"], r["sha256"]) for r in rows} != {("current", "2026-07-08", digest("2026-07-08"))} or
+            {(r["source"], r["as_of"], r["sha256"]) for r in rows} != {("current", "2026-07-08", digest(current))} or
+            {r["engine_version"] for r in rows} != {finance.ENGINE_VERSION} or
             any((row["version"], row["draft"], row["currency"]) != ("0", "false", "CNY") for row in rows) or
             (rows[0]["paid"], rows[0]["unpaid"], rows[1]["deadline"]) != ("140", "0", "2026-07-07") or
             rows[6]["net"] != "'-20" or [r["amount"] for r in rows[-4:]] != ["30", "10", "60", "20"]):

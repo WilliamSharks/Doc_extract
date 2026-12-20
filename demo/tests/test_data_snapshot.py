@@ -18,7 +18,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from tests.isolated_runtime import TEST_ROOT, offline_network
-from backend import data_snapshot as snapshots, database, result_quality, result_revisions, snapshot_archive
+from backend import data_snapshot as snapshots, database, finance, result_quality, result_revisions, snapshot_archive
 from backend.learning.service import LearningService
 
 
@@ -401,7 +401,7 @@ class DataSnapshotTests(unittest.TestCase):
         self.writer.commit()
         source = create_engine('sqlite:///' + self.db.as_posix())
         self.addCleanup(source.dispose)
-        with Session(source) as db:
+        with Session(source) as db, patch.object(finance, 'ENGINE_VERSION', '0.9.0'):
             for version in (0, 1):
                 item = dict(task_id=task, version=version, confirmed=[0], finance_rules=[rule],
                             finance_review_date=f'2026-07-0{version + 1}')
@@ -416,6 +416,8 @@ class DataSnapshotTests(unittest.TestCase):
                     audit = dict(row=0, rule=0, version=version, source='snapshot')
                     details = result_quality.check(db, task, dict(version=2, audit=audit))['audit']
                     self.assertEqual((details['as_of'], details['paid']), (f'2026-07-0{version}', '50'))
+                    self.assertEqual((details['engine_version'], details['snapshot_engine_version']),
+                                     (finance.ENGINE_VERSION, '0.9.0'))
         finally:
             target.dispose()
         files = {entry['path']: self.restored / entry['path'] for entry in manifest['files']}

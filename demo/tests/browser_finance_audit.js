@@ -1,6 +1,12 @@
 // Reuse the exact rule and workbook rows from the backend and Node golden tests.
-const auditSet = {version:1, name:"Receipts", rules:[JSON.parse(atob("__AUDIT_RULE__"))]};
-const laterSet = {version:1, name:"Next day", rules:[{...auditSet.rules[0], as_of:"2026-07-08"}]};
+const auditRule = JSON.parse(atob("__AUDIT_RULE__"));
+const auditEngine = atob("__AUDIT_ENGINE__");
+const taxRule = {type:"tax",column:"Tax",base:"Base",rate:"Rate"};
+const auditSet = {version:1, name:"Receipts", rules:[auditRule, taxRule]};
+const laterSet = {version:1, name:"Next day", rules:[
+  {...auditRule, as_of:"2026-07-08", grace_days:3, holidays:["2026-07-01"], workdays:["2026-07-05"]},
+  {...taxRule, rounding:"HALF_EVEN", precision:{CNY:3}}
+]};
 localStorage.setItem("a23.business.rules.v1", JSON.stringify({sets:[auditSet,laterSet], active:auditSet}));
 
 async function financeAuditFlow(bytes) {
@@ -40,6 +46,7 @@ async function financeAuditFlow(bytes) {
   const fingerprint = () => $("#financeAuditFingerprint").textContent;
   const savedDigest = fingerprint();
   check(/^[a-f0-9]{64}$/.test(savedDigest), "audit-fingerprint");
+  check($("#financeAuditEngine").textContent.includes(auditEngine) && !visible($("#financeAuditCompare")), "audit-engine");
   check(amounts() === "100/20/80/100/20/20" && grid.querySelectorAll("tbody tr").length === 7 &&
     grid.textContent.includes("After review date") && $("#financeAuditSummary").textContent.includes("CNY"),
     "audit-summary");
@@ -99,16 +106,35 @@ async function financeAuditFlow(bytes) {
   select(source, "snapshot");
   await until("audit-v1-replay", () => visible($("#financeAuditResult")) && amounts() === "110/20/90/100/10/10");
   check(fingerprint() === savedDigest && $("#financeAuditSummary").textContent.includes("2026-07-07"), "audit-replayed");
+  check($("#financeAuditEngine").textContent.includes("Snapshot engine 0.9.0") &&
+    $("#financeAuditEngine").textContent.includes("Calculation engine " + auditEngine), "audit-engine-history");
+  accessible($("#financeAuditCompare"), "compare-rules");
+  click("#financeAuditCompare");
+  const differences = $("#financeAuditDifferences");
+  await until("audit-differences", () => visible(differences) && differences.querySelector("[data-change=precision]"));
+  for (const [key, before, after] of [
+    ["engine_version", "0.9.0", auditEngine], ["as_of", "2026-07-07", "2026-07-08"],
+    ["grace_days", "2", "3"], ["holidays", "2026-07-06", "2026-07-01"],
+    ["workdays", "2026-07-04", "2026-07-05"], ["rounding", "Half up", "Half even"],
+    ["precision", "Default precision", "CNY 3"]
+  ]) {
+    const tr = differences.querySelector('[data-change="' + key + '"]');
+    check(tr && tr.cells[1].textContent.endsWith(before) && tr.cells[2].textContent.endsWith(after), "audit-diff-" + key);
+  }
   click("#financeAuditSnapshot summary");
   check(visible($("#financeAuditDigest")) && /^[a-f0-9]{64}$/.test($("#financeAuditDigest").textContent) &&
     $("#financeAuditDigest").textContent !== savedDigest, "audit-full-fingerprint");
   language("zh", "文档智能提取", "开始提取");
+  check($("#financeAuditEngine").textContent.includes("快照引擎 0.9.0") &&
+    ["计算引擎","宽限天数","节假日","补班日","中点取偶","币种小数位","分期核对日"].every(t =>
+      differences.textContent.includes(t)), "audit-differences-zh");
   check($(versions).value === "1" && $("#financeAuditSummary").textContent.includes("数据版本 v1") &&
     $(source).value === "snapshot" && $("#financeAuditSummary").textContent.includes("当时规则快照") &&
     $("#financeAuditJson").textContent.includes("导出审计"), "audit-historical-language");
   click("#financeAuditJson");
   await waitDownload("json");
   select(versions, "0");
+  check(!visible(differences) && !differences.textContent && !visible($("#financeAuditCompare")), "audit-no-stale-diff");
   check($("#financeAuditCheck").disabled && $("#financeAuditSourceNote").textContent.includes("没有财务规则快照") &&
     !visible($("#financeAuditResult")) && !fingerprint(), "audit-no-fallback");
   language("en", "Smart Document Extraction", "Start extraction");

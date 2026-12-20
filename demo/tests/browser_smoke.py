@@ -139,7 +139,7 @@ def check_requests(case, responses, tasks, reads, protected):
         exact.update({'/results/duplicates/groups': 2, '/results/duplicates/detail': 1,
                       '/results/duplicates/decide': 0, '/results/duplicates/export': 0})
     if case == 'finance-audit':
-        exact.update({'/task/*/result/quality': 9, '/task/*/versions': 1})
+        exact.update({'/task/*/result/quality': 10, '/task/*/versions': 1})
     if case == 'template':
         exact.update({'/autofill/sheets': 1, '/autofill/preview': 3, '/autofill': 1, '/download/*': 1})
     if case in ('ime', 'dpi'):
@@ -282,7 +282,14 @@ def run_flow(binary, case, root, app):
                 message = dict(message, body=message['body'][cut:])
             await send(message)
 
-        await app(scope, receive, record)
+        if case == 'finance-audit' and path == '/results/revisions' and not responses[path, 200]:
+            # Simulate a previous engine on the first write only. All reads,
+            # comparisons and exports use the installed engine and real DB.
+            from backend import finance
+            with patch.object(finance, 'ENGINE_VERSION', '0.9.0'):
+                await app(scope, receive, record)
+        else:
+            await app(scope, receive, record)
         if path in ('/llm/parse', '/llm/parse/batch', '/batches/*/retry'):
             # FastAPI has sent the submission response and awaited all its
             # BackgroundTasks. Each sequential retry gets its own signal.

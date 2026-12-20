@@ -668,6 +668,14 @@
     #financeAuditScroll details { white-space: normal; max-width: 22rem; }
     #financeAuditScroll summary { white-space: nowrap; cursor: pointer; }
     #financeAuditScroll tr[data-selected] { background: #fff3da; box-shadow: inset 3px 0 #905500; }
+    #financeAuditCompareBox { margin: 10px 0; padding-top: 8px; border-top: 1px solid var(--line); }
+    #financeAuditDifferences { max-height: 38vh; overflow: auto; overflow-wrap: anywhere; }
+    #financeAuditDifferences table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+    #financeAuditDifferences :is(th, td) { text-align: start; vertical-align: top; padding: 7px; border-bottom: 1px solid var(--line); }
+    #financeAuditDifferences thead { position: sticky; top: 0; background: #e3eef8; }
+    @media (max-width: 580px) {
+      #financeAuditDifferences table { min-width: 420px; }
+    }
     #previewPanel.result-readonly > :not(.history-toolbar, #resultPagePanel, #revisionPanel, #duplicateGroupPanel, #financeAuditPanel),
     #previewPanel.result-readonly #revisionPanel > :not(#revisionDiffPanel, #revisionSaveLine, #revisionDraftStatus, #revisionDraftManage, #revisionMergePanel),
     #previewPanel.result-readonly:not(.page-editing) #revisionPanel > :not(#revisionDiffPanel),
@@ -3731,9 +3739,20 @@
               <p data-zh="按所选行的合同和币种核对。快照仅使用已保存数据及当时的核对日。行号从 1 开始，空缺或无法核实的金额显示为 —。">Checks use the selected row’s contract and currency. Replay uses saved data and the original review date. Rows start at 1. A dash marks missing or unverifiable amounts.</p>
               <div id="financeAuditVersionNote" role="status"></div>
               <div id="financeAuditSourceNote" role="status"></div>
+              <div id="financeAuditCompareBox" class="hidden">
+                <div class="quality-line">
+                  <button type="button" class="btn" id="financeAuditCompare" aria-controls="financeAuditComparison" aria-expanded="false" aria-describedby="financeAuditDisclosure" data-zh="对比财务规则">Compare financial rules</button>
+                  <span id="financeAuditDisclosure" data-zh="点击对比会将全部启用的财务规则发送至本服务，与所选版本的快照比较。不发送记录或草稿。">Comparing sends all active financial rules to this service to check against the selected snapshot. Rows and drafts stay out of the request.</span>
+                </div>
+                <div id="financeAuditComparison" class="hidden">
+                  <p id="financeAuditDiffStatus" role="status" aria-live="polite"></p>
+                  <div id="financeAuditDifferences" class="hidden" role="region" tabindex="0" aria-label="Financial rule changes" data-zh-aria-label="财务规则变更"></div>
+                </div>
+              </div>
               <div id="financeAuditStatus" role="status" aria-live="polite"></div>
               <div id="financeAuditResult" class="hidden">
                 <p id="financeAuditSummary"></p>
+                <p id="financeAuditEngine"></p>
                 <p><span data-zh="分期规则指纹（含核对日） · SHA256">Installment rule fingerprint including review date · SHA256</span> <code id="financeAuditFingerprint"></code></p>
                 <details id="financeAuditSnapshot" class="hidden">
                   <summary data-zh="完整财务规则快照指纹">Full financial snapshot fingerprint</summary>
@@ -12941,12 +12960,13 @@
         if (focus) returnFocus(opener,toggle);
       }
       function clear() {
+        closeComparison();
         state.request?.abort?.();
         state.request = state.data = state.basis = null;
         el("Result").classList.add("hidden");
         el("Totals").innerHTML = el("Scroll").innerHTML = "";
         el("Summary").textContent = el("Range").textContent = el("Basis").textContent = el("Fingerprint").textContent = "";
-        el("Digest").textContent = el("Date").textContent = "";
+        el("Digest").textContent = el("Date").textContent = el("Engine").textContent = "";
         el("Snapshot").open = false;
         ui.set(el("Status"),"");
         ui.set(el("Download"),"");
@@ -12960,9 +12980,132 @@
         el("Json").disabled = el("Csv").disabled = !!state.request || state.data?.paid == null;
       }
       const fingerprint = hash => typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash);
+      const engine = value => typeof value === "string" && /^\d{1,6}(?:\.\d{1,6}){2}$/.test(value);
+      const day = value => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
+      const recorded = value => value ?? pick("未记录","Not recorded");
+      function engines(data, replay) {
+        const active = pick("本次计算引擎 ","Calculation engine ") + data.engine_version;
+        if (!replay) return active;
+        const saved = data.snapshot_engine_version;
+        const details = pick("快照引擎 ","Snapshot engine ") + recorded(saved) + " · " + active;
+        if (saved === data.engine_version) return details;
+        return details + pick("。复现沿用历史规则，计算使用当前引擎。",
+          ". Replay uses the saved rules with the current engine.");
+      }
+      const diffFields = {
+        engine_version:["计算引擎","Calculation engine"], review_date:["默认核对日","Default review date"],
+        as_of:["分期核对日","Installment cutoff"], grace_days:["宽限天数","Grace period (days)"],
+        grace_mode:["计日方式","Day counting"], holidays:["节假日","Holidays"], workdays:["补班日","Make-up workdays"],
+        rounding:["舍入方式","Rounding"], precision:["币种小数位","Currency precision"],
+        allocation:["付款分摊","Payment allocation"], tolerance:["允许误差","Tolerance"],
+        bindings:["字段绑定","Column bindings"], rule:["规则","Rule"]
+      };
+      const diffTypes = {tax:["税额","Tax"],discount:["折扣","Discount"],refund:["退款","Refund"],installments:["分期","Installments"]};
+      function validChange(change) {
+        if (typeof change?.field !== "string" || !Object.hasOwn(diffFields,change.field)) return false;
+        const {field,type,before,after,snapshot_rule,current_rule} = change;
+        const index = n => n === null || (Number.isInteger(n) && n >= 0 && n < 32);
+        if (!index(snapshot_rule) || !index(current_rule) ||
+            (type !== null && (typeof type !== "string" || !Object.hasOwn(diffTypes,type)))) return false;
+        return [before,after].every(value => {
+          switch (field) {
+            case "engine_version": return value === null || engine(value);
+            case "review_date": case "as_of": return day(value);
+            case "grace_days": case "tolerance": return Number.isFinite(value);
+            case "grace_mode": return ["calendar","business"].includes(value);
+            case "allocation": return ["fifo","direct"].includes(value);
+            case "rounding": return ["HALF_EVEN","HALF_UP"].includes(value);
+            case "workdays": case "holidays": return Array.isArray(value) && value.length <= 366 && value.every(day);
+            case "precision": return value && typeof value === "object" && !Array.isArray(value) &&
+              Object.keys(value).length <= 32 && Object.entries(value).every(([k,v]) => /^[A-Z]{3}$/.test(k) &&
+                Number.isInteger(v) && v >= 0 && v <= 4);
+            case "bindings": return typeof value === "boolean";
+            case "rule": return value === true || value === null;
+          }
+        });
+      }
+      function diffValue(field,value) {
+        if (field === "engine_version") return recorded(value);
+        if (field === "bindings") return value ? pick("已变更","Changed") : pick("原绑定","Original bindings");
+        if (field === "rule") return value ? pick("已启用","Active") : "—";
+        if (field === "precision") {
+          return Object.entries(value).map(([k,v]) => k + " " + v).join(", ") || pick("默认精度","Default precision");
+        }
+        if (Array.isArray(value)) return value.join(", ") || pick("无","None");
+        const names = {HALF_EVEN:["中点取偶","Half even"],HALF_UP:["中点远离零","Half up"],
+          business:["工作日","Business days"],calendar:["自然日","Calendar days"],
+          fifo:["按到期日分摊","Earliest due first"],direct:["逐行核对","Check each row"]};
+        return Object.hasOwn(names,value) ? pick(...names[value]) : number(value);
+      }
+      function closeComparison() {
+        state.comparing?.abort?.();
+        state.comparing = state.diff = null;
+        el("Comparison").classList.add("hidden");
+        el("Compare").setAttribute("aria-expanded","false");
+        ui.set(el("Compare"),ui.msg("对比财务规则","Compare financial rules"));
+        ui.set(el("DiffStatus"),"");
+        el("Differences").innerHTML = "";
+        el("Differences").classList.add("hidden");
+      }
+      function renderComparison(diff) {
+        const title = pick("已保存 v","Saved v") + diff.version;
+        const summary = title + " · " + engines(diff,true) + " · ";
+        el("DiffStatus").textContent = summary + (diff.changes.length ?
+          pick("变更 " + diff.changes.length + " 项",ui.count(diff.changes.length,"change")) :
+          pick("未发现差异。","No differences found."));
+        if (!diff.changes.length) return;
+        const rows = diff.changes.map(change => {
+          const {type,field,before,after,snapshot_rule,current_rule} = change;
+          const name = type ? pick(...diffTypes[type]) + " · " : "";
+          const cell = (index,value) => "<td>" + (index == null ? "" : "#" + (index + 1) + " · ") +
+            escapeHtml(diffValue(field,value)) + "</td>";
+          return '<tr data-change="' + field + '"><th scope="row">' + name + pick(...diffFields[field]) + "</th>" +
+            cell(snapshot_rule,before) + cell(current_rule,after) + "</tr>";
+        });
+        const headers = [pick("核对项","Setting"),title,pick("当前规则","Current rules")];
+        el("Differences").innerHTML = "<table><thead><tr>" +
+          headers.map(label => '<th scope="col">' + label + "</th>").join("") +
+          "</tr></thead><tbody>" + rows.join("") + "</tbody></table>";
+        el("Differences").classList.remove("hidden");
+      }
+      async function compare() {
+        const s = state;
+        if (!s) return;
+        if (el("Compare").getAttribute("aria-expanded") === "true") return closeComparison();
+        const version = s.selected ?? s.file.version, snapshot = s.snapshots.get(version);
+        if (!snapshot || snapshot.damaged) return;
+        const request = s.comparing = controller();
+        const current = () => active(s) && s.comparing === request;
+        el("Comparison").classList.remove("hidden");
+        el("Compare").setAttribute("aria-expanded","true");
+        ui.set(el("Compare"),ui.msg("收起规则对比","Close comparison"));
+        ui.set(el("DiffStatus"),ui.msg("正在对比财务规则…","Comparing financial rules…"));
+        try {
+          // This explicit comparison is independent of the ledger, its drafts and export request.
+          const rules = activeBusinessRules().filter(r => businessRules.operands[r.type]);
+          const diff = await apiJson(endpoint(s) + "/result/quality",{
+            method:"POST",cache:"no-store",signal:request.signal,headers:{"Content-Type":"application/json"},
+            body:JSON.stringify({version:s.file.version,compare_finance:{version,rules}})
+          });
+          if (!current()) return;
+          if (diff?.version !== version || diff.snapshot_sha256 !== snapshot.sha256 ||
+              diff.snapshot_review_date !== snapshot.review_date || !day(diff.review_date) ||
+              !engine(diff.engine_version) || (diff.snapshot_engine_version ?? null) !== (snapshot.engine_version ?? null) ||
+              !Array.isArray(diff.changes) || diff.changes.length > 512 || !diff.changes.every(validChange)) {
+            throw ui.error("无法核对规则快照，请重新打开明细。","Could not verify the snapshot. Reopen the breakdown.");
+          }
+          renderComparison(diff);
+          s.diff = diff;
+        } catch (error) {
+          if (current()) ui.set(el("DiffStatus"),ui.failure("财务规则对比失败","Could not compare financial rules",error));
+        } finally {
+          if (current()) s.comparing = null;
+        }
+      }
       function ruleOptions() {
         const s = state, snapshot = s.snapshots.get(s.selected ?? s.file.version);
         const replay = s.source === "snapshot";
+        el("CompareBox").classList.toggle("hidden",!snapshot || !!snapshot.damaged);
         s.choices = replay ? snapshot?.rules || [] : s.rules;
         el("Source").value = s.source;
         el("Rule").innerHTML = s.choices.map((r,i) => '<option value="' + i + '">' + (i+1) + " · " +
@@ -13018,7 +13161,8 @@
           for (const {version,finance} of data.versions) {
             if (!finance) continue;
             if (!Array.isArray(finance.rules) || (finance.damaged ? finance.rules.length :
-                !fingerprint(finance.sha256) || typeof finance.review_date !== "string" ||
+                !fingerprint(finance.sha256) || !day(finance.review_date) ||
+                (finance.engine_version != null && !engine(finance.engine_version)) ||
                 finance.rules.some(r => !Number.isSafeInteger(r?.rule) || r.rule < 0 ||
                   !fingerprint(r.sha256) || ![r.column,r.contract,r.payment,r.as_of].every(v => typeof v === "string")))) {
               throw ui.error("版本列表无效，请重试。","Invalid version list. Try again.");
@@ -13052,25 +13196,25 @@
         const a = response?.audit;
         const amount = v => v === null || (typeof v === "string" && v.length <= 4096 &&
           /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(v));
-        const date = v => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v);
-        const dates = list => Array.isArray(list) && list.length <= 366 && list.every(date);
+        const dates = list => Array.isArray(list) && list.length <= 366 && list.every(day);
         const row = i => Number.isSafeInteger(i) && i >= 0 && i < count;
         const valid = x => a.view === "allocations" ?
           row(x?.payment_row) && row(x.plan_row) && amount(x.amount) && x.amount !== null :
           row(x?.row) && typeof x.included === "boolean" &&
           ["gross","refund","net","planned","allocated","balance"].every(key => amount(x[key])) &&
-          ["date","due_date","deadline"].every(key => x[key] === null || date(x[key])) &&
+          ["date","due_date","deadline"].every(key => x[key] === null || day(x[key])) &&
           dates(x.holidays) && dates(x.workdays);
         if (!a || response.version !== (query.audit.version ?? query.version) ||
             !Number.isSafeInteger(count) || !row(a.row) || a.rule !== query.audit.rule || a.row !== query.audit.row ||
-            a.source !== query.audit.source || !fingerprint(a.sha256) ||
+            a.source !== query.audit.source || !fingerprint(a.sha256) || !engine(a.engine_version) ||
             (a.source === "snapshot" && (a.sha256 !== rule.sha256 || a.as_of !== rule.as_of ||
-              a.snapshot_sha256 !== snapshot?.sha256 || !date(a.snapshot_review_date) ||
+              (a.snapshot_engine_version ?? null) !== (snapshot?.engine_version ?? null) ||
+              a.snapshot_sha256 !== snapshot?.sha256 || !day(a.snapshot_review_date) ||
               a.snapshot_review_date !== snapshot?.review_date)) ||
             a.view !== query.audit.view || a.offset !== query.offset || a.limit !== limit ||
             !Number.isSafeInteger(a.total) || a.total < 0 || !Array.isArray(a.entries) ||
             a.entries.length !== Math.max(0,Math.min(limit,a.total - a.offset)) ||
-            (a.currency != null && typeof a.currency !== "string") || !date(a.as_of) ||
+            (a.currency != null && typeof a.currency !== "string") || !day(a.as_of) ||
             !["fifo","direct"].includes(a.allocation) || !["business","calendar"].includes(a.grace_mode) ||
             !Number.isInteger(a.grace_days) || a.grace_days < 0 || a.grace_days > 365 ||
             (a.reason !== null && !businessRules.explanation(a.reason)) ||
@@ -13107,6 +13251,7 @@
       }
       function render() {
         versions();
+        if (state?.diff) renderComparison(state.diff);
         const a = state?.data;
         if (!a) return;
         const allocations = a.view === "allocations", fifo = a.allocation === "fifo";
@@ -13122,6 +13267,7 @@
           state.edited ? pick("含未保存修改","Includes unsaved edits") : ""
         ].filter(Boolean).join(" · ");
         el("Fingerprint").textContent = a.sha256;
+        el("Engine").textContent = engines(a,a.source === "snapshot");
         el("Snapshot").classList.toggle("hidden",a.source !== "snapshot");
         el("Digest").textContent = a.snapshot_sha256 || "";
         el("Date").textContent = a.snapshot_review_date || "";
@@ -13252,6 +13398,7 @@
         void loadVersions(state);
       }
       el("Close").addEventListener("click",() => close(true));
+      el("Compare").addEventListener("click",compare);
       el("Json").addEventListener("click",() => download("json"));
       el("Csv").addEventListener("click",() => download("csv"));
       el("File").addEventListener("change",() => {

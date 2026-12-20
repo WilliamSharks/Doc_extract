@@ -229,12 +229,17 @@ def _finance_summaries(db, task_id, entries):
         choices = [dict(rule=i, column=r['column'], contract=r['contract'], payment=r['payment'],
                         as_of=r['as_of'], sha256=finance.rule_sha256(r))
                    for i, r in enumerate(snapshot['rules']) if r['type'] == 'installments']
-        by_version[version]['finance'] = dict(sha256=digest, rules=choices, review_date=snapshot['review_date'])
+        by_version[version]['finance'] = dict(sha256=digest, rules=choices, review_date=snapshot['review_date'],
+                                              engine_version=snapshot.get('engine_version'))
+
+
+def retained_versions(task_id):
+    return select(History.version).where(History.task_id == task_id).order_by(
+        History.version.desc()).limit(history_limit())
 
 
 def _record(db, task_id, version, crc):
-    retained = select(History.version).where(History.task_id == task_id).order_by(
-        History.version.desc()).limit(history_limit())
+    retained = retained_versions(task_id)
     blob = db.scalar(select(History.snapshot).where(History.task_id == task_id,
                                                    History.version == version, History.version.in_(retained)))
     if blob is None:

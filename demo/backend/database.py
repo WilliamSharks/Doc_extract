@@ -89,7 +89,10 @@ class ResultRevisionHistory(Base):
 
 
 class FinanceRuleSnapshot(Base):
-    """Validated financial definitions frozen at a revision, separate from result and review data."""
+    """Canonical rules_json includes engine_version for new snapshots, covered by sha256.
+
+    Existing unversioned rows retain their original JSON and digest without a backfill.
+    """
     __tablename__ = "revision_finance_rules"
 
     task_id = Column(String, primary_key=True)

@@ -9,6 +9,11 @@ import re
 import unicodedata
 
 
+# Increment when a change can alter the outcome for the same ledger and rules.
+# This identifies the installed calculations, independent of the product version.
+ENGINE_VERSION = '1.0.0'
+
+
 AMOUNT = re.compile(
     r'金额|价款|总额|价格|单价|总价|价税合计|合计金额|税额|'
     r'合同总额|退款后净额|折后净额|(?:折前|折后|折扣|折让|退款)额|'
@@ -33,6 +38,75 @@ def rule_json(value):
 
 def rule_sha256(value):
     return hashlib.sha256(rule_json(value).encode('utf-8')).hexdigest()
+
+
+def _bindings(rule):
+    kind = rule['type']
+    optional = SCHEDULE_FIELDS if kind == 'installments' else ()
+    return (kind, rule['column'], *(rule.get(k) for k in (*OPERANDS[kind], *optional)))
+
+
+def _matched_rules(saved, current):
+    """Match at most 32 normalized rules per side. Never guess between ambiguous candidates."""
+    remaining = set(range(len(current)))
+    matches = {}
+    # Reordering and repeated rules with the same effective date do not change the computation.
+    for i, rule in enumerate(saved):
+        for j, other in enumerate(current):
+            if j in remaining and rule == other:
+                matches[i] = j
+                remaining.remove(j)
+                break
+    # Prefer unchanged input bindings. Only use a target alone when it is unique on both sides.
+    for key in (_bindings, lambda r: (r['type'], r['column'])):
+        left = {}
+        right = {}
+        for i, rule in enumerate(saved):
+            if i not in matches:
+                left.setdefault(key(rule), []).append(i)
+        for j in remaining:
+            right.setdefault(key(current[j]), []).append(j)
+        for identity, indices in left.items():
+            candidates = right.get(identity, ())
+            if len(indices) == len(candidates) == 1:
+                matches[indices[0]] = candidates[0]
+                remaining.remove(candidates[0])
+    for i in range(len(saved)):
+        yield i, matches.get(i)
+    for j in sorted(remaining):
+        yield None, j
+
+
+def rule_changes(snapshot, current, review_date):
+    """Compare validated effective settings only. Never expose ledger values or arbitrary column names."""
+    result = []
+
+    def record(field, before, after, kind=None, old=None, new=None):
+        if before != after:
+            result.append(dict(field=field, type=kind, snapshot_rule=old, current_rule=new, before=before, after=after))
+
+    record('engine_version', snapshot.get('engine_version'), ENGINE_VERSION)
+    record('review_date', snapshot['review_date'], review_date)
+    saved = snapshot['rules']
+    for i, j in _matched_rules(saved, current):
+        if i is None:
+            record('rule', None, True, current[j]['type'], i, j)
+            continue
+        if j is None:
+            record('rule', True, None, saved[i]['type'], i, j)
+            continue
+        left, right = saved[i], current[j]
+        kind = left['type']
+        if _bindings(left) != _bindings(right):
+            record('bindings', False, True, kind, i, j)
+        defaults = {'tolerance': 0}
+        if kind == 'installments':
+            defaults.update(as_of=None, grace_days=0, grace_mode='calendar', holidays=[], workdays=[], allocation='direct')
+        elif kind in ('tax', 'discount'):
+            defaults.update(rounding='HALF_UP', precision={})
+        for field, default in defaults.items():
+            record(field, left.get(field, default), right.get(field, default), kind, i, j)
+    return result
 
 
 def label(name):

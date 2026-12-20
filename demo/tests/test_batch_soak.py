@@ -2,6 +2,7 @@
 
 Run 'python -B -W default -m tests.test_batch_soak -v' to see the samples.
 Append '--long' for twelve measured rounds, or '--rounds N' for 3 to 100.
+Use '--mixed --rounds 12' or '--mixed --minutes 60' for the mixed workload.
 """
 import argparse
 from collections import OrderedDict
@@ -9,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, redirect_stderr
 import gc
 from io import BytesIO, FileIO, StringIO
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -18,6 +20,7 @@ import tempfile
 import threading
 import time
 import tracemalloc
+from typing import NamedTuple
 import unittest
 from unittest.mock import patch
 
@@ -29,7 +32,6 @@ from backend import quality_index, storage_cleanup
 
 
 _MIB = 1024 * 1024
-_ROUNDS = 3
 _BATCHES = 2
 _HISTORY_LIMIT = 100
 _RSS_BUDGET = 32 * _MIB
@@ -41,20 +43,44 @@ _RECLAIM_FIXTURE = 128 * 1024
 _DB_BYTES_PER_BATCH = 96 * 1024
 
 
+class SoakPlan(NamedTuple):
+    rounds: int = 3
+    minutes: int = 0
+    mixed: bool = False
+
+    def pending(self, measured, elapsed):
+        # Always run three measured cycles, never interrupt a transaction for time.
+        return measured < self.rounds or elapsed < self.minutes * 60
+
+
+_PLAN = SoakPlan()
+
+
 def soak_options(argv):
     """Consume only the soak switches. Preserve unittest selectors and flags."""
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--mixed", action="store_true")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--long", action="store_true")
     group.add_argument("--rounds", action="append", metavar="N")
+    group.add_argument("--minutes", action="append", metavar="N")
     options, rest = parser.parse_known_args(argv)
-    if not options.rounds:
-        return (12 if options.long else 3), rest
-    raw = options.rounds[0]
-    if (len(options.rounds) != 1 or len(raw) > 3 or not raw.isascii()
-            or not raw.isdecimal() or raw.startswith("0") or not 3 <= int(raw) <= 100):
-        parser.error("supply --rounds once with an integer from 3 to 100")
-    return int(raw), rest
+
+    def count(values, flag, low, high):
+        raw = values[0]
+        if (len(values) != 1 or len(raw) > 3 or not raw.isascii()
+                or not raw.isdecimal() or raw.startswith("0") or not low <= int(raw) <= high):
+            parser.error(f"supply {flag} once with an integer from {low} to {high}")
+        return int(raw)
+
+    if options.minutes:
+        if not options.mixed:
+            parser.error("--minutes requires --mixed")
+        return SoakPlan(minutes=count(options.minutes, "--minutes", 1, 60), mixed=True), rest
+    rounds = 12 if options.long or options.mixed else 3
+    if options.rounds:
+        rounds = count(options.rounds, "--rounds", 3, 100)
+    return SoakPlan(rounds=rounds, mixed=options.mixed), rest
 
 
 def process_probe(platform=sys.platform):
@@ -128,13 +154,29 @@ class ProcessProbeTests(unittest.TestCase):
                 self.assertEqual(open_files(root), {(fd, info.st_dev, info.st_ino)})
 
     def test_soak_rounds_are_explicit_bounded_and_do_not_consume_unittest_flags(self):
-        self.assertEqual(soak_options(["-v"]), (3, ["-v"]))
-        self.assertEqual(soak_options(["--long", "-q"]), (12, ["-q"]))
-        self.assertEqual(soak_options(["--rounds=3"]), (3, []))
-        self.assertEqual(soak_options(["--rounds", "100"]), (100, []))
-        self.assertEqual(soak_options(["-v", "--rounds", "50", "BatchSoakTests"]), (50, ["-v", "BatchSoakTests"]))
+        self.assertEqual(soak_options(["-v"]), (SoakPlan(3), ["-v"]))
+        self.assertEqual(soak_options(["--long", "-q"]), (SoakPlan(12), ["-q"]))
+        self.assertEqual(soak_options(["--rounds=3"]), (SoakPlan(3), []))
+        self.assertEqual(soak_options(["--rounds", "100"]), (SoakPlan(100), []))
+        args = ["-v", "--rounds", "50", "BatchSoakTests"]
+        self.assertEqual(soak_options(args), (SoakPlan(50), ["-v", "BatchSoakTests"]))
         for args in ("--rounds", "--rounds 2", "--rounds=-1", "--rounds 101", "--rounds 3.5",
                      "--rounds 50 --long", "--rounds 10 --rounds 20", "--rounds 0", "--rounds no"):
+            with self.subTest(args=args), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as err:
+                soak_options(args.split())
+            self.assertEqual(err.exception.code, 2)
+
+    def test_mixed_duration_is_opt_in_and_checked_after_completed_rounds(self):
+        self.assertEqual(soak_options(["--mixed"]), (SoakPlan(12, mixed=True), []))
+        plan, flags = soak_options(["--mixed", "--rounds", "8", "-v"])
+        self.assertEqual((plan, flags), (SoakPlan(8, mixed=True), ["-v"]))
+        self.assertFalse(plan.pending(8, 0))
+        plan, _ = soak_options(["--mixed", "--minutes=60"])
+        self.assertTrue(plan.pending(2, 3601))
+        self.assertTrue(plan.pending(101, 3599))
+        self.assertFalse(plan.pending(101, 3600))
+        for args in ("--minutes 1", "--mixed --minutes 0", "--mixed --minutes 61", "--mixed --minutes 1 --long",
+                     "--mixed --minutes 2 --rounds 5", "--mixed --minutes 1 --minutes 2"):
             with self.subTest(args=args), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as err:
                 soak_options(args.split())
             self.assertEqual(err.exception.code, 2)
@@ -252,6 +294,19 @@ class BatchSoakTests(unittest.TestCase):
         self.calls.append("unexpected")
         self.fail("Native Excel parsing should not request a model")
 
+    def mixed_model(self, request):
+        self.assertEqual((request.url.host, request.url.path), ("127.0.0.1", "/v1/chat/completions"))
+        prompt = json.loads(request.content)["messages"][-1]["content"]
+        if "Paper: A001 12 and P002 0" in prompt:
+            self.calls.append("pdf")
+            rows = [{"ID": "A001", "Amount": 12}, {"ID": "P002", "Amount": 0}]
+        else:
+            self.assertIn("A001 | 10", prompt)
+            self.assertIn("W002 | 8", prompt)
+            self.calls.append("docx")
+            rows = [{"ID": "A001", "Amount": 10}, {"ID": "W002", "Amount": 8}]
+        return acceptance.OfflineAcceptanceTests.model_response(rows)
+
     def review(self, task, value):
         result = f"/task/{task}/result"
         query = dict(version=0, code="amount", offset=1, limit=1)
@@ -270,9 +325,9 @@ class BatchSoakTests(unittest.TestCase):
         pending = self.api(result + "/quality", json=dict(query, version=3, offset=0))
         self.assertEqual((pending["total"], pending["rows"][0]["row"]), (1, 2))
 
-    def duplicates(self, task, peer):
+    def duplicates(self, task, peer, version=3):
         prefix = "/results/duplicates/"
-        criteria = dict(fields=["ID"], items=[dict(task_id=task, version=3), dict(task_id=peer, version=0)])
+        criteria = dict(fields=["ID"], items=[dict(task_id=task, version=version), dict(task_id=peer, version=0)])
         groups = self.api(prefix + "groups", json=criteria)
         self.assertEqual((groups["total"], groups["rows"], groups["revision"]), (1, 2, 0))
         scope = dict(criteria, snapshot=groups["snapshot"])
@@ -300,16 +355,16 @@ class BatchSoakTests(unittest.TestCase):
         self.assertEqual(rows[13][:2], ("K12", value))
         self.assertEqual(rows[-1][:2], ("K12", "7"))
 
-    def maintain(self):
+    def maintain(self, expected=_BATCHES):
         outputs = list(self.history.glob("Batch_Export_*.xlsx"))
-        self.assertEqual(len(outputs), _BATCHES)
+        self.assertEqual(len(outputs), expected)
         old = time.time() - 45 * 86400
         for path in outputs:
             os.utime(path, (old, old))
         preview = self.api("/storage/preview")
         self.assertCountEqual([f["name"] for f in preview["candidates"]], [p.name for p in outputs])
         result = self.api("/storage/cleanup", json={"token": preview["token"]})
-        self.assertEqual((result["deleted"], result["failed"]), (_BATCHES, 0))
+        self.assertEqual((result["deleted"], result["failed"]), (expected, 0))
         # Exercise real reclamation every round without deleting retained
         # business records. Only the isolated test DB contains this table.
         with closing(sqlite3.connect(self.db_path, timeout=0)) as db:
@@ -340,7 +395,7 @@ class BatchSoakTests(unittest.TestCase):
         self.assertEqual((audit["action"], audit["bytes"], audit["failed"]), ("vacuum", before - after, 0))
         return before, after, wal_bytes, shm_bytes
 
-    def verify_idle(self, count):
+    def verify_idle(self, count, files_per_batch=2):
         # Do not dispose the pool, clear caches, or restart the service between rounds.
         # Request-scoped dependency cleanup can follow the last response byte.
         deadline = time.monotonic() + 3
@@ -361,19 +416,137 @@ class BatchSoakTests(unittest.TestCase):
             self.assertEqual(visible, min(count, _HISTORY_LIMIT))
             self.assertEqual(db.execute("SELECT count(*) FROM result_revisions").fetchone(), (count,))
             self.assertEqual(db.execute("SELECT count(*) FROM duplicate_reviews").fetchone(), (count,))
+            if files_per_batch == 3:
+                self.assertEqual(db.execute("SELECT count(*) FROM revision_finance_rules").fetchone(), (3 * count,))
             # Do not intern every filename again via pathlib on every sample.
             # The probe itself would grow CPython's global string table.
             sources = {p for p, in db.execute("SELECT file_path FROM parse_tasks")}
-        self.assertEqual(len(sources), count * 2)
+        self.assertEqual(len(sources), count * files_per_batch)
         # Referenced uploads, the SQLite files and the reusable empty spool
         # directory are persistent state. No output or working file may remain.
         spool = self.history / ".a23-temp"
-        leftovers = [p for directory in (self.scratch, spool) for p in directory.iterdir()]
+        leftovers = list(self.scratch.iterdir())
+        if spool.exists():
+            leftovers.extend(spool.iterdir())
         self.assertEqual(leftovers, [])
         entries = {os.path.join(self.history, name) for name in os.listdir(self.history)}
-        self.assertEqual(entries, sources | {str(spool)})
+        self.assertEqual(entries, sources | ({str(spool)} if spool.exists() else set()))
         self.assertEqual(open_files(self.root) - self.initial_handles, set())
         return len(leftovers)
+
+    def mixed_batch(self, files, rule):
+        batch = self.api("/llm/parse/batch", files=files)["batch_id"]
+        jobs = self.settle("/batches/" + batch)["tasks"]
+        self.assertEqual([job["status"] for job in jobs], ["parsed"] * 3, jobs)
+        self.assertCountEqual(self.calls, ["pdf", "docx"])
+        self.calls.clear()
+        ledger, word, pdf = (job["task_id"] for job in jobs)
+        path = f"/task/{ledger}/result/quality"
+        issues = self.api(path, json=dict(version=0, code="business", rules=[rule]))
+        self.assertEqual([r["row"] for r in issues["rows"]], [0])
+        for version, amount in enumerate((80, 90)):
+            item = dict(task_id=ledger, version=version, changes=[dict(row=3, field="Paid", value=amount)],
+                        confirmed=[0], finance_rules=[rule], finance_review_date=rule["as_of"])
+            self.api("/results/revisions", json={"items": [item]})
+        self.api("/results/rollback", json={"items": [dict(task_id=ledger, version=2, target_version=1)]})
+        audit = dict(row=0, rule=0, version=3, source="snapshot", format="json")
+        report = self.api(path, json=dict(version=3, audit=audit))["audit"]
+        self.assertEqual((report["currency"], report["paid"], report["refund"], report["overdue"]),
+                         ("CNY", "90", "20", "10"))
+        self.duplicates(word, pdf, version=0)
+        response = self.client.get("/export/excel/batch", params={"task_ids": ",".join([ledger, word, pdf])})
+        response.raise_for_status()
+        with BytesIO(response.content) as stream, closing(load_workbook(stream, read_only=True)) as book:
+            rows = list(book.active.values)
+        self.assertEqual(len(rows), 13)
+        self.assertEqual(rows[4][rows[0].index("Paid")], 80)
+        self.assertEqual([r[rows[0].index("ID")] for r in rows[-4:]], ["A001", "W002", "A001", "P002"])
+
+    def test_mixed_batch_and_concurrent_segments(self):
+        from backend.embedded import excel_backend as excel
+        from tests.test_business_benchmark import word_table
+        from tests.test_business_scale import OffsetCacheProbe, ProcessWindow, checked_segment, complex_trace_books
+
+        self.model = self.mixed_model
+        self.api("/llm/config/save", json={"provider": "lmstudio", "model": "fixture",
+                                           "base_url": "http://127.0.0.1:1234/v1"})
+        case = json.loads(Path(__file__).with_name("finance_cases.json").read_text(encoding="utf-8"))["audit"]
+        book = Workbook()
+        for row in [case["columns"], *case["rows"]]:
+            book.active.append(row)
+        contract = word_table([("ID", "Amount"), ("A001", "10"), ("W002", "8")])
+        files = [("files", ("分期.xlsx", acceptance.office_bytes(book))), ("files", ("合同.docx", contract)),
+                 ("files", ("发票.pdf", acceptance.source_pdf()))]
+        cache = OffsetCacheProbe()
+        self.enterContext(patch.object(excel.excel_segments, "_cache", cache))
+        folder = self.root / "trace"
+        folder.mkdir()
+        books, sheets, rows, workers = (10, 4, 2048, 8) if _PLAN.mixed else (2, 2, 160, 2)
+        if not _PLAN.mixed:
+            self.enterContext(patch.object(excel.excel_segments, "_BUILD_FROM", 128))
+        paths = [folder / f"账本-{i}.xlsx" for i in range(books)]
+        complex_trace_books(paths, sheets, rows)
+        readers = self.enterContext(ThreadPoolExecutor(max_workers=workers))
+
+        def cycle(index):
+            before = cache.writes
+            # Run real segmented reads during HTTP processing, then join
+            # them before testing exclusive maintenance and idle resources.
+            windows = [readers.submit(checked_segment, self, excel, paths, rows, 16, slot, index)
+                       for slot in range(books * sheets)]
+            self.mixed_batch(files, case["rule"])
+            for window in windows:
+                window.result(timeout=30)
+            self.assertEqual(len(cache), min(books * sheets, 32))
+            self.assertEqual(cache.peak, len(cache))
+            self.assertGreaterEqual(cache.writes - before, books * sheets - (32 if index else 0))
+            self.assertEqual(set(folder.iterdir()), set(paths))
+            disk = self.maintain(expected=1)
+            return disk, self.verify_idle(index + 1, files_per_batch=3)
+
+        warm, _ = cycle(0)
+        if not _PLAN.mixed:
+            return
+        gc.collect()
+        monitor = ProcessWindow()
+        rss, handles = ([value] for value in monitor.baseline)
+        threads = [threading.active_count()]
+        print("Mixed warm-up RSS/handles", monitor.baseline, "SQLite bytes before/after/WAL/SHM", warm, flush=True)
+        start = time.monotonic()
+        measured = 0
+        sampler = self.pool.submit(monitor.poll)
+        try:
+            while _PLAN.pending(measured, time.monotonic() - start):
+                measured += 1
+                disk, leftovers = cycle(measured)
+                gc.collect()
+                with monitor.lock:
+                    current = monitor.probe()
+                rss.append(current[0])
+                handles.append(current[1])
+                threads.append(threading.active_count())
+                print("Mixed", measured, "elapsed s", round(time.monotonic() - start, 3),
+                      "RSS/handles", current, "threads", threads[-1], "SQLite bytes before/after/WAL/SHM", disk,
+                      "temporary entries", leftovers, flush=True)
+                # Count retained source and revision growth separately from the 128 KiB churn fixture.
+                self.assertLessEqual(disk[1] + disk[3] - warm[1] - warm[3], measured * 2 * _DB_BYTES_PER_BATCH)
+                if None not in rss:
+                    self.assertFalse(excessive_growth(rss, _RSS_BUDGET, _RSS_STEP), rss)
+                if None not in handles:
+                    self.assertFalse(excessive_growth(handles, _HANDLE_BUDGET, 1, threads), handles)
+        finally:
+            monitor.stop.set()
+            sampler.result(timeout=5)
+        print("Mixed measured rounds", measured, "samples", monitor.samples, "peak RSS/handles", monitor.peak,
+              "peak cached sheets", cache.peak)
+        self.assertGreater(monitor.samples, measured)
+        if sys.platform == "win32":
+            self.assertNotIn(None, rss)
+            self.assertNotIn(None, handles)
+        if None not in rss:
+            self.assertLess(monitor.peak[0] - rss[0], 96 * _MIB)
+        if None not in handles:
+            self.assertLessEqual(monitor.peak[1] - handles[0], 80)
 
     def test_repeated_batches_in_one_server(self):
         probe = process_probe()
@@ -389,7 +562,7 @@ class BatchSoakTests(unittest.TestCase):
             self.addCleanup(tracemalloc.stop)
         samples, peaks, native, threads = [], [], [], []
         disk, temporary = [], []
-        for index in range(_ROUNDS + 1):
+        for index in range(_PLAN.rounds + 1):
             if own_trace:
                 tracemalloc.reset_peak()
                 start = tracemalloc.get_traced_memory()[0]
@@ -440,5 +613,6 @@ class BatchSoakTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    _ROUNDS, remaining = soak_options(sys.argv[1:])
-    unittest.main(argv=[sys.argv[0], *remaining])
+    _PLAN, remaining = soak_options(sys.argv[1:])
+    target = "BatchSoakTests.test_mixed_batch_and_concurrent_segments" if _PLAN.mixed else None
+    unittest.main(argv=[sys.argv[0], *remaining], defaultTest=target)

@@ -22,7 +22,8 @@ from backend.storage_errors import storage_error
 _INVALID = 'Invalid result quality request.'
 _FAILED = 'Could not check result quality. Try again later.'
 _CODES = quality_index.CODES
-_KEYS = {'version', 'offset', 'limit', 'pending_only', 'code', 'changes', 'review_delta', 'rules_key', 'rules', 'audit'}
+_KEYS = {'version', 'offset', 'limit', 'pending_only', 'code', 'changes', 'review_delta', 'rules_key', 'rules', 'audit',
+         'compare_finance'}
 _MAX_ISSUES = quality_index.MAX_ISSUES
 
 
@@ -62,6 +63,12 @@ def _parameters(task_id, payload):
         if exc.detail == revisions._INVALID:
             raise HTTPException(400, _INVALID) from None
         raise
+    if 'compare_finance' in payload:
+        compare = payload['compare_finance']
+        if (payload.keys() != {'version', 'compare_finance'} or not isinstance(compare, dict)
+                or compare.keys() != {'version', 'rules'} or type(compare['version']) is not int
+                or not 0 <= compare['version'] < 2**63):
+            raise HTTPException(400, _INVALID)
     rules = quality_rules.compile_rules(payload.get('rules', []))
     if 'audit' in payload:
         audit = payload['audit']
@@ -344,6 +351,30 @@ def _cache_key(connection, item, rules):
     return 'quality', stamp, hashlib.sha256(data.encode()).digest()
 
 
+def _snapshot(db, task_id, version):
+    snapshot = revision_history.finance_snapshot(db, task_id, version)
+    if snapshot is None:
+        raise HTTPException(409, 'This version has no financial rule snapshot. Select current rules to recalculate.')
+    return snapshot
+
+
+def _compare_finance(db, item, compare):
+    """Compare two sets of rules without scanning any ledger or loading historical result blobs."""
+    day = quality_rules.date.today().isoformat()
+    active = quality_rules.freeze_finance(compare['rules'], day)
+    task_id = item['task_id']
+    version = compare['version']
+    head = revision_history._task(db, task_id).version or 0
+    if head != item['version']:
+        raise HTTPException(409, result_pages._STALE)
+    if version not in (0, head) and version not in db.scalars(revision_history.retained_versions(task_id)).all():
+        raise HTTPException(409, revision_history._UNAVAILABLE)
+    saved = _snapshot(db, task_id, version)
+    return dict(version=version, engine_version=finance.ENGINE_VERSION, snapshot_engine_version=saved.get('engine_version'),
+                snapshot_sha256=finance.rule_sha256(saved), snapshot_review_date=saved['review_date'], review_date=day,
+                changes=finance.rule_changes(saved, active['rules'] if active else [], day))
+
+
 def check(db, task_id, payload):
     params = _parameters(task_id, payload)
     output = payload.get('audit', {}).get('format')
@@ -368,6 +399,10 @@ def _read(db, task_id, payload, item, offset, limit, rules, *, report=None):
     owned = False
     try:
         connection, owned = quality_index.read_snapshot(db)
+        if 'compare_finance' in payload:
+            result = _compare_finance(db, item, payload['compare_finance'])
+            _verify_head(db, connection, task_id, item['version'])
+            return result
         code, pending_only = payload.get('code', ''), payload.get('pending_only', False)
         builder = None
         # The findings index stores no transaction details or monetary values.
@@ -375,9 +410,7 @@ def _read(db, task_id, payload, item, offset, limit, rules, *, report=None):
         audit = payload.get('audit')
         if audit and audit.get('source') == 'snapshot':
             # Pin the effective rules and data to the same SQLite read transaction.
-            snapshot = revision_history.finance_snapshot(db, task_id, audit['version'])
-            if snapshot is None:
-                raise HTTPException(409, 'This version has no financial rule snapshot. Select current rules to recalculate.')
+            snapshot = _snapshot(db, task_id, audit['version'])
             rules = quality_rules.replay_finance(snapshot)
             if audit['rule'] not in rules.installments:
                 raise HTTPException(400, _INVALID)
@@ -394,19 +427,18 @@ def _read(db, task_id, payload, item, offset, limit, rules, *, report=None):
                         return quality_index.page(cached, item['version'], offset, limit, rules, code, pending_only)
                 builder = quality_index.Builder(rules, budget)
         result = _check(db, item, offset, limit, rules, code, pending_only, builder, audit, report)
-        if audit and 'source' in audit:
-            definition = quality_rules.effective_rule(rules.installments[audit['rule']], result['audit']['as_of'])
-            result['audit'].update(source=audit['source'], sha256=finance.rule_sha256(definition))
-            if audit['source'] == 'snapshot':
+        if audit:
+            result['audit']['engine_version'] = finance.ENGINE_VERSION
+            if 'source' in audit:
+                definition = quality_rules.effective_rule(rules.installments[audit['rule']], result['audit']['as_of'])
+                result['audit'].update(source=audit['source'], sha256=finance.rule_sha256(definition))
+            if audit.get('source') == 'snapshot':
                 result['audit'].update(snapshot_sha256=finance.rule_sha256(snapshot),
+                                       snapshot_engine_version=snapshot.get('engine_version'),
                                        snapshot_review_date=snapshot['review_date'])
         if builder is not None:
             builder.store(key, result['rules_changed'])
-        if connection.dialect.name != 'sqlite':
-            # On READ COMMITTED backends a writer may commit between projections.
-            latest = db.scalar(select(ResultRevision.version).where(ResultRevision.task_id == task_id))
-            if (latest or 0) != item['version']:
-                raise HTTPException(409, result_pages._STALE)
+        _verify_head(db, connection, task_id, item['version'])
         return result
     except (SQLAlchemyError, OSError) as exc:
         raise (storage_error(exc) or HTTPException(503, _FAILED)) from exc
@@ -415,3 +447,11 @@ def _read(db, task_id, payload, item, offset, limit, rules, *, report=None):
     finally:
         if owned:
             db.rollback()
+
+
+def _verify_head(db, connection, task_id, version):
+    if connection.dialect.name != 'sqlite':
+        # On READ COMMITTED backends a writer may commit between projections.
+        latest = db.scalar(select(ResultRevision.version).where(ResultRevision.task_id == task_id))
+        if (latest or 0) != version:
+            raise HTTPException(409, result_pages._STALE)

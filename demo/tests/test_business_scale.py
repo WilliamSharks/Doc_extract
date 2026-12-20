@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import csv
 from decimal import Decimal
+from functools import partial
 import gc
 from io import BytesIO, StringIO
 import json
@@ -146,6 +147,31 @@ def complex_trace_books(paths, sheets, rows):
                         archive.writestr(name, xml.replace(b"BOOK", str(slot + 1).encode()))
                     else:
                         archive.writestr(name, base.read(name))
+
+
+def complex_values(slot, n, *, physical):
+    base = (slot + 1) * 100_000
+    anchor = n - (n - 2) % 4
+    batch = "" if physical and n != anchor else f"{base + anchor:08}"
+    return (batch, str(base + n), f"(¥{base+n:,.2f})", "12.50%", "0.00", "2026-01-01", "(1,234.567)", str(n))
+
+
+_SEGMENT_CELLS = re.compile(r'data-source-cell="分期(\d+)!([A-H])(\d+)"[^>]*>([^<]*)</td>')
+
+
+def checked_segment(case, excel, paths, rows, limit, slot, turn=0):
+    """Share the same physical-cell oracle between the LRU and mixed workload tests."""
+    tab, index = divmod(slot, len(paths))
+    path = paths[index]
+    low = max(128, rows // 2)
+    offset = low + ((slot - 1) * 97 + turn * 7919) % (rows - limit - low + 1)
+    page = excel.excel_source_segment(path, path.name, sheet=tab, offset=offset, limit=limit)
+    case.assertFalse(page["truncated"])
+    case.assertEqual(page["next_offset"], offset + limit if offset + limit < rows else None)
+    expected = [(str(tab), col, str(n), value) for n in range(offset + 1, offset + limit + 1)
+                for col, value in zip("ABCDEFGH", complex_values(slot, n, physical=True), strict=True)]
+    case.assertEqual(_SEGMENT_CELLS.findall(page["html"]), expected)
+    return page["html"]
 
 
 def excel_template():
@@ -491,13 +517,7 @@ class BusinessScaleUnitTests(unittest.TestCase):
         if not _TRACE_COMPLEX:
             self.enterContext(patch.object(excel.excel_segments, "_BUILD_FROM", 128))
         complex_trace_books(paths, sheets, rows)
-        cells = re.compile(r'data-source-cell="分期(\d+)!([A-H])(\d+)"[^>]*>([^<]*)</td>')
-
-        def values(slot, n, *, physical):
-            base = (slot + 1) * 100_000
-            anchor = n - (n - 2) % 4
-            batch = "" if physical and n != anchor else f"{base + anchor:08}"
-            return (batch, str(base + n), f"(¥{base+n:,.2f})", "12.50%", "0.00", "2026-01-01", "(1,234.567)", str(n))
+        read = partial(checked_segment, self, excel, paths, rows, limit)
 
         def check_anchors():
             # The eviction victim. Native extraction inherits the merged
@@ -509,20 +529,7 @@ class BusinessScaleUnitTests(unittest.TestCase):
             for n, row in enumerate(result["rows"], 2):
                 anchor = n - (n - 2) % 4
                 self.assertEqual((row.number, (row.anchors or {}).get("批次", n)), (n, anchor))
-                self.assertEqual(tuple(row[k] for k in result["columns"]), values(1, n, physical=False))
-
-        def read(slot, turn=0):
-            tab, index = divmod(slot, len(paths))
-            path = paths[index]
-            low = max(128, rows // 2)
-            offset = low + ((slot - 1) * 97 + turn * 7919) % (rows - limit - low + 1)
-            page = excel.excel_source_segment(path, path.name, sheet=tab, offset=offset, limit=limit)
-            self.assertFalse(page["truncated"])
-            self.assertEqual(page["next_offset"], offset + limit if offset + limit < rows else None)
-            expected = [(str(tab), col, str(n), value) for n in range(offset + 1, offset + limit + 1)
-                        for col, value in zip("ABCDEFGH", values(slot, n, physical=True), strict=True)]
-            self.assertEqual(cells.findall(page["html"]), expected)
-            return page["html"]
+                self.assertEqual(tuple(row[k] for k in result["columns"]), complex_values(1, n, physical=False))
 
         check_anchors()
         self._exercise_lru(cache, paths, rows, readers, total, read, measure=_TRACE_COMPLEX)
