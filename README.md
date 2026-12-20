@@ -144,6 +144,7 @@ Recent operations include successful, blocked and failed compactions. The report
 - **Excel** reads visible worksheets by default. Click **Choose source worksheet** under an Excel file in either mode to list the sheets and select just one, including a hidden or very hidden sheet. You can return to **All visible worksheets**. The choice applies to that file and is preserved on batch retry. Template selection is separate.
 - **Excel formulas** use the last value saved by the spreadsheet application. Missing cached values stay empty. The notice includes a count and up to five cell addresses per affected sheet. Recalculate in Excel, save and upload again. The service cannot check whether a saved value is current.
 - **PDF** keeps pages with readable text or tables. A page containing images without readable text or tables may need OCR. Check the listed pages against the original. Blank pages and page reading errors are reported separately. Each group lists up to 60 page numbers and its full count. The service does not run OCR. If the whole file is unreadable, add a text layer before retrying.
+- **Tables spanning PDF pages** can reuse the previous page's headers when adjacent ruled tables have matching column positions, compatible data types and evidence of continuity. A repeated heading is excluded from structured data. The source preview retains the original page and row positions. If column counts differ or continuity is unclear, the tables stay separate. Check the indicated pages against the original, especially the first data row. Blank and image-only pages interrupt continuation.
 
 ### Preview and edit large results
 
@@ -276,6 +277,7 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `backend/llm_gateway.py` | Shared model configuration and client creation |
 | `backend/parser.py` | Text conversion for TXT, DOCX, and XLSX files |
 | `backend/layout.py`, `backend/excel_layout.py` | Per-file reading notices, source worksheet selection and formula cache checks |
+| `backend/pdf_tables.py` | PDF table continuity, repeated header checks and exact source row matching |
 | `backend/generic_regex_rule_library.py` | Local pattern matching rules |
 | `backend/learning/` | Reference examples, evidence alignment, and few-shot learning |
 | `backend/database.py`, `backend/database_maintenance.py` | SQLAlchemy data layer, SQLite health counters and guarded manual compaction |
@@ -312,8 +314,8 @@ With Node.js installed, the suite also starts a temporary HTTP server on a rando
 
 The second command reruns just the generated-document acceptance test included in discovery. It starts a real loopback server, replaces the model transport with fixed responses and generates its own XLSX, DOCX and PDF files. It checks mixed uploads and retry, budget enforcement, paged review, conflict resolution, rollback, duplicate decisions and downloads, both template formats, cleanup and SQLite maintenance in a disposable workspace.
 
-Discovery also includes five golden tests. Generated documents have explicit expected values for nested Word tables with merges and revisions, Excel sheets with hidden tabs, grouped headers and missing formula caches, and PDF tables with reordered columns across pages. They also check source locations and the page numbers in OCR and blank-page notices.
+Discovery includes golden tests with explicit expected values for nested Word tables with merges and revisions, Excel sheets with hidden tabs, grouped headers and missing formula caches, and PDF tables spanning pages. They check missing, repeated and reordered PDF headers, ambiguous grids, source locations, and the page numbers in OCR and blank-page notices.
 
-On Windows, run `python -B -W default tests/browser_smoke.py` from `demo/` separately. It uses an installed Edge or Chrome, a disposable profile and a loopback server. The test switches languages, uploads a generated workbook through the page, selects a very hidden sheet, edits across pages, saves and reloads. It opens the downloaded XLSX to verify all 305 row IDs and confirm that a formula-like edit remains plain text. No browser automation package or live model is needed. The test supplies the file through the DOM and skips the native file picker.
+On Windows, run `python -B -W default tests/browser_smoke.py` from `demo/` separately. It uses an installed Edge or Chrome, disposable profiles and a loopback server. The four scenarios check language switching, worksheet selection, paged editing and safe XLSX download, draft recovery and discard after refresh, three-way merge choices, and queued cancellation followed by selective retries. The download check verifies all 305 row IDs and confirms that a formula-like edit remains plain text. To rerun individual scenarios, append one or more of `export`, `draft`, `conflict` or `batch`. No browser automation package or live model is needed. The tests supply files through the DOM and skip the native file picker.
 
 See `ARCHITECTURE.md` and `OPTIMIZATION_NOTES.md` beside `main.py` for implementation details, performance measurements, and compatibility information.

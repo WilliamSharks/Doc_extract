@@ -3,6 +3,7 @@ import asyncio
 from base64 import b64encode
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from threading import Event
 from unittest.mock import patch
 from urllib.parse import parse_qs
 
@@ -76,32 +78,85 @@ def run_browser(binary, root, origin, downloads):
         detail = re.findall(rb'data-(?:step|failure)="[a-zA-Z0-9-]+"', result.stdout[:1024])
         raise RuntimeError(f'Browser smoke failed ({status}, {detail})')
     result.check_returncode()
-    check_download(downloads)
     return True
 
 
-def main():
-    binary = browser_path()
-    temp = (DEMO.parent / 'qa-a23' / 'tmp').resolve()
-    if not temp.is_relative_to(DEMO.parent):
-        raise RuntimeError('The smoke test requires an in-workspace temporary directory')
-    temp.mkdir(parents=True, exist_ok=True)
-    tempfile.tempdir = str(temp)
-    sys.path.insert(0, str(DEMO))
-    from tests.isolated_runtime import TEST_ROOT, load_test_app, offline_network
+SCRIPTS = {'export': '', 'draft': 'browser_revisions.js', 'conflict': 'browser_revisions.js',
+           'batch': 'browser_batch.js'}
+
+
+def batch_reader(cancelled, reads):
+    """Hold the one reader slot for a real queued cancellation, then fail just the first retry."""
+    from backend import file_storage
+    from backend.embedded import excel_backend
+
+    original = excel_backend.excel_extract_excel_rows
+
+    def controlled(path):
+        reads.append(file_storage.current_parse.get().task_id)
+        if Path(path).name.endswith('_first.xlsx'):
+            if not cancelled.wait(12):
+                raise TimeoutError('Expected queued cancellation')
+        elif len(reads) == 2:
+            raise excel_backend.DocumentReadError('Could not read the Excel workbook. Check the file and upload it again.')
+        return original(path)
+
+    return patch.object(excel_backend, 'excel_extract_excel_rows', controlled)
+
+
+def check_batch(reads):
+    from backend.database import ParseTask, SessionLocal, TaskModelUsage
+
+    with SessionLocal() as db:
+        if len(reads) != 3:
+            raise RuntimeError('Expected one successful read and two attempts at the second file')
+        first, failed, retried = reads
+        cancelled = db.get(TaskModelUsage, failed).retry_of
+        if not cancelled or db.get(TaskModelUsage, retried).retry_of != failed:
+            raise RuntimeError('The failed-file retry chain was not preserved')
+        actual = [(task.file_name, task.status) for task in
+                  (db.get(ParseTask, key) for key in (first, cancelled, failed, retried))]
+        if actual != [('first.xlsx', 'parsed'), ('second.xlsx', 'cancelled'),
+                      ('second.xlsx', 'error'), ('second.xlsx', 'parsed')]:
+            raise RuntimeError('Unexpected batch states or a cancelled task reached the reader')
+
+
+def check_requests(case, responses, tasks, reads, protected_export):
+    # Permit the intentional stale revision once. Never ignore another HTTP error.
+    failures = {key: n for key, n in responses.items() if key[1] != 200}
+    if failures != ({('/results/revisions', 409): 1} if case == 'conflict' else {}):
+        raise RuntimeError(f'{case}: unexpected HTTP errors {failures}')
+    loads = {'export': 2, 'draft': 3, 'conflict': 1, 'batch': 1}[case]
+    single = int(case != 'batch')
+    exact = {'/': loads, '/auth/local-session': loads, '/llm/config/status': loads, '/source/sheets': single,
+             '/upload': single, '/llm/parse': single, '/export/excel': int(case == 'export'),
+             '/results/revisions': {'export': 1, 'conflict': 2}.get(case, 0),
+             '/results/revisions/plan': int(case == 'conflict'), '/llm/parse/batch': 1 - single,
+             '/task/*/cancel': 1 - single, '/batches/*/retry': 2 * (1 - single)}
+    for path, expected in exact.items():
+        if responses[path, 200] != expected:
+            raise RuntimeError(f'{case}: expected {expected} successful requests for {path}, got {responses[path, 200]}')
+    if case == 'batch':
+        check_batch(reads)
+        return
+    pages = 2 if case == 'conflict' else 3
+    if len(tasks) != 1 or responses['/task/*/result', 200] < loads or responses['/task/*/result/page', 200] < pages:
+        raise RuntimeError(f'{case}: expected repeated reads of the same paged task')
+    if case == 'export' and not protected_export:
+        raise RuntimeError('Expected one protected attachment for the restored task')
+
+
+def run_flow(binary, case, root, app):
+    from backend.unified import application
+    from tests.isolated_runtime import offline_network
     from tests.test_offline_acceptance import source_xlsx
 
-    # Bound the source preview independently of the actual 305-row extraction.
-    os.environ.update(A23_RESULT_PAGE_SIZE='10', TRACE_XLSX_MAX_ROWS='12', TRACE_ITEM_LIMIT='24')
-    app = load_test_app().app
-    from backend.unified import application
-
-    local = {'provider': 'lmstudio', 'model': 'fixture', 'base_url': 'http://127.0.0.1:1234/v1'}
-    asyncio.run(application.save_llm_config(local))
     responses = Counter()
     tasks = set()
     requested = protected_export = False
-    downloads = TEST_ROOT / 'downloads'
+    reads = []
+    cancelled = Event()
+    downloads = root / 'downloads'
     downloads.mkdir()
 
     async def monitor(scope, receive, send):
@@ -127,11 +182,15 @@ def main():
         if match := re.match(r'/task/([^/]+)/', path):
             tasks.add(match[1])
             path = '/task/*/' + path[match.end():]
+        if re.fullmatch('/batches/[^/]+/retry', path):
+            path = '/batches/*/retry'
 
         async def record(message):
             nonlocal protected_export
             if message['type'] == 'http.response.start':
                 responses[path, message['status']] += 1
+                if path == '/task/*/cancel' and message['status'] == 200 and scope['query_string'] == b'queued_only=true':
+                    cancelled.set()
                 if path == '/export/excel':
                     headers = dict(message['headers'])
                     query = parse_qs(scope['query_string'].decode('ascii'), keep_blank_values=True)
@@ -146,9 +205,12 @@ def main():
 
     page = (DEMO / 'demo.html').read_bytes()
     flow = Path(__file__).with_name('browser_flow.js').read_bytes()
-    script = flow.replace(b'__FIXTURE__', b64encode(source_xlsx(hide_details=True)))
-    (TEST_ROOT / 'demo.html').write_bytes(page.replace(b'<title>', b'<script>' + script + b'</script><title>', 1))
-    with (offline_network(), patch.object(application, 'PROJECT_ROOT', TEST_ROOT),
+    extra = Path(__file__).with_name(SCRIPTS[case]).read_bytes() if SCRIPTS[case] else b''
+    script = flow.replace(b'/*__SCENARIO__*/', extra).replace(b'__CASE__', case.encode())
+    script = script.replace(b'__FIXTURE__', b64encode(source_xlsx(hide_details=True)))
+    (root / 'demo.html').write_bytes(page.replace(b'<title>', b'<script>' + script + b'</script><title>', 1))
+    with (offline_network(), patch.object(application, 'PROJECT_ROOT', root),
+          batch_reader(cancelled, reads) if case == 'batch' else nullcontext(),
           socket.socket() as listener, ThreadPoolExecutor() as worker):
         listener.bind(('127.0.0.1', 0))
         listener.listen(8)
@@ -164,7 +226,7 @@ def main():
                 if serving.done():
                     serving.result()
                     raise RuntimeError('Server exited before browser launch')
-                with tempfile.TemporaryDirectory(dir=TEST_ROOT) as folder:
+                with tempfile.TemporaryDirectory(dir=root) as folder:
                     if run_browser(binary, Path(folder), f'http://{host}:{port}', downloads):
                         break
                 if requested:
@@ -172,19 +234,37 @@ def main():
             else:
                 raise RuntimeError('Browser failed to reach loopback in three isolated launches')
         finally:
+            cancelled.set()  # Unblock the worker even when a browser assertion fails.
             server.should_exit = True
             serving.result(timeout=12)
-    # Reload must read the saved task without starting a second extraction.
-    if not protected_export:
-        raise RuntimeError('Expected one protected attachment for the restored task')
-    exact = {'/': 2, '/auth/local-session': 2, '/llm/config/status': 2, '/source/sheets': 1,
-             '/upload': 1, '/llm/parse': 1, '/results/revisions': 1, '/export/excel': 1}
-    if (any(status != 200 for _, status in responses)
-            or any(responses[path, 200] != n for path, n in exact.items())
-            or responses['/task/*/result', 200] < 2 or responses['/task/*/result/page', 200] < 3):
-        raise RuntimeError('Unexpected browser HTTP responses or repeated submission')
-    print(f'{binary.name} OK on attempt {attempt}, EN/ZH, upload, very hidden worksheet, 305 rows, '
-          'paging, edit, save, reload and safe XLSX download. 0 console messages, 0 page errors.')
+    check_requests(case, responses, tasks, reads, protected_export)
+    if case == 'export':
+        check_download(downloads)
+    print(f'{binary.name} {case} OK on attempt {attempt}, 0 console messages, 0 page errors.', flush=True)
+
+
+def main():
+    binary = browser_path()
+    temp = (DEMO.parent / 'qa-a23' / 'tmp').resolve()
+    if not temp.is_relative_to(DEMO.parent):
+        raise RuntimeError('The smoke test requires an in-workspace temporary directory')
+    temp.mkdir(parents=True, exist_ok=True)
+    tempfile.tempdir = str(temp)
+    sys.path.insert(0, str(DEMO))
+    from tests.isolated_runtime import TEST_ROOT, load_test_app
+
+    # Bound the source preview independently of the actual 305-row extraction.
+    os.environ.update(A23_RESULT_PAGE_SIZE='10', A23_MAX_CONCURRENT_TASKS='1', TRACE_XLSX_MAX_ROWS='12', TRACE_ITEM_LIMIT='24')
+    app = load_test_app().app
+    from backend.unified import application
+
+    local = {'provider': 'lmstudio', 'model': 'fixture', 'base_url': 'http://127.0.0.1:1234/v1'}
+    asyncio.run(application.save_llm_config(local))
+    for case in sys.argv[1:] or SCRIPTS:
+        if case not in SCRIPTS:
+            raise SystemExit('Expected one of: ' + ', '.join(SCRIPTS))
+        with tempfile.TemporaryDirectory(dir=TEST_ROOT) as folder:
+            run_flow(binary, case, Path(folder), app)
 
 
 if __name__ == '__main__':

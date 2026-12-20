@@ -32,11 +32,13 @@ class WindowsPackConsistencyTests(unittest.TestCase):
         self.assertEqual(len(self.files), len(verify.PRODUCT_FILES))
         self.assertEqual(len(set(verify.LIBRARY_TOOLS)), len(verify.LIBRARY_TOOLS))
         self.assertIn('backend/duplicate_retention.py', self.files)
+        self.assertIn('backend/pdf_tables.py', self.files)
         self.assertNotIn('CHANGELOG.md', self.files)
         self.assertEqual({p for p in self.files if '/' not in p}, set(verify.ROOT_FILES))
 
     def test_browser_and_golden_scripts_stay_out_of_the_application_manifest(self):
-        for leaf in ('browser_smoke.py', 'browser_flow.js', 'test_office_golden.py', 'test_pdf_golden.py'):
+        for leaf in ('browser_smoke.py', 'browser_flow.js', 'browser_revisions.js', 'browser_batch.js',
+                     'test_office_golden.py', 'test_pdf_golden.py'):
             with self.subTest(script=leaf):
                 for path in (leaf, 'backend/' + leaf.upper()):
                     with patch.object(verify, 'PRODUCT_FILES', (*verify.PRODUCT_FILES, path)):

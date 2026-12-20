@@ -16251,10 +16251,16 @@
             `The initial PDF request reached the text limit. Pages from ${item.first} onward were omitted from that request.`);
         case "pdf_ocr":
         case "pdf_empty":
+        case "pdf_table_width":
+        case "pdf_table_uncertain":
         case "pdf_unreadable": {
           if (!Array.isArray(item.pages) || !item.pages.length) return "";
           const pages = item.pages.slice(0, 60).join(", ") + (n > item.pages.length ? "…" : "");
-          const hint = item.code === "pdf_ocr" ? ui.choose("有图像但未读到文字或表格，疑似扫描页。请先进行文字识别（OCR）再上传。",
+          const hint = item.code === "pdf_table_width" ? ui.choose("表格列数与上一页不同，已按独立表格保留。请核对表头和首行数据。",
+            "The column count differs from the previous page. Tables were kept separate. Check the headers and first data row.") :
+            item.code === "pdf_table_uncertain" ? ui.choose("无法确认表格是否接续上一页，已按独立表格保留。请核对表头和首行数据。",
+              "Table continuity across pages is unclear. Tables were kept separate. Check the headers and first data row.") :
+            item.code === "pdf_ocr" ? ui.choose("有图像但未读到文字或表格，疑似扫描页。请先进行文字识别（OCR）再上传。",
             "Images without readable text or tables. These may be scanned pages. Run OCR and upload again.") :
             item.code === "pdf_empty" ? ui.choose("未读到文字或表格，可能为空白页，请核对原文，必要时进行 OCR。",
               "No readable text or tables. Check for blank pages and run OCR if needed.") :

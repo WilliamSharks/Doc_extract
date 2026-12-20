@@ -786,6 +786,7 @@ test('reading notices are bilingual, per-file and outside business rows and mark
     {code:'excel_hidden',hidden:2,very_hidden:1}, {code:'excel_uncached',sheet:'<b>X</b>',count:1,cells:['B3']},
     {code:'pdf_ocr',count:2,total:6,pages:[2,4]}, {code:'pdf_empty',count:1,total:6,pages:[5]},
     {code:'pdf_unreadable',count:1,total:6,pages:[6]}, {code:'pdf_limit',first:5,total:6},
+    {code:'pdf_table_width',count:1,total:6,pages:[2]}, {code:'pdf_table_uncertain',count:1,total:6,pages:[3]},
     {code:'layout_limit'}, {code:'not-a-diagnostic',message:'do not show'}
   ]});
   const box = p.field('readingNotice');
@@ -793,8 +794,12 @@ test('reading notices are bilingual, per-file and outside business rows and mark
   for (const label of ['Word comments','Inserted text','8 levels','very hidden sheets (1)','B3','<b>X</b>',
     'Pages 2, 4 (2/6)','OCR','blank pages','Could not read','text limit','first 32']) assert.ok(english.includes(label),label);
   assert.doesNotMatch(english, /do not show/);
+  assert.match(english, /Pages 2 \(1\/6\) The column count differs from the previous page\. Tables were kept separate/);
+  assert.match(english, /Pages 3 \(1\/6\) Table continuity across pages is unclear\. Tables were kept separate/);
   assert.equal(box.innerHTML, undefined);
   p.select('languageSelect', 'zh');
+  assert.match(box.textContent, /第 2 页（1\/6 页）表格列数与上一页不同，已按独立表格保留/);
+  assert.match(box.textContent, /第 3 页（1\/6 页）无法确认表格是否接续上一页，已按独立表格保留/);
   for (const label of ['批注','插入内容','8 层','极隐藏','缓存值','第 2, 4 页','疑似扫描','空白页','读取异常','首次提取','前 32 条'])
     assert.ok(box.textContent.includes(label), label);
   assert.match(p.evaluate('ui.text("The Excel workbook has no visible worksheets. Select a worksheet explicitly.")'), /手动选择/);

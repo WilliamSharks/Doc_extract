@@ -68,9 +68,47 @@
     await until("page-two", () => firstRow()[0] === "R010" && !$("#resultPagePrev").disabled);
     check(firstRow()[1] === value && $("#resultPageJump").value === "2", "second-row");
   }
+  const bytes = Uint8Array.from(atob("__FIXTURE__"), ch => ch.charCodeAt(0));
+  async function upload() {
+    language("zh", "文档智能提取", "开始提取");
+    const files = new DataTransfer();
+    files.items.add(new File([bytes], "核对表 #1.xlsx", {type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}));
+    const input = $("#sourceInputPro");
+    input.files = files.files;
+    input.dispatchEvent(new Event("change", {bubbles:true}));
+    click("#sourceFileListPro [data-load-sheets]");
+    const selector = "#sourceFileListPro [data-source-sheet]";
+    await until("sheets", () => visible($(selector)));
+    check($(selector).value === "" && $(selector).options[1].text === "Ledger (极隐藏)", "hidden-zh");
+    select(selector, "0");
+    language("en", "Smart Document Extraction", "Start extraction");
+    check($(selector).value === "0" && $(selector).selectedOptions[0].text === "Ledger (very hidden)", "hidden-en");
+    click("#startBtn");
+    await firstPage(0);
+  }
+  function editCell(coord, value) {
+    const cell = document.querySelector('[data-page-cell="' + coord + '"]');
+    check(visible(cell) && cell.isContentEditable, "editable");
+    cell.focus();
+    getSelection().selectAllChildren(cell);
+    check(document.execCommand("insertText", false, value) && document.activeElement === cell &&
+      cell.textContent === value && cell.dataset.edited === "1", "input-focus");
+  }
+
+  /*__SCENARIO__*/
   async function run() {
     await until("session", () => $("#a23AccessToken:disabled") && $("#llmGatewayStatus.ok") &&
       visible($("#languageSelect")) && !document.body.classList.contains("llm-gateway-active"));
+    check(sessionStorage.getItem(key) !== "failed", "previous-page");
+    switch ("__CASE__") {
+      case "draft": return draftFlow();
+      case "conflict": return conflictFlow();
+      case "batch":
+        await batchFlow(bytes);
+        check(!root.dataset.failure, "batch");
+        root.dataset.smoke = "ready";
+        return;
+    }
     if (sessionStorage.getItem(key)) {
       check(sessionStorage.getItem(key) === "1" && performance.getEntriesByType("navigation")[0].type === "reload", "reload");
       await firstPage(1);
@@ -89,30 +127,10 @@
       root.dataset.smoke = "ready";
       return;
     }
-    language("zh", "文档智能提取", "开始提取");
-    const bytes = Uint8Array.from(atob("__FIXTURE__"), ch => ch.charCodeAt(0));
-    const files = new DataTransfer();
-    files.items.add(new File([bytes], "核对表 #1.xlsx", {type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}));
-    const input = $("#sourceInputPro");
-    input.files = files.files;
-    input.dispatchEvent(new Event("change", {bubbles:true}));
-    click("#sourceFileListPro [data-load-sheets]");
-    const selector = "#sourceFileListPro [data-source-sheet]";
-    await until("sheets", () => visible($(selector)));
-    check($(selector).value === "" && $(selector).options[1].text === "Ledger (极隐藏)", "hidden-zh");
-    select(selector, "0");
-    language("en", "Smart Document Extraction", "Start extraction");
-    check($(selector).value === "0" && $(selector).selectedOptions[0].text === "Ledger (very hidden)", "hidden-en");
-    click("#startBtn");
-    await firstPage(0);
+    await upload();
     await secondPage("10");
     click("#resultPageEdit");
-    const cell = $('[data-page-cell="10:Amount"]');
-    check(visible(cell) && cell.isContentEditable, "editable");
-    cell.focus();
-    getSelection().selectAllChildren(cell);
-    check(document.execCommand("insertText", false, "=1+2") && document.activeElement === cell &&
-      cell.textContent === "=1+2" && cell.dataset.edited === "1", "input-focus");
+    editCell("10:Amount", "=1+2");
     click("#resultPagePrev");
     await firstPage(0);
     await secondPage("=1+2");

@@ -185,6 +185,10 @@ class OfflineAcceptanceTests(unittest.TestCase):
             if self.calls.count("docx") == 1:
                 raise httpx.ConnectError("simulated transport interruption", request=request)
             rows = [{"ID": "A001", "Amount": 10}, {"ID": "W002", "Amount": 8}]
+        return self.model_response(rows)
+
+    @staticmethod
+    def model_response(rows):
         return httpx.Response(200, json={
             "id": "offline-demo", "object": "chat.completion", "model": "fixture", "created": 1,
             "choices": [{"index": 0, "finish_reason": "stop",
@@ -454,6 +458,42 @@ class OfflineAcceptanceTests(unittest.TestCase):
         self.assertEqual(result["rows"][-1]["Amount"], 41)
         with self.engine.connect() as db:
             self.assertEqual(db.exec_driver_sql("PRAGMA quick_check").scalar_one(), "ok")
+
+    def test_pdf_continuation_through_prompt_paging_provenance_and_export(self):
+        from tests.test_pdf_golden import EXPECTED, FIRST, SCAN, grid, pdf_bytes
+
+        ledger = pdf_bytes(grid(FIRST), grid([
+            ("A102", "East", "-3.50", "2026-04-11"),
+            FIRST[0],  # A repeated heading after the headerless first record.
+            ("A103", "North", "0", "2026-04-12"),
+        ]), grid([("City", "Store", "Region", "Phone"), ("London", "HQ", "West", "123")]), SCAN)
+        self.api("/llm/config/save", json={"provider": "lmstudio", "model": "fixture",
+                                           "base_url": "http://127.0.0.1:1234/v1"})
+        echoed = [*EXPECTED[:3], dict(zip(FIRST[0], FIRST[0])), EXPECTED[3]]
+        with patch.object(self, "model", return_value=self.model_response(echoed)) as model:
+            batch = self.api("/llm/parse/batch", files={"files": ("跨页账本.pdf", ledger)})
+            task = batch["tasks"][0]["task_id"]
+            url = f"/task/{task}/result"
+            result = self.settle(url)
+        self.assertEqual(result["status"], "parsed")
+        model.assert_called_once()
+        prompt = json.loads(model.call_args.args[0].content)["messages"][-1]["content"]
+        self.assertIn("A102 | East | -3.50 | 2026-04-11", prompt)
+        self.assertEqual(prompt.count("Code | Region | Amount | Date"), 1)
+        self.assertNotIn("pdf_table_uncertain", prompt)
+        self.assertEqual(result["rows"], EXPECTED)
+        traces = {item["field"]: item["source_selector"] for item in result["trace_items"]
+                  if item["row_index"] == 2}
+        self.assertEqual(traces, {name: f"pdf:p2:t1:r1:c{i}" for i, name in enumerate(EXPECTED[2], 1)})
+        page = self.api(url + "/page?offset=2&limit=2&version=0")
+        self.assertEqual(page["rows"], EXPECTED[2:])
+        for response in (result, page):
+            self.assertCountEqual(response["reading_notices"], [
+                dict(code="pdf_table_uncertain", pages=[3], count=1, total=4),
+                dict(code="pdf_ocr", pages=[4], count=1, total=4),
+            ])
+        self.assertEqual(self.api(f"/export/json?task_id={task}"),
+                         {"columns": list(EXPECTED[0]), "rows": EXPECTED})
 
     def test_generated_files_end_to_end(self):
         pdf, word, excel = self.mixed_batch()

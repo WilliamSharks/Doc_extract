@@ -30,6 +30,7 @@ from fastapi import UploadFile as pdf_UploadFile, File as pdf_File, Form as pdf_
 from backend.api_security import create_app, validate_save
 from backend import file_storage as storage
 from backend.layout import notice
+from backend.pdf_tables import PAGE_FIELDS, TableReader, drop_header_echoes, trace_index, take_trace
 from backend.parser import DocumentReadError
 from backend.llm_gateway import build_openai_client, public_task_result, redact_model_text, task_result_json, task_status_response
 from backend.model_endpoint import ModelRequestError, model_request_errors
@@ -90,25 +91,17 @@ def pdf__page_text(page, *, failures=None) -> str:
     return ''
 
 
-def pdf__page_content(page, page_idx: int, total_pages: int, *, failures=None) -> str:
+def pdf__page_content(page, page_idx: int, total_pages: int, *, failures=None, reader=None) -> str:
     """Share readable content and original page numbers across both model passes."""
     parts = []
     text = pdf__page_text(page, failures=failures).strip()
+    tables = (reader or TableReader()).read(page, page_idx, failures)
+    # Deduplicate only the structured block. A matching text line can be
+    # a genuine heading outside the table.
     if text:
         parts.extend(['【文本】', text])
-    try:
-        tables = page.extract_tables() or []
-    except Exception:
-        if failures is not None:
-            failures.append('tables')
-        pdf_logger.debug('PDF table extraction failed on page %s.', page_idx)
-        tables = []
     for table_idx, table in enumerate(tables, start=1):
-        lines = []
-        for row in table or []:
-            cells = [str(c).strip() if c is not None else '' for c in row or []]
-            if any(cells):
-                lines.append(' | '.join(cells))
+        lines = table.model_lines()
         if lines:
             parts.append(f'--- [第 {page_idx} 页 结构化表格] [表格 {table_idx}] ---')
             parts.extend(lines)
@@ -137,13 +130,14 @@ def pdf__read_file_for_langchain(file_path: str) -> str:
     total_chars = 0
     missing = {}
     truncated = False
+    reader = TableReader()
     try:
         with pdfplumber.open(file_path) as pdf:
             total_pages = len(pdf.pages)
             for page_idx, page in enumerate(pdf.pages, start=1):
                 failures = []
                 try:
-                    content = pdf__page_content(page, page_idx, total_pages, failures=failures)
+                    content = pdf__page_content(page, page_idx, total_pages, failures=failures, reader=reader)
                     if not content:
                         code = _missing_page_reason(page, failures)
                         group = missing.setdefault(code, dict(count=0, pages=[]))
@@ -164,6 +158,7 @@ def pdf__read_file_for_langchain(file_path: str) -> str:
         raise DocumentReadError(pdf_READ_ERROR) from exc
     for code, group in missing.items():
         notice(code, total=total_pages, **group)
+    reader.report(total_pages)
     if not chunks:
         raise DocumentReadError('No readable text or tables found in the PDF. Run OCR on scanned pages and upload it again.')
     instruction = '【PDF解析说明】以下内容来自 pdfplumber 提取，[结构化表格]区域为精确行列数据，请以表格区域为准，忽略普通文本因排版错乱产生的重复数据。'
@@ -583,47 +578,42 @@ def pdf_classify_template_headers_by_ai(template_headers: pdf_List[str], engine_
         pdf_logger.warning('classify_template_headers_by_ai failed, using raw headers: %s', exc)
     return (headers[:], {h: h for h in headers})
 
-def pdf_extract_pdf_rows(file_path: str, max_rows: int=None) -> dict:
+def pdf_extract_pdf_rows(file_path: str, max_rows: int=None, *, repeated_headers=None, with_sources=True) -> dict:
     """用 pdfplumber 从 PDF 中提取结构化表格行（文本+表格，不含图片）。"""
     import pdfplumber
     all_rows: pdf_List[pdf_Dict[str, str]] = []
     columns_order: pdf_List[str] = []
     seen_cols: set = set()
+    reader = TableReader(repeated_headers)
+    row_sources = []
     try:
         with pdfplumber.open(file_path) as pdf:
-            for page in pdf.pages:
+            for page_idx, page in enumerate(pdf.pages, 1):
                 try:
-                    tables = page.extract_tables()
-                    for table in tables or []:
-                        if not table or len(table) < 2:
+                    for table_idx, table in enumerate(reader.read(page, page_idx), 1):
+                        if not table.header or (len(table.rows) < 2 and not table.continued):
                             continue
-                        header_row: pdf_List[str] = []
-                        data_start = 0
-                        for i, row in enumerate(table):
-                            cells = [str(c).strip() if c is not None else '' for c in row or []]
-                            non_empty = [c for c in cells if c]
-                            if len(non_empty) >= 2:
-                                header_row = cells
-                                data_start = i + 1
-                                break
-                        if not header_row:
-                            continue
-                        for h in header_row:
+                        for h in table.header:
                             if h and h not in seen_cols:
                                 columns_order.append(h)
                                 seen_cols.add(h)
-                        for row in table[data_start:]:
+                        for row_idx, cells in table.records():
                             if max_rows is not None and len(all_rows) >= max_rows:
                                 break
-                            cells = [str(c).strip() if c is not None else '' for c in row or []]
-                            row_dict = {h: v for h, v in zip(header_row, cells) if h}
+                            row_dict = {h: v for h, v in zip(table.header, cells) if h}
                             if any((v for v in row_dict.values())):
                                 all_rows.append(row_dict)
-                except Exception:
-                    continue
+                                if with_sources:
+                                    row_sources.append(dict(page=page_idx, table=table_idx, row=row_idx))
+                finally:
+                    page.close()
+            reader.report(len(pdf.pages))
     except Exception:
         return {'mode': 'rows', 'columns': [], 'rows': [], 'source_file_type': 'pdf', 'error': pdf_READ_ERROR}
-    return {'mode': 'rows', 'columns': columns_order, 'rows': all_rows, 'source_file_type': 'pdf'}
+    result = {'mode': 'rows', 'columns': columns_order, 'rows': all_rows, 'source_file_type': 'pdf'}
+    if with_sources:
+        result['row_sources'] = row_sources
+    return result
 
 def pdf__trace_norm(value: pdf_Any) -> str:
     """Normalize text for fuzzy provenance matching."""
@@ -657,6 +647,7 @@ def pdf_build_pdf_source_trace(file_path: str, filename: str) -> pdf_Dict[str, p
     html_parts: pdf_List[str] = []
     html_chars = 0
     truncated = False
+    reader = TableReader()
     with pdfplumber.open(file_path) as pdf:
         total_pages = len(pdf.pages)
         for page_idx, page in enumerate(pdf.pages, start=1):
@@ -681,17 +672,15 @@ def pdf_build_pdf_source_trace(file_path: str, filename: str) -> pdf_Dict[str, p
                     section_parts.append('<p class="trace-source-truncated">The page preview is truncated. Table locations are still shown.</p>')
                 section_parts.append('</div>')
             try:
-                tables = page.extract_tables() or []
-            except Exception:
-                tables = []
-                pdf_logger.debug('PDF trace table extraction failed on page %s.', page_idx)
+                tables = reader.read(page, page_idx)
+            finally:
+                page.close()
             for table_idx, table in enumerate(tables, start=1):
-                if not table:
-                    continue
-                table_obj = {'table_index': table_idx, 'rows': []}
+                # Preview the original grid, including physical header rows.
+                table_obj = {'table_index': table_idx, 'rows': [], 'headers': table.header,
+                             'header_page': table.header_page, 'header_row': table.header_index + 1}
                 section_parts.append(f'<div class="trace-source-table-wrap" data-source-table="pdf:p{page_idx}:t{table_idx}"><h3>Page {page_idx} · Table {table_idx}</h3><table class="trace-source-table trace-source-pdf-table"><tbody>')
-                for row_idx, row in enumerate(table, start=1):
-                    cells = [str(c).strip() if c is not None else '' for c in row or []]
+                for row_idx, cells in enumerate(table.rows, start=1):
                     if not any(cells):
                         continue
                     row_selector = f'pdf:p{page_idx}:t{table_idx}:r{row_idx}'
@@ -703,7 +692,7 @@ def pdf_build_pdf_source_trace(file_path: str, filename: str) -> pdf_Dict[str, p
                         cell_selector = f'{row_selector}:c{col_idx}'
                         cell_norm = pdf__trace_norm(cell_text)
                         cell_objs.append({'page': page_idx, 'table_index': table_idx, 'row_index': row_idx, 'col_index': col_idx, 'selector': cell_selector, 'row_selector': row_selector, 'text': cell_text, 'norm': cell_norm, 'row_text': row_text, 'row_norm': row_norm})
-                        tag = 'th' if row_idx == 1 else 'td'
+                        tag = 'th' if row_idx == table.header_index + 1 else 'td'
                         section_parts.append(f'<{tag} data-source-cell="{pdf_html.escape(cell_selector, quote=True)}" data-source-row="{pdf_html.escape(row_selector, quote=True)}" data-source-page="{page_idx}" data-source-col="{col_idx}" data-source-norm="{pdf_html.escape(cell_norm, quote=True)}">{pdf_html.escape(cell_text)}</{tag}>')
                     section_parts.append('</tr>')
                     table_obj['rows'].append({'page': page_idx, 'table_index': table_idx, 'row_index': row_idx, 'selector': row_selector, 'cells': cells, 'row_text': row_text, 'row_norm': row_norm, 'cell_meta': cell_objs})
@@ -749,7 +738,7 @@ def pdf__pdf_trace_flatten_blocks(source_trace: pdf_Dict[str, pdf_Any]) -> pdf_L
     return out
 
 def pdf__pdf_trace_values_for_row(row: pdf_Dict[str, pdf_Any]) -> pdf_List[str]:
-    skip_keys = {'source_file', 'source_columns', 'source_selector', 'source_row_selector', '来源页码', '页码', 'source_page', 'page', 'quote', 'search_text'}
+    skip_keys = {'source_file', 'source_columns', 'source_selector', 'source_row_selector', *PAGE_FIELDS, 'page', 'quote', 'search_text'}
     values = []
     for key, value in (row or {}).items():
         if str(key) in skip_keys:
@@ -872,17 +861,28 @@ def pdf_build_pdf_trace_items_for_result(result: pdf_Dict[str, pdf_Any], source_
     if result.get('mode') == 'rows':
         rows = result.get('rows', []) or []
         columns = [str(c).strip() for c in result.get('columns') or pdf_union_row_columns(rows) if str(c).strip()]
+        exact = trace_index(source_trace)
         for row_idx, row in enumerate(rows):
             if not isinstance(row, dict):
                 continue
             row_values = pdf__pdf_trace_values_for_row(row)
             row_context = ' | '.join(row_values[:20])
-            best_row = pdf__find_best_pdf_trace_row(row, source_trace)
+            physical = take_trace(exact, row)
+            if physical:
+                headers, best_row = physical
+                matching = dict(zip(headers, best_row['cell_meta']))
+            else:
+                best_row = pdf__find_best_pdf_trace_row(row, source_trace)
+                matching = {}
             for field in columns:
                 value = row.get(field, '')
                 if not str(value or '').strip():
                     continue
-                match = pdf__find_best_pdf_trace_cell(value, source_trace, preferred_row=best_row)
+                # A synthetic page number has no physical cell. Do not let a
+                # matching digit in an unrelated amount become its anchor.
+                if matching and field in PAGE_FIELDS and field not in matching:
+                    continue
+                match = matching.get(field) or pdf__find_best_pdf_trace_cell(value, source_trace, preferred_row=best_row)
                 if not match:
                     match = pdf__find_best_pdf_trace_text_block(value, source_trace, row_values=row_values)
                 items.append(pdf__pdf_trace_item_from_match(item_id=f'pdf-r{row_idx}-f{len(items)}', result_row_index=row_idx, field=field, value=value, filename=filename, match=match, fallback_quote=row_context, row_context=row_context))
@@ -1583,8 +1583,8 @@ def pdf__merge_rows_additive(base_rows: pdf_List[pdf_Dict[str, pdf_Any]], supple
                 continue
             item = {str(k).strip(): str(v or '').strip() for k, v in row.items() if str(k).strip()}
             sig = pdf__row_signature_for_dedupe(item, headers)
-            if sig in seen:
-                continue
+            # Only suppress duplicates from the supplement. Two physical data
+            # rows on different pages can be identical in the base result.
             seen.add(sig)
             merged.append(item)
     added = 0
@@ -1608,12 +1608,17 @@ def pdf__extract_pdf_pages_for_completeness(file_path: str) -> pdf_List[pdf_Dict
     """Page-level extraction used by v5 supplement mode."""
     import pdfplumber
     pages: pdf_List[pdf_Dict[str, pdf_Any]] = []
+    reader = TableReader()
     with pdfplumber.open(file_path) as pdf:
         total_pages = len(pdf.pages)
         for page_idx, page in enumerate(pdf.pages, start=1):
-            content = pdf__page_content(page, page_idx, total_pages)
+            try:
+                content = pdf__page_content(page, page_idx, total_pages, reader=reader)
+            finally:
+                page.close()
             if content:
                 pages.append({'page': page_idx, 'text': content, 'chars': len(content)})
+        reader.report(total_pages)
     return pages
 
 def pdf__build_pdf_completeness_chunks(pages: pdf_List[pdf_Dict[str, pdf_Any]]) -> pdf_List[pdf_Dict[str, pdf_Any]]:
@@ -1702,20 +1707,21 @@ def pdf__extract_aligned_pdf_table_rows(file_path: str, template_headers: pdf_Li
     import pdfplumber
     out: pdf_List[pdf_Dict[str, pdf_Any]] = []
     min_matched = int(pdf_os.getenv('PDF_TABLE_MIN_MATCHED_HEADERS', '2'))
+    reader = TableReader()
     with pdfplumber.open(file_path) as pdf:
         for page_idx, page in enumerate(pdf.pages, start=1):
             try:
-                tables = page.extract_tables() or []
-            except Exception:
-                continue
+                tables = reader.read(page, page_idx)
+            finally:
+                page.close()
             for table in tables:
                 diagnostics['tables_seen'] += 1
-                if not table or len(table) < 2:
+                if not table.header or (len(table.rows) < 2 and not table.continued):
                     continue
                 best_header_idx = -1
                 best_mapping: pdf_Dict[int, str] = {}
-                for row_idx, row in enumerate(table[:5]):
-                    headers = [str(c).strip() if c is not None else '' for c in row]
+                candidates = [(table.header_index, table.header)] if table.continued else enumerate(table.rows[:5])
+                for row_idx, headers in candidates:
                     mapping = pdf__map_pdf_table_headers_to_template(headers, template_headers)
                     if len(mapping) > len(best_mapping):
                         best_mapping = mapping
@@ -1723,8 +1729,7 @@ def pdf__extract_aligned_pdf_table_rows(file_path: str, template_headers: pdf_Li
                 if len(best_mapping) < min_matched:
                     continue
                 diagnostics['tables_used'] += 1
-                for row in table[best_header_idx + 1:]:
-                    cells = [str(c).strip() if c is not None else '' for c in row]
+                for _, cells in table.records(start=best_header_idx + 1):
                     item = {h: '' for h in template_headers}
                     for col_idx, tpl in best_mapping.items():
                         if col_idx < len(cells):
@@ -1732,6 +1737,7 @@ def pdf__extract_aligned_pdf_table_rows(file_path: str, template_headers: pdf_Li
                     if any((str(v).strip() for v in item.values())):
                         item['来源页码'] = str(page_idx)
                         out.append(item)
+        reader.report(len(pdf.pages))
     diagnostics['rows'] = len(out)
     return (out, diagnostics)
 
@@ -1875,12 +1881,13 @@ def pdf_background_parse_task(task_id: str, file_path: str, engine_name: str, us
         if pdf_is_task_cancelled(db, task_id):
             return
         if ext == '.pdf':
-            pdf_payload = pdf_extract_pdf_rows(file_path)
-            pdf_payload['source_file'] = filename
+            repeated_headers = set()
+            # This pass needs only column and filter diagnostics. The final
+            # result's trace pass records physical locations after inference.
+            pdf_payload = pdf_extract_pdf_rows(file_path, repeated_headers=repeated_headers, with_sources=False)
             pdf_payload['source_columns'] = pdf_payload.get('columns', [])
-            filtered_rows, date_filter_info = pdf_filter_rows_by_requirement_date_range(pdf_payload.get('rows', []), pdf_payload.get('columns', []), user_requirement)
-            pdf_payload['rows'] = filtered_rows
-            pdf_payload['date_filter'] = date_filter_info
+            pdf_payload['date_filter'] = pdf_filter_rows_by_requirement_date_range(
+                pdf_payload.pop('rows', []), pdf_payload['source_columns'], user_requirement)[1]
             if pdf_is_task_cancelled(db, task_id):
                 return
             if template_headers:
@@ -1974,6 +1981,7 @@ def pdf_background_parse_task(task_id: str, file_path: str, engine_name: str, us
             except Exception:
                 pdf_logger.warning('PDF completeness retry failed. Keeping the original result.')
         if ext == '.pdf' and isinstance(final_result, dict):
+            drop_header_echoes(final_result, repeated_headers)
             final_result = pdf_attach_pdf_trace_to_result(final_result, file_path, filename)
         if update_task(db, task_id, 'parsed', task_result_json(final_result, engine_name), unless_cancelled=True):
             storage.write_debug_raw(task_id, final_result, engine_name)
