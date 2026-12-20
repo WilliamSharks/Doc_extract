@@ -135,8 +135,12 @@ For results over 300 rows or fields, 6,000 cells or 1 MiB of saved JSON, the bro
 Set `A23_RESULT_PAGE_SIZE` to 10–200 rows or fields before starting the service. The default is 100, including when the setting is invalid.
 
 1. Choose **Edit by page** and click a value. Orange highlights show unsaved edits. Changing pages or files keeps the edits in memory. Extra columns marked with an asterisk remain outside the declared export columns.
-2. Choose **Save changes across pages** to submit only the changed cells across the batch. The service reopens the affected rows for review. Other review decisions stay in place. If another editor saved changes, compare and merge your edits. When you have no edits to that file, choose **Load latest version**.
-3. Choose **Load full results** for global quality checks, row and column changes or AI editing. The browser asks to save outstanding edits first. Source lookup and opening a filled template for editing also load complete results for all files. Allow extra time and memory for this step.
+2. Choose **Review by page** to check the selected file. **Only show rows needing review** starts enabled. Filter by issue type or page through matching rows. **Locate** opens the matching cell, including its column group. **Locate first match** shows the earlier occurrence of a duplicate.
+3. Correct a value and choose **Recheck**. The service checks the file with your unsaved edits, without saving or calling a model. Choose **Confirm review** to accept a row. Clear the pending filter to see confirmed rows and use **Reopen** to cancel a confirmation. Editing a confirmed row reopens it.
+4. Choose **Save changes across pages** to submit changed cells and review decisions across the batch. If another editor saved changes, compare and merge your edits. When you have no edits to that file, choose **Load latest version**.
+5. Choose **Load full results** for cross-file duplicate checks, replacing an existing review rule set, changing the layout or AI editing. The browser asks to save outstanding edits first. Source lookup and opening a filled template for editing also load complete results for all files. Allow extra time and memory for this step.
+
+`A23_QUALITY_PAGE_SIZE` sets the number of matching rows per review page (5–50, default 10). The file totals include all pending and confirmed rows. The filtered count and navigation apply to the current selection. If a row has more than 20 reasons, the list flags the omission and includes a reason matching the filter.
 
 ### Review extracted results
 
@@ -158,7 +162,7 @@ Checks flag empty detail rows, later copies of an identical row, missing core va
 
 The editor automatically saves changed values and review decisions in this browser after a short pause. Drafts are separate for each service, task, base version and editing session. On reopening the task, choose **Restore draft** to inspect unsaved edits or **Discard draft** to remove the selected copy. A matching draft stays local until you save. A successful save clears that copy and keeps newer edits made during the request. Edits in other tabs remain separate.
 
-On a large result, choose **Edit by page** to recover value changes across pages. Use **Load full results** for drafts containing review decisions or a different review rule set. Layout changes, formatting, AI changes to table structure and filled templates require a separate file. Local drafts do not affect downloads.
+On a large result, choose **Edit by page** to recover changed values and individual review decisions across pages. Use **Load full results** for drafts that replace complete review lists or use incompatible rules. Layout changes, formatting, AI changes to table structure and filled templates require a separate file. Local drafts do not affect downloads.
 
 **Manage local drafts** shows the task ID, base version, last update, expiry and size of each draft for this service in the current browser. You can delete the selected draft, expired drafts or all drafts for this service. Each action requires confirmation. Deleting a draft leaves current page edits and server results intact. Further edits can create a new draft.
 
@@ -181,7 +185,9 @@ The service keeps the original and current versions plus up to 10 intermediate v
 
 ### Business rules
 
-Open **Business rules** in the table preview. Name your set and add rules using exact column names. **Save set** keeps the definitions in this browser. **Apply and check** enables a set for the current and future results until you disable it. Using different rules reopens previous confirmations for review. Rules run locally and do not call the model.
+Open **Business rules** in the full table preview. Name your set and add rules using exact column names. **Save set** keeps the definitions in this browser. **Apply and check** enables a set for the current and future results until you disable it. Using different rules reopens previous confirmations for review.
+
+The full editor checks rules in the browser. **Review by page** asks for permission to send active rules to the configured service for checks on these results. The service evaluates the rules for that request and stores only the rule identifier with saved reviews. Neither mode calls a model. If existing decisions use a different rule set, load the full results to review and save the change of rules.
 
 You can require fields, set inclusive numeric bounds, check sums across fields, validate subtotals and totals per file, require a calendar format or match a full value against a restricted regular expression. A custom date format such as `DD/MM/YYYY` takes precedence over the default year-first check on that column. Add a required rule for optional fields that must have values. Totals use decimal arithmetic and an absolute tolerance, default zero. Set a label column and matching marker text to identify subtotal and total rows. Detail groups restart after a subtotal. Keep all amounts in the same units.
 
@@ -241,6 +247,9 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `backend/result_revisions.py`, `backend/result_exports.py` | Versioned edits, original snapshots, review history and streamed CSV and JSON downloads |
 | `backend/revision_history.py`, `backend/revision_diffs.py` | Retained versions, rollback, cell comparisons and change downloads |
 | `backend/result_pages.py`, `backend/revision_merge.py` | Version-checked preview pages and three-way merge planning |
+| `backend/result_quality.py`, `backend/quality_rules.py` | File-level quality checks, filtered review pages and business rules |
+| `backend/revision_windows.py` | SQLite updates and historical reads for sparse edits to large row tables |
+| `backend/editor_settings.py` | Validated browser draft retention and capacity settings |
 | `backend/model_endpoint.py`, `backend/model_limits.py` | Model transport, request concurrency, spacing and bounded retries |
 | `backend/model_usage.py`, `backend/usage_reports.py` | Usage counters, budgets, warnings, trends, exports and retention |
 | `backend/batch_history.py` | Ordered batch records, retention, recovery, and retry checks |

@@ -1,0 +1,182 @@
+"""Offline business-rule checks for streamed rows and vertical field results."""
+from copy import deepcopy
+from decimal import localcontext
+import unittest
+from unittest.mock import patch
+
+from fastapi import HTTPException
+
+from backend import quality_rules
+from backend.quality_rules import compile_rules
+
+
+_ORDER = [
+    dict(type='required', column='Client'),
+    dict(type='range', column='Units', min=0, max=10),
+    dict(type='sum', column='Paid', parts=['Base', 'Tax'], tolerance=0.01),
+    dict(type='date', column='When', format='YYYY-MM-DD'),
+    dict(type='regex', column='Reference', pattern=r'^[A-Z]{2}\d{4}$'),
+]
+_TOTAL = dict(type='subtotal', column='Paid', label='Item', subtotal='Sub', total='All')
+
+
+def _regex(pattern):
+    return dict(type='regex', column='Code', pattern=pattern)
+
+
+class QualityRuleTests(unittest.TestCase):
+    def assertInvalid(self, rules):
+        with self.assertRaises(HTTPException) as caught:
+            compile_rules(rules)
+        self.assertEqual(caught.exception.status_code, 400)
+        self.assertEqual(caught.exception.detail, 'Invalid business rules. Check the rule set and try again.')
+
+    def test_order_matches_browser_examples_without_echoing_input(self):
+        good = dict(Client={'value': False}, Units=0, Base='¥1,200.10', Tax=0.2, Paid='1200.31',
+                    When='2024-02-29', Reference='AB0007')
+        bad = dict(good, Client='  ', Units=11, Paid='1200.32', When='2023-02-29',
+                   Reference={'value': 'private-code', 'quote': 'private-quote'})
+        before = deepcopy((_ORDER, good, bad))
+        check = compile_rules(_ORDER)
+        self.assertEqual(check.date_columns, {'When'})
+        self.assertEqual(check.row(good), [])
+        issues = check.row(bad)
+        self.assertEqual([issue['column'] for issue in issues], [rule['column'] for rule in _ORDER])
+        for issue in issues:
+            self.assertEqual(set(issue), {'column', 'code', 'zh', 'en'})
+            self.assertEqual(issue['code'], 'business')
+            self.assertTrue(issue['zh'] and issue['en'])
+        for private in ('private', '1200', '2023', _ORDER[-1]['pattern']):
+            self.assertNotIn(private, str(issues))
+        self.assertEqual((_ORDER, good, bad), before)
+
+    def test_absent_column_once_but_sparse_rows_checked_individually(self):
+        columns = frozenset(['Units', 'Client'])
+        check = compile_rules(_ORDER + [dict(type='required', column='Missing')])
+        first = check.row({'Units': 10}, columns)
+        self.assertEqual([i['column'] for i in first], ['Client', 'Missing'])
+        self.assertIn('missing from this document', first[-1]['en'])
+        self.assertEqual([i['column'] for i in check.row({}, columns)], ['Client'])
+        self.assertEqual(check.row({'Client': 0, 'Units': None}, columns), [])
+        self.assertEqual(compile_rules([]).row({}), [])
+
+    def test_vertical_sums_use_other_fields_and_attach_missing_to_first_field(self):
+        fields = {'Tax': {'value': 0.2}, 'Base': 0.1, 'Paid': 0.3}
+        check = compile_rules(_ORDER + [_TOTAL])
+        self.assertEqual(list(check.fields(fields)), ['Tax'])
+        fields.update(Paid=0.32, Item='Sub')
+        issues = check.fields(fields)
+        self.assertEqual(issues['Tax'][0]['column'], 'Client')
+        self.assertEqual(len(issues['Paid']), 1)
+        self.assertEqual(check.fields({}), {})
+        self.assertEqual(check.fields(dict(fields, Client=False, Paid=0.31)), {})
+
+    def test_subtotals_span_pages_reset_on_total_and_exclude_summary_rows(self):
+        rules = [_ORDER[2], _TOTAL]
+        check = compile_rules(rules)
+        pages = [
+            [('a', '0.1'), ('b', '0.2')],
+            [('Sub', '0.3'), ('c', '3'), ('Sub', '3'), ('All', '3.3')],
+            [('d', '5'), ('All', '6'), ('All', '0')],
+        ]
+        errors = []
+        for page in pages:
+            for item, paid in page:
+                data = {'Item': item, 'Paid': paid}
+                if item not in ('All', 'Sub'):
+                    data.update(Base=paid, Tax=0)
+                errors.extend(check.row(data))
+        self.assertEqual(len(errors), 2)
+        self.assertIn('detail sum', errors[0]['en'])
+        self.assertIn('Cannot verify', errors[1]['en'])
+        self.assertEqual(compile_rules(rules[::-1]).row({'Item': 'Sub', 'Paid': 0}), errors[1:])
+
+    def test_invalid_detail_affects_only_its_group_and_next_total(self):
+        check = compile_rules([dict(_TOTAL, tolerance=0.01)])
+        rows = [('a', None), ('b', 'secret-value'), ('Sub', 0), ('c', 0), ('Sub', 0),
+                ('All', 0), ('d', 1), ('Sub', 1.01), ('All', 1.02)]
+        flagged = {i: issues for i, (item, paid) in enumerate(rows)
+                   if (issues := check.row({'Item': item, 'Paid': paid}))}
+        self.assertEqual(list(flagged), [2, 5, 8])
+        self.assertIn('Cannot verify', flagged[5][0]['en'])
+        self.assertNotIn('secret', str(flagged))
+
+    def test_exact_money_and_inclusive_bounds(self):
+        check = compile_rules([dict(type='sum', column='z', parts=['x', 'y'])])
+        with localcontext() as context:
+            context.prec = 3
+            huge = '900719925474099312345678901234567890.01'
+            self.assertTrue(check.row(dict(x=huge, y='0.01', z=huge)))
+            self.assertFalse(check.row(dict(x=huge, y='0.01', z=huge[:-1] + '2')))
+            self.assertFalse(check.row(dict(x='（人民币 １，２３４．５ 元）', y='+USD 1,234.5', z=0)))
+            self.assertFalse(check.row(dict(x='1e-324', y='−2e-324', z='-1e-324')))
+            self.assertTrue(check.row(dict(x='1e-324', y='−.01', z='-.01')))
+            self.assertTrue(check.row(dict(x='', y=0, z=0)))
+            self.assertFalse(check.row({}))
+            self.assertEqual(context.prec, 3)
+        check = compile_rules([dict(type='range', column='x', min=-10, max=0)])
+        for value in (-10, '(£ 10)', '-1.0e+1', '−.5', 0, '', None):
+            self.assertFalse(check.row({'x': value}), value)
+        for value in (False, '1e-325', '1e-324', '10.', '1,23', '(-1)', '0' * 129, 'NaN', 'inf'):
+            self.assertTrue(check.row({'x': value}), value)
+
+    def test_date_formats_reject_invalid_dates_and_non_exact_input(self):
+        for fmt, good in [('YYYY-MM-DD', '2024-02-29'), ('YYYY/MM/DD', '2024/02/29'),
+                          ('YYYY.MM.DD', '2024.02.29'), ('DD/MM/YYYY', '29/02/2024'),
+                          ('MM/DD/YYYY', '02/29/2024'), ('YYYYMMDD', '20240229'),
+                          ('YYYY年MM月DD日', '2024年02月29日')]:
+            check = compile_rules([dict(type='date', column='d', format=fmt)])
+            self.assertFalse(check.row({'d': good}), fmt)
+            for value in (good.replace('2024', '1900'), good.replace('2024', '0000'),
+                          good.replace('02', '2'), good.replace('29', '２９')):
+                self.assertTrue(check.row({'d': value}), value)
+
+    def test_pattern_classes_repeats_and_anchors_match_whole_value(self):
+        for pattern, good, bad in [
+            (r'^[A-Z]{1,3}-?\d+$', 'ABC-012', 'ABCD-12'),
+            (r'^[\u4e00-\u9fff]+\s\w+$', '业务 A_9', '业务 A_九'),
+            (r'a*a?ab', 'aaab', 'aaabc'),
+            (r'[^0-9]+\.txt', 'a.txt', 'a0.txt'),
+            (r'[\dA-Z-]{2}\S\D\W', 'A-9x!', 'A- x!'),
+            (r'[\[\]\/]+', '[]/', '[]!'),
+            (r'.{1,3}', '😀😀😀', 'A\nB'),
+            (r'0\.0000\d{1,2}', 1e-6, 1e-7),
+            (r'-?0', -0.0, 1.0),
+            ('a+', 'a' * 1024, 'a' * 1025),
+            ('a*' * 50 + 'b', 'ab', 'a' * 1024),
+        ]:
+            check = compile_rules([_regex(pattern)])
+            self.assertEqual(check.row({'Code': good}), [], pattern)
+            self.assertTrue(check.row({'Code': bad}), pattern)
+
+    def test_unsafe_or_malformed_patterns_are_rejected(self):
+        for pattern in ['(a+)+$', '(?=x)', '(a|aa)+', 'x|y', r'\1', '[z-a]', '[', '\\', 'a{3,2}',
+                        'a{9999}', 'a{1,}', 'a{0}', 'a{1024}b', 'x++', '^$', r'\p{Any}', 'x' * 129,
+                        '[a-[', r'[\d-z]', r'[a-\d]', '[]', r'\ubad', 'x\n', '😀' * 65, 7, None]:
+            self.assertInvalid([_regex(pattern)])
+
+    def test_work_budget_accumulates_per_request(self):
+        with patch.object(quality_rules, '_MAX_PATTERN_WORK', 8):
+            check = compile_rules([_regex('a+')])
+            self.assertEqual(check.row({'Code': 'aaa'}), [])
+            with self.assertRaises(HTTPException) as caught:
+                check.row({'Code': 'aaa'})
+            self.assertEqual(caught.exception.status_code, 413)
+            self.assertEqual(caught.exception.detail, 'The rule check is too complex. Use fewer or simpler patterns.')
+            self.assertEqual(compile_rules([_regex('a+')]).row({'Code': 'aaa'}), [])
+
+    def test_strict_validation_no_unexpected_parameters_or_duplicate_rules(self):
+        required = _ORDER[0]
+        for rule in [None, {}, 1, 'str', [], dict(type=[], column='x'), dict(required, type='unknown'),
+                     dict(required, column=' '), dict(required, column='constructor'), dict(required, column='\ud800'),
+                     dict(required, custom=True), dict(required, type='range'), dict(_ORDER[1], min=True),
+                     dict(_ORDER[1], min=float('nan')), dict(_ORDER[1], max=10**500), dict(_ORDER[1], min=11),
+                     dict(_ORDER[2], parts=[]), dict(_ORDER[2], parts=['x', ' x ']), dict(_ORDER[2], parts=['Paid']),
+                     dict(_ORDER[2], parts=list(map(str, range(17)))), dict(_ORDER[2], tolerance=-1),
+                     dict(_ORDER[3], format=[]), dict(_ORDER[3], format='YYYY'), dict(_TOTAL, label='Paid'),
+                     dict(_TOTAL, total='Sub'), dict(type='subtotal', column='x', label='y')]:
+            self.assertInvalid([rule])
+        for rules in [None, {}, (), [required, dict(required, column=' Client ')],
+                      [_TOTAL, dict(_TOTAL, tolerance=0.0)], [_regex('x'), _regex('x')],
+                      [dict(required, column=str(i)) for i in range(33)]]:
+            self.assertInvalid(rules)

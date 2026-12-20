@@ -1,0 +1,231 @@
+"""Offline, versioned checks for the server-side review queue."""
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from sqlalchemy import create_engine, event
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import sessionmaker
+
+from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app, offline_network
+from backend import batch_history, database, result_pages, result_quality, result_revisions, storage_cleanup
+from backend.database import ParseTask, ResultRevision
+
+
+class ResultQualityTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(offline_network())
+        self.app = load_test_app().app
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=TEST_ROOT)))
+        self.enterContext(patch.dict(os.environ, A23_QUALITY_PAGE_SIZE='10', HISTORY_FILE_DIR=str(root / 'files')))
+        self.engine = create_engine(f'sqlite:///{root / "quality.db"}', connect_args={'check_same_thread': False})
+        self.addCleanup(self.engine.dispose)
+        database.initialize_schema(self.engine)
+        self.factory = sessionmaker(bind=self.engine)
+        for module in (database, batch_history, storage_cleanup):
+            self.enterContext(patch.object(module, 'SessionLocal', self.factory))
+        self.client = self.enterContext(api_client(self.app))
+
+    def put(self, data, task='sample', status='parsed'):
+        with self.factory() as db:
+            db.add(ParseTask(task_id=task, file_name='private.xlsx', status=status,
+                             result_json=data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)))
+            db.commit()
+
+    def check(self, task='sample', status=200, **changes):
+        response = self.client.post(f'/task/{task}/result/quality', json={'version': 0, **changes})
+        self.assertEqual(response.status_code, status, response.text[:300])
+        self.assertEqual(response.headers['cache-control'], 'private, no-store')
+        return response.json()
+
+    def revise(self, **edit):
+        item = dict(task_id='sample', version=0, **edit)
+        self.client.post('/results/revisions', json={'items': [item]}).raise_for_status()
+
+    def test_types_normalization_and_issues_follow_editor_order(self):
+        good = {'姓名': ' Ａlice ', '金额（元）': '(￥1,234.50)', 'Order Date': '2024-02-29T23:59:02.123Z',
+                'Qty': '−.50%', '来源文件': 'private'}
+        rows = [good, None, {'姓名': '', '金额（元）': '$1,10', 'Order Date': '2023年2月29日', 'Qty': '1e400'},
+                {**good, '姓名': 'Alice', '来源文件': 'different'},
+                {'姓名': 0, '金额（元）': '人民币 0.1万元', 'Order Date': '20240229', 'Qty': 0},
+                {'姓名': False, '金额（元）': '+USD 1e2', 'Order Date': '2024/2/1 9:30+0800', 'Qty': '5,000'}]
+        self.put(dict(mode='rows', rows=rows))
+        reply = self.check()
+        self.assertEqual((reply['pending'], reply['confirmed'], reply['total']), (3, 0, 3))
+        self.assertFalse(reply['rules_changed'])
+        result = reply['rows']
+        self.assertEqual([item['row'] for item in result], [1, 2, 3])
+        self.assertEqual(result[0]['issues'], [dict(column='', code='empty')])
+        self.assertEqual([issue['code'] for issue in result[1]['issues']], ['missing', 'amount', 'date', 'number'])
+        self.assertEqual(result[2]['issues'], [dict(column='', code='duplicate', matchRow=0)])
+        for code in ('missing', 'amount', 'date', 'number'):
+            with self.subTest(code=code):
+                self.assertEqual(self.check(code=code)['rows'], [result[1]])
+
+    def test_streams_once_for_cross_page_duplicates_and_keeps_only_issue_metadata(self):
+        rows = [{'Name': f'private {i}', 'Amount': i} for i in range(1200)]
+        for i in (801, 904, 1199):
+            rows[i] = {'Amount': {'value': 50, 'quote': 'private quote'}, 'Name': 'private 50'}
+        self.put(dict(mode='rows', rows=rows, trace_items=[{'quote': 'private'}],
+                      source_document={'html': 'private ' * 200000}))
+        with patch.object(result_revisions, 'load_result', side_effect=AssertionError('Full read')), \
+             patch.object(result_pages, 'iter_rows', wraps=result_pages.iter_rows) as streamed:
+            result = self.check(offset=1, limit=1, code='duplicate')
+            streamed.assert_called_once()
+        self.assertEqual(result['pending'], 3)
+        self.assertEqual(result['total'], 3)
+        self.assertEqual(result['rows'], [dict(row=904, confirmed=False, issues=[dict(code='duplicate', column='', matchRow=50)])])
+        self.assertNotIn('private', json.dumps(result))
+        draft = self.check(changes=[dict(row=50, field='Name', value='new')], code='duplicate')
+        self.assertEqual([entry['row'] for entry in draft['rows']], [904, 1199])
+        self.assertEqual(draft['rows'][0]['issues'][0]['matchRow'], 801)
+        self.assertEqual(self.check(offset=99)['rows'], [])
+        with self.factory() as db:
+            self.assertEqual(db.query(ResultRevision).count(), 0)
+            self.assertEqual(json.loads(db.query(ParseTask).one().result_json)['rows'][50], rows[50])
+
+    def test_unsaved_edits_reopen_decisions_but_only_explicit_reviews_approve_or_clear(self):
+        self.put(dict(mode='rows', rows=[{'Name': str(i), 'Price': i} for i in range(6)]))
+        self.revise(confirmed=[0, 3], pending=[1], rules_key='original')
+        self.check(status=409)
+        edit = dict(version=1, rules_key='original',
+                    changes=[dict(row=0, field='Price', value='bad'), dict(row=2, field='Name', value='new'),
+                             dict(row=3, field='Price', value=3), dict(row=4, field='Price', value='updated')],
+                    review_delta=dict(confirmed=[2], cleared=[1]))
+        result = self.check(**edit)
+        self.assertEqual((result['pending'], result['confirmed']), (2, 2))
+        self.assertFalse(result['rules_changed'])
+        manual = self.check(**edit, code='manual')
+        self.assertEqual([entry['row'] for entry in manual['rows']], [2, 3])
+        self.assertTrue(all(entry['confirmed'] for entry in manual['rows']))
+        self.assertEqual(self.check(**edit, code='manual', pending_only=True)['total'], 0)
+        issues = self.check(**edit, pending_only=True, limit=1)
+        self.assertEqual((issues['total'], issues['confirmed'], issues['pending']), (2, 2, 2))
+        self.assertEqual(issues['rows'][0]['row'], 0)
+        old = self.check(version=1, rules_key='original')
+        self.assertEqual((old['pending'], old['confirmed']), (1, 2))
+        changed = self.check(version=1, rules_key='new', review_delta={'confirmed': [2]})
+        self.assertTrue(changed['rules_changed'])
+        self.assertEqual((changed['pending'], changed['confirmed']), (4, 0))
+
+    def test_field_order_date_overrides_sums_and_absent_required_fields(self):
+        fields = {'10': {'value': '1', 'quote': 'private'}, '2': '2', 'Total': '9', 'Date': '29/02/2024', 'Amount': ''}
+        self.put({'fields': fields})
+        rules = [dict(type='sum', column='Total', parts=['10', '2']),
+                 dict(type='date', column='Date', format='DD/MM/YYYY'), dict(type='required', column='Missing')]
+        result = self.check(rules=rules, rules_key='new')
+        self.assertFalse(result['rules_changed'])
+        self.assertEqual([row['row'] for row in result['rows']], [0, 2, 4])
+        issue = result['rows'][0]['issues'][0]
+        self.assertEqual((issue['code'], issue['column']), ('business', 'Missing'))
+        self.assertTrue(issue['zh'] and issue['en'])
+        self.assertNotIn('private', json.dumps(result))
+        self.check(status=400, changes=[dict(row=0, field='2', value='8')])
+        edited = self.check(rules=rules, code='business', changes=[dict(row=1, field='2', value='8')])
+        self.assertEqual([row['row'] for row in edited['rows']], [0])
+        self.assertEqual(self.check(code='date')['rows'][0]['row'], 3)
+
+    def test_filtered_summary_checks_still_include_off_page_details(self):
+        rows = [{'Line': str(i), 'Value': 1} for i in range(200)]
+        rows.extend([{'Line': 'Subtotal', 'Value': '201'}, {'Line': 'Total', 'Value': '201'}])
+        self.put(dict(mode='rows', rows=rows))
+        rules = [dict(type='subtotal', label='Line', column='Value', total='Total', subtotal='Subtotal')]
+        result = self.check(code='business', rules=rules, offset=1, limit=1)
+        self.assertEqual(result['total'], 2)
+        self.assertEqual(result['rows'][0]['row'], 201)
+        updated = self.check(code='business', rules=rules, changes=[dict(row=5, field='Value', value=2)])
+        self.assertEqual((updated['total'], updated['pending']), (0, 1))
+
+    def test_wide_and_sparse_tables_keep_matched_issue_in_a_bounded_list(self):
+        headers = [f'Field {i}*' for i in range(2500)] + ['Price']
+        self.put(dict(mode='rows', columns=headers, rows=[{}, {'Price': 'bad'}, {'Price': 'bad'}]))
+        result = self.check(code='amount', offset=1)
+        self.assertEqual(result['total'], 2)
+        record = result['rows'][0]
+        self.assertTrue(record['truncated'])
+        self.assertEqual(len(record['issues']), 20)
+        self.assertIn(dict(code='amount', column='Price'), record['issues'])
+        copy = self.check(code='duplicate')['rows'][0]
+        self.assertIn(dict(code='duplicate', column='', matchRow=1), copy['issues'])
+        self.assertEqual(self.check(code='empty')['total'], 1)
+
+    def test_read_consistency_if_a_revision_commits_while_checking(self):
+        with self.engine.connect() as connection:
+            self.assertEqual(connection.exec_driver_sql('PRAGMA journal_mode=WAL').scalar(), 'wal')
+        self.put(dict(mode='rows', rows=[{'Amount': 1}]))
+        original = result_pages.iter_rows
+
+        def change_after_shape(*args):
+            with self.factory() as writer:
+                item = dict(task_id='sample', version=0, changes=[dict(row=0, field='Amount', value='bad')])
+                result_revisions.apply(writer, {'items': [item]})
+            return original(*args)
+
+        with patch.object(result_pages, 'iter_rows', side_effect=change_after_shape):
+            reply = self.check()
+        self.assertEqual((reply['version'], reply['pending']), (0, 0))
+        self.check(status=409)
+        self.assertEqual(self.check(version=1)['pending'], 1)
+
+    def test_page_size_config_and_private_error_responses(self):
+        self.put(dict(mode='rows', rows=[{'Name': str(i)} for i in range(110)]))
+        for value, size in [('5', 5), ('50', 50), ('21', 21), ('4', 10), ('51', 10), ('05', 10),
+                            (' 20', 10), ('1e1', 10), ('', 10), ('+20', 10)]:
+            with self.subTest(value=value), patch.dict(os.environ, A23_QUALITY_PAGE_SIZE=value):
+                self.assertEqual(self.check()['limit'], size)
+                self.assertEqual(self.check(limit=100)['limit'], 100)
+        with api_client(self.app, authenticated=False) as guest:
+            self.assertEqual(guest.post('/task/sample/result/quality', json={'version': 0}).status_code, 401)
+        for body in ({}, [], {'version': 0, 'extra': 'private'}, {'version': True}, {'version': -1}):
+            reply = self.client.post('/task/sample/result/quality', json=body)
+            self.assertEqual(reply.status_code, 400)
+            self.assertNotIn('private', reply.text)
+            self.assertEqual(reply.headers['cache-control'], 'private, no-store')
+        for bad in (dict(offset=-1), dict(offset=True), dict(limit=False), dict(limit=0), dict(limit=101),
+                    dict(pending_only='false'), dict(code='unknown'), dict(code={}), dict(rules_key='?'),
+                    dict(changes=None), dict(changes=[dict(row=110, field='Name', value='private')]),
+                    dict(changes=[dict(row=0, field='other', value=1)]), dict(review_delta={'confirmed': [True]}),
+                    dict(review_delta={'confirmed': [0], 'pending': [0]}), dict(review_delta={'cleared': [110]}),
+                    dict(review_delta={'pending': [1, 1]}), dict(rules=[dict(type='bogus', column='private')])):
+            with self.subTest(bad=bad):
+                self.assertNotIn('private', str(self.check(status=400, **bad)))
+        with patch.object(result_revisions, '_MAX_BYTES', 16):
+            self.check(status=413, code='missing')
+        self.check(task='missing', status=404)
+        self.put({}, 'active', 'processing')
+        self.check(task='active', status=409)
+        self.put('{private', 'broken')
+        self.check(task='broken', status=409)
+        with patch.object(result_pages, 'iter_rows', side_effect=OperationalError('private', {}, Exception('private'))):
+            reply = self.check(status=503)
+            self.assertEqual(reply, {'detail': result_quality._FAILED})
+
+    def test_private_request_errors_and_revision_limits(self):
+        self.put(dict(mode='rows', rows=[{'Name': 'Original', 'Age': 20}]))
+        url = '/task/sample/result/quality'
+        for body in (b'{"version":0,"secret":"private', b'\xffprivate',
+                     b'{"version":0,"changes":[{"row":0,"field":"Name","value":1e900}]}'):
+            response = self.client.post(url, content=body, headers={'Content-Type': 'application/json'})
+            self.assertEqual(response.status_code, 400)
+            self.assertNotIn('private', response.text)
+            self.assertEqual(response.headers['cache-control'], 'private, no-store')
+        edit = dict(row=0, field='Name', value='private')
+        self.check(status=400, changes=[edit, edit])
+        self.check(status=400, changes=[dict(edit, value='x' * 32768)])
+        with patch.dict(os.environ, A23_REVISION_MAX_CHANGES='1'):
+            self.check(status=413, changes=[edit, dict(edit, field='Age')])
+        self.assertEqual(self.check(review_delta={})['total'], 0)
+
+    def test_json1_unavailable_uses_the_existing_legacy_fallback(self):
+        self.put(dict(mode='rows', rows=[{'Price': {'value': -1}}, {'Price': -1}]))
+
+        def no_json1(conn, cursor, statement, params, context, many):
+            if 'json_each(' in statement or 'json_extract(' in statement:
+                raise OperationalError(statement, params, Exception('no such function: json_extract'))
+
+        event.listen(self.engine, 'before_cursor_execute', no_json1)
+        self.addCleanup(event.remove, self.engine, 'before_cursor_execute', no_json1)
+        self.assertEqual(self.check()['rows'][0]['issues'][0]['matchRow'], 0)

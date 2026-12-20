@@ -644,6 +644,13 @@
     #resultPageGrid [data-edited="1"] { background: #fff1d7; box-shadow: inset 3px 0 #b96311; }
     #resultPageGrid [data-page-cell]:focus { outline: 2px solid var(--accent); outline-offset:-2px; }
     #resultPageChanges { font-size: 13px; color: #894300; }
+    #pageReviewPanel { padding: 12px; background: #f5f9fd; border: 1px solid var(--line); border-radius: 8px; margin: 10px 0; }
+    #pageReviewRows { max-height: 255px; overflow: auto; }
+    #pageReviewRows .quality-line { margin: 0; padding: 7px 0; border-top: 1px solid var(--line); }
+    #pageReviewRows .quality-line > span { flex: 1 1 220px; overflow-wrap: anywhere; }
+    #pageReviewRows strong, #pageReviewStatus { color: #894300; }
+    #pageReviewRows [data-reviewed="1"] strong { color: #17673e; }
+    #resultPageGrid [data-located="1"] > div { border-top: 2px solid var(--accent); border-bottom: 2px solid var(--accent); }
     #revisionPanel { border-left: 3px solid var(--accent); }
     #revisionPanel .quality-line + .quality-line { margin-top: 9px; }
     #revisionPanel select { max-width: 100%; padding: 6px; border: 1px solid var(--line); border-radius: 6px; }
@@ -3270,6 +3277,7 @@
               <div class="quality-line">
                 <span data-zh="分页结果">Paged results</span>
                 <button class="btn primary" type="button" id="resultPageEdit" data-zh="按页编辑">Edit by page</button>
+                <button class="btn" type="button" id="resultPageReview" aria-expanded="false" aria-controls="pageReviewPanel" data-zh="分页复核">Review by page</button>
                 <button class="btn primary hidden" type="button" id="resultPageSave" data-zh="保存所有页的修改">Save changes across pages</button>
                 <button class="btn" type="button" id="resultPageExport" data-zh="导出完整结果">Export full results</button>
                 <button class="btn" type="button" id="resultPageCompare" aria-expanded="false" aria-controls="revisionDiffPanel" data-zh="对比已保存版本">Compare saved versions</button>
@@ -3297,13 +3305,41 @@
                 <span id="resultPageStatus" role="status"></span>
                 <button class="btn hidden" type="button" id="resultPageRetry" data-zh="重试">Retry</button>
               </div>
-              <p id="resultPageDraft" class="hidden" data-zh="当前结果有本机草稿。点击“按页编辑”可恢复或丢弃草稿。含复核决定的草稿请在加载完整结果后恢复。">Local drafts are available. Choose Edit by page to restore or discard them. Load full results to restore drafts with review decisions.</p>
+              <p id="resultPageDraft" class="hidden" data-zh="当前结果有本机草稿。点击“按页编辑”可恢复或丢弃分页草稿。包含完整复核清单的草稿需加载完整结果。">Choose Edit by page to restore or discard page drafts. Load full results for drafts with complete review lists.</p>
+              <section class="hidden" id="pageReviewPanel" aria-labelledby="pageReviewTitle">
+                <div class="quality-line">
+                  <strong id="pageReviewTitle" data-zh="当前文件复核">Review current file</strong>
+                  <label><input type="checkbox" id="pageReviewOnly"> <span data-zh="仅看待复核项">Only show rows needing review</span></label>
+                  <label for="pageReviewCode" data-zh="异常类型">Issue type</label>
+                  <select id="pageReviewCode">
+                    <option value="" data-zh="全部类型">All types</option>
+                    <option value="missing" data-zh="字段缺失">Missing field</option>
+                    <option value="empty" data-zh="空记录">Empty record</option>
+                    <option value="duplicate" data-zh="重复行">Duplicate row</option>
+                    <option value="amount" data-zh="金额异常">Invalid amount</option>
+                    <option value="number" data-zh="数字异常">Invalid number</option>
+                    <option value="date" data-zh="日期异常">Invalid date</option>
+                    <option value="business" data-zh="业务规则异常">Business rule</option>
+                    <option value="manual" data-zh="人工复核且无规则异常">Manual review without issues</option>
+                  </select>
+                  <button type="button" class="btn" id="pageReviewRefresh" data-zh="重新检查">Recheck</button>
+                </div>
+                <p data-zh="按当前文件检查，包含未保存的修改。检查不会保存结果或调用模型。跨文件查重请加载完整结果。">Checks include unsaved edits in this file. They do not save results or call a model. Load full results to check duplicates across files.</p>
+                <div id="pageReviewStatus" role="status"></div>
+                <div class="quality-line">
+                  <span id="pageReviewCounts" role="status"></span>
+                  <button class="btn" type="button" id="pageReviewPrev" data-zh="上一页复核项">Previous checks</button>
+                  <span id="pageReviewRange"></span>
+                  <button class="btn" type="button" id="pageReviewNext" data-zh="下一页复核项">Next checks</button>
+                </div>
+                <div id="pageReviewRows"></div>
+              </section>
               <p id="resultPageExtra" class="hidden" data-zh="带 * 的附加列不属于原定导出列。保存修订不会增加导出列。">Extra columns marked * are outside the declared export schema. Saving changes keeps the original export columns.</p>
               <p id="resultPageChanges" role="status"></p>
               <div id="resultPageScroll" tabindex="0">
                 <div id="resultPageGrid" role="table" aria-label="Current page" data-zh-aria-label="当前页数据"></div>
               </div>
-              <p data-zh="按页编辑可直接修改提取值，橙色表示未保存。导出和模板填充使用全部已保存结果。全局复核、增删行列、AI 编辑和原文定位需加载完整结果。">Edit values across pages. Orange marks unsaved changes. Exports and templates use all saved results. Load full results for global review, structural or AI edits and source lookup.</p>
+              <p data-zh="橙色标记未保存的单元格。导出和模板填充使用全部已保存结果。跨文件复核、增删行列、AI 编辑和原文定位需加载完整结果。">Orange marks unsaved cells. Exports and templates use all saved results. Load full results for cross-file review, structural or AI edits and source lookup.</p>
             </section>
 
             <details id="businessPanel" class="quality-box">
@@ -4084,7 +4120,8 @@
         }
         return {issues, update};
       }
-      // An identifier for the local rule definitions. No rule or source text is sent.
+      // Saves carry only this identifier. A paged check can include the
+      // active definitions after the user approves that request.
       function rulesKey(rules) {
         if (!rules.length) return "";
         const text = JSON.stringify(rules);
@@ -4289,6 +4326,10 @@
         "需要完整提取结果才能读取此页。": "A complete extraction result is required to load this page.",
         "读取结果分页失败，请稍后重试。": "Could not load the result page. Try again later.",
         "结果的行列结构已变化，无法安全合并。请保留本地草稿并检查最新结果。": "The result layout changed. Keep the local draft and check the latest result before merging.",
+        "分页复核请求无效，请检查筛选条件和修改内容。": "Invalid result quality request.",
+        "无法检查结果质量，请稍后重试。": "Could not check result quality. Try again later.",
+        "业务规则无效，请核对规则集后重试。": "Invalid business rules. Check the rule set and try again.",
+        "规则检查过于复杂，请减少正则表达式或简化写法。": "The rule check is too complex. Use fewer or simpler patterns.",
         "暂时无法对比待保存的修订，请稍后重试。": "Could not compare pending revisions. Try again later.",
         "只能修订提取完成且数据完整的结果。": "Only complete extraction results can be revised.",
         "没有可还原的原始提取结果。": "No original result is available to restore.",
@@ -11657,6 +11698,7 @@
         const field = issue.column ? issue.column + " · " : "";
         switch (issue.code) {
           case "business": return field + ui.choose(issue.zh, issue.en);
+          case "manual": return ui.choose("人工复核，当前无规则提示", "Manual review. No rule violations.");
           case "missing": return field + ui.choose("核心或必填字段为空", "Core or required field is blank");
           case "empty": return ui.choose("整行无有效内容", "Empty record");
           case "amount": return field + ui.choose("金额格式异常，请核对小数点和千位分隔符", "Check the amount and its decimal and thousands separators");
@@ -12314,7 +12356,7 @@
         }
       }
 
-      return { begin, clear, attach, recheck, onEdit, allowBulkEdit, badge, traceChanged, rulesChanged, payload, saved, recover,
+      return { begin, clear, attach, recheck, onEdit, allowBulkEdit, badge, traceChanged, rulesChanged, payload, saved, recover, reason,
         mountPages, paged:() => !!segmentSize, lockedCell, allRowsHtml, undoReview, undoCell,
         snapshot: () => new Map(Array.from(touched, ([i, stamp]) => [i, {stamp, data:rows[i].data}])),
         showingTemplate: () => template };
@@ -13855,15 +13897,20 @@
         for (const row of page.rows || []) for (const key of Object.keys(row || {})) keys.add(key);
         return [...keys];
       }
+      const hasEdits = (v,id) => v.edits.has(id) || v.decisions.has(id);
+      const editedIds = v => new Set([...v.edits.keys(),...v.decisions.keys()]);
       function showCount(v) {
         let count = 0;
         for (const changes of v.edits.values()) count += changes.size;
-        el("Changes").textContent = !v.editing ? "" : count ?
-          ui.choose(v.edits.size + " 个文件共 " + count + " 格未保存，翻页或切换文件会保留修改。",
-            count + " unsaved across " + ui.count(v.edits.size, "file") + ". Edits stay when you change pages or files.") :
-          ui.choose("点击提取值即可编辑。保存后，修改的行会重新标为待复核。",
-            "Click a value to edit. Saved changes reopen affected rows for review.");
-        el("Save").disabled = !count || resultRevisions.busy() || !!v.request || v.loadingAll;
+        let decisions = 0;
+        for (const entry of v.decisions.values()) decisions += entry.rows.size;
+        const files = editedIds(v).size;
+        el("Changes").textContent = !v.editing ? "" : files ?
+          ui.choose(files + " 个文件共 " + count + " 格未保存" + (decisions ? "，另有 " + decisions + " 行复核决定" : "") + "。翻页或切换文件会保留修改。",
+            count + " unsaved across " + ui.count(files, "file") + (decisions ? " · " + ui.count(decisions,"review decision") : "") +
+            ". Edits stay when you change pages or files.") :
+          ui.choose("点击提取值即可编辑。修改后该行需重新复核。", "Click a value to edit. Changes reopen the affected row for review.");
+        el("Save").disabled = !files || resultRevisions.busy() || !!v.request || v.loadingAll;
       }
       function activate() {
         const v = view;
@@ -13889,22 +13936,207 @@
         else changes.set(key,{row, field, value});
         if (changes.size) v.edits.set(id,changes);
         else v.edits.delete(id);
+        const decisions = v.decisions.get(id);
+        if (decisions?.rows.has(row)) decisions.rows.set(row,"pending");
+        review.edited(v);
         resultRevisions.changed();
         showCount(v);
         return true;
       }
-      function payload() {
-        const v = view;
-        const items = [];
-        for (const [task_id, cells] of v.edits) {
-          const first = v.first[v.indices.get(task_id)];
-          const changes = Array.from(cells.values());
-          const pending = Array.from(new Set(changes.map(c => c.row)));
-          items.push({task_id,version:revisionOf(first),changes,rules_key:first.revision?.rules_key || "",
-            review_delta:{confirmed:[],pending,cleared:[]}});
-        }
-        return items;
+      function taskDraft(v, task_id) {
+        const first = v.first[v.indices.get(task_id)], decisions = v.decisions.get(task_id);
+        const changes = Array.from(v.edits.get(task_id)?.values() || []);
+        const states = new Map(changes.map(c => [c.row,"pending"]));
+        for (const [row,state] of decisions?.rows || []) states.set(row,state);
+        const review_delta = {confirmed:[],pending:[],cleared:[]};
+        for (const [row,state] of states) review_delta[state].push(row);
+        const rules_key = decisions?.key ?? v.checkedRules.get(task_id) ?? first.revision?.rules_key ?? "";
+        return {task_id,version:revisionOf(first),changes,rules_key,review_delta};
       }
+      function payload() {
+        return Array.from(editedIds(view), id => taskDraft(view,id));
+      }
+      // The finding list and value grid have independent offsets. Only Locate
+      // requests a missing value window. All row numbers are task-local.
+      const review = (() => {
+        const field = key => document.getElementById("pageReview" + key);
+        const valid = (v,s) => current(v) && !!s && v.review === s;
+        const codes = new Set(["missing","empty","duplicate","date","number","amount","business","manual"]);
+        function controls(v,blocked) {
+          const s = v.review;
+          if (!s) return;
+          const data = s.data, busy = blocked || !!s.request;
+          for (const key of ["Only","Code","Refresh"]) field(key).disabled = busy;
+          field("Prev").disabled = busy || !data?.offset;
+          field("Next").disabled = busy || !data || data.offset + data.limit >= data.total;
+          field("Rows").inert = busy;
+        }
+        function render(v) {
+          const s = v.review;
+          if (!s) return;
+          const data = s.data;
+          field("Rows").innerHTML = "";
+          field("Counts").textContent = field("Range").textContent = "";
+          if (data) {
+            field("Counts").textContent = ui.choose(
+              "全文件待复核 " + data.pending + " 行，已确认 " + data.confirmed + " 行。当前筛选 " + data.total + " 行",
+              "File totals · " + data.pending + " pending · " + data.confirmed + " confirmed · " + data.total + " matching");
+            if (data.total) field("Range").textContent = (data.offset + 1) + "–" + (data.offset + data.rows.length) + " / " + data.total;
+            const code = field("Code").value;
+            field("Rows").innerHTML = data.rows.map(({row,confirmed,issues,truncated},i) => {
+              const label = ui.choose("第 " + (row+1) + " 行","Row " + (row+1));
+              const state = confirmed ? ui.choose("已确认","Confirmed") : ui.choose("待复核","Needs review");
+              const message = issues.length ? issues.map(qualityReview.reason).join(" · ") :
+                ui.choose("人工复核，当前无规则提示","Manual review. No rule violations.");
+              const more = truncated ? ui.choose("（仅显示部分原因）"," (some reasons omitted)") : "";
+              const original = issues.find(issue => issue.code === "duplicate");
+              const button = (action,text,disabled=false) => '<button type="button" class="btn" data-finding="' + i +
+                '" data-action="' + action + '"' + (disabled ? ' disabled' : '') + '>' + text + '</button>';
+              return '<div class="quality-line" data-reviewed="' + (confirmed ? 1 : 0) + '"><span><strong>' + label +
+                " · " + state + "</strong> · " + escapeHtml(message + more) + "</span>" +
+                button("locate",ui.choose("定位","Locate")) +
+                (original && (!code || code === "duplicate") ? button("original",ui.choose("定位首行","Locate first match")) : "") +
+                button("toggle",confirmed ? ui.choose("取消确认","Reopen") : ui.choose("确认复核","Confirm review"),data.rules_changed) + "</div>";
+            }).join("");
+          }
+          ui.set(field("Status"),s.message || "");
+          controls(v,resultRevisions.busy() || v.loadingAll || !!v.request || v.stale);
+        }
+        function close(v) {
+          v.review = null;
+          el("Review").setAttribute("aria-expanded","false");
+          field("Panel").classList.add("hidden");
+          field("Rows").innerHTML = "";
+        }
+        function edited(v) {
+          const s = v.review;
+          if (!s || (!s.data && !s.request && s.changed)) return;
+          s.request = s.data = null;
+          s.changed = true;
+          s.message = ui.msg("已修改单元格。点击“重新检查”核对最新内容。","Values changed. Select Recheck to review the latest edits.");
+          render(v);
+        }
+        function validate(data,v,version,offset) {
+          const number = n => Number.isSafeInteger(n) && n >= 0;
+          let previous = -1;
+          if (data?.version !== version || data.offset !== offset || !number(data.limit) || !data.limit || data.limit > 100 ||
+              !number(data.total) || !number(data.pending) || !number(data.confirmed) ||
+              data.total > data.pending + data.confirmed || data.pending + data.confirmed > v.total ||
+              !Array.isArray(data.rows) || data.rows.length !== Math.max(0, Math.min(data.limit,data.total-offset))) throw invalid();
+          for (const {row,confirmed,issues} of data.rows) {
+            if (!number(row) || row <= previous || row >= v.total || typeof confirmed !== "boolean" ||
+                !Array.isArray(issues) || issues.some(i => !codes.has(i?.code) ||
+                  (i.code === "duplicate" && !(number(i.matchRow) && i.matchRow < row)) ||
+                  (i.code === "business" && (typeof i.zh !== "string" || typeof i.en !== "string")))) throw invalid();
+            previous = row;
+          }
+        }
+        async function query(v,offset = 0) {
+          const s = v?.review;
+          if (!valid(v,s) || v.request || v.loadingAll || v.stale) return;
+          const task = v.items[v.index], {version,changes,review_delta} = taskDraft(v,task.task_id);
+          const request = s.request = {};
+          const stillCurrent = () => valid(v,s) && request === s.request && revisionOf(v.first[v.index]) === version;
+          const body = {version,offset,code:field("Code").value,pending_only:field("Only").checked,
+            changes,review_delta,rules_key:s.key,rules:s.rules};
+          if (s.limit) body.limit = s.limit;
+          s.data = null;
+          s.changed = false;
+          s.message = ui.msg("正在检查当前文件…","Checking this file…");
+          render(v);
+          try {
+            const result = await apiJson(url(task) + "/quality", {method:"POST",cache:"no-store",
+              headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+            if (!stillCurrent()) return;
+            validate(result,v,version,offset);
+            if (!result.rules_changed && s.key !== (task.result.revision?.rules_key || "")) {
+              // A first review can bind a rule set, even if the user only
+              // corrects a cell. Never migrate existing decisions this way.
+              v.checkedRules.set(task.task_id,s.key);
+            }
+            s.limit = result.limit;
+            if (offset && offset >= result.total) {
+              return query(v,Math.floor(Math.max(0,result.total-1) / result.limit)*result.limit);
+            }
+            s.data = result;
+            s.message = result.rules_changed ? ui.msg(
+              "校验规则与已保存版本不同。请加载完整结果并保存新的复核清单后再确认。",
+              "Review rules differ from the saved version. Load full results and save the new review list before confirming.") :
+              !result.total ? ui.msg("没有符合筛选条件的复核项。","No reviews match these filters.") : "";
+          } catch (error) {
+            if (!stillCurrent()) return;
+            if (error.status === 409) conflict(v,v.index);
+            s.message = ui.failure("分页复核失败","Could not check this file",error);
+          } finally {
+            if (stillCurrent()) { s.request = null; render(v); }
+          }
+        }
+        function togglePanel() {
+          const v = view;
+          if (!current(v) || el("Review").disabled) return;
+          if (v.review) { close(v); draw(v); return; }
+          const rules = activeBusinessRules(), key = businessRules.key(rules);
+          if (rules.length && v.approvedRules !== key) {
+            if (!confirm(ui.choose("分页复核需将当前启用的业务规则发送至本服务，仅用于本次结果的检查，不保存规则，不调用模型。继续？",
+              "Send active business rules to this service for checks on these results? The service will not store the rules or call a model."))) return;
+            v.approvedRules = key;
+          }
+          activate();
+          if (!v.editing) return;
+          v.review = {rules,key};
+          el("Review").setAttribute("aria-expanded","true");
+          field("Panel").classList.remove("hidden");
+          field("Only").checked = true;
+          field("Code").value = "";
+          void query(v);
+        }
+        async function locate(v,s,row,column) {
+          const offset = Math.floor(row/v.limit)*v.limit;
+          if (offset !== v.offset) await load(v,offset);
+          if (!valid(v,s) || v.offset !== offset || v.stale || !s.data) return;
+          const page = v.page;
+          if (page.mode === "rows") {
+            const names = rowColumns(page);
+            column = names.includes(column) ? column : names[0];
+            v.left = Math.floor(Math.max(0,names.indexOf(column))/width)*width;
+          } else column = fieldOrder(page)[row - (page.result_page?.offset || 0)];
+          s.located = row;
+          draw(v);
+          const cell = Array.from(el("Grid").querySelectorAll("[data-page-cell]")).find(node =>
+            node.dataset.pageCell === coord(row,column));
+          cell?.scrollIntoView?.({block:"center",inline:"nearest"});
+          cell?.focus();
+        }
+        field("Rows").addEventListener("click", event => {
+          const v = view, s = v?.review, data = s?.data;
+          const {action,finding} = event.target.dataset;
+          const entry = data?.rows[Number(finding)];
+          if (!valid(v,s) || !entry || v.stale || v.request || v.loadingAll || resultRevisions.busy()) return;
+          const issue = entry.issues.find(i => i.code === field("Code").value) || entry.issues[0];
+          if (action === "locate") return locate(v,s,entry.row,issue?.column);
+          if (action === "original") {
+            const duplicate = entry.issues.find(i => i.code === "duplicate");
+            if (duplicate) return locate(v,s,duplicate.matchRow);
+          }
+          if (action !== "toggle" || data.rules_changed) return;
+          const id = v.items[v.index].task_id;
+          const decisions = v.decisions.get(id) || {key:s.key,rows:new Map()};
+          decisions.rows.set(entry.row,entry.confirmed ? "pending" : "confirmed");
+          v.decisions.set(id,decisions);
+          resultRevisions.changed();
+          showCount(v);
+          void query(v,data.offset);
+        });
+        el("Review").addEventListener("click",togglePanel);
+        field("Refresh").addEventListener("click",() => query(view));
+        for (const key of ["Only","Code"]) field(key).addEventListener("change",() => query(view));
+        for (const [key,direction] of [["Prev",-1],["Next",1]]) field(key).addEventListener("click",() => {
+          const data = view?.review?.data;
+          if (data && !field(key).disabled) void query(view,data.offset + direction * data.limit);
+        });
+        return {close,edited,controls,draw:render,saved:v => { if (v.review) void query(v); }};
+      })();
+
       async function readWindow(v, index, version, offset, limit) {
         const params = new URLSearchParams({offset,limit,version});
         const page = resultPayload(await apiJson(url(v.items[index]) + "/page?" + params, {cache:"no-store"}));
@@ -13917,15 +14149,19 @@
       function pageDraft(item) {
         const page = view.first[view.indices.get(item.task_id)], review = item.review_delta || item;
         const rows = new Set(item.changes.map(c => c.row));
-        // Full-review drafts can include decisions about unseen values.
-        // Only value edits with their corresponding pending rows are portable.
-        if (review.confirmed?.length || review.cleared?.length || review.pending?.some(i => !rows.has(i)) ||
-            (page.revision?.rules_key || "") !== item.rules_key || !item.changes.length) {
-          throw ui.error("草稿包含复核决定或使用不同规则。请加载完整结果后再恢复。",
-            "This draft includes review decisions or uses different rules. Load full results to restore it.");
+        const decision = review.confirmed.length || review.pending.some(i => !rows.has(i));
+        const baseKey = page.revision?.rules_key || "";
+        const activeKey = businessRules.key(activeBusinessRules());
+        // Only explicit deltas can carry review actions between pages. Full lists
+        // might implicitly clear confirmations on pages that have never been read.
+        if (review.cleared?.length || (decision && !item.review_delta) ||
+            (decision && item.rules_key !== activeKey) ||
+            (baseKey !== item.rules_key && (baseKey || !item.review_delta || item.rules_key !== activeKey)) ||
+            (!item.changes.length && !decision)) {
+          throw ui.error("草稿包含完整复核清单或使用不同规则。请加载完整结果后再恢复。",
+            "This draft includes a complete review list or uses different rules. Load full results to restore it.");
         }
-        // Even a legacy draft with empty full review lists must never clear
-        // confirmations on pages the user has not inspected.
+        if (item.review_delta) return item;
         const {task_id,version,rules_key,changes} = item;
         return {task_id,version,rules_key,changes,review_delta:{confirmed:[],pending:[...rows],cleared:[]}};
       }
@@ -13935,9 +14171,18 @@
         const size = page.result_page?.limit || localLimit;
         const total = page.result_page?.total ?? count(page);
         const changes = new Map();
+        const states = new Map();
+        const changedRows = new Set(item.changes.map(c => c.row));
+        for (const state of ["confirmed","pending"]) {
+          for (const row of item.review_delta[state]) {
+            if (row >= total) throw invalid();
+            if (state === "confirmed" || !changedRows.has(row)) states.set(row,state);
+          }
+        }
         const ordered = [...item.changes].sort((a,b) => a.row - b.row);
-        const offset = Math.floor(ordered[0].row / size) * size;
-        if (ordered[ordered.length-1].row >= total) throw invalid();
+        const firstRow = ordered[0]?.row ?? states.keys().next().value;
+        const offset = Math.floor(firstRow / size) * size;
+        if (ordered.at(-1)?.row >= total) throw invalid();
         // Fetch the landing page before taking ownership of a draft. A failed
         // read leaves the previous page and the stored copy untouched.
         const windowAt = async start => {
@@ -13962,7 +14207,9 @@
           changes.set(coord(c.row,c.field),c);
         }
         if (!current(v) || revisionOf(v.first[index]) !== item.version) throw invalid();
-        v.edits.set(item.task_id,changes);
+        if (changes.size) v.edits.set(item.task_id,changes);
+        if (states.size) v.decisions.set(item.task_id,{key:item.rules_key,rows:states});
+        if (item.rules_key !== (page.revision?.rules_key || "")) v.checkedRules.set(item.task_id,item.rules_key);
         select(v,index);
         if (offset) {
           v.page = landing;
@@ -14032,6 +14279,8 @@
           if (!first.result_page) v.reload.add(index);
           v.conflicts.delete(index);
           v.edits.delete(id);
+          v.decisions.delete(id);
+          v.checkedRules.delete(id);
           if (visible) {
             v.stale = false;
             v.page = page;
@@ -14046,8 +14295,10 @@
         }
         resetRevisionComparison(true);
         draw(v);
+        review.saved(v);
       }
       function clear() {
+        if (view) review.close(view);
         if (view?.editing) {
           revisionDrafts.flush();
           resultRevisions.clear();
@@ -14074,6 +14325,8 @@
         const busy = resultRevisions.busy();
         const blocked = !!v.request || v.loadingAll || !!v.stale || !v.page || busy;
         el("Edit").disabled = blocked;
+        el("Review").disabled = blocked && !v.review;
+        review.controls(v,blocked);
         el("File").disabled = busy || v.loadingAll || v.items.length === 1;
         el("Grid").inert = blocked;
         el("Export").disabled = busy || v.loadingAll || !!v.request;
@@ -14125,7 +14378,8 @@
         el("Grid").innerHTML = '<div role="row"><div role="columnheader">#</div>' +
           names.map((name,i) => '<div role="columnheader">' + escapeHtml(name) +
             (extra && v.left + i >= declared ? ' *' : '') + '</div>').join("") + '</div>' +
-          rows.map((row, i) => '<div role="row"><div role="rowheader">' + (offset + i + 1) + '</div>' +
+          rows.map((row, i) => '<div role="row"' + (v.review?.located === offset+i ? ' data-located="1"' : '') +
+            '><div role="rowheader">' + (offset + i + 1) + '</div>' +
             (vertical ? '<div role="cell">' + escapeHtml(row) + '</div>' + valueHtml(v,offset+i,row,page.fields[row]) :
               names.map(name => valueHtml(v, offset+i, name, row && Object.hasOwn(row, name) ? row[name] : null)).join("")) +
             '</div>').join("");
@@ -14133,6 +14387,7 @@
         controls(v);
       }
       function select(v, index) {
+        review.close(v);
         resetRevisionComparison(true);
         v.index = index;
         el("File").value = String(index);
@@ -14163,7 +14418,7 @@
         if (!currentResults.some(item => item.result?.result_page != null)) return false;
         const v = view = {run:activeRun, items:currentResults, first:currentResults.map(item => item.result),
           indices:new Map(currentResults.map((item,i) => [item.task_id,i])), edits:new Map(), targets:new Map(),
-          editing:false, reload:new Set(),
+          editing:false, reload:new Set(), decisions:new Map(), checkedRules:new Map(),
           conflicts:new Set(), loadingAll:false};
         const names = currentTaskFilenames();
         el("File").innerHTML = v.items.map(({task_id, result}, i) => '<option value="' + i + '">' +
@@ -14184,7 +14439,7 @@
         showConflict(v);
       }
       function showConflict(v) {
-        if (v.edits.has(v.items[v.index].task_id)) {
+        if (hasEdits(v,v.items[v.index].task_id)) {
           notice(v, ui.msg("此文件出现新版本。已保留分页修改，请保存以核对并合并冲突。",
             "A newer version is available. Your page edits are retained. Save to compare and merge."));
           return;
@@ -14220,6 +14475,7 @@
             else if (count(page) == null) throw invalid();
             v.first[v.index] = page;
             v.items[v.index].result = page;
+            v.checkedRules.delete(v.items[v.index].task_id);
             v.conflicts.delete(v.index);
             select(v, v.index);
           } else {
@@ -14327,11 +14583,13 @@
       el("Retry").addEventListener("click", () => { if (current(view) && !resultRevisions.busy()) view.retry?.(); });
       el("Export").addEventListener("click", () => handleOutputDownload("auto"));
       for (const id of ["languageSelect","llmGatewayLanguageSelect"]) {
-        document.getElementById(id).addEventListener("change", () => { if (current(view)) draw(view); });
+        document.getElementById(id).addEventListener("change", () => {
+          if (current(view)) { draw(view); review.draw(view); }
+        });
       }
       return {begin, clear, complete, active:() => current(view), selected:() => view.items[view.index],
         edit, payload, pageDraft, recover, saved, prepareMerge, editing:() => !!view?.editing,
-        hasEdits:id => id == null ? view.edits.size > 0 : view.edits.has(id),
+        hasEdits:id => id == null ? !!(view.edits.size || view.decisions.size) : hasEdits(view,id),
         canSubmit:() => current(view) && !view.request && !view.loadingAll,
         refreshControls:() => { if (current(view) && view.editing) controls(view); },
         version:() => view.first[view.index].result_page?.version ?? view.first[view.index].revision?.version ?? 0};

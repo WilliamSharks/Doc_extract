@@ -6,7 +6,7 @@ import os
 import re
 
 from fastapi import HTTPException
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import func, insert, literal, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from backend.database import ParseTask, ResultRevision, write_with_retry
@@ -106,10 +106,12 @@ def _validate(payload, restore, rollback=False):
 
 def _indices(values, count):
     if (not isinstance(values, list) or len(values) > count
-            or any(type(i) is not int or not 0 <= i < count for i in values)
-            or len(set(values)) != len(values)):
+            or any(type(i) is not int or not 0 <= i < count for i in values)):
         raise HTTPException(400, _COORDINATE)
-    return set(values)
+    indices = set(values)
+    if len(indices) != len(values):
+        raise HTTPException(400, _COORDINATE)
+    return indices
 
 
 def _decode(raw):
@@ -127,8 +129,13 @@ def _layout(data):
     mode = data.get('mode', 'fields')
     if mode == 'rows':
         rows = data.get('rows')
+        if not isinstance(rows, list):
+            from backend.revision_windows import Rows
+            if isinstance(rows, Rows):
+                return rows, rows.names, None
+            raise HTTPException(409, _INCOMPLETE)
         columns = data.get('columns') or data.get('template_headers') or []
-        if (not isinstance(rows, list) or not rows or not isinstance(columns, list)
+        if (not rows or not isinstance(columns, list)
                 or not all(isinstance(name, str) for name in columns)
                 or not all(row is None or isinstance(row, dict) for row in rows)):
             raise HTTPException(409, _INCOMPLETE)
@@ -258,7 +265,8 @@ def _load(db, task_id):
     return task, revision
 
 
-def _store(db, task_id, task, revision, state, *, changed=0, samples=(), restore=False, legacy=False, target=None):
+def _store(db, task_id, task, revision, state, *, changed=0, samples=(), restore=False, legacy=False, target=None,
+           projected=None):
     from backend import revision_history
     action = 'rollback' if target is not None else 'restore' if restore else 'save'
     entry = dict(at=datetime.now(timezone.utc).isoformat(), action=action,
@@ -268,12 +276,21 @@ def _store(db, task_id, task, revision, state, *, changed=0, samples=(), restore
     state['history'] = [entry, *state['history'][:_HISTORY - 1]]
     version = revision.version + 1 if revision else 1
     values = dict(version=version, metadata_json=json.dumps(state, ensure_ascii=False), legacy_only=int(legacy))
+    if projected is not None:
+        from backend.revision_windows import reserve_metadata
+        values['metadata_json'] = reserve_metadata(values['metadata_json'], version)
     if revision:
-        revision_history.archive(db, task_id, task.result_json, revision)
+        revision_history.archive(db, task_id, None if projected else task.result_json, revision, projected=projected)
         stmt = update(ResultRevision).where(ResultRevision.task_id == task_id,
                                             ResultRevision.version == revision.version).values(**values)
         if db.execute(stmt).rowcount != 1:
             raise HTTPException(409, _CONFLICT)
+    elif projected is not None:
+        # Copy v0 inside SQLite before updating the live task. No source HTML
+        # or complete result document travels through a Python bind parameter.
+        source = select(ParseTask.task_id, ParseTask.result_json, *(literal(v) for v in values.values()))
+        db.execute(insert(ResultRevision).from_select(
+            ['task_id', 'original_json', *values], source.where(ParseTask.task_id == task_id)))
     else:
         db.execute(insert(ResultRevision).values(task_id=task_id, original_json=task.result_json, **values))
     return dict(version=version, has_original=True, **state)
@@ -290,6 +307,34 @@ def protect_legacy_save(db, task_id):
         _store(db, task_id, task, revision, state, legacy=True)
 
 
+def _save_window(db, item):
+    from backend import revision_history, revision_windows as windows
+
+    head = windows.candidate(db, item)
+    if head is None:
+        return None
+    if item['version'] != (head.version or 0):
+        raise HTTPException(409, _CONFLICT)
+    key = item['task_id']
+    changes = item.get('changes', [])
+    try:
+        data = windows.project(db, key, {c['row'] for c in changes}, changes=changes)
+        state = _metadata(head.metadata_json)
+        changed, samples = _change(data, item, state)
+        delta = revision_history.window_delta(db, key) if head.version else ()
+    except windows.Unsupported:
+        # No mutation has taken place, including when a legacy snapshot needs
+        # the complete dictionary comparison to preserve schema changes.
+        return None
+    saved = _store(db, key, head, head if head.version else None, state, changed=changed, samples=samples,
+                   projected=(data, *delta))
+    if changed:
+        windows.update_rows(db, key, data, changes)
+    elif head.status != 'completed':
+        db.execute(update(ParseTask).where(ParseTask.task_id == key).values(status='completed'))
+    return saved
+
+
 def apply(db, payload, *, restore=False, rollback=False):
     from backend import revision_history
     items = _validate(payload, restore, rollback)
@@ -301,6 +346,11 @@ def apply(db, payload, *, restore=False, rollback=False):
         # at a time. A later conflict rolls back the entire selection.
         for item in sorted(items, key=lambda entry: entry['task_id']):
             key = item['task_id']
+            if not restore and not rollback:
+                result = _save_window(db, item)
+                if result is not None:
+                    saved[key] = result
+                    continue
             task, revision = _load(db, key)
             if task.status not in ('parsed', 'completed'):
                 raise HTTPException(409, _INCOMPLETE)
@@ -311,6 +361,7 @@ def apply(db, payload, *, restore=False, rollback=False):
             if rollback and target != 0:
                 data, review = revision_history.archived(db, key, target, revision.original_json)
                 raw = json.dumps(data, ensure_ascii=False, allow_nan=False)
+                del data
                 state.update(review)
                 changed, samples = 0, []
             elif restore or rollback:
@@ -324,6 +375,7 @@ def apply(db, payload, *, restore=False, rollback=False):
                 data = _decode(task.result_json)
                 changed, samples = _change(data, item, state)
                 raw = json.dumps(data, ensure_ascii=False, allow_nan=False) if changed else task.result_json
+                del data
             saved[key] = _store(db, key, task, revision, state, changed=changed, samples=samples, restore=restore,
                                 target=target)
             if restore or rollback or changed:
@@ -331,6 +383,7 @@ def apply(db, payload, *, restore=False, rollback=False):
             elif task.status != 'completed':
                 # Confirming rows alone must not rewrite a large result document.
                 db.execute(update(ParseTask).where(ParseTask.task_id == key).values(status='completed'))
+            del task, revision, raw
         return {'items': [dict(task_id=item['task_id'], revision=saved[item['task_id']]) for item in items]}
 
     try:

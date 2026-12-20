@@ -1,12 +1,13 @@
 """Restorable intermediate versions, stored as independent deltas from the original."""
 from datetime import datetime, timezone
+from itertools import zip_longest
 import json
 import os
 import re
 import zlib
 
 from fastapi import HTTPException
-from sqlalchemy import case, delete, func, insert, select
+from sqlalchemy import case, delete, func, insert, select, text
 
 from backend import result_revisions as revisions
 from backend.database import ParseTask, ResultRevision, ResultRevisionHistory as History
@@ -24,6 +25,8 @@ def history_limit():
 
 def _delta(before, after):
     """Omit unchanged branches, including source HTML, excerpts and trace selectors."""
+    if before is after:
+        return None
     if type(before) is not type(after):
         return ['set', after]
     if isinstance(after, dict):
@@ -34,7 +37,7 @@ def _delta(before, after):
                 edits[key] = patch
         # A legacy /save can replace the whole schema. Field order is also
         # meaningful: the review indices for a fields result follow this order.
-        order = None if list(before) == list(after) else list(after)
+        order = None if len(before) == len(after) and all(a == b for a, b in zip(before, after)) else list(after)
         return ['map', order, edits] if edits or order is not None else None
     if isinstance(after, list) and len(before) == len(after):
         edits = []
@@ -106,11 +109,67 @@ def _review(data, state):
     return dict(confirmed=sorted(confirmed), pending=sorted(pending), rules_key=rules)
 
 
-def archive(db, task_id, current_json, revision):
+def window_delta(db, task_id):
+    """Build an ordinary independent history patch without decoding two documents.
+
+    Immutable metadata and array placement must agree exactly. A full legacy
+    replacement, changed array length or irregular shape needs the general diff.
+    """
+    from backend.revision_windows import Unsupported, baseline_crc
+    from backend.result_pages import _DOC
+
+    shape = db.execute(text("""
+        SELECT json_replace(t.result_json, '$.rows',null,'$.preview_rows',null,'$.trace_items',null)
+              =json_replace(r.original_json,'$.rows',null,'$.preview_rows',null,'$.trace_items',null) AS same,
+               json_type(t.result_json,'$.rows'), json_type(r.original_json,'$.rows'),
+               json_type(t.result_json,'$.preview_rows'), json_type(r.original_json,'$.preview_rows'),
+               json_type(t.result_json,'$.trace_items'), json_type(r.original_json,'$.trace_items'),
+               t.result_json=r.original_json AS unchanged
+        FROM parse_tasks t JOIN result_revisions r ON t.task_id=r.task_id
+        WHERE t.task_id=:task_id AND json_valid(r.original_json)
+    """), dict(task_id=task_id)).first()
+    if not shape or not shape.same:
+        raise Unsupported
+    if shape.unchanged:
+        return baseline_crc(db, task_id), None
+    changes = {}
+    stream = text(_DOC + "SELECT e.type, e.value FROM doc CROSS JOIN json_each(payload, :path) e")
+    for i, name in enumerate(('rows', 'preview_rows', 'trace_items')):
+        current_kind, original_kind = shape[1 + 2 * i:3 + 2 * i]
+        if current_kind != original_kind or current_kind not in ('array', None):
+            raise Unsupported
+        if current_kind is None:
+            continue
+        params = dict(task_id=task_id, path='$.' + name)
+        edits = []
+        # Two forward cursors avoid a quadratic per-row lookup into the JSON arrays.
+        with db.execute(stream, dict(params, original=True)) as base, \
+                db.execute(stream, dict(params, original=False)) as current:
+            for index, (a, b) in enumerate(zip_longest(base, current)):
+                if a is None or b is None:
+                    raise Unsupported
+                if a == b:
+                    continue
+                if a.type not in ('object', 'null') or b.type not in ('object', 'null'):
+                    raise Unsupported
+                patch = _delta(json.loads(a.value or 'null'), json.loads(b.value or 'null'))
+                if patch is not None:
+                    edits.append([index, patch])
+        if edits:
+            changes[name] = ['list', edits]
+    return baseline_crc(db, task_id), (['map', None, changes] if changes else None)
+
+
+def archive(db, task_id, current_json, revision, *, projected=None):
     """Archive the outgoing value inside the caller's version-checked write transaction."""
     try:
-        original = revisions._decode(revision.original_json)
-        current = revisions._decode(current_json)
+        if projected is None:
+            original = revisions._decode(revision.original_json)
+            current = revisions._decode(current_json)
+            crc = zlib.crc32(revision.original_json.encode())
+            patch = _delta(original, current)
+        else:
+            current, crc, patch = projected
         state = revisions._metadata(revision.metadata_json)
         review = _review(current, state)
     except HTTPException:
@@ -123,8 +182,7 @@ def archive(db, task_id, current_json, revision):
     summary = _current_summary(version, state)
     # Bind the patch to the exact immutable baseline. A valid but accidentally
     # replaced original must not silently supply different evidence on rollback.
-    record = dict(task_id=task_id, version=version, baseline_crc=zlib.crc32(revision.original_json.encode()),
-                  review=review, patch=_delta(original, current))
+    record = dict(task_id=task_id, version=version, baseline_crc=crc, review=review, patch=patch)
     encoded = json.dumps(record, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode()
     if len(encoded) > _MAX_DELTA:
         raise HTTPException(413, revisions._LARGE)
@@ -136,7 +194,7 @@ def archive(db, task_id, current_json, revision):
                .execution_options(synchronize_session=False))
 
 
-def archived(db, task_id, version, original_json):
+def _record(db, task_id, version, crc):
     retained = select(History.version).where(History.task_id == task_id).order_by(
         History.version.desc()).limit(history_limit())
     blob = db.scalar(select(History.snapshot).where(History.task_id == task_id,
@@ -149,12 +207,19 @@ def archived(db, task_id, version, original_json):
         if not decoder.eof or decoder.unused_data or len(decoded) > _MAX_DELTA:
             raise ValueError
         record = json.loads(decoded)
-        if (record['task_id'] != task_id or record['version'] != version
-                or record['baseline_crc'] != zlib.crc32(original_json.encode())):
+        if (record['task_id'] != task_id or record['version'] != version or record['baseline_crc'] != crc):
             raise ValueError
+        return record
+    except (zlib.error, KeyError, TypeError, ValueError, RecursionError):
+        raise HTTPException(409, _DAMAGED) from None
+
+
+def archived(db, task_id, version, original_json):
+    record = _record(db, task_id, version, zlib.crc32(original_json.encode()))
+    try:
         data = _expand(revisions._decode(original_json), record['patch'])
         return data, _review(data, record['review'])
-    except (HTTPException, zlib.error, KeyError, IndexError, TypeError, ValueError, AttributeError, RecursionError):
+    except (HTTPException, KeyError, IndexError, TypeError, ValueError, AttributeError, RecursionError):
         raise HTTPException(409, _DAMAGED) from None
 
 

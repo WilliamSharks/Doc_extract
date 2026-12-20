@@ -1185,6 +1185,18 @@ def get_result_page(
     return result_pages.response_page(db, task_id, offset=offset, limit=limit, version=version, original=original)
 
 
+@app.post("/task/{task_id}/result/quality")
+async def check_result_quality(task_id: str, request: Request, response: Response, db: Session = Depends(main_excel.get_db)):
+    from backend import result_quality
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        payload = await result_quality.read_request(request)
+        return await run_in_threadpool(result_quality.check, db, task_id, payload)
+    except HTTPException as error:
+        error.headers = {**(error.headers or {}), "Cache-Control": "private, no-store"}
+        raise
+
+
 @app.post("/task/{task_id}/cancel")
 async def cancel_task(task_id: str, db: Session = Depends(main_excel.get_db), queued_only: bool = False):
     return await main_excel.cancel_task(task_id=task_id, db=db, queued_only=queued_only)

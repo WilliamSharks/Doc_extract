@@ -3863,6 +3863,197 @@ test('field draft recovery validates each touched window once and retains its or
   assert.equal(p.local.getItem(key),null);
 });
 
+function finding(row,code='amount',column='Amount',confirmed=false) {
+  return {row,confirmed,issues:[{code,column}]};
+}
+
+function findings(rows,opts={}) {
+  const confirmed=rows.filter(r=>r.confirmed).length;
+  return {version:2,offset:0,limit:10,total:rows.length,pending:rows.length-confirmed,confirmed,rows,...opts};
+}
+
+async function reviewAction(p,index,action) {
+  p.field('pageReviewRows').dataset={finding:String(index),action};
+  await p.click('pageReviewRows');
+}
+
+test('server checks page pending issues independently, switch languages and locate a duplicate across wide value pages',async()=>{
+  const p=await serverPreview();
+  const wide=offset=>{
+    const r=pagedRows(offset);
+    r.columns.push(...Array.from({length:22},(_,i)=>'column '+i));
+    return r;
+  };
+  await p.reply('/task/one/result',wide(0));
+  await p.click('resultPageReview');
+  const getBody=()=>JSON.parse(p.requests[0].body);
+  assert.deepEqual(getBody(),{version:2,offset:0,code:'',pending_only:true,changes:[],
+    review_delta:{confirmed:[],pending:[],cleared:[]},rules_key:'',rules:[]});
+  const path='/task/one/result/quality';
+  await p.reply(path,findings([finding(1)],{total:2,pending:2,limit:1}));
+  assert.match(p.field('pageReviewCounts').textContent,/2 pending/);
+  assert.match(p.field('pageReviewRows').innerHTML,/Row 2.*Check the amount/);
+  await p.click('pageReviewNext');
+  assert.equal(getBody().offset,1);
+  const entry=finding(304,'missing','column 21');
+  entry.issues.push({code:'duplicate',column:'',matchRow:2});
+  await p.reply(path,findings([entry],{total:2,pending:2,limit:1,offset:1}));
+  assert.equal(p.field('pageReviewNext').disabled,true);
+  assert.match(p.field('pageReviewRows').innerHTML,/Identical to Row 3/);
+  p.select('languageSelect','zh');
+  assert.match(p.field('pageReviewRows').innerHTML,/第 305 行.*第 3 行.*重复.*定位首行/);
+  assert.equal(p.requests.length,0);
+  await reviewAction(p,0,'locate');
+  assert.deepEqual(Object.fromEntries(p.requests[0].searchParams),{offset:'300',limit:'10',version:'2'});
+  await p.reply('/task/one/result/page',wide(300));
+  assert.match(p.grid(),/data-located="1".*304:column 21/s);
+  await reviewAction(p,0,'original');
+  assert.match(p.grid(),/data-located="1".*2:Name/s);
+  assert.equal(p.requests.length,0);
+  assert.equal(p.evaluate('currentRowData.length'),0);
+  p.select('pageReviewCode','duplicate');
+  assert.equal(getBody().code,'duplicate');
+  assert.equal(getBody().offset,0);
+  await p.reply(path,findings([]));
+  assert.match(p.field('pageReviewStatus').textContent,/没有符合/);
+  assert.ok(p.field('pageReviewNext').disabled);
+});
+
+test('page decisions for two files save only absolute review deltas and editing a confirmed row reopens it',async()=>{
+  const p=await serverPreview(['a','b']);
+  await p.reply('/task/a/result',pagedRows());
+  await p.reply('/task/b/result',pagedRows());
+  await p.click('resultPageReview');
+  const path='/task/a/result/quality', second='/task/b/result/quality';
+  const body=()=>JSON.parse(p.requests[0].body);
+  await p.reply(path,findings([finding(1),finding(215)]));
+  await reviewAction(p,1,'toggle');
+  assert.deepEqual(body().review_delta.confirmed,[215]);
+  await p.reply(path,findings([finding(1)],{confirmed:1}));
+  await reviewAction(p,0,'toggle');
+  await p.reply(path,findings([],{confirmed:2}));
+  typePageValue(p,1,'Amount','99');
+  assert.match(p.field('pageReviewStatus').textContent,/Recheck/);
+  assert.equal(p.field('pageReviewRows').innerHTML,'');
+  await p.click('pageReviewRefresh');
+  assert.deepEqual(body().changes,[{row:1,field:'Amount',value:'99'}]);
+  assert.deepEqual(body().review_delta,{pending:[1],confirmed:[215],cleared:[]});
+  await p.reply(path,findings([finding(1,'manual','')],{confirmed:1}));
+  assert.match(p.field('pageReviewRows').innerHTML,/No rule violations/);
+  p.select('resultPageFile','1');
+  assert.ok(p.field('pageReviewPanel').classes.has('hidden'));
+  await p.click('resultPageReview');
+  assert.deepEqual(body().review_delta.confirmed,[]);
+  await p.reply(second,findings([],{confirmed:1}));
+  p.field('pageReviewOnly').checked=false;
+  p.select('pageReviewOnly','');
+  assert.equal(body().pending_only,false);
+  await p.reply(second,findings([finding(44,'date','Date',true)]));
+  assert.match(p.field('pageReviewRows').innerHTML,/Confirmed.*Reopen/);
+  await reviewAction(p,0,'toggle');
+  await p.reply(second,findings([finding(44,'date','Date')]));
+  p.evaluate('revisionDrafts.flush()');
+  assert.equal(draftItems(p.local).length,2);
+  await p.click('resultPageSave');
+  const [a,b]=await acknowledgePages(p);
+  assert.deepEqual(a.review_delta,{pending:[1],confirmed:[215],cleared:[]});
+  assert.deepEqual(b,{task_id:'b',changes:[],version:2,rules_key:'',
+    review_delta:{confirmed:[],pending:[44],cleared:[]}});
+  assert.equal(body().version,3);
+  assert.deepEqual(body().review_delta.pending,[]);
+  await p.reply(second,findings([finding(44,'date','Date')],{version:3}));
+  assert.deepEqual(draftItems(p.local),[]);
+  assert.equal(p.evaluate('currentRowData.length'),0);
+});
+
+test('page review restores a review-only draft and keeps its decisions after a failed save',async()=>{
+  const p=await serverPreview();
+  const item={task_id:'one',version:2,rules_key:'',changes:[],review_delta:{confirmed:[304],pending:[9],cleared:[]}};
+  const key=draftPrefix+'one:2:earlier';
+  p.local.setItem(key,JSON.stringify({at:Date.now(),item}));
+  await p.reply('/task/one/result',pagedRows());
+  await p.click('resultPageEdit');
+  await p.click('revisionDraftRestore');
+  await p.reply('/task/one/result/page',pagedRows(300));
+  assert.ok(p.evaluate('resultRevisions.dirty()'));
+  assert.match(p.field('resultPageChanges').textContent,/2 review decisions/);
+  await p.click('resultPageSave');
+  assert.deepEqual(JSON.parse(p.requests[0].body).items,[item]);
+  await p.reply('/results/revisions',new Error('offline'));
+  assert.deepEqual(draftItems(p.local),[item]);
+  await p.click('resultPageSave');
+  await acknowledgePages(p);
+  assert.deepEqual(draftItems(p.local),[]);
+  assert.equal(p.requests.length,0);
+});
+
+test('page checks reject stale responses after typing, switching files and server version changes',async()=>{
+  const p=await serverPreview(['a','b']);
+  await p.reply('/task/a/result',pagedRows());
+  await p.reply('/task/b/result',pagedRows());
+  await p.click('resultPageReview');
+  typePageValue(p,0,'Name','retain me');
+  await p.reply('/task/a/result/quality',findings([finding(0)]));
+  assert.equal(p.field('pageReviewRows').innerHTML,'');
+  await p.click('pageReviewRefresh');
+  p.select('resultPageFile','1');
+  await p.reply('/task/a/result/quality',findings([finding(1)]));
+  assert.equal(p.field('pageReviewRows').innerHTML,'');
+  await p.click('resultPageReview');
+  await p.reply('/task/b/result/quality',findings([finding(500)]));
+  assert.match(p.field('pageReviewStatus').textContent,/Incomplete result page/);
+  assert.equal(p.field('pageReviewRows').innerHTML,'');
+  p.select('resultPageFile','0');
+  await p.click('resultPageReview');
+  await p.reply('/task/a/result/quality',Object.assign(new Error('changed'),{status:409}));
+  assert.match(p.field('resultPageStatus').textContent,/Save to compare/);
+  assert.match(p.grid(),/retain me/);
+  assert.equal(p.field('resultPageSave').disabled,false);
+});
+
+test('active business rules require consent for page checks and a rule change prevents unsafe approvals',async()=>{
+  const p=await serverPreview();
+  await p.reply('/task/one/result',pagedRows());
+  p.evaluate('enabledBusinessSet={name:"local set",rules:[{type:"required",column:"Name"}]}');
+  p.evaluate('window').confirm=()=>false;
+  await p.click('resultPageReview');
+  assert.equal(p.requests.length,0);
+  p.evaluate('window').confirm=()=>true;
+  await p.click('resultPageReview');
+  const payload=JSON.parse(p.requests[0].body);
+  assert.deepEqual(payload.rules,[{type:'required',column:'Name'}]);
+  assert.equal(payload.rules_key,p.evaluate('businessRules.key(activeBusinessRules())'));
+  assert.doesNotMatch(p.requests[0].body,/local set|City 1/);
+  const entry={row:2,confirmed:false,issues:[{code:'business',column:'<Name>',zh:'请核对必填项',en:'Check required field'}]};
+  await p.reply('/task/one/result/quality',findings([entry],{rules_changed:true}));
+  assert.match(p.field('pageReviewRows').innerHTML,/&lt;Name&gt;.*Check required field/);
+  await reviewAction(p,0,'toggle');
+  assert.equal(p.requests.length,0);
+  assert.ok(!p.evaluate('resultRevisions.dirty()'));
+  p.select('languageSelect','zh');
+  assert.match(p.field('pageReviewRows').innerHTML,/请核对必填项/);
+  assert.match(p.field('pageReviewStatus').textContent,/规则.*加载完整结果/);
+});
+
+test('first paged check binds active rules on an edit-only save and never sends their definitions to the revision writer',async()=>{
+  const p=await serverPreview();
+  await p.reply('/task/one/result',pagedRows(0,{version:0}));
+  p.evaluate('enabledBusinessSet={name:"orders",rules:[{type:"range",column:"Amount",min:25}]}');
+  p.evaluate('window').confirm=()=>true;
+  await p.click('resultPageReview');
+  const key=JSON.parse(p.requests[0].body).rules_key;
+  assert.ok(key);
+  await p.reply('/task/one/result/quality',findings([finding(0)],{version:0,rules_changed:false}));
+  typePageValue(p,0,'Amount','42');
+  await p.click('resultPageSave');
+  assert.doesNotMatch(p.requests[0].body,/"rules"|orders|"min"/);
+  const [item]=await acknowledgePages(p);
+  assert.equal(item.rules_key,key);
+  assert.deepEqual(item.review_delta,{pending:[0],confirmed:[],cleared:[]});
+  await p.reply('/task/one/result/quality',findings([finding(0,'manual','')],{version:1}));
+  assert.equal(p.evaluate('currentResults[0].result.revision.rules_key'),key);
+});
+
 test('server messages and location labels switch between English and Chinese', async () => {
   const page = await openPage('http://localhost/');
   const message = 'ui.text("Task not found.")';

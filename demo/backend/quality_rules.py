@@ -1,0 +1,434 @@
+"""Request-scoped business checks matching demo.html's businessRules."""
+from __future__ import annotations
+
+import math
+import re
+import unicodedata
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal, localcontext
+from typing import Callable, NoReturn
+
+from fastapi import HTTPException
+
+
+_EXTRA = {
+    'required': set(), 'range': {'min', 'max'}, 'date': {'format'}, 'regex': {'pattern'},
+    'sum': {'parts', 'tolerance'}, 'subtotal': {'label', 'subtotal', 'total', 'tolerance'},
+}
+_FORMATS = ('YYYY-MM-DD', 'YYYY/MM/DD', 'YYYY.MM.DD', 'YYYYMMDD', 'YYYY年MM月DD日',
+            'DD/MM/YYYY', 'MM/DD/YYYY')
+_SPACE = ' \t\n\r\f\v\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'
+_REPEAT = re.compile(r'\{([0-9]{1,4})(?:,([0-9]{1,4}))?\}')
+_MAX_PATTERN_WORK = 20_000_000
+_Test = Callable[[str], bool]
+
+
+def _invalid() -> NoReturn:
+    raise HTTPException(400, 'Invalid business rules. Check the rule set and try again.')
+
+
+def _short(value) -> bool:
+    # The browser's 128-character rule limit counts UTF-16 code units.
+    return (isinstance(value, str) and 0 < len(value) <= 128
+            and not re.search(r'[\x00-\x1f\ud800-\udfff]', value)
+            and len(value.encode('utf-16-le')) <= 256)
+
+
+def _name(value) -> str:
+    if not _short(value) or '\x7f' in value:
+        _invalid()
+    name = value.strip(_SPACE)
+    if name in ('', '__proto__', 'constructor', 'prototype'):
+        _invalid()
+    return name
+
+
+def _accepts(part: str | _Test) -> _Test:
+    return part.__eq__ if isinstance(part, str) else part
+
+
+class _Pattern:
+    """Parse only literals, single-character classes and bounded repetitions."""
+
+    def __init__(self, pattern: str):
+        self.pattern = pattern
+        self.pos = int(pattern.startswith('^'))
+        self.tokens = []
+        self.minimum = self.maximum = 0
+        while self.pos < len(pattern):
+            ch = pattern[self.pos]
+            if ch == '$' and self.pos == len(pattern) - 1:
+                break
+            if ch in '^$*+?{}()]|':
+                _invalid()
+            if ch == '[':
+                test = self._character_class()
+            elif ch == '.':
+                self.pos += 1
+                test = lambda c: c not in '\n\r\u2028\u2029'
+            else:
+                test = _accepts(self._atom())
+            lo = hi = 1
+            suffix = pattern[self.pos:self.pos + 1]
+            if suffix in ('*', '+', '?'):
+                lo, hi = int(suffix == '+'), 1 if suffix == '?' else 1024
+                self.pos += 1
+            elif suffix == '{':
+                match = _REPEAT.match(pattern, self.pos)
+                if not match:
+                    _invalid()
+                lo, hi = int(match[1]), int(match[2] or match[1])
+                if not hi or not lo <= hi <= 1024:
+                    _invalid()
+                self.pos = match.end()
+            self.minimum += lo
+            self.maximum += hi
+            self.tokens.append((test, lo, hi))
+        if not self.tokens or self.minimum > 1024:
+            _invalid()
+
+    def _take(self) -> str:
+        if self.pos >= len(self.pattern):
+            _invalid()
+        self.pos += 1
+        return self.pattern[self.pos - 1]
+
+    def _atom(self) -> str | _Test:
+        ch = self._take()
+        if ch != '\\':
+            return ch
+        esc = self._take()
+        if esc in '^$.*+?{}()[]|\\/-':
+            return esc
+        if esc in 'dDsSwW':
+            positive = {
+                'd': lambda c: '0' <= c <= '9',
+                's': _SPACE.__contains__,
+                'w': lambda c: c == '_' or (c.isascii() and c.isalnum()),
+            }[esc.lower()]
+            return positive if esc.islower() else lambda c: not positive(c)
+        if esc == 'u':
+            digits = self.pattern[self.pos:self.pos + 4]
+            if re.fullmatch(r'[a-fA-F0-9]{4}', digits):
+                self.pos += 4
+                return chr(int(digits, 16))
+        _invalid()
+
+    def _character_class(self) -> _Test:
+        self.pos += 1
+        inverted = self.pattern.startswith('^', self.pos)
+        self.pos += int(inverted)
+        tests = []
+        while not self.pattern.startswith(']', self.pos):
+            if self.pattern.startswith('[', self.pos):
+                _invalid()
+            a = self._atom()
+            if self.pattern.startswith('-', self.pos) and not self.pattern.startswith('-]', self.pos):
+                self.pos += 1
+                b = self._atom()
+                if not isinstance(a, str) or not isinstance(b, str) or a > b:
+                    _invalid()
+                tests.append(lambda c, start=a, end=b: start <= c <= end)
+            else:
+                tests.append(_accepts(a))
+        if not tests:
+            _invalid()
+        self.pos += 1
+        return lambda c: any(test(c) for test in tests) != inverted
+
+    def matches(self, value: str, budget: RuleSet) -> bool:
+        size = len(value)
+        if not self.minimum <= size <= min(1024, self.maximum):
+            return False
+        # Charge even for failed matches. Pattern length bounds token count and
+        # the combined number of alternatives inside all character classes.
+        budget.work_left -= len(self.pattern) * (size + 1)
+        if budget.work_left < 0:
+            raise HTTPException(413, 'The rule check is too complex. Use fewer or simpler patterns.')
+        if self.minimum == self.maximum:
+            pos = 0
+            for test, count, _ in self.tokens:
+                for _ in range(count):
+                    if not test(value[pos]):
+                        return False
+                    pos += 1
+            return True
+
+        # Each previous offset contributes once while it is reachable through
+        # the current token's repetition window. No recursion or backtracking.
+        previous = bytearray(size + 1)
+        previous[0] = 1
+        for test, lo, hi in self.tokens:
+            current = bytearray(size + 1)
+            start = reachable = 0
+            for end in range(size + 1):
+                if end and not test(value[end - 1]):
+                    start, reachable = end, 0
+                if end - lo >= start:
+                    reachable += previous[end - lo]
+                if end - hi - 1 >= start:
+                    reachable -= previous[end - hi - 1]
+                current[end] = reachable > 0
+            previous = current
+        return bool(previous[size])
+
+
+def _limit(value) -> Decimal:
+    if type(value) not in (int, float) or (type(value) is int and value.bit_length() > 1024):
+        _invalid()
+    try:
+        if not math.isfinite(value):
+            _invalid()
+    except OverflowError:
+        _invalid()
+    return Decimal(str(value))
+
+
+def _validate(item):
+    kind = item.get('type') if isinstance(item, dict) else None
+    if not isinstance(kind, str) or kind not in _EXTRA or item.keys() - {'type', 'column'} - _EXTRA[kind]:
+        _invalid()
+    column = _name(item.get('column'))
+    rule = dict(type=kind, column=column)
+    if kind == 'range':
+        for key in ('min', 'max'):
+            if key in item:
+                rule[key] = _limit(item[key])
+        if len(rule) == 2 or ('min' in rule and 'max' in rule and rule['min'] > rule['max']):
+            _invalid()
+    elif kind == 'date':
+        if item.get('format') not in _FORMATS:
+            _invalid()
+        rule['format'] = item['format']
+    elif kind == 'regex':
+        if not _short(item.get('pattern')):
+            _invalid()
+        rule['pattern'] = item['pattern']
+    elif kind in ('sum', 'subtotal'):
+        rule['tolerance'] = _limit(item.get('tolerance', 0))
+        if rule['tolerance'] < 0:
+            _invalid()
+        if kind == 'sum':
+            parts = item.get('parts')
+            if not isinstance(parts, list) or not 1 <= len(parts) <= 16:
+                _invalid()
+            rule['parts'] = [_name(part) for part in parts]
+            if len({column, *rule['parts']}) != len(parts) + 1:
+                _invalid()
+        else:
+            rule['label'] = _name(item.get('label'))
+            for key in ('subtotal', 'total'):
+                if key in item:
+                    rule[key] = _name(item[key])
+            if rule['label'] == column or rule.get('subtotal') == rule.get('total'):
+                _invalid()
+    return rule
+
+
+def _text(value) -> str:
+    if isinstance(value, dict):
+        value = value.get('value')
+    if value is None:
+        return ''
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, float):
+        # Match JavaScript's ordinary decimal notation even for e.g. 1e-6.
+        if value == 0:
+            return '0'
+        if 1e-6 <= abs(value) < 1e21:
+            return format(Decimal(str(value)), 'f').removesuffix('.0')
+        return str(value).replace('e-0', 'e-')
+    return str(value).strip(_SPACE)
+
+
+def _valid_date(value, fmt):
+    if len(value) != len(fmt):
+        return False
+    parts = []
+    for token in ('YYYY', 'MM', 'DD'):
+        index = fmt.index(token)
+        part = value[index:index + len(token)]
+        if not part.isascii() or not part.isdigit():
+            return False
+        parts.append(int(part))
+        fmt = fmt.replace(token, part)
+    try:
+        date(*parts)
+        return value == fmt
+    except ValueError:
+        return False
+
+
+_NUMBER = re.compile(r'([+-]?)([0-9]{1,3}(?:,[0-9]{3})+|[0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]{1,3}))?')
+
+
+def _amount(raw: str) -> Decimal | None:
+    if not raw or len(raw) > 128:
+        return None
+    raw = unicodedata.normalize('NFKC', raw).replace('−', '-')
+    negative = raw.startswith('(') and raw.endswith(')')
+    if negative:
+        raw = raw[1:-1].strip(_SPACE)
+    raw = re.sub(r'^([+-]?)\s*(?:[¥$€£]|CNY|RMB|USD|EUR|人民币)\s*', r'\1', raw, flags=re.I)
+    raw = re.sub(r'\s*元$', '', raw)
+    if negative and raw.startswith(('-', '+')):
+        return None
+    match = _NUMBER.fullmatch(raw)
+    if not match or not (match[2] or match[3]) or abs(int(match[4] or 0)) > 324:
+        return None
+    return Decimal(('-' if negative else '') + raw.replace(',', ''))
+
+
+@dataclass
+class _Bucket:
+    amount: Decimal = Decimal(0)
+    seen: bool = False
+    invalid: bool = False
+
+    def add(self, amount):
+        if amount is None:
+            self.invalid = True
+        else:
+            self.amount += amount
+            self.seen = True
+
+
+class _Totals:
+    def __init__(self):
+        self.subtotal, self.total = _Bucket(), _Bucket()
+
+    def update(self, rule, label, raw):
+        if label == rule.get('total'):
+            bucket = self.total
+            self.total = _Bucket()
+        elif label == rule.get('subtotal'):
+            bucket = self.subtotal
+        else:
+            if raw:
+                value = _amount(raw)
+                self.subtotal.add(value)
+                self.total.add(value)
+            return None
+        self.subtotal = _Bucket()
+        return bucket
+
+
+class RuleSet:
+    """One instance per document. Feed horizontal rows once, in document order."""
+
+    def __init__(self, rules):
+        self.rules = rules
+        self.date_columns = {r['column'] for r in rules if r['type'] == 'date'}
+        self._totals = {i: _Totals() for i, rule in enumerate(rules) if rule['type'] == 'subtotal'}
+        self._first = True
+        self.work_left = _MAX_PATTERN_WORK
+
+    def row(self, data, columns=None):
+        found = self._check(data, columns, self._first, vertical=False)
+        self._first = False
+        return found
+
+    def fields(self, data):
+        if not data:
+            return {}
+        first = next(iter(data))
+        results = {}
+        for issue in self._check(data, data.keys(), True, vertical=True):
+            key = issue['column'] if issue['column'] in data else first
+            results.setdefault(key, []).append(issue)
+        return results
+
+    def _check(self, data, columns, first, *, vertical):
+        if not self.rules:
+            return []
+        # Account for 128-digit amounts, NFKC expansion and exponents ±324
+        # without changing the caller's decimal precision or rounding cents.
+        with localcontext() as context:
+            context.prec = 2048
+            return self._issues(data, columns, first, vertical)
+
+    def _issues(self, data, columns, first, vertical):
+        found, texts, amounts = [], {}, {}
+
+        def read(name):
+            if name not in texts:
+                texts[name] = _text(data.get(name))
+            return texts[name]
+
+        def amount(name):
+            if name not in amounts:
+                amounts[name] = _amount(read(name))
+            return amounts[name]
+
+        # First collect markers so row-wise sum rules can skip summary lines
+        # with no component cells, independently of the order of the rules.
+        markers, summaries = {}, set()
+        if not vertical:
+            for index, totals in self._totals.items():
+                rule = self.rules[index]
+                bucket = totals.update(rule, read(rule['label']), read(rule['column']))
+                if bucket:
+                    markers[index] = bucket
+                    summaries.add(rule['column'])
+        for index, rule in enumerate(self.rules):
+            kind, column = rule['type'], rule['column']
+
+            def warn(zh, en):
+                found.append(dict(column=column, code='business', zh=zh, en=en))
+
+            if kind == 'subtotal':
+                bucket = markers.get(index)
+                if bucket is None:
+                    continue
+                actual = amount(column)
+                if bucket.invalid or not bucket.seen or actual is None:
+                    warn('汇总无法核对，请检查汇总数值与明细。', 'Cannot verify the summary. Check the summary and detail values.')
+                elif abs(bucket.amount - actual) > rule['tolerance']:
+                    warn('汇总与明细之和不符，超出允许误差。', 'The summary differs from the detail sum beyond the allowed tolerance.')
+                continue
+            if columns is not None and column not in columns:
+                if first and kind == 'required':
+                    warn('文档缺少此必填字段。', 'Required field is missing from this document.')
+                continue
+            raw = read(column)
+            if kind == 'sum':
+                if (not raw or column in summaries) and not any(read(name) for name in rule['parts']):
+                    continue
+                values, actual = [amount(name) for name in rule['parts']], amount(column)
+                if actual is None or None in values:
+                    warn('请检查合计及各项数值。', 'Check the total and each component.')
+                elif abs(sum(values) - actual) > rule['tolerance']:
+                    warn('合计与各项之和不符，超出允许误差。', 'The total differs from the component sum beyond the allowed tolerance.')
+            elif not raw:
+                if kind == 'required':
+                    warn('此字段必填。', 'A value is required.')
+            elif kind == 'range':
+                value = amount(column)
+                if (value is None or ('min' in rule and value < rule['min'])
+                        or ('max' in rule and value > rule['max'])):
+                    bounds = f"{rule.get('min', '−∞')} … {rule.get('max', '+∞')}"
+                    warn(f'请输入范围内的数值（{bounds}）。', f'Enter a number in range ({bounds}).')
+            elif kind == 'date' and not _valid_date(raw, rule['format']):
+                fmt = rule['format']
+                warn(f'请使用有效日期格式 {fmt}', f'Use a valid date in {fmt} format.')
+            elif kind == 'regex' and not rule['matcher'].matches(raw, self):
+                warn('格式与指定的正则规则不符。', 'The value does not match the specified pattern.')
+        return found
+
+
+def compile_rules(rules) -> RuleSet:
+    """Validate the explicitly supplied definitions without retaining document data."""
+    if not isinstance(rules, list) or len(rules) > 32:
+        _invalid()
+    validated = []
+    for item in rules:
+        rule = _validate(item)
+        if rule in validated:
+            _invalid()
+        validated.append(rule)
+    for rule in validated:
+        if rule['type'] == 'regex':
+            rule['matcher'] = _Pattern(rule['pattern'])
+    return RuleSet(validated)

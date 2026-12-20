@@ -1,0 +1,284 @@
+"""Read-only quality checks on one version of an extraction, with optional local edits."""
+from datetime import date
+import hashlib
+from itertools import islice
+import json
+import math
+import os
+import re
+import unicodedata
+
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+
+from backend import quality_rules, result_pages, result_revisions as revisions
+from backend.database import ResultRevision
+
+
+_INVALID = 'Invalid result quality request.'
+_FAILED = 'Could not check result quality. Try again later.'
+_CODES = {'', 'missing', 'empty', 'amount', 'number', 'date', 'duplicate', 'business', 'manual'}
+_KEYS = {'version', 'offset', 'limit', 'pending_only', 'code', 'changes', 'review_delta', 'rules_key', 'rules'}
+_MAX_ISSUES = 20
+
+
+def page_size():
+    value = os.getenv('A23_QUALITY_PAGE_SIZE', '')
+    if re.fullmatch('[1-9][0-9]?', value) and 5 <= int(value) <= 50:
+        return int(value)
+    return 10
+
+
+async def read_request(request):
+    try:
+        return await revisions.read_request(request)
+    except HTTPException as exc:
+        if exc.status_code == 400:
+            raise HTTPException(400, _INVALID) from None
+        raise
+
+
+def _parameters(task_id, payload):
+    if not isinstance(payload, dict) or not payload.keys() <= _KEYS:
+        raise HTTPException(400, _INVALID)
+    offset, limit = payload.get('offset', 0), payload.get('limit', page_size())
+    code = payload.get('code', '')
+    if (type(offset) is not int or not 0 <= offset < 2**63 or type(limit) is not int or not 1 <= limit <= 100
+            or type(payload.get('pending_only', False)) is not bool or not isinstance(code, str) or code not in _CODES):
+        raise HTTPException(400, _INVALID)
+    item = dict(task_id=task_id, version=payload.get('version'), changes=payload.get('changes', []),
+                review_delta=payload.get('review_delta', {}), rules_key=payload.get('rules_key', ''))
+    # A read-only check can have no edits at all. Use a no-op delta to share all
+    # the writer's validation, including its cell, change count and payload limits.
+    if item['review_delta'] == {}:
+        item['review_delta'] = {'pending': []}
+    try:
+        revisions._validate({'items': [item]}, restore=False)
+    except HTTPException as exc:
+        if exc.detail == revisions._INVALID:
+            raise HTTPException(400, _INVALID) from None
+        raise
+    return item, offset, limit, quality_rules.compile_rules(payload.get('rules', []))
+
+
+# Keep these header and scalar rules in step with resultQuality in demo.html.
+_IDENTITY = re.compile(
+    r'姓名|名称|客户名称|商品名称|产品名称|公司名称|编号|订单号|发票号(?:码)?|合同号|证件号码|身份证号|'
+    r'name|fullname|customername|productname|companyname|id|orderid|orderno|invoice(?:no|number|id)|contractno')
+_TYPES = {
+    'amount': re.compile(
+        r'金额|价款|总额|价格|单价|总价|价税合计|合计金额|税额|(?:应收|应付|实付|支付|含税|不含税|订单|发票|合同|销售|总)金额|'
+        r'amount|totalamount|amountdue|invoiceamount|price|unitprice|totalprice|subtotal|taxamount|balance|cost'),
+    'date': re.compile(
+        r'日期|时间日期|生日|(?:出生|开票|签订|交易|支付|到期|入职|开始|结束|订单|发票|生产|申请|报销|交付|采购|收款)日期|'
+        r'(?:birth|invoice|order|payment|transaction|due|start|end|delivery)?date|dateofbirth|dob'),
+    'number': re.compile(
+        r'数量|件数|人数|个数|总数|数值|数字|年龄|重量|单据数量|比例|税率|百分比|quantity|qty|count|number|age|weight|rate|percentage|units|numericvalue'),
+}
+_ORIGIN = {'来源文件', '原文片段', '源文件', 'sourcefile', 'sourcefilename', 'sourceexcerpt'}
+_DATE = re.compile(r'(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?:[ T](?:[01]?\d|2[0-3]):[0-5]\d'
+                   r'(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?)?', re.ASCII)
+_COMPACT = re.compile(r'(\d{4})(\d\d)(\d\d)', re.ASCII)
+_CHINESE = re.compile(r'(\d{4})年(\d{1,2})月(\d{1,2})日?', re.ASCII)
+_NUMBER = re.compile(r'[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?', re.ASCII)
+_PREFIX = re.compile(r'^([+-]?)\s*(?:[¥$€£]|CNY|RMB|USD|EUR|人民币)\s*', re.I)
+_SUFFIX = re.compile(r'(?:万元|元|CNY|RMB|USD|EUR)$', re.I)
+
+
+def _text(value):
+    # Built-in checks additionally normalize compatibility forms such as full-width digits.
+    return unicodedata.normalize('NFKC', quality_rules._text(value)).strip()
+
+
+def _schema(columns):
+    schema, required = {}, []
+    for position, name in enumerate(columns):
+        label = _text(name).lower()
+        key = re.sub(r'[\s_./:()*\[\]-]', '', label)
+        key = re.sub(r'(?:必填|required)$', '', key)
+        key = re.sub(r'(?:万元|元|cny|rmb|usd)$', '', key)
+        if key in _ORIGIN:
+            continue
+        kind = next((kind for kind, pattern in _TYPES.items() if pattern.fullmatch(key)), '')
+        if kind or _IDENTITY.fullmatch(key) or re.search(r'\*|必填|\brequired\b', label, re.ASCII):
+            required.append((position, name))
+        schema[name] = (position, kind)
+    return schema, required
+
+
+def _valid_date(value):
+    parts = _DATE.fullmatch(value)
+    short = _COMPACT.fullmatch(value) or _CHINESE.fullmatch(value)
+    if not parts and not short:
+        return False
+    try:
+        date(*map(int, parts.group(1, 3, 4) if parts else short.groups()))
+        return True
+    except ValueError:
+        return False
+
+
+def _valid_number(value, money):
+    raw = value.replace('−', '-')
+    if money:
+        negative = raw.startswith('(') and raw.endswith(')')
+        if negative:
+            raw = raw[1:-1].strip()
+        raw = _SUFFIX.sub('', _PREFIX.sub(r'\1', raw)).rstrip()
+        if negative and raw.startswith(('+', '-')):
+            return False
+    elif raw.endswith('%'):
+        raw = raw[:-1].rstrip()
+    return bool(_NUMBER.fullmatch(raw)) and math.isfinite(float(raw.replace(',', '')))
+
+
+def _inspect(data, schema, required, date_columns, signatures, row):
+    """Never build a dense row for a sparse table. Column positions are stable within one task."""
+    values, invalid = {}, []
+    comparable = True
+    for name, raw in data.items():
+        if name not in schema:
+            continue
+        position, kind = schema[name]
+        value = _text(raw)
+        if isinstance(raw, (list, dict)):
+            comparable = False
+        if not value:
+            continue
+        values[position] = value
+        if kind == 'date':
+            if name not in date_columns and not _valid_date(value):
+                invalid.append((position, name, kind))
+        elif kind and not _valid_number(value, kind == 'amount'):
+            invalid.append((position, name, kind))
+    if not values and signatures is not None:
+        return [{'code': 'empty', 'column': ''}]
+    # One extra missing field is enough to flag truncation even for very wide schemas.
+    missing = ((pos, name, 'missing') for pos, name in required if pos not in values)
+    invalid.extend(islice(missing, _MAX_ISSUES + 1))
+    issues = [{'code': code, 'column': name} for _, name, code in sorted(invalid)]
+    if signatures is not None and comparable:
+        encoded = json.dumps(sorted(values.items()), ensure_ascii=False, separators=(',', ':'))
+        digest = hashlib.sha256(encoded.encode()).digest()
+        first = signatures.setdefault(digest, row)
+        if first != row:
+            issues.append({'code': 'duplicate', 'column': '', 'matchRow': first})
+    return issues
+
+
+def _decisions(db, item, count):
+    raw = db.scalar(select(ResultRevision.metadata_json).where(ResultRevision.task_id == item['task_id']))
+    state = revisions._metadata(raw)
+    changed = bool(state['rules_key'] or state['confirmed'] or state['pending']) and state['rules_key'] != item['rules_key']
+    old = set()
+    if changed:
+        old = revisions._indices(state['confirmed'], count) | revisions._indices(state['pending'], count)
+        state = dict(confirmed=[], pending=[], rules_key=item['rules_key'])
+    _, confirmed, pending, explicit = revisions._review(item, state, count)
+    if changed:
+        pending.update(old | confirmed)
+        confirmed.clear()
+    return confirmed, pending, explicit, changed
+
+
+def _check(db, item, offset, limit, rules, code, pending_only):
+    task_id, version = item['task_id'], item['version']
+    page = result_pages.read_page(db, task_id, version=version, limit=0)
+    count = page['result_page']['total']
+    vertical = page['mode'] == 'fields'
+    confirmed, pending, explicit, changed = _decisions(db, item, count)
+    if vertical:
+        # Cross-field rules need a single ordered map. This projection excludes
+        # evidence, trace HTML and source documents even for very large inputs.
+        fields = result_pages.read_page(db, task_id, version=version, limit=count)['fields']
+        if len(fields) != count:
+            raise HTTPException(409, result_pages._INCOMPLETE)
+        names = list(fields)
+    else:
+        names = page['columns']
+    columns = frozenset(names)
+    changes = {}
+    for change in item['changes']:
+        i, field = change['row'], change['field']
+        if i >= count or field not in columns or (vertical and names[i] != field):
+            raise HTTPException(400, revisions._COORDINATE)
+        changes.setdefault(i, {})[field] = change['value']
+
+    def overlay(i, data):
+        values = {name: value.get('value') if isinstance(value, dict) else value for name, value in data.items()}
+        for name, value in changes.get(i, {}).items():
+            previous = values.get(name)
+            if isinstance(previous, (dict, list)):
+                raise HTTPException(400, revisions._COORDINATE)
+            if name not in values or type(previous) is not type(value) or previous != value:
+                values[name] = value
+                if i not in explicit:
+                    confirmed.discard(i)
+                    pending.add(i)
+        return values
+
+    if vertical:
+        values = {}
+        for i, (key, value) in enumerate(fields.items()):
+            values.update(overlay(i, {key: value}))
+        business = rules.fields(values)
+        records = ({key: val} for key, val in values.items())
+    else:
+        schema, required = _schema(names)
+        records = (overlay(i, data) for i, data in enumerate(result_pages.iter_rows(db, task_id)))
+    signatures = None if vertical else {}
+    rows = []
+    total = awaiting = approved = 0
+    for i, data in enumerate(records):
+        if vertical:
+            schema, required = _schema(data)
+        issues = _inspect(data, schema, required, rules.date_columns, signatures, i)
+        issues.extend(business.get(names[i], []) if vertical else rules.row(data, columns))
+        if not issues:
+            if i not in confirmed and i not in pending:
+                continue
+            issues = [{'code': 'manual', 'column': ''}]
+        done = i in confirmed
+        approved += done
+        awaiting += not done
+        if pending_only and done:
+            continue
+        match = next((issue for issue in issues if issue['code'] == code), None) if code else None
+        if code and not match:
+            continue
+        total += 1
+        if not offset < total <= offset + limit:
+            continue
+        record = dict(row=i, confirmed=done, issues=issues[:_MAX_ISSUES])
+        if len(issues) > _MAX_ISSUES:
+            record['truncated'] = True
+            if match and match not in record['issues']:
+                record['issues'][-1] = match
+        rows.append(record)
+    return dict(version=version, offset=offset, limit=limit, total=total, pending=awaiting,
+                confirmed=approved, rules_changed=changed, rows=rows)
+
+
+def check(db, task_id, payload):
+    item, offset, limit, rules = _parameters(task_id, payload)
+    begin = False
+    try:
+        connection = db.connection()
+        begin = connection.dialect.name == 'sqlite' and not connection.connection.driver_connection.in_transaction
+        if begin:
+            connection.exec_driver_sql('BEGIN')
+        result = _check(db, item, offset, limit, rules, payload.get('code', ''), payload.get('pending_only', False))
+        if connection.dialect.name != 'sqlite':
+            # On READ COMMITTED backends a writer may commit between projections.
+            latest = db.scalar(select(ResultRevision.version).where(ResultRevision.task_id == task_id))
+            if (latest or 0) != item['version']:
+                raise HTTPException(409, result_pages._STALE)
+        return result
+    except (SQLAlchemyError, OSError) as exc:
+        raise HTTPException(503, _FAILED) from exc
+    except (ValueError, TypeError, RecursionError, ArithmeticError):
+        raise HTTPException(409, result_pages._INCOMPLETE) from None
+    finally:
+        if begin:
+            db.rollback()

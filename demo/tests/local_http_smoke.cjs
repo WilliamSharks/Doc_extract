@@ -461,14 +461,15 @@ async function checkPagedEditor(task_id, version, api, apiFetch, draftPolicy) {
   const revisions = '/results/revisions';
   const local = storage([['other-app', 'untouched']]);
   const calls = [];
+  const checks = [];
   // Record each attempted URL before the UI can catch a rejected request.
-  // Only the initial preview, server pages and compact saves are allowed.
+  // Every editor read stays bounded, including quality filters and conflict resolution.
   async function request(input, options = {}) {
     const url = new URL(input, origin);
     const path = url.pathname;
     const call = {path, query: url.searchParams, preview: new Headers(options.headers).get('X-A23-Preview')};
     calls.push(call);
-    assert.ok([result, result + '/page', revisions, revisions + '/plan'].includes(path), path);
+    assert.ok([result, result + '/page', result + '/quality', revisions, revisions + '/plan'].includes(path), path);
     if (path === result || path === revisions) assert.equal(call.preview, '1', path);
     const reply = await apiFetch(input, options);
     assert.match(reply.headers.get('cache-control') || '', /\bno-store\b/i);
@@ -479,6 +480,12 @@ async function checkPagedEditor(task_id, version, api, apiFetch, draftPolicy) {
         assert.ok(data.rows.length <= 100);
         // Visiting two pages must not fetch the rest of the file in a loop.
         assert.ok(data.result_page.offset + data.rows.length <= 200);
+      } else if (path === result + '/quality') {
+        assert.equal(options.method,'POST');
+        assert.equal(data.limit,5);
+        assert.ok(data.rows.length <= 5);
+        assert.doesNotMatch(JSON.stringify(data), /City \d|Remote only|trace_items|bad amount/);
+        checks.push({body:JSON.parse(options.body),data});
       } else if (path === revisions) {
         const revision = data.items[0].revision;
         assert.deepEqual(Object.keys(revision).sort(), ['has_original', 'rules_key', 'version']);
@@ -595,6 +602,71 @@ async function checkPagedEditor(task_id, version, api, apiFetch, draftPolicy) {
   assert.equal(local.getItem('other-app'), 'untouched');
   assert.equal(calls.length, requests);
   manager.checkStorage();
+
+  // Prepare six findings on two value pages. Recheck the editor's local
+  // corrections without writing them, then reopen the draft in another tab.
+  const invalid = [10,11,12,13,14,145].map(row=>({row,field:'amount',value:'bad amount'}));
+  await api(revisions,jsonPost({items:[{task_id,version:version+3,changes:invalid,review_delta:{}}]}));
+  const qa = await editor();
+  const settled = tab => () => !tab.field('pageReviewRefresh').disabled;
+  const action = async (tab, finding, action) => {
+    assert.ok(finding >= 0);
+    tab.field('pageReviewRows').dataset = {action,finding:String(finding)};
+    await clickAndSettle(tab,'pageReviewRows',settled(tab));
+  };
+  const filter = async (tab, code) => {
+    tab.field('pageReviewCode').value = code;
+    tab.field('pageReviewCode').dispatchEvent(new Event('change'));
+    const deadline = Date.now()+5000;
+    while (!settled(tab)() && Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,10));
+    assert.equal(checks.at(-1).body.code,code);
+  };
+  await clickAndSettle(qa,'resultPageReview',settled(qa));
+  await filter(qa,'amount');
+  assert.equal(checks.at(-1).data.total,6);
+  assert.equal(checks.at(-1).body.pending_only,true);
+  await clickAndSettle(qa,'pageReviewNext',settled(qa));
+  assert.deepEqual(checks.at(-1).data.rows.map(r=>r.row),[145]);
+  await action(qa,0,'locate');
+  assert.equal(qa.field('resultPageJump').value,'2');
+  assert.match(qa.field('resultPageGrid').innerHTML,/data-located="1".*bad amount/s);
+  assert.ok(qa.evaluate('resultPager').edit(145,'amount','725'));
+  await filter(qa,'manual');
+  await action(qa,checks.at(-1).data.rows.findIndex(r=>r.row===145),'toggle');
+  assert.deepEqual(checks.at(-1).body.review_delta.confirmed,[145]);
+  assert.equal((await api(result+'/page?offset=145&limit=1&version='+(version+4))).rows[0].amount,'bad amount');
+  qa.evaluate('revisionDrafts.flush()');
+  assert.deepEqual(draftItems(local)[0].review_delta.confirmed,[145]);
+
+  const restored = await editor();
+  await clickAndSettle(restored,'resultPageEdit');
+  await clickAndSettle(restored,'revisionDraftRestore');
+  assert.equal(restored.field('resultPageJump').value,'2');
+  assert.match(restored.field('resultPageGrid').innerHTML,/>725</);
+  // An independent row changed while the draft was away. Keep both edits
+  // and the explicit confirmation, then reopen the review without a value edit.
+  await api(revisions,jsonPost({items:[{task_id,version:version+4,changes:[{row:313,field:'city',value:'Kept'}],review_delta:{}}]}));
+  await clickAndSettle(restored,'resultPageSave');
+  assert.ok(restored.evaluate('revisionMerge.active()'));
+  await clickAndSettle(restored,'revisionMergeApply');
+  const after = await api(result+'/page?offset=145&limit=1&version='+(version+6));
+  assert.deepEqual(after.revision.confirmed,[145]);
+  assert.equal(after.rows[0].amount,'725');
+  assert.deepEqual(draftItems(local),[]);
+  await clickAndSettle(restored,'resultPageReview',settled(restored));
+  restored.field('pageReviewOnly').checked=false;
+  await filter(restored,'manual');
+  assert.equal(checks.at(-1).body.pending_only,false);
+  await clickAndSettle(restored,'pageReviewNext',settled(restored));
+  const pos = checks.at(-1).data.rows.findIndex(r=>r.row===145 && r.confirmed);
+  await action(restored,pos,'toggle');
+  assert.deepEqual(checks.at(-1).body.changes,[]);
+  assert.deepEqual(checks.at(-1).body.review_delta.pending,[145]);
+  await clickAndSettle(restored,'resultPageSave',settled(restored));
+  assert.equal(checks.at(-1).data.version,version+7);
+  assert.deepEqual((await api(result+'/page?offset=145&limit=1')).revision.pending,[145]);
+  assert.equal((await api(result+'/page?offset=313&limit=1')).rows[0].city,'Kept');
+  assert.deepEqual(draftItems(local),[]);
   assert.ok(calls.every(call => call.status === 200 || call.status === 409));
 }
 
