@@ -3235,6 +3235,25 @@ test('quality checks explain missing fields, malformed values, empty and repeate
   assert.deepEqual(p.calls.map(r => r.route), [sessionPath, statusPath]);
 });
 
+test('accounting negatives and percentage rates agree between display checks and exact ranges', async () => {
+  const p = await openPage('http://localhost/');
+  const codes = p.evaluate('fields => resultQuality.check([{task_id:"t", result:{fields}}]).map(x => x.code).join(",")');
+  const business = p.evaluate('businessRules');
+  const checks = [{type:'range',column:'Amount',min:-1234.5,max:-1234.5},
+                  {type:'range',column:'Rate',min:-0.025,max:-0.025}];
+  const rows = ['(1,234.50 €)', '($1,234.50)', '￥(1,234.50)', '（人民币1,234.50元）', '−1234.5 USD']
+    .map(Amount => ({data:{Amount,Rate:'（2.50％）'}}));
+  const invalid = {Amount:'$12€',Rate:'(-2.50%)'};
+  const index = business.create([...rows,{data:invalid}],checks);
+  rows.forEach(({data},i) => {
+    assert.equal(codes(data),'');
+    assert.equal(index.issues(i).length,0);
+  });
+  assert.equal(codes(invalid),'amount,number');
+  assert.equal(index.issues(rows.length).length,2);
+  assert.equal(codes({'金额 (€)':'1,23.00 €','Amount (EUR)':'(€-2.50)',Rate:'$2%'}),'amount,amount,number');
+});
+
 test('single file field checks preserve zero and false, calendar boundaries, valid currencies and optional fields', async () => {
   const p = await openPage('http://localhost/');
   const codes = p.evaluate('fields => resultQuality.check([{task_id:"t", result:{fields}}]).map(x => x.code).join(",")');

@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 from threading import Barrier
 import unittest
@@ -220,6 +221,36 @@ class DuplicateReviewTests(unittest.TestCase):
                                                          group=0, changes=[change(1,'keep')]))
             self.assertTrue(db.dirty)
         self.assertEqual(self.engine.pool.checkedout(),0)
+
+    def test_only_decisions_reserve_the_wal_writer_before_reading_the_index(self):
+        # Probe the lock at the actual group lookup. An unrelated commit
+        # here would make a deferred reader fail with SQLITE_BUSY_SNAPSHOT.
+        lookup = batch_duplicates.group_index
+        reserved = []
+
+        def probe(*args, **kwargs):
+            index = lookup(*args, **kwargs)
+            connection = sqlite3.connect(self.engine.url.database, timeout=0)
+            try:
+                connection.execute('SELECT count(*) FROM duplicate_reviews').fetchone()
+                try:
+                    connection.execute('BEGIN IMMEDIATE')
+                except sqlite3.OperationalError as exc:
+                    self.assertEqual(exc.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+                    reserved.append(True)
+                else:
+                    reserved.append(False)
+                    connection.rollback()
+            finally:
+                connection.close()
+            return index
+
+        with patch.object(batch_duplicates, 'group_index', probe):
+            info = self.groups()
+            self.decide(info, change(1, 'keep'))
+            self.decide(info, change(1, 'ignore'), expected=409)
+            self.assertEqual(self.groups()['kept'], 1)
+        self.assertEqual(reserved, [False, True, True, False])
 
     def test_simultaneous_writers_only_one_can_claim_the_same_revision(self):
         for version in (0,1):

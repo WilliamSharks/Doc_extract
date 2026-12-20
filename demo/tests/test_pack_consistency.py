@@ -45,7 +45,7 @@ class WindowsPackConsistencyTests(unittest.TestCase):
                      'browser_ime.js', 'browser_dpi.js',
                      'test_pdf_captions.py', 'test_pdf_headers.py', 'test_pdf_spans.py',
                      'test_batch_soak.py', 'test_office_golden.py',
-                     'test_excel_formats.py', 'test_word_notes.py',
+                     'test_excel_formats.py', 'test_word_notes.py', 'test_business_benchmark.py',
                      'test_pdf_golden.py', 'test_pdf_margins.py', 'test_pdf_columns.py'):
             with self.subTest(script=leaf):
                 for path in (leaf, 'backend/' + leaf.upper()):

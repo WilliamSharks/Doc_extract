@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from fastapi import HTTPException
-from sqlalchemy import create_engine, delete, select
+from sqlalchemy import create_engine, delete, event, select
 from sqlalchemy.orm import sessionmaker
 
 from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app, offline_network
@@ -67,7 +67,18 @@ class DatabaseMaintenanceTests(unittest.TestCase):
         self.assertIsNone(health['reason'])
         self.assertGreater(health['freelist_count'], 0)
         self.assertEqual(health['reclaimable_bytes'], health['page_size'] * health['freelist_count'])
-        response = self.client.post('/storage/vacuum').raise_for_status()
+        operations = []
+
+        def track(connection, cursor, statement, parameters, context, many):
+            if statement in ('VACUUM main', 'PRAGMA main.wal_checkpoint(TRUNCATE)', 'PRAGMA shrink_memory'):
+                operations.append(statement)
+
+        event.listen(self.engine, 'after_cursor_execute', track)
+        try:
+            response = self.client.post('/storage/vacuum').raise_for_status()
+        finally:
+            event.remove(self.engine, 'after_cursor_execute', track)
+        self.assertEqual(operations, ['VACUUM main', 'PRAGMA main.wal_checkpoint(TRUNCATE)', 'PRAGMA shrink_memory'])
         self.assertEqual(response.headers['cache-control'], 'private, no-store')
         self.assertNotIn('private', response.text)
         after = response.json()

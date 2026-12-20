@@ -6,6 +6,8 @@ import unittest
 from fastapi import HTTPException
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill
+from openpyxl.workbook.defined_name import DefinedName
+from openpyxl.worksheet.formula import ArrayFormula
 
 from tests.isolated_runtime import TEST_ROOT, load_test_app, offline_network
 
@@ -206,3 +208,154 @@ class ExcelTemplateTests(unittest.TestCase):
         self.assertEqual(ws["A3"].value, "A")
         self.assertEqual(ws["B4"].value, 2)
         self.assertEqual(ws["B5"].value, "=SUM(B3:B4)")
+
+    def test_unlabelled_nested_subtotal_moves_with_dependent_formulas_and_styles(self):
+        self.ws.title = "O'Brien 明细"
+        self.ws.append(["City", "Amount", "Computed"])
+        self.ws["B2"].number_format = "#,##0.00;(#,##0.00)"
+        self.ws["C2"] = "=B2*Rates!$A$1"
+        self.ws["B3"] = "=IFERROR(ROUND(SUBTOTAL(109, $B$2),2),0)"
+        self.ws["B3"].font = Font(bold=True)
+        self.ws["B3"].number_format = "#,##0.000"
+        self.ws["C3"] = '=SUMIF(A2,"East",C2)'
+        self.ws["B4"] = "=_xlfn.AGGREGATE(9,3,B2)"
+        self.ws["C4"] = "=SUMIFS(C2,A2,B2)"
+        self.book.create_sheet("Rates")["A1"] = 2
+        prefix = "'O''Brien 明细'!"
+        summary = self.book.create_sheet("Dashboard")
+        summary["A1"] = f'=IFERROR(SUM({prefix}$B$2),"{prefix}B3")'
+        summary["A2"] = f"={prefix}B3"
+        summary["A3"] = f"=COUNTIF({prefix}B2,{prefix}B2)"
+        self.fill([{"City": "West", "Amount": "(1,200.25)", "Computed": 99},
+                   {"City": "East", "Amount": "0.00", "Computed": 50}])
+        ws = self.reopen()
+        self.assertEqual([c.value for c in ws[2]], ["West", -1200.25, "=B2*Rates!$A$1"])
+        self.assertEqual([c.value for c in ws[3]], ["East", 0, "=B3*Rates!$A$1"])
+        self.assertEqual(ws["B3"].number_format, "#,##0.00;(#,##0.00)")
+        self.assertEqual(ws["B4"].value, "=IFERROR(ROUND(SUBTOTAL(109, $B$2:$B$3),2),0)")
+        self.assertEqual(ws["B4"].number_format, "#,##0.000")
+        self.assertTrue(ws["B4"].font.bold)
+        self.assertEqual(ws["C4"].value, '=SUMIF(A2:A3,"East",C2:C3)')
+        self.assertEqual(ws["B5"].value, "=_xlfn.AGGREGATE(9,3,B2:B3)")
+        self.assertEqual(ws["C5"].value, "=SUMIFS(C2:C3,A2:A3,B2)")
+        dashboard = ws.parent["Dashboard"]
+        self.assertEqual(dashboard["A1"].value, f'=IFERROR(SUM({prefix}$B$2:$B$3),"{prefix}B3")')
+        self.assertEqual(dashboard["A2"].value, f"={prefix}B4")
+        self.assertEqual(dashboard["A3"].value, f"=COUNTIF({prefix}B2:B3,{prefix}B2)")
+
+    def test_cross_sheet_aggregates_follow_appended_rows_without_moving_unrelated_references(self):
+        self.ws.title = "Data"
+        self.ws.append(["City", "Amount"])
+        self.ws["B2"].number_format = "0.00"
+        self.book.defined_names.add(DefinedName("Sales", attr_text="Data!$B$2:$B$2"))
+        self.book.defined_names.add(DefinedName("Fixed", attr_text="Data!$A$2:$A$2"))
+        summary = self.book.create_sheet("Totals")
+        summary.append(["=SUM(Data!$B$2:Data!$B$2)", "=ROUND(AVERAGE(Data!B2),2)", "=Data!B2",
+                        "=SUM(Data!B2:B9)", "=SUM(Data!B2)+Data!B2", "=MAX(Sales)", "=Data!$B$3"])
+        self.fill([{"City": str(i), "Amount": str(i)} for i in range(3)])
+        ws = self.reopen()
+        self.assertEqual([r.value for r in ws["B"][1:]], [0, 1, 2])
+        self.assertEqual([c.value for c in ws.parent["Totals"][1]], [
+            "=SUM(Data!$B$2:Data!$B$4)", "=ROUND(AVERAGE(Data!B2:B4),2)", "=Data!B2",
+            "=SUM(Data!B2:B9)", "=SUM(Data!B2:B4)+Data!B2", "=MAX(Sales)", "=Data!$B$3"])
+        self.assertEqual(ws.parent.defined_names["Sales"].attr_text, "Data!$B$2:$B$4")
+        self.assertEqual(ws.parent.defined_names["Fixed"].attr_text, "Data!$A$2:$A$2")
+
+    def test_aggregates_ignore_distant_styles_and_extend_short_reservations(self):
+        self.ws.title = "Data"
+        self.ws.append(["City", "Amount"])
+        self.ws["Z30"].number_format = "0.00"
+        self.book.defined_names.add(DefinedName("Planned", attr_text="Data!$B$2:$B$3"))
+        summary = self.book.create_sheet("Totals")
+        summary.append(["=SUM(Data!B2:B2)", "=SUM(Data!B2:B3)", "=SUM(Data!B2:B9)",
+                        '=SUMIFS(Planned,Data!A2:A3,"E")'])
+        self.fill([{"City": "E", "Amount": str(i)} for i in range(3)])
+        book = self.reopen().parent
+        self.assertEqual([c.value for c in book["Totals"][1]], [
+            "=SUM(Data!B2:B4)", "=SUM(Data!B2:B4)", "=SUM(Data!B2:B9)", '=SUMIFS(Planned,Data!A2:A4,"E")'])
+        self.assertEqual(book.defined_names["Planned"].attr_text, "Data!$B$2:$B$4")
+        self.assertEqual(book["Data"]["Z30"].number_format, "0.00")
+
+    def test_mismatched_aggregate_ranges_abort_before_writing_or_moving_totals(self):
+        self.ws.title = "Data"
+        self.ws.append(["City", "Amount"])
+        self.book.create_sheet("Criteria")["A2"] = "East"
+        summary = self.book.create_sheet("Totals")
+        summary["A1"] = "=SUM(Data!B2:B2)"
+        for footer in (None, "Total"):
+            self.ws["A3"] = footer
+            for formula in ('=SUMIFS(Data!B2:B2,Criteria!A2:A2,"East")',
+                            '=ROUND(SUMIF(Criteria!A2:A2,"East",Data!B2:B2),2)',
+                            '=COUNTIFS(Data!B2:B2,1,Criteria!A2:A2,"East")',
+                            '=SUMPRODUCT(Data!B2:B2,Criteria!A2:A2)'):
+                with self.subTest(formula=formula, footer=footer):
+                    summary["A2"] = formula
+                    with self.assertRaises(HTTPException) as err:
+                        self.fill([{"City": "E", "Amount": str(i)} for i in range(3)])
+                    self.assertIn("formula", err.exception.detail)
+                    self.assertIsNone(self.ws["A2"].value)
+                    self.assertEqual(self.ws["A3"].value, footer)
+                    self.assertEqual(summary["A1"].value, "=SUM(Data!B2:B2)")
+                    self.assertEqual(summary["A2"].value, formula)
+
+    def test_cross_sheet_scalar_name_cannot_be_promoted_to_a_range(self):
+        self.ws.append(["City", "Amount"])
+        self.book.defined_names.add(DefinedName("AmountCell", attr_text="Sheet!$B$2"))
+        summary = self.book.create_sheet("Totals")
+        summary["A1"] = "=SUM(Sheet!B2)"
+        summary["B1"] = "=ROUND(SUM(AmountCell),2)"
+        with self.assertRaises(HTTPException) as error:
+            self.fill([{"City": "A", "Amount": "1"}, {"City": "B", "Amount": "2"}])
+        self.assertIn("named range", error.exception.detail)
+        self.assertEqual(summary["A1"].value, "=SUM(Sheet!B2)")
+        self.assertEqual(self.book.defined_names["AmountCell"].attr_text, "Sheet!$B$2")
+        self.assertIsNone(self.ws["A2"].value)
+
+    def test_per_row_formats_follow_the_real_destination_after_skipped_rows(self):
+        self.ws.append(["City", "Amount", "Rate", "Computed"])
+        self.ws["B2"].number_format = '"$"#,##0.00;("$"#,##0.00)'
+        self.ws["B3"].number_format = '"€"#,##0.00;("€"#,##0.00)'
+        self.ws["C2"].number_format = "0.00%"
+        self.ws["C3"].number_format = "0.00"
+        self.ws["D2"] = "=B2*C2"
+        self.ws["D2"].number_format = "0.00"
+        self.ws["D3"] = "=B3*100"
+        result = self.fill([
+            {"City": "A", "Amount": "$1,204.50", "Rate": "20.00%", "Computed": "0"},
+            {"Unknown": 1}, {"City": "B", "Amount": "(€20.25)", "Rate": "0.00%"},
+            {"City": "C", "Amount": "$123,456,789,012,345.67", "Rate": "0.25%"},
+        ])
+        ws = self.reopen()
+        self.assertEqual(result["written_indices"], [0, 2, 3])
+        self.assertEqual([c.value for c in ws[2]], ["A", 1204.5, 0.2, "=B2*C2"])
+        self.assertEqual([c.value for c in ws[3]], ["B", -20.25, "0.00%", "=B3*100"])
+        self.assertEqual([c.value for c in ws[4]], ["C", "$123,456,789,012,345.67", 0.0025, "=B4*C4"])
+        self.assertEqual(ws["B4"].number_format, ws["B2"].number_format)
+        self.assertEqual(ws["B3"].number_format, '"€"#,##0.00;("€"#,##0.00)')
+        self.assertEqual(ws["D3"].number_format, "General")
+        self.assertEqual(ws["D4"].number_format, "0.00")
+
+    def test_array_non_anchor_destinations_are_protected_before_any_data_is_written(self):
+        self.ws.append(["City", "Computed", "Amount"])
+        self.ws["B2"] = ArrayFormula("B2:C3", "=D2:E3*2")
+        with self.assertRaises(HTTPException) as error:
+            self.fill([{"City": "A"}, {"City": "B", "Amount": "100"}])
+        self.assertIn("formula", error.exception.detail)
+        self.assertIsNone(self.ws["A2"].value)
+        self.assertIsNone(self.ws["C3"].value)
+        with self.assertRaises(HTTPException):
+            self.fill([{"City": name} for name in ("A", "B", "C")])
+        self.assertIsNone(self.ws["A2"].value)
+        self.fill([{"City": "A"}, {"City": "B"}])
+        ws = self.reopen()
+        self.assertEqual(ws["B2"].value.ref, "B2:C3")
+        self.assertEqual(ws["B2"].value.text, "=D2:E3*2")
+        self.assertEqual(ws["A3"].value, "B")
+
+    def test_only_a_whole_cell_placeholder_can_become_a_formula_input(self):
+        self.ws.append(["{{Amount}}", "Billed {{Amount}}", "=A1*2"])
+        self.ws["A1"].number_format = self.ws["B1"].number_format = '"$"#,##0.00'
+        self.app.excel_replace_placeholders_in_workbook(self.book, {"Amount": "$1,200.25"}, "offline")
+        ws = self.reopen()
+        self.assertEqual([c.value for c in ws[1]], [1200.25, "Billed $1,200.25", "=A1*2"])
+        self.assertEqual(ws["A1"].number_format, '"$"#,##0.00')

@@ -1,11 +1,15 @@
 """Deterministic, one-to-one matching for spreadsheet and Word templates."""
 
 from collections import defaultdict
+from decimal import Decimal
+from functools import lru_cache
 import json
 import re
 import unicodedata
 
 from fastapi import HTTPException
+
+from backend.excel_layout import number_styles
 
 
 def is_blank(value):
@@ -259,25 +263,75 @@ def align_rows(rows, headers):
 
 
 _MEASURES = {"数量", "单价", "金额", "总金额", "合计", "小计", "数值", "收入", "成本", "利润", "人口"}
+_RATES = {"rate", "taxrate", "interestrate", "discountrate", "percentage", "percent", "ratio",
+          "税率", "利率", "比例", "折扣率", "百分比", "比率", "占比", "增长率"}
+_NEGATIVE = re.compile(r"([¥￥$€£]|EUR)? *(?:\(([^()]+)\) *([¥￥$€£]|EUR)?|-([^()]+))")
+_MEASURE_VALUE = re.compile(
+    r"(?P<prefix>[¥￥$€£]|EUR)? *"
+    r"(?P<number>(?:0|[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+)(?:\.[0-9]+)?)"
+    r" *(?P<suffix>[¥￥$€£%]|EUR)?"
+)
+
+
+@lru_cache(maxsize=256)
+def _measure_name(header):
+    meaning = _meaning(header)
+    if meaning and len(meaning) > 1 and meaning[-1] == "%":
+        return meaning[-2]
+    return meaning[-1] if meaning else ""
+
+
+def formula_value(header, value, number_format):
+    """Recover a numeric formula input only when the actual target style agrees."""
+    if type(value) in (int, float, Decimal):
+        # Direct table writes can bypass the usual conversion to strings.
+        number = Decimal(str(value))
+        return value if number.is_finite() and len(number.as_tuple().digits) <= 15 else str(value)
+    if not isinstance(value, str) or not 0 < len(value) <= 64:
+        return value
+    styles = number_styles(number_format)
+    if not styles and number_format not in (None, "", "General"):
+        return value
+    text = value.strip(" ")
+    negative = _NEGATIVE.fullmatch(text)
+    if negative:
+        text = (negative[1] or "") + (negative[2] or negative[4]) + (negative[3] or "")
+    match = _MEASURE_VALUE.fullmatch(text)
+    if not match or (match["prefix"] and match["suffix"]):
+        return value
+    unit = match["prefix"] or match["suffix"]
+    percent = unit == "%"
+    if percent:
+        if not styles or not styles[0].percent:
+            return value
+    elif unit:
+        # No conversion or inference across currency symbols or untyped targets.
+        if not styles or unit.replace("￥", "¥") != styles[0].currency:
+            return value
+    elif (label := _measure_name(header)) not in _MEASURES:
+        # A bare ratio already uses Excel's numeric scale. Only text that
+        # actually ends in '%' gets divided by 100 below.
+        if not styles or not styles[0].percent or label.rstrip("%") not in _RATES:
+            return value
+
+    number = match["number"].replace(",", "")
+    # A mask can add redundant decimal zeros. Ignore only those padding
+    # digits when enforcing Excel's precision limit. Never trim integer zeros.
+    compact = number.rstrip("0").rstrip(".") if "." in number else number
+    if len(compact.replace(".", "").lstrip("0")) > 15:
+        return value
+    exact = Decimal(("-" if negative else "") + number + ("e-2" if percent else ""))
+    if not percent and "." not in number:
+        return int(exact)
+    result = float(exact)
+    return result if Decimal(str(result)) == exact else value
 
 
 def restore_measures(rows, headers, *, percent_headers=()):
-    """Restore safe formula inputs, leaving identifiers and ambiguous formats as text."""
-    measures = {header for header in headers if (meaning := _meaning(header)) and meaning[-1] in _MEASURES}
-    candidates = measures.union(percent_headers)
+    """Compatibility helper for callers with only column-level style hints."""
+    candidates = {h: "0%" if h in percent_headers else "General" for h in headers
+                  if _measure_name(h) in _MEASURES or h in percent_headers}
     for row in rows:
-        for header in candidates:
-            value = row.get(header)
-            if not isinstance(value, str) or len(value) > 22:
-                continue
-            percent = value.endswith("%") and header in percent_headers
-            if not percent and header not in measures:
-                continue
-            text = value[:-1] if percent else value
-            if not re.fullmatch(r"-?(?:0|[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+)(?:\.[0-9]+)?", text):
-                continue
-            text = text.replace(",", "")
-            if len(text.lstrip("-").replace(".", "")) <= 15:
-                # Scale exactly once before binary conversion. The template's
-                # percent format displays 0.125 as 12.50% and SUM sees 0.125.
-                row[header] = float(text + "e-2") if percent else (float(text) if "." in text else int(text))
+        for header, mask in candidates.items():
+            if header in row:
+                row[header] = formula_value(header, row[header], mask)

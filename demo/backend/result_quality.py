@@ -82,8 +82,6 @@ _DATE = re.compile(r'(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?:[ T](?:[01]?\d|2[0-3])
 _COMPACT = re.compile(r'(\d{4})(\d\d)(\d\d)', re.ASCII)
 _CHINESE = re.compile(r'(\d{4})年(\d{1,2})月(\d{1,2})日?', re.ASCII)
 _NUMBER = re.compile(r'[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?', re.ASCII)
-_PREFIX = re.compile(r'^([+-]?)\s*(?:[¥$€£]|CNY|RMB|USD|EUR|人民币)\s*', re.I)
-_SUFFIX = re.compile(r'(?:万元|元|CNY|RMB|USD|EUR)$', re.I)
 
 
 def _text(value):
@@ -97,7 +95,7 @@ def _schema(columns):
         label = _text(name).lower()
         key = re.sub(r'[\s_./:()*\[\]-]', '', label)
         key = re.sub(r'(?:必填|required)$', '', key)
-        key = re.sub(r'(?:万元|元|cny|rmb|usd)$', '', key)
+        key = re.sub(r'(?:万元|元|cny|rmb|usd|eur|[¥$€£])$', '', key)
         if key in _ORIGIN:
             continue
         kind = next((kind for kind, pattern in _TYPES.items() if pattern.fullmatch(key)), '')
@@ -120,16 +118,10 @@ def _valid_date(value):
 
 
 def _valid_number(value, money):
-    raw = value.replace('−', '-')
-    if money:
-        negative = raw.startswith('(') and raw.endswith(')')
-        if negative:
-            raw = raw[1:-1].strip()
-        raw = _SUFFIX.sub('', _PREFIX.sub(r'\1', raw)).rstrip()
-        if negative and raw.startswith(('+', '-')):
-            return False
-    elif raw.endswith('%'):
-        raw = raw[:-1].rstrip()
+    parts = quality_rules.numeric_parts(value, money=money, percent=not money, display=True)
+    if not parts:
+        return False
+    raw, _ = parts
     return bool(_NUMBER.fullmatch(raw)) and math.isfinite(float(raw.replace(',', '')))
 
 

@@ -121,7 +121,10 @@ class OfflineAcceptanceTests(unittest.TestCase):
         self.enterContext(offline_network())
         deny = socket.socket.connect
         app = load_test_app().app
-        self.engine = create_engine(f"sqlite:///{root / 'acceptance.db'}", connect_args={"check_same_thread": False})
+        # Match the application's file-backed SQLite pool. Sequential reads
+        # should reuse the latest connection and its local data_version.
+        self.engine = create_engine(f"sqlite:///{root / 'acceptance.db'}", pool_use_lifo=True,
+                                    connect_args={"check_same_thread": False})
         self.addCleanup(self.engine.dispose)
         with self.engine.begin() as db:
             db.exec_driver_sql("PRAGMA auto_vacuum=NONE")

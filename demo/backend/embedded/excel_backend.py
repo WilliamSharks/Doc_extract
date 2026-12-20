@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Excel parsing functions and internal compatibility routes for the unified API."""
 from contextlib import closing
+import math
 
 from backend.llm_gateway import resolve_backend_engine as _a23_resolve_backend_engine, task_error_message
 
@@ -8,7 +9,7 @@ from fastapi import UploadFile as excel_UploadFile, File as excel_File, Form as 
 from backend.api_security import checked_task_ids, create_app, validate_save
 from backend import file_storage as storage
 from backend import excel_layout
-from backend.template_matching import apply_mapping, align_rows, detail_rows, is_blank, mapping_preview, match_headers, restore_measures
+from backend.template_matching import apply_mapping, align_rows, detail_rows, formula_value, is_blank, mapping_preview, match_headers
 from backend.parser import (
     DocumentReadError, TEXT_EXTENSIONS, WordLayout, office_source, read_docx_file, read_text_file, require_document_text,
 )
@@ -1624,6 +1625,15 @@ def excel__extract_source_rows(file_path, max_rows, *, include_sheet, preview_ro
 def excel_extract_excel_rows(file_path: str, max_rows: int=excel_EXCEL_MAX_ROWS) -> dict:
     return excel__extract_source_rows(file_path, max_rows, include_sheet=True, preview_rows=excel_EXCEL_PREVIEW_ROWS)
 
+def excel_model_cell(value):
+    """Keep native JSON numbers for exports. Never infer numbers from labels or codes."""
+    if type(value) is int and abs(value) < 10**15:
+        return value
+    if type(value) is float and math.isfinite(value) and float(format(value, '.15g')) == value:
+        return value
+    return '' if value is None else str(value).strip()
+
+
 def excel_detect_structured_rows(parsed_data: excel_JsonType, filename: str) -> dict:
     rows_source = None
     if isinstance(parsed_data, list):
@@ -1646,7 +1656,7 @@ def excel_detect_structured_rows(parsed_data: excel_JsonType, filename: str) -> 
             key = str(k).strip()
             if not key:
                 continue
-            normalized_row[key] = '' if v is None else str(v).strip()
+            normalized_row[key] = excel_model_cell(v)
             if key not in columns_order:
                 columns_order.append(key)
         if any((str(v).strip() for v in normalized_row.values())):
@@ -1760,7 +1770,7 @@ def excel_collect_placeholders_from_workbook(wb, target_sheet_name=''):
 
 
 def _fill_form(names, cells, rows):
-    from backend.excel_template import write_value
+    from backend.excel_template import check_array_writes, sheet_uses_formulas, write_value
 
     values = {}
     written = []
@@ -1779,9 +1789,17 @@ def _fill_form(names, cells, rows):
         return values.get(_placeholder_name(match), match[0])
 
     hits = 0
+    # Callers have already selected one worksheet. Only a complete placeholder
+    # can become numeric; surrounding labels or units must stay literal text.
+    formulas = bool(cells) and sheet_uses_formulas(cells[0][0].parent)
+    if formulas:
+        check_array_writes(cells[0][0].parent, min(c.row for c, _ in cells), max(c.row for c, _ in cells),
+                           {c.column for c, _ in cells})
     for cell, original in cells:
         text = _EXCEL_PLACEHOLDER.sub(replace, original)
         if text != original:
+            if formulas and (placeholder := _EXCEL_PLACEHOLDER.fullmatch(original)):
+                text = formula_value(_placeholder_name(placeholder), text, cell.number_format)
             write_value(cell, text)
             hits += 1
     return {'placeholder_hits': hits, 'placeholder_names': names,
@@ -2374,7 +2392,6 @@ def excel_preview_template(records, template_file, *, sheet_name=''):
 def _write_template_records(ws, records, engine_name, mapping=None):
     """Keep the record-to-task boundaries until the actual writes are known."""
     from bisect import bisect_right
-    from backend.excel_template import sheet_uses_formulas
 
     groups, info, names, cells, form, sources, targets = _template_plan(ws, records)
     if mapping:
@@ -2404,13 +2421,6 @@ def _write_template_records(ws, records, engine_name, mapping=None):
     if form:
         filled = _fill_form(names, cells, rows)
     else:
-        if sheet_uses_formulas(ws):
-            percent_headers = {
-                header for header in headers
-                if (cell := ws._cells.get((info['row_index'] + 1, columns_by_header[header]))) is not None
-                and excel_layout.percent_format(cell.number_format)
-            }
-            restore_measures(rows, headers, percent_headers=percent_headers)
         filled = excel_fill_rows_into_template_by_ai_mapping(
             ws, rows, headers, info['row_index'], engine_name, column_indices=[columns_by_header[h] for h in headers])
     if not filled.get('header_hits') and not filled.get('placeholder_hits'):

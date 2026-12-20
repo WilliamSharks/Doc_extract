@@ -7,14 +7,15 @@ import tempfile
 import unittest
 
 from openpyxl import Workbook, load_workbook
+from openpyxl.styles.numbers import BUILTIN_FORMATS, FORMAT_CURRENCY_EUR_SIMPLE
 from openpyxl.utils.datetime import CALENDAR_MAC_1904
 
 from tests.isolated_runtime import TEST_ROOT, load_test_app, offline_network
 from tests.test_excel_boundaries import workbook_bytes
 from tests.test_excel_layout import rewrite_xml
-from backend.excel_layout import source_value
+from backend.excel_layout import percent_format, source_value
 from backend.layout import capture
-from backend.template_matching import restore_measures
+from backend.template_matching import formula_value, restore_measures
 
 
 EXPECTED_COLUMNS = ["结算日期", "批次", "费用 / 金额", "费用 / 折扣率", "编号", "时间"]
@@ -24,6 +25,44 @@ EXPECTED_ROWS = [dict(zip(EXPECTED_COLUMNS, values, strict=True)) for values in 
     ("", "", "0.00", "-0.125%", "SKU-123456", "2024-03-01 11:03:04"),
 )]
 _FORMATS = ('yyyy"年"m"月"d"日"', '000000', '#,##0.00', '0.00%', '"SKU-"0000', 'yyyy-mm-dd hh:mm:ss')
+
+CURRENCY_COLUMNS = ["编号", "金额", "收入", "成本", "税率", "小计"]
+CURRENCY_ROWS = [dict(zip(CURRENCY_COLUMNS, values, strict=True)) for values in (
+    ("0007", "¥1,234.50", "$2,000.00", "€300.00", "12.50%", "99.90"),
+    ("0008", "(¥1,234.50)", "($2,000.00)", "(€300.00)", "(12.50%)", "(99.90)"),
+    ("0009", "¥0.00", "$0.00", "€0.00", "0.00%", "0.00"),
+)]
+_CURRENCY_FORMATS = (
+    '0000', '[$¥-804]#,##0.00;[Red]([$¥-804]#,##0.00);"-";@', BUILTIN_FORMATS[44],
+    '[$€-407]#,##0.00;([$€-407]#,##0.00)', '0.00%;[Red](0.00%)', '#,##0.00;(#,##0.00)',
+)
+
+
+def currency_workbook():
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "明细"
+    sheet.append(CURRENCY_COLUMNS)
+    for row, sign in enumerate((1, -1, 0), 2):
+        sheet.append([row + 5, sign * 1234.5, sign * 2000, sign * 300, sign * 0.125, sign * 99.9])
+        for col, mask in enumerate(_CURRENCY_FORMATS, 1):
+            sheet.cell(row, col).number_format = mask
+    return workbook_bytes(book)
+
+
+def currency_template():
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "明细"
+    sheet.append(CURRENCY_COLUMNS)
+    summary = book.create_sheet("汇总")
+    for col, mask in enumerate(_CURRENCY_FORMATS, 1):
+        cell = sheet.cell(2, col)
+        cell.number_format = mask
+        if col > 1:
+            letter = cell.column_letter
+            summary.cell(1, col, f"=SUM('明细'!{letter}2:{letter}4)").number_format = mask
+    return workbook_bytes(book)
 
 
 def formatted_workbook():
@@ -105,6 +144,100 @@ class ExcelFormatTests(unittest.TestCase):
         restore_measures([revised], list(row), percent_headers={"Description"})
         self.assertEqual(revised, row)
 
+    def test_currency_and_accounting_signs_round_trip_into_cross_sheet_formulas(self):
+        payload = self.main.excel_extract_excel_rows(BytesIO(currency_workbook()))
+        self.assertEqual(payload["columns"], CURRENCY_COLUMNS)
+        self.assertEqual(payload["rows"], CURRENCY_ROWS)
+        self.path.write_bytes(currency_template())
+        output = self.path.with_name("金额明细.xlsx")
+        self.main.excel_autofill_excel_flex(str(self.path), str(output), payload, "offline", sheet_name="明细")
+        book = load_workbook(output)
+        self.addCleanup(book.close)
+        sheet = book["明细"]
+        self.assertEqual(list(sheet.values)[1:], [
+            ("0007", 1234.5, 2000, 300, 0.125, 99.9),
+            ("0008", -1234.5, -2000, -300, -0.125, -99.9),
+            ("0009", 0, 0, 0, 0, 0),
+        ])
+        for col, mask in zip("ABCDEF", _CURRENCY_FORMATS):
+            self.assertEqual([cell.number_format for cell in sheet[col][1:]], [mask] * 3)
+            if col != "A":
+                total = book["汇总"][f"{col}1"]
+                self.assertEqual(total.value, f"=SUM('明细'!{col}2:{col}4)")
+                self.assertEqual(total.number_format, mask)
+        with capture(sheet="明细"):
+            self.assertEqual(self.main.excel_extract_excel_rows(str(output))["rows"], CURRENCY_ROWS)
+
+    def test_builtin_accounting_currency_and_multisection_masks(self):
+        book = Workbook()
+        self.addCleanup(book.close)
+        cell = book.active["A1"]
+        for fmt in (5, 6, 7, 8, 37, 38, 39, 40, 41, 42, 43, 44):
+            with self.subTest(format_id=fmt):
+                cell.number_format = BUILTIN_FORMATS[fmt]
+                prefix = "$" if fmt in (5, 6, 7, 8, 42, 44) else ""
+                decimals = ".00" if fmt in (7, 8, 39, 40, 43, 44) else ""
+                for value in (1250, -1250, 0):
+                    cell.value = value
+                    expected = prefix + ("1,250" if value else "0") + decimals
+                    shown = source_value(cell)
+                    self.assertEqual(shown, f"({expected})" if value < 0 else expected)
+                    self.assertEqual(formula_value("Amount", shown, cell.number_format), value)
+        for mask, value, expected in (
+            (FORMAT_CURRENCY_EUR_SIMPLE, -7.8, "-EUR 7.80"),
+            ('[$$-409]#,##0.00_);[Red]([$$-409]#,##0.00)', -7.8, "($7.80)"),
+            ('#,##0.00 [$€-407];(#,##0.00 [$€-407])', -7.8, "(7.80 €)"),
+            (r'_("￥"* #,##0.00_);_("￥"* \(#,##0.00\);_("￥"* "-"??_);_(@_)', 0, "￥0.00"),
+            ('_-[$¥-804]* #,##0.00_-;_-[$¥-804]* -#,##0.00_-;_-[$¥-804]* "-"??_-;_-@_-', -7.8, "-¥7.80"),
+            ('#,##0.00;[Red]#,##0.000;0;@', -7.8, "-7.800"),
+            ('#,##0.00;[Red]#,##0.000;0;@', 0, "0"),
+            ('0.0%;[Red](0.00%);"-";@', -0.00125, "(0.125%)"),
+            ('0.0%;[Red](0.00%);"-";@', 0, "0.0%"),
+            ('0.00%;(0.00%);0;@', 0.125, "12.50%"),
+            ('¥#,##0.00;￥(#,##0.00);0', -7.8, "(￥7.80)"),
+        ):
+            with self.subTest(mask=mask, value=value):
+                cell.number_format, cell.value = mask, value
+                self.assertEqual(source_value(cell), expected)
+                self.assertEqual(formula_value("Amount", expected, mask), value)
+
+    def test_ambiguous_masks_and_unsafe_numeric_coercions_fall_back(self):
+        book = Workbook()
+        self.addCleanup(book.close)
+        cell = book.active["A1"]
+        cell.value = -0.125
+        for mask in ("[>=1]0.00%;0.00", "$0.00;(€0.00)", "0.00%;(0.00)", "0.00;(0.00);0;@;@",
+                     "0.00;(0.00", "0.00;[unknown]0.00", "0.00%;[Red]0.00;0.00%", "$0.00€", "¥0.00%"):
+            with self.subTest(mask=mask):
+                cell.number_format = mask
+                self.assertEqual(source_value(cell), -0.125)
+                self.assertFalse(percent_format(mask))
+        self.assertTrue(percent_format("0.00%;[Red](0.00%)"))
+        self.assertFalse(percent_format('0.00"%"'))
+        for value, mask in (
+            ("($12.50)", "€0.00"), ("€12.50", "General"), ("€$12.50", "€0.00"),
+            ("12.50%", '0.00"%"'), ("($-12.00)", "$0.00"), ("(12.00%)", "$0.00"),
+            ("12,34.50", "#,##0.00"), ("-(-12.50)", "0.00"), ("=9*99", "#,##0.00"),
+            ("$123,456,789,012,345.67", "$#,##0.00"), ("12.345678901234567%", "0.00%"),
+        ):
+            with self.subTest(value=value, mask=mask):
+                self.assertEqual(formula_value("Amount", value, mask), value)
+        self.assertEqual(formula_value("Amount", "$123,456,789,012,345.00", "$#,##0.00"), 123456789012345)
+        self.assertEqual(formula_value("Amount", 12345678901234567, "$#,##0.00"), "12345678901234567")
+        self.assertEqual(formula_value("Rate", "(0.000000000123456%)", "0.00%"), -0.00000000000123456)
+
+    def test_ratio_fields_and_signed_currency_inputs_use_target_units(self):
+        for label in ("Rate", "Tax rate", "Rate (%)", "税率", "税率（%）", "费用 / 折扣率", "占比"):
+            with self.subTest(header=label):
+                for raw in (0.125, "0.125", "12.50%"):
+                    self.assertEqual(formula_value(label, raw, "0.00%;(0.00%)"), 0.125)
+                self.assertEqual(formula_value(label, "(12.50%)", "0.00%;(0.00%)"), -0.125)
+        self.assertEqual(formula_value("编号", "0.125", "0.00%"), "0.125")
+        self.assertEqual(formula_value("Amount", "¥(1,234.50)", "￥#,##0.00"), -1234.5)
+        self.assertEqual(formula_value("Amount", "(1,234.50)￥", "¥#,##0.00"), -1234.5)
+        self.assertEqual(formula_value("Amount", "-€1.3", "€#,##0.00"), -1.3)
+        self.assertEqual(formula_value("Amount", "$-1.3", BUILTIN_FORMATS[44]), -1.3)
+
     def test_formatted_text_and_physical_cell_trace(self):
         self.path.write_bytes(formatted_workbook())
         text = self.main.excel__read_file_for_langchain(str(self.path))
@@ -170,7 +303,7 @@ class ExcelFormatTests(unittest.TestCase):
             (7, '0.00"元"', "7.00元"),
             (0.125, '0.00"%"', "0.125%"),
             (0.125, r"0.00\%", 0.125),
-            (-0.125, "0.00%;[Red]-0.00%", -0.125),
+            (-0.125, "0.00%;[Red]-0.00%", "-12.50%"),
             (0.125, "0.00E+00", 0.125),
             (1, "0" * 256, 1),
             (0.125, "General", 0.125),

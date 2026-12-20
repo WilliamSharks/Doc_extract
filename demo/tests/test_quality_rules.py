@@ -50,6 +50,19 @@ class QualityRuleTests(unittest.TestCase):
             self.assertNotIn(private, str(issues))
         self.assertEqual((_ORDER, good, bad), before)
 
+    def test_accounting_negatives_and_exact_percentages_match_browser_rules(self):
+        check = compile_rules([dict(type="range", column="Amount", min=-1234.5, max=-1234.5),
+                               dict(type="range", column="Rate", min=-0.025, max=-0.025)])
+        for amount in ("(1,234.50 €)", "($1,234.50)", "￥(1,234.50)", "（人民币1,234.50元）", "−1234.5 USD"):
+            with self.subTest(amount=amount):
+                self.assertEqual(check.row(dict(Amount=amount, Rate="（2.50％）")), [])
+        for bad in ("$12€", "12万元", "(-1234.5)", "-$-1234.5", "(€-1,234.50)", "1,23.00 €"):
+            issues = check.row(dict(Amount=bad, Rate="(-2.50%)"))
+            self.assertEqual([issue["column"] for issue in issues], ["Amount", "Rate"])
+        with localcontext() as ctx:
+            ctx.prec = 3
+            self.assertEqual(str(quality_rules._amount("12.34567890123456789%")), "0.1234567890123456789")
+
     def test_absent_column_once_but_sparse_rows_checked_individually(self):
         columns = frozenset(['Units', 'Client'])
         check = compile_rules(_ORDER + [dict(type='required', column='Missing')])

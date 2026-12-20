@@ -1,13 +1,14 @@
 """Run one warm-up and three measured rounds on the same loopback server.
 
 Run 'python -B -W default -m tests.test_batch_soak -v' to see the samples.
-Append '--long' for twelve measured rounds in the same process.
+Append '--long' for twelve measured rounds, or '--rounds N' for 3 to 100.
 """
+import argparse
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, redirect_stderr
 import gc
-from io import BytesIO, FileIO
+from io import BytesIO, FileIO, StringIO
 import os
 from pathlib import Path
 import sqlite3
@@ -30,9 +31,30 @@ from backend import quality_index, storage_cleanup
 _MIB = 1024 * 1024
 _ROUNDS = 3
 _BATCHES = 2
+_HISTORY_LIMIT = 100
 _RSS_BUDGET = 32 * _MIB
 _RSS_STEP = 4 * _MIB
 _HANDLE_BUDGET = 16
+_RECLAIM_FIXTURE = 128 * 1024
+# Each pair of uploaded workbooks keeps both source records, revisions and
+# duplicate decisions. Normally this costs ~46 KiB per batch after compaction.
+_DB_BYTES_PER_BATCH = 96 * 1024
+
+
+def soak_options(argv):
+    """Consume only the soak switches. Preserve unittest selectors and flags."""
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--long", action="store_true")
+    group.add_argument("--rounds", action="append", metavar="N")
+    options, rest = parser.parse_known_args(argv)
+    if not options.rounds:
+        return (12 if options.long else 3), rest
+    raw = options.rounds[0]
+    if (len(options.rounds) != 1 or len(raw) > 3 or not raw.isascii()
+            or not raw.isdecimal() or raw.startswith("0") or not 3 <= int(raw) <= 100):
+        parser.error("supply --rounds once with an integer from 3 to 100")
+    return int(raw), rest
 
 
 def process_probe(platform=sys.platform):
@@ -95,6 +117,28 @@ def excessive_growth(values, budget, step, threads=None):
 
 
 class ProcessProbeTests(unittest.TestCase):
+    def test_handle_probe_can_inspect_a_file_before_its_name_is_set(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with FileIO(root / "probe", "wb") as stream, patch.object(gc, "get_objects", return_value=[stream]):
+                fd = stream.fileno()
+                self.assertEqual(open_files(root), {(fd, Path("probe"))})
+                del stream.name
+                info = os.fstat(fd)
+                self.assertEqual(open_files(root), {(fd, info.st_dev, info.st_ino)})
+
+    def test_soak_rounds_are_explicit_bounded_and_do_not_consume_unittest_flags(self):
+        self.assertEqual(soak_options(["-v"]), (3, ["-v"]))
+        self.assertEqual(soak_options(["--long", "-q"]), (12, ["-q"]))
+        self.assertEqual(soak_options(["--rounds=3"]), (3, []))
+        self.assertEqual(soak_options(["--rounds", "100"]), (100, []))
+        self.assertEqual(soak_options(["-v", "--rounds", "50", "BatchSoakTests"]), (50, ["-v", "BatchSoakTests"]))
+        for args in ("--rounds", "--rounds 2", "--rounds=-1", "--rounds 101", "--rounds 3.5",
+                     "--rounds 50 --long", "--rounds 10 --rounds 20", "--rounds 0", "--rounds no"):
+            with self.subTest(args=args), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as err:
+                soak_options(args.split())
+            self.assertEqual(err.exception.code, 2)
+
     def test_non_windows_uses_current_residency_or_reports_unavailable(self):
         self.assertEqual(process_probe("darwin")(), (None, None))
         linux = process_probe("linux")
@@ -142,14 +186,22 @@ def open_files(root):
     for item in gc.get_objects():
         if type(item) is not FileIO or item.closed:
             continue
-        if isinstance(item.name, int):
-            info = os.fstat(item.fileno())
-            if stat.S_ISREG(info.st_mode):
-                handles.add((item.fileno(), info.st_dev, info.st_ino))
-        elif isinstance(item.name, (str, os.PathLike)):
-            path = Path(item.name)
-            if path.is_relative_to(root):
-                handles.add((item.fileno(), path.relative_to(root)))
+        # The server thread can be opening a file (fd set before name) or
+        # closing it while we scan. Count unnamed regular files by identity.
+        name = getattr(item, "name", None)
+        try:
+            fd = item.fileno()
+            if name is None or isinstance(name, int):
+                info = os.fstat(fd)
+                if stat.S_ISREG(info.st_mode):
+                    handles.add((fd, info.st_dev, info.st_ino))
+            elif isinstance(name, (str, os.PathLike)):
+                path = Path(name)
+                if path.is_relative_to(root):
+                    handles.add((fd, path.relative_to(root)))
+        except (ValueError, OSError):
+            if not item.closed:
+                raise
     return handles
 
 
@@ -165,11 +217,16 @@ class BatchSoakTests(unittest.TestCase):
         self.enterContext(patch.object(storage_cleanup, "_previews", {}))
         acceptance.OfflineAcceptanceTests.setUp(self)
         self.root = self.history.parent
+        self.db_path = Path(self.engine.url.database)
+        self.assertEqual(self.db_path.parent, self.root)
+        with self.engine.begin() as conn:
+            conn.exec_driver_sql("CREATE TABLE soak_space (payload BLOB)")
         self.scratch = self.root / "scratch"
         self.scratch.mkdir()
         self.enterContext(patch.object(tempfile, "tempdir", str(self.scratch)))
         self.enterContext(patch.dict(os.environ, {
             "A23_MAX_CONCURRENT_TASKS": "2", "A23_DAILY_REQUEST_BUDGET": "0",
+            "A23_BATCH_HISTORY_LIMIT": str(_HISTORY_LIMIT),
             "A23_QUALITY_CACHE_MIB": "1", "TEMP": str(self.scratch),
             "TMP": str(self.scratch), "TMPDIR": str(self.scratch),
         }))
@@ -184,9 +241,9 @@ class BatchSoakTests(unittest.TestCase):
         self.initial_handles = open_files(self.root)
 
         def record_error(context):
-            code = getattr(context.original_exception, "sqlite_errorcode", 0) & 0xff
-            if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-                self.lock_errors.append(code)
+            code = getattr(context.original_exception, "sqlite_errorcode", 0)
+            if (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                self.lock_errors.append((code, (context.statement or "").split()[:3]))
 
         event.listen(self.engine, "handle_error", record_error)
         self.addCleanup(event.remove, self.engine, "handle_error", record_error)
@@ -253,8 +310,35 @@ class BatchSoakTests(unittest.TestCase):
         self.assertCountEqual([f["name"] for f in preview["candidates"]], [p.name for p in outputs])
         result = self.api("/storage/cleanup", json={"token": preview["token"]})
         self.assertEqual((result["deleted"], result["failed"]), (_BATCHES, 0))
+        # Exercise real reclamation every round without deleting retained
+        # business records. Only the isolated test DB contains this table.
+        with closing(sqlite3.connect(self.db_path, timeout=0)) as db:
+            with db:
+                db.execute("INSERT INTO soak_space VALUES (zeroblob(?))", (_RECLAIM_FIXTURE,))
+                db.execute("DELETE FROM soak_space")
+            self.assertEqual(db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone(), (0, 0, 0))
+            page_size, = db.execute("PRAGMA page_size").fetchone()
+            free, = db.execute("PRAGMA freelist_count").fetchone()
+            self.assertGreaterEqual(free * page_size, _RECLAIM_FIXTURE)
+        before = self.db_path.stat().st_size
         compacted = self.api("/storage/vacuum", method="POST")
-        self.assertEqual(compacted["database_health"]["freelist_count"], 0)
+        # Inspect the files before the independent checkpoint in verify_idle:
+        # it must not hide a VACUUM that left its compacted pages in the log.
+        after = self.db_path.stat().st_size
+        wal, shm = (Path(str(self.db_path) + suffix) for suffix in ("-wal", "-shm"))
+        wal_bytes = wal.stat().st_size if wal.exists() else 0
+        shm_bytes = shm.stat().st_size if shm.exists() else 0
+        self.assertEqual(wal_bytes, 0)
+        self.assertFalse(Path(str(self.db_path) + "-journal").exists())
+        health = compacted["database_health"]
+        self.assertEqual(health["freelist_count"], 0)
+        self.assertEqual(health["page_count"] * health["page_size"], after)
+        self.assertEqual(compacted["vacuum"], dict(before_bytes=before, after_bytes=after,
+                                                  reclaimed_bytes=before - after))
+        self.assertGreaterEqual(before - after, _RECLAIM_FIXTURE // 2)
+        audit = compacted["recent_cleanups"][0]
+        self.assertEqual((audit["action"], audit["bytes"], audit["failed"]), ("vacuum", before - after, 0))
+        return before, after, wal_bytes, shm_bytes
 
     def verify_idle(self, count):
         # Do not dispose the pool, clear caches, or restart the service between rounds.
@@ -263,7 +347,7 @@ class BatchSoakTests(unittest.TestCase):
         while self.engine.pool.checkedout() and time.monotonic() < deadline:
             time.sleep(.01)
         self.assertEqual(self.engine.pool.checkedout(), 0)
-        self.assertEqual(self.lock_errors, [])
+        self.assertEqual(self.lock_errors, [], f"SQLite lock by batch {count}: {self.lock_errors}")
         self.assertEqual(self.calls, [])
         with closing(sqlite3.connect(self.engine.url.database, timeout=0)) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -271,13 +355,25 @@ class BatchSoakTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone(), (0, 0, 0))
             self.assertEqual(db.execute("PRAGMA quick_check").fetchone(), ("ok",))
             self.assertEqual(db.execute("SELECT count(*) FROM parse_task_owners").fetchone(), (0,))
-            sources = {Path(p) for p, in db.execute("SELECT file_path FROM parse_tasks")}
+            # The post-parse hook prunes only finished history indexes. Check
+            # after both batches and maintenance, not during the parallel jobs.
+            visible, = db.execute("SELECT count(*) FROM parse_batches WHERE mode != 'removed'").fetchone()
+            self.assertEqual(visible, min(count, _HISTORY_LIMIT))
+            self.assertEqual(db.execute("SELECT count(*) FROM result_revisions").fetchone(), (count,))
+            self.assertEqual(db.execute("SELECT count(*) FROM duplicate_reviews").fetchone(), (count,))
+            # Do not intern every filename again via pathlib on every sample.
+            # The probe itself would grow CPython's global string table.
+            sources = {p for p, in db.execute("SELECT file_path FROM parse_tasks")}
         self.assertEqual(len(sources), count * 2)
         # Referenced uploads, the SQLite files and the reusable empty spool
         # directory are persistent state. No output or working file may remain.
-        self.assertEqual(set(self.history.rglob("*")), sources | {self.history / ".a23-temp"})
-        self.assertEqual(list(self.scratch.iterdir()), [])
+        spool = self.history / ".a23-temp"
+        leftovers = [p for directory in (self.scratch, spool) for p in directory.iterdir()]
+        self.assertEqual(leftovers, [])
+        entries = {os.path.join(self.history, name) for name in os.listdir(self.history)}
+        self.assertEqual(entries, sources | {str(spool)})
         self.assertEqual(open_files(self.root) - self.initial_handles, set())
+        return len(leftovers)
 
     def test_repeated_batches_in_one_server(self):
         probe = process_probe()
@@ -292,6 +388,7 @@ class BatchSoakTests(unittest.TestCase):
             tracemalloc.start()
             self.addCleanup(tracemalloc.stop)
         samples, peaks, native, threads = [], [], [], []
+        disk, temporary = [], []
         for index in range(_ROUNDS + 1):
             if own_trace:
                 tracemalloc.reset_peak()
@@ -300,16 +397,17 @@ class BatchSoakTests(unittest.TestCase):
                     for _ in range(_BATCHES)]
             for offset, job in enumerate(jobs):
                 self.consume(job.result(timeout=30)["batch_id"], 100 + index * _BATCHES + offset)
-            self.maintain()
+            disk.append(self.maintain())
             # Exclude the test's enumeration of all open streams from peak use.
             if own_trace:
                 peaks.append(tracemalloc.get_traced_memory()[1] - start)
-            self.verify_idle((index + 1) * _BATCHES)
+            temporary.append(self.verify_idle((index + 1) * _BATCHES))
             gc.collect()
             samples.append(tracemalloc.get_traced_memory()[0])
             native.append(probe())
             threads.append(threading.active_count())
         rss, handles = zip(*native)
+        before, after, wal, shm = zip(*disk)
         if __name__ == "__main__":
             print("Python live KiB (warm-up, then measured rounds)", [s // 1024 for s in samples])
             if peaks:
@@ -317,6 +415,15 @@ class BatchSoakTests(unittest.TestCase):
             print("Process RSS KiB", [s // 1024 for s in rss] if None not in rss else "unavailable")
             print("Windows process handles", list(handles) if None not in handles else "unavailable")
             print("Python threads", threads)
+            print("SQLite main KiB before VACUUM (includes freed test pages)", [b // 1024 for b in before])
+            print("SQLite main KiB after VACUUM", [a // 1024 for a in after])
+            print("SQLite reclaimed KiB", [(b - a) // 1024 for b, a in zip(before, after)])
+            print("SQLite WAL bytes after VACUUM", list(wal))
+            print("SQLite SHM KiB after VACUUM", [s // 1024 for s in shm])
+            print("Temporary entries after cleanup", temporary)
+        for index in range(1, len(disk)):
+            self.assertLessEqual(after[index] + shm[index] - after[0] - shm[0],
+                                 index * _BATCHES * _DB_BYTES_PER_BATCH, ("SQLite bytes", index, disk[index]))
         self.assertLess(max(samples[1:]) - samples[0], 3 * _MIB, samples)
         if own_trace:
             self.assertLess(max(peaks[1:]), 16 * _MIB, peaks)
@@ -333,7 +440,5 @@ class BatchSoakTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if "--long" in sys.argv:
-        sys.argv.remove("--long")
-        _ROUNDS = 12
-    unittest.main()
+    _ROUNDS, remaining = soak_options(sys.argv[1:])
+    unittest.main(argv=[sys.argv[0], *remaining])

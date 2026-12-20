@@ -10,7 +10,7 @@ from . import excel_backend as _excel_shared
 from .excel_backend import (
     excel__decode_json_container, excel__model_json_text, excel__read_file_for_langchain,
     excel__repair_json_syntax, excel_cleanup_uploaded_files_for_task, excel_coerce_rows_to_template,
-    excel_collect_placeholders_from_workbook, excel_detect_field_mode, excel_detect_structured_rows,
+    excel_collect_placeholders_from_workbook, excel_detect_field_mode, excel_detect_structured_rows, excel_model_cell,
     excel_extract_date_range_from_requirement, excel_extract_template_headers_from_workbook,
     excel_get_batch_result, excel_has_derived_or_ratio_semantics, excel_is_conflicting_label_match,
     excel_is_mapping_conflicted, excel_is_metric_like_label, excel_is_task_cancelled,
@@ -763,7 +763,7 @@ def pdf__pdf_trace_values_for_row(row: pdf_Dict[str, pdf_Any]) -> pdf_List[str]:
     for key, value in (row or {}).items():
         if str(key) in skip_keys:
             continue
-        pdf_text = str(value or '').strip()
+        pdf_text = '' if value is None else str(value).strip()
         if pdf_text and pdf_text.lower() not in {'none', 'nan', 'null'}:
             values.append(pdf_text)
     return values
@@ -896,7 +896,7 @@ def pdf_build_pdf_trace_items_for_result(result: pdf_Dict[str, pdf_Any], source_
                 matching = {}
             for field in columns:
                 value = row.get(field, '')
-                if not str(value or '').strip():
+                if value is None or not str(value).strip():
                     continue
                 # A synthetic page number has no physical cell. Do not let a
                 # matching digit in an unrelated amount become its anchor.
@@ -915,7 +915,7 @@ def pdf_build_pdf_trace_items_for_result(result: pdf_Dict[str, pdf_Any], source_
         else:
             value = info
             fallback_quote = ''
-        if not str(value or '').strip() and (not str(fallback_quote or '').strip()):
+        if (value is None or not str(value).strip()) and not str(fallback_quote or '').strip():
             continue
         match = pdf__find_best_pdf_trace_cell(value, source_trace) or pdf__find_best_pdf_trace_text_block(value or fallback_quote, source_trace)
         item = pdf__pdf_trace_item_from_match(item_id=f'pdf-field-{idx}', result_row_index=None, field=str(field), value=value, filename=filename, match=match, fallback_quote=fallback_quote, row_context=fallback_quote)
@@ -1456,8 +1456,14 @@ def pdf__row_signature_for_dedupe(row: pdf_Dict[str, pdf_Any], headers: pdf_List
     keys = headers if headers else sorted((str(k) for k in row.keys() if str(k) not in ignored))
     values = []
     for key in keys:
-        val = str(row.get(key, '')).strip()
-        val = pdf_normalize_label(val) if len(val) < 120 else pdf_normalize_label(val[:120])
+        val = str(row.get(key, '')).strip()[:120]
+        # Header normalization drops signs and parentheses. A credit and a
+        # debit for the same invoice must not suppress one another.
+        if any(c.isdecimal() for c in val):
+            val = pdf_re.sub(r'\s+', '', val).casefold()
+            val = pdf_re.sub(r'(?<=\d)[,，](?=\d{3}(?:\D|$))', '', val)
+        else:
+            val = pdf_normalize_label(val)
         values.append(val)
     return '||'.join(values)
 
@@ -1467,7 +1473,7 @@ def pdf__dedupe_rows_preserve_order(rows: pdf_List[pdf_Dict[str, pdf_Any]], head
     for row in rows or []:
         if not isinstance(row, dict):
             continue
-        normalized = {str(k).strip(): '' if v is None else str(v).strip() for k, v in row.items() if str(k).strip()}
+        normalized = {str(k).strip(): excel_model_cell(v) for k, v in row.items() if str(k).strip()}
         if headers:
             keep_extra = {k: normalized.get(k, '') for k in ['来源页码'] if normalized.get(k, '')}
             normalized = {h: normalized.get(h, '') for h in headers}
@@ -1491,7 +1497,7 @@ def pdf__score_rows_quality(rows: pdf_List[pdf_Dict[str, pdf_Any]], headers: pdf
     return {'row_count': len(clean_rows), 'avg_fill': avg_fill, 'score': score}
 
 def pdf__compact_match_text(value: pdf_Any) -> str:
-    pdf_text = str(value or '').strip()
+    pdf_text = '' if value is None else str(value).strip()
     pdf_text = pdf_re.sub('\\s+', '', pdf_text)
     pdf_text = pdf_text.replace(',', '').replace('，', '')
     return pdf_text.lower()
@@ -1575,11 +1581,11 @@ def pdf__validate_supplement_rows(rows: pdf_List[pdf_Dict[str, pdf_Any]], source
             rejected += 1
             continue
         if headers:
-            item = {h: str(row.get(h, '') or '').strip() for h in headers}
+            item = {h: excel_model_cell(row.get(h)) for h in headers}
             if row.get('来源页码'):
                 item['来源页码'] = str(row.get('来源页码', '')).strip()
         else:
-            item = {str(k).strip(): str(v or '').strip() for k, v in row.items() if str(k).strip()}
+            item = {str(k).strip(): excel_model_cell(v) for k, v in row.items() if str(k).strip()}
         if pdf__is_noise_supplement_row(item, headers):
             rejected += 1
             continue
@@ -1601,7 +1607,7 @@ def pdf__merge_rows_additive(base_rows: pdf_List[pdf_Dict[str, pdf_Any]], supple
         for row in base_rows or []:
             if not isinstance(row, dict):
                 continue
-            item = {str(k).strip(): str(v or '').strip() for k, v in row.items() if str(k).strip()}
+            item = {str(k).strip(): excel_model_cell(v) for k, v in row.items() if str(k).strip()}
             sig = pdf__row_signature_for_dedupe(item, headers)
             # Only suppress duplicates from the supplement. Two physical data
             # rows on different pages can be identical in the base result.
@@ -1611,7 +1617,7 @@ def pdf__merge_rows_additive(base_rows: pdf_List[pdf_Dict[str, pdf_Any]], supple
     for row in supplement_rows or []:
         if not isinstance(row, dict):
             continue
-        item = {str(k).strip(): str(v or '').strip() for k, v in row.items() if str(k).strip()}
+        item = {str(k).strip(): excel_model_cell(v) for k, v in row.items() if str(k).strip()}
         if headers:
             item = {h: item.get(h, '') for h in headers}
         if not any((str(v).strip() for v in item.values())):
@@ -1888,7 +1894,9 @@ def pdf_maybe_improve_pdf_completeness(file_path: str, filename: str, engine_nam
                 if '来源页码' in row:
                     row['Source page'] = row.pop('来源页码')
         improved['columns'] = columns
-        improved['rows'] = pdf_reorder_rows_by_headers(merged_rows, columns)
+        # The generic display helper stringifies every value. Keep the same
+        # JSON number types as the base result when a supplement is accepted.
+        improved['rows'] = [{key: row.get(key, '') for key in columns} for row in merged_rows]
     improved['pdf_completeness_diagnostics'] = diagnostics
     improved['pdf_completeness_applied'] = True
     diagnostics['applied'] = True

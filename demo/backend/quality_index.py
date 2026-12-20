@@ -11,8 +11,8 @@ import threading
 from sqlalchemy.exc import SQLAlchemyError
 
 
-def read_snapshot(db):
-    """Return the connection and whether this check owns the read transaction.
+def read_snapshot(db, *, writing=False):
+    """Return the connection and whether this check owns the snapshot.
 
     Session changes can still be pending when SQLite's in_transaction is false.
     Inspect the Session before the first lookup can autoflush them. Keep an
@@ -22,7 +22,10 @@ def read_snapshot(db):
     connection = db.connection()
     if connection.dialect.name != 'sqlite' or connection.connection.driver_connection.in_transaction:
         return connection, False
-    connection.exec_driver_sql('BEGIN')
+    # A duplicate decision checks the snapshot and then commits against it.
+    # Reserve the writer first so another WAL commit cannot invalidate the
+    # snapshot between those steps (SQLITE_BUSY_SNAPSHOT). Reads stay deferred.
+    connection.exec_driver_sql('BEGIN IMMEDIATE' if writing else 'BEGIN')
     return connection, not outer
 
 

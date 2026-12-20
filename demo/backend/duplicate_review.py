@@ -268,7 +268,7 @@ def handle(db, action, payload):
         raise HTTPException(409, _CONFLICT)
 
     def run():
-        connection, owned = quality_index.read_snapshot(db)
+        connection, owned = quality_index.read_snapshot(db, writing=writing)
         try:
             index = batch_duplicates.group_index(db, tasks, fields, use_cache=owned)
             scope = index.snapshot

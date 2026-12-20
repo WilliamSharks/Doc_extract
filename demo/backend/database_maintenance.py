@@ -212,6 +212,9 @@ def _run(connection):
             # Readers can defer this bounded checkpoint without undoing VACUUM.
             try:
                 connection.exec_driver_sql('PRAGMA main.wal_checkpoint(TRUNCATE)').fetchone()
+                # VACUUM just scanned the whole database. Release unused
+                # pages on this connection before returning it to the pool.
+                connection.exec_driver_sql('PRAGMA shrink_memory').close()
             except SQLAlchemyError:
                 connection.rollback()
             return dict(before_bytes=before, after_bytes=after, reclaimed_bytes=saved)

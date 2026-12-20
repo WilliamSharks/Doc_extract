@@ -262,23 +262,55 @@ def _valid_date(value, fmt):
 
 
 _NUMBER = re.compile(r'([+-]?)([0-9]{1,3}(?:,[0-9]{3})+|[0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]{1,3}))?')
+_PREFIX = re.compile(r'^([+-]?)\s*([¥$€£]|CNY|RMB|USD|EUR|人民币)\s*', re.I)
+_SUFFIX = re.compile(r'(万元|元|[¥$€£]|CNY|RMB|USD|EUR)$', re.I)
+
+
+def numeric_parts(raw, *, money=True, percent=True, display=False):
+    """Strip one display unit and one sign. Keep in sync with numericParts in demo.html."""
+    raw = raw.replace('−', '-')
+    negative = raw.startswith('(') and raw.endswith(')')
+    if negative:
+        raw = raw[1:-1].strip(_SPACE)
+    rate = percent and raw.endswith('%')
+    if rate:
+        raw = raw[:-1].rstrip(_SPACE)
+    elif money:
+        prefix = _PREFIX.match(raw)
+        if prefix:
+            raw = prefix[1] + raw[prefix.end():]
+        suffix = _SUFFIX.search(raw)
+        if suffix:
+            if suffix[1] == '万元' and not display:
+                return None  # No implicit conversion of amounts in ten-thousands.
+            if prefix and not (prefix[2].upper() in ('¥', 'CNY', 'RMB', '人民币') and suffix[1].endswith('元')):
+                return None
+            raw = raw[:suffix.start()].rstrip(_SPACE)
+        if not negative and raw.startswith('(') and raw.endswith(')'):
+            negative = True
+            raw = raw[1:-1].strip(_SPACE)
+    if negative:
+        if raw.startswith(('-', '+')):
+            return None
+        raw = '-' + raw
+    return raw, rate
 
 
 def _amount(raw: str) -> Decimal | None:
     if not raw or len(raw) > 128:
         return None
-    raw = unicodedata.normalize('NFKC', raw).replace('−', '-')
-    negative = raw.startswith('(') and raw.endswith(')')
-    if negative:
-        raw = raw[1:-1].strip(_SPACE)
-    raw = re.sub(r'^([+-]?)\s*(?:[¥$€£]|CNY|RMB|USD|EUR|人民币)\s*', r'\1', raw, flags=re.I)
-    raw = re.sub(r'\s*元$', '', raw)
-    if negative and raw.startswith(('-', '+')):
+    parts = numeric_parts(unicodedata.normalize('NFKC', raw))
+    if not parts:
         return None
+    raw, rate = parts
     match = _NUMBER.fullmatch(raw)
     if not match or not (match[2] or match[3]) or abs(int(match[4] or 0)) > 324:
         return None
-    return Decimal(('-' if negative else '') + raw.replace(',', ''))
+    amount = Decimal(raw.replace(',', ''))
+    if rate:
+        sign, digits, exponent = amount.as_tuple()
+        return Decimal((sign, digits, exponent - 2))
+    return amount
 
 
 @dataclass
