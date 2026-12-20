@@ -51,6 +51,12 @@ class BatchDuplicateTests(unittest.TestCase):
         self.assertNotIn('private', response.text)
         return response.json()
 
+    def index(self, *names, fields=None, use_cache=True):
+        tasks, fields = batch_duplicates.selection({'items': _items(*names), 'fields': fields or []})
+        with self.factory() as db:
+            batch_duplicates.quality_index.read_snapshot(db)
+            return batch_duplicates.group_index(db, tasks, fields, use_cache=use_cache)
+
     def test_earliest_other_file_in_request_order_and_absolute_positions(self):
         self.put('z', [{}, {'ID': 1}, {'ID': 1}, {'ID': 2}])
         self.put('f', dict(mode='fields', fields={'ID': 1}))
@@ -82,6 +88,129 @@ class BatchDuplicateTests(unittest.TestCase):
         self.assertEqual(self.check('left', 'right', 'different', 'unit')['rows'], [
             dict(task_id='right', row=1, match_task_id='left', match_row=2),
             dict(task_id='right', row=2, match_task_id='left', match_row=1)])
+
+    def test_groups_include_all_occurrences_only_when_a_second_file_matches(self):
+        self.put('z', [{'x': x} for x in [1, 2, 2, 7, 7, 1]])
+        self.put('f', dict(fields={'x': 1}))
+        self.put('a', [{'x': x} for x in [2, 2, 3, 1, 3]])
+        self.put('b', [{'x': x} for x in [3, 1, 9, 9]])
+        tasks = ('z', 'f', 'a', 'b')
+        with patch.object(result_pages, 'iter_rows', wraps=result_pages.iter_rows) as streamed:
+            summary = self.check(*tasks)
+            self.assertEqual(summary, self.check(*tasks, fields=[]))
+            groups = self.index(*tasks)
+            self.assertEqual(streamed.call_count, 3)
+        self.assertEqual(summary['total'], 5)
+        self.assertEqual([r['match_row'] for r in summary['rows']], [1, 1, 0, 2, 0])
+        self.assertEqual((groups.files, groups.total, groups.rows), (3, 3, 11))
+        self.assertEqual([groups.size(i) for i in range(groups.total)], [4, 4, 3])
+        self.assertEqual(list(groups.members(0)), [(0, 0), (0, 5), (2, 3), (3, 1)])
+        self.assertEqual(list(groups.members(1)), [(0, 1), (0, 2), (2, 0), (2, 1)])
+        self.assertEqual(list(groups.members(2)), [(2, 2), (2, 4), (3, 0)])
+        self.assertEqual(list(groups.members(2, offset=1, limit=1)), [(2, 4)])
+        self.assertEqual(list(groups.members(2, offset=3, limit=1)), [])
+        self.assertEqual(list(groups.members(0, limit=0)), [])
+        for invalid in (-1, groups.total):
+            with self.assertRaises(IndexError):
+                list(groups.members(invalid))
+        local = self.index('z', 'f')
+        self.assertEqual((local.files, local.total, local.rows), (1, 0, 0))
+
+    def test_selected_key_can_cross_layouts_and_requires_every_scalar(self):
+        self.put('a', [{'ID': 0, 'Customer': False, 'Comment': {'value': ['private']}},
+                       {'ID': 1, 'Customer': 'A'}, {'ID': 2, 'Customer': ''},
+                       {'ID': 3}, {'ID': 4, 'Customer': ['X']}, {'ID': 5, 'Customer': {'value': {'x': 1}}}])
+        self.put('v', {'fields': {'Other': 'ignored'}})
+        self.put('b', [{' ＩＤ ': '0', 'CUSTOMER': {'value': ' false ', 'quote': 'private'}},
+                       {' ＩＤ ': '1', 'CUSTOMER': 'a'}, {' ＩＤ ': 2, 'CUSTOMER': '  '},
+                       {' ＩＤ ': 3}, {' ＩＤ ': 4, 'CUSTOMER': ['X']},
+                       {' ＩＤ ': 5, 'CUSTOMER': {'value': {'x': 1}}}])
+        tasks = ('a', 'v', 'b')
+        self.assertEqual(self.check(*tasks)['total'], 0)
+        self.assertEqual(self.check(*tasks, fields=['id'])['total'], 6)
+        result = self.check(*tasks, fields=['Customer', ' ＩＤ '])
+        self.assertEqual(result, dict(total=1, offset=0, limit=10, files=2, skipped=1,
+                                      rows=[dict(task_id='b', row=0, match_task_id='a', match_row=0)]))
+        groups = self.index(*tasks, fields=['id', 'CUSTOMER'])
+        self.assertEqual((groups.files, groups.total, groups.rows), (2, 1, 2))
+        self.assertEqual(list(groups.members(0)), [(0, 0), (2, 0)])
+
+    def test_reject_source_missing_and_ambiguous_fields_without_echo(self):
+        row = {'ID': 1, 'A': 'ok', 'Ａ': 'ambiguous', 'Source_File': 'private', '原文片段': 'private'}
+        self.put('a', [row])
+        self.put('b', [dict(row, Extra='not in first')])
+        self.put('c', dict(mode='rows', rows=[], columns=['Another']))
+        for fields in (True, None, {}, 'ID', [1], [None], [''], [' '], ['\x01private'], ['x' * 32768],
+                       ['id', ' ＩＤ '], ['A'], ['Source_File'], ['原文片段'], ['Extra'], ['private'],
+                       [str(i) for i in range(9)]):
+            with self.subTest(fields=str(fields)[:20]):
+                self.assertEqual(self.check('a', 'b', fields=fields, status=400)['detail'], batch_duplicates._FIELDS)
+        self.check('a', 'c', fields=['id'], status=400)
+        self.assertEqual(self.check('a', 'b', fields=['ID'])['total'], 1)
+        _, fields = batch_duplicates.selection({'items': _items('a', 'b'), 'fields': list('HGFEDCBA'), 'group': 1})
+        self.assertEqual(fields, tuple('abcdefgh'))
+
+    def test_internal_sensitive_and_path_headers_cannot_be_selected(self):
+        sensitive = ['task_id', 'Batch ID', 'filePath', 'SourcePath', 'trace.items', 'api_key',
+                     '账户密码', 'ＡＰＩ Ｔｏｋｅｎ', 'Client-Secret', r'E:\private\file.xlsx',
+                     '/home/private/work', 'sk-private-value', 'AKIA' + 'A' * 16]
+        row = {name: 'private-value' for name in sensitive}
+        row['Business ID'] = 'ok'
+        self.put('a', [row])
+        self.put('b', [row])
+        for name in [*sensitive, sensitive[-1].lower()]:
+            with self.subTest(name=name):
+                # The final lowercased alias must also be checked against the
+                # actual header, even though the request prefix looks harmless.
+                reply = self.check('a', 'b', fields=[name], status=400)
+                self.assertEqual(reply, {'detail': batch_duplicates._FIELDS})
+        self.assertEqual(self.check('a', 'b', fields=['Business ID'])['total'], 1)
+
+    def test_snapshot_binds_nonkey_cells_and_cache_contains_no_text(self):
+        row = {'private_field': 'private_value', 'Code': 1, 'Price': 2}
+        for name in ('private_task_a', 'private_task_b'):
+            self.put(name, [row])
+        names = ('private_task_a', 'private_task_b')
+        fields = ['Code', 'private_field']
+        cache = batch_duplicates.quality_index
+        with patch.object(cache, 'cache_put', wraps=cache.cache_put) as put, \
+             patch.object(result_pages, 'iter_rows', wraps=result_pages.iter_rows) as streamed:
+            original = self.index(*names, fields=fields)
+            self.assertRegex(original.snapshot, '^[0-9a-f]{64}$')
+            normalized = self.index(*names, fields=['PRIVATE_FIELD', ' Code '])
+            self.assertEqual(normalized.snapshot, original.snapshot)
+            self.assertEqual(streamed.call_count, 2)
+            key, packed = put.call_args.args
+            self.assertIsInstance(packed, bytes)
+            self.assertNotIn('private', str(key))
+            self.assertNotIn(b'private', packed)
+            self.assertNotEqual(self.index(*names, fields=['Code']).snapshot, original.snapshot)
+            self.assertNotEqual(self.index(*reversed(names), fields=fields).snapshot, original.snapshot)
+        # Stamps invalidate the cache on unrelated writes. They never become part
+        # of the logical snapshot used for subsequent disposition requests.
+        self.put('extra', [row])
+        fresh = self.index(*names, fields=fields, use_cache=False)
+        self.assertEqual(fresh.snapshot, original.snapshot)
+        with self.factory() as db:
+            db.execute(update(ParseTask).where(ParseTask.task_id == names[0]).values(
+                result_json=json.dumps(dict(mode='rows', rows=[dict(row, Price=3)]))))
+            db.commit()
+        changed = self.index(*names, fields=fields)
+        self.assertEqual(list(changed.members(0)), [(0, 0), (1, 0)])
+        self.assertNotEqual(changed.snapshot, original.snapshot)
+
+    def test_many_groups_are_random_access_and_packed_by_coordinate(self):
+        data = [{'x': i} for i in range(3000)]
+        self.put('a', data)
+        self.put('b', data[::-1])
+        cache = batch_duplicates.quality_index
+        with patch.object(cache, 'cache_put', wraps=cache.cache_put) as put:
+            groups = self.index('a', 'b')
+            self.assertLess(len(put.call_args.args[1]), 13 * groups.rows)
+        self.assertEqual((groups.total, groups.rows), (3000, 6000))
+        self.assertEqual(sum(groups.size(i) for i in range(groups.total)), groups.rows)
+        for i in (2999, 1948, 0):
+            self.assertEqual(list(groups.members(i)), [(0, i), (1, 2999 - i)])
 
     def test_page_navigation_reuses_only_coordinates_and_skips_full_decoding(self):
         rows = [{'Name': f'private {i}'} for i in range(1200)]
@@ -145,12 +274,12 @@ class BatchDuplicateTests(unittest.TestCase):
         self.put('f', {'fields': {'x': 1}})
         original = result_pages.iter_rows
 
-        def update_second(db, key):
+        def update_second(db, key, **kwargs):
             if key == 'a':
                 with self.factory() as writer:
                     item = dict(task_id='b', version=0, changes=[dict(row=0, field='x', value='new')])
                     result_revisions.apply(writer, {'items': [item]})
-            return original(db, key)
+            return original(db, key, **kwargs)
 
         with patch.object(result_pages, 'iter_rows', side_effect=update_second):
             self.assertEqual(self.check('a', 'b', 'f')['total'], 1)

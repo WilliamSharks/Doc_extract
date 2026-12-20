@@ -18,6 +18,23 @@ SAVE_ERROR = "Could not save the output file. Check disk space and try again."
 DOWNLOAD_HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
 
 
+class SpooledDownload(StreamingResponse):
+    """Send an already validated text report after releasing its database snapshot."""
+
+    def __init__(self, stream, output, filename):
+        self.stream = stream
+        super().__init__(iter(lambda: stream.read(65536), ""),
+                         media_type="text/csv" if output == "csv" else "application/json",
+                         headers={**DOWNLOAD_HEADERS,
+                                  "Content-Disposition": f'attachment; filename="{filename}.{output}"'})
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.stream.close()
+
+
 def download_url(filename):
     """Encode a single history filename, including literal # and % characters."""
     return "/download/" + quote(filename, safe="")

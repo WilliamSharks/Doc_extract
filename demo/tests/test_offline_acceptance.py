@@ -1,0 +1,373 @@
+"""Generated documents through a real loopback HTTP server, without a live model."""
+import asyncio
+import csv
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO, StringIO
+import json
+import os
+from pathlib import Path
+import socket
+import tempfile
+from threading import Event
+import time
+import unittest
+from unittest.mock import patch
+
+from docx import Document
+import httpx
+from openpyxl import Workbook, load_workbook
+from sqlalchemy import create_engine
+import uvicorn
+
+from tests.isolated_runtime import TEST_ROOT, load_test_app, offline_network
+from backend import database, local_config
+
+
+def office_bytes(document):
+    out = BytesIO()
+    try:
+        document.save(out)
+        return out.getvalue()
+    finally:
+        if isinstance(document, Workbook):
+            document.close()
+
+
+def source_xlsx():
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["ID", "Amount", "Checks"])
+    sheet.append([None, None, "Units", "Active"])
+    for span in ("A1:A2", "B1:B2", "C1:D1"):
+        sheet.merge_cells(span)
+    for index in range(305):
+        sheet.append([f"R{index:03}", "invalid" if index in (9, 239, 304) else index, index, bool(index)])
+    return office_bytes(book)
+
+
+def source_pdf():
+    """Minimal searchable one-page PDF with real offsets and a built-in font."""
+    text = b"BT /F1 12 Tf 20 200 Td (Paper: A001 12 and P002 0) Tj ET"
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] "
+        b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length %d >>\nstream\n%s\nendstream" % (len(text), text),
+    ]
+    data = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, obj in enumerate(objects, 1):
+        offsets.append(len(data))
+        data.extend(b"%d 0 obj\n%s\nendobj\n" % (number, obj))
+    xref = len(data)
+    data.extend(b"xref\n0 6\n0000000000 65535 f \n")
+    for pos in offsets:
+        data.extend(b"%010d 00000 n \n" % pos)
+    data.extend(b"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n" % xref + b"%%EOF\n")
+    return bytes(data)
+
+
+def excel_form():
+    book = Workbook()
+    book.active.title = "Summary"
+    book.active["A1"] = "='Data'!$C$3"
+    sheet = book.create_sheet("Data")
+    sheet.append(["ID", "Amount", "Computed"])
+    sheet["C2"] = "=B2*'Rates'!$A$1"
+    sheet["A3"], sheet["C3"] = "Total", "=SUM(C2:C2)"
+    book.create_sheet("Rates")["A1"] = 2
+    return office_bytes(book)
+
+
+class OfflineAcceptanceTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=TEST_ROOT)))
+        self.history = root / "history"
+        self.enterContext(patch.dict(os.environ, {
+            "HISTORY_FILE_DIR": str(self.history), "A23_MAX_CONCURRENT_TASKS": "1",
+            "A23_RESULT_PAGE_SIZE": "10", "A23_MODEL_MAX_RETRIES": "0",
+            "A23_DAILY_REQUEST_BUDGET": "3", "A23_DAILY_TOKEN_BUDGET": "0",
+            "A23_STORAGE_RETENTION_DAYS": "30", "PDF_COMPLETENESS_RETRY": "0",
+        }))
+        self.enterContext(patch.object(local_config, "CONFIG_PATH", root / "settings.json"))
+        # Preserve the offline guard for every connection except our one server socket.
+        connect = socket.socket.connect
+        self.enterContext(offline_network())
+        deny = socket.socket.connect
+        app = load_test_app().app
+        self.engine = create_engine(f"sqlite:///{root / 'acceptance.db'}", connect_args={"check_same_thread": False})
+        self.addCleanup(self.engine.dispose)
+        with self.engine.begin() as db:
+            db.exec_driver_sql("PRAGMA auto_vacuum=NONE")
+            db.exec_driver_sql("PRAGMA journal_mode=WAL")
+        database.initialize_schema(self.engine)
+        database.SessionLocal.configure(bind=self.engine)
+        self.addCleanup(database.SessionLocal.configure, bind=database.engine)
+        listener = self.enterContext(socket.socket())
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        address = listener.getsockname()
+
+        def local_connect(sock, target):
+            return (connect if target == address else deny)(sock, target)
+
+        self.enterContext(patch.object(socket.socket, "connect", local_connect))
+        self.started, self.resume = Event(), Event()
+        self.calls = []
+        transport = httpx.HTTPTransport(trust_env=False)
+        send = httpx.HTTPTransport.handle_request
+
+        def route(instance, request):
+            if instance is transport:
+                self.assertEqual((request.url.host, request.url.port), address)
+                return send(instance, request)
+            return self.model(request)
+
+        self.enterContext(patch.object(httpx.HTTPTransport, "handle_request", route))
+        server = uvicorn.Server(uvicorn.Config(
+            app, host=address[0], port=address[1], ws="none", access_log=False, log_config=None,
+            proxy_headers=False, timeout_graceful_shutdown=8))
+        worker = self.enterContext(ThreadPoolExecutor(max_workers=1))
+        serving = worker.submit(asyncio.run, server.serve(sockets=[listener]))
+
+        def shutdown():
+            self.resume.set()
+            server.should_exit = True
+            serving.result(timeout=15)
+
+        self.addCleanup(shutdown)
+        self.client = self.enterContext(httpx.Client(
+            transport=transport, base_url=f"http://{address[0]}:{address[1]}", trust_env=False, timeout=15,
+            headers={"Authorization": "Bearer " + os.environ["A23_API_TOKEN"]}))
+
+    def model(self, request):
+        """Keep real file readers, prompt assembly, request accounting and SDK decoding."""
+        self.assertEqual(request.url.host, "127.0.0.1")
+        self.assertEqual(request.url.path, "/v1/chat/completions")
+        prompt = json.loads(request.content)["messages"][-1]["content"]
+        if "Paper: A001 12 and P002 0" in prompt:
+            self.calls.append("pdf")
+            self.started.set()
+            if not self.resume.wait(12):
+                raise AssertionError("The test did not release the PDF request.")
+            rows = [{"ID": "A001", "Amount": 12}, {"ID": "P002", "Amount": 0}]
+        else:
+            self.assertIn("Ledger: A001 10 and W002 8", prompt)
+            self.calls.append("docx")
+            if self.calls.count("docx") == 1:
+                raise httpx.ConnectError("simulated transport interruption", request=request)
+            rows = [{"ID": "A001", "Amount": 10}, {"ID": "W002", "Amount": 8}]
+        return httpx.Response(200, json={
+            "id": "offline-demo", "object": "chat.completion", "model": "fixture", "created": 1,
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": json.dumps(rows)}}],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7},
+        })
+
+    def api(self, path, *, status=200, method=None, **kwargs):
+        method = method or ("POST" if {"files", "data", "json"}.intersection(kwargs) else "GET")
+        response = self.client.request(method, path, **kwargs)
+        self.assertEqual(response.status_code, status, (path, response.text[:300]))
+        return response.json()
+
+    def settle(self, path):
+        deadline = time.monotonic() + 40
+        while True:
+            result = self.api(path)
+            if all(job["status"] not in ("uploaded", "queued", "processing")
+                   for job in result.get("tasks", [result])):
+                return result
+            if time.monotonic() > deadline:
+                self.fail(f"Waiting for {path} exceeded the local test deadline.")
+            time.sleep(0.05)
+
+    def mixed_batch(self):
+        self.api("/llm/config/save", json={"provider": "lmstudio", "model": "fixture",
+                                           "base_url": "http://127.0.0.1:1234/v1"})
+        word = Document()
+        word.add_paragraph("Ledger: A001 10 and W002 8")
+        files = [("files", ("paper.pdf", source_pdf())), ("files", ("ledger.docx", office_bytes(word))),
+                 ("files", ("checks.xlsx", source_xlsx()))]
+        result = self.api("/llm/parse/batch", files=files)
+        url = "/batches/" + result["batch_id"]
+        self.assertTrue(result["recoverable"])
+        try:
+            self.assertTrue(self.started.wait(15))
+            self.assertEqual([job["status"] for job in self.api(url)["tasks"]],
+                             ["processing", "queued", "queued"])
+            self.assertFalse(self.api("/storage/preview")["database_health"]["can_vacuum"])
+            self.api("/storage/vacuum", method="POST", status=409)
+        finally:
+            self.resume.set()
+        first = self.settle(url)
+        self.assertEqual([job["status"] for job in first["tasks"]], ["parsed", "error", "parsed"], first)
+        pdf, failed, excel = (job["task_id"] for job in first["tasks"])
+        self.assertEqual(first["tasks"][1]["error_category"], "network")
+        self.assertEqual(first["usage"]["requests"], 2)
+        valid = self.api("/export/json", params={"task_ids": f"{pdf},{failed}"})
+        self.assertEqual([row["ID"] for row in valid["rows"]], ["A001", "P002"])
+        self.api(url + "/retry", data={"task_ids": failed})
+        retried = self.settle(url)
+        self.assertEqual([task["status"] for task in retried["tasks"]], ["parsed"] * 3, retried)
+        word = retried["tasks"][1]["task_id"]
+        self.assertNotEqual(word, failed)
+        self.assertEqual([task["task_id"] for task in retried["tasks"]], [pdf, word, excel])
+        self.assertEqual(self.api("/tasks", params={"q": word})["tasks"][0]["retry_of"], failed)
+        self.assertEqual(retried["usage"]["requests"], 3)
+        self.assertEqual(retried["usage"]["total_tokens"], 14)
+        self.api(url + "/retry", data={"task_ids": failed}, status=409)
+        return pdf, word, excel
+
+    def check_budget(self):
+        usage = self.api("/usage/today")
+        self.assertEqual((usage["requests"], usage["blocked_by"]), (3, "requests"))
+        extra = self.api("/llm/parse/batch", files={"files": ("extra.pdf", source_pdf())})
+        refused = self.settle("/task/" + extra["tasks"][0]["task_id"] + "/result")
+        self.assertEqual((refused["status"], refused["error_category"]), ("error", "budget_exceeded"))
+        self.assertEqual(refused["usage"]["requests"], 0)
+        self.assertEqual(self.calls, ["pdf", "docx", "docx"])
+
+    def check_reviews(self, task):
+        result = f"/task/{task}/result"
+        preview = self.api(result, headers={"X-A23-Preview": "1"})
+        self.assertEqual(preview["columns"], ["ID", "Amount", "Checks / Units", "Checks / Active"])
+        self.assertEqual(preview["rows"][0]["Checks / Active"], "False")
+        self.assertEqual(preview["result_page"], dict(offset=0, limit=10, total=305, version=0))
+        quality = dict(version=0, code="amount", offset=1, limit=2)
+        issues = self.api(result + "/quality", json=quality)
+        self.assertEqual(issues["total"], 3)
+        self.assertEqual([issue["row"] for issue in issues["rows"]], [239, 304])
+        path = "/results/revisions"
+        remote = dict(task_id=task, version=0, changes=[dict(row=304, field="Amount", value=41)])
+        local = dict(task_id=task, version=0, changes=[dict(row=304, field="Amount", value=42),
+                                                      dict(row=239, field="Amount", value=12)])
+        self.api(path, json={"items": [remote]})
+        self.api(path, json={"items": [local]}, status=409)
+        self.api(result + "/page?offset=300&version=0", status=409)
+        plan, = self.api(path + "/plan", json={"items": [local]})["items"]
+        self.assertEqual(plan.pop("conflicts"), [dict(row=304, field="Amount", local=42, server=41)])
+        self.assertEqual(plan.pop("skipped_reviews"), 0)
+        self.assertEqual(plan["changes"], [local["changes"][1]])
+        plan["changes"].append(local["changes"][0])
+        plan["review_delta"] = {"confirmed": [239, 304]}
+        saved, = self.api(path, json={"items": [plan]})["items"]
+        self.assertEqual(saved["revision"]["version"], 2)
+        self.assertEqual(self.api(result + "/page?offset=300&version=2")["rows"][-1]["Amount"], 42)
+        self.assertEqual(self.api(result + "/quality", json={**quality, "version": 2})["total"], 1)
+        rollback = dict(task_id=task, version=2, target_version=1)
+        reverted, = self.api("/results/rollback", json={"items": [rollback]})["items"]
+        self.assertEqual(reverted["revision"]["version"], 3)
+        current = self.api(result + "/page?offset=300&version=3")
+        self.assertEqual(current["rows"][-1]["Amount"], 41)
+        self.assertEqual(self.api(result + "/quality", json={**quality, "version": 3})["total"], 2)
+        self.assertEqual(self.api(result + "?original=true")["rows"][-1]["Amount"], "invalid")
+
+    def check_duplicates(self, pdf, word):
+        url = "/results/duplicates/"
+        items = [dict(task_id=key, version=0) for key in (pdf, word)]
+        # Different amounts produce a group only when the selected key is ID.
+        self.assertEqual(self.api(url + "groups", json={"items": items})["total"], 0)
+        selection = dict(items=items, fields=["ID"])
+        groups = self.api(url + "groups", json=selection)
+        self.assertEqual((groups["total"], groups["rows"], groups["revision"]), (1, 2, 0))
+        self.assertEqual(groups["groups"], [dict(group=0, size=2, task_id=pdf, row=0, kept=0, ignored=0)])
+        scope = dict(selection, snapshot=groups["snapshot"])
+        group = dict(scope, group=0)
+        page = dict(group, offset=1, limit=1)
+        detail = self.api(url + "detail", json=page)
+        self.assertEqual(detail["total"], 2)
+        self.assertEqual(detail["first"]["task_id"], pdf)
+        second, = detail["rows"]
+        self.assertEqual((second["task_id"], second["index"], second["status"]), (word, 1, "pending"))
+        amount = detail["columns"].index("Amount")
+        self.assertEqual((detail["first"]["values"][amount], second["values"][amount]), ("12", "10"))
+        decisions = dict(group, revision=0, changes=[dict(index=0, status="keep"), dict(index=1, status="ignore")])
+        saved = self.api(url + "decide", json=decisions)
+        self.assertEqual((saved["revision"], saved["kept"], saved["ignored"]), (1, 1, 1))
+        self.api(url + "decide", json=decisions, status=409)
+        refreshed = self.api(url + "detail", json=page)
+        self.assertEqual((refreshed["first"]["status"], refreshed["rows"][0]["status"]), ("keep", "ignore"))
+        records = [dict(group=1, task=1, row=1, status="keep"), dict(group=1, task=2, row=1, status="ignore")]
+        for output in ("json", "csv"):
+            report = self.client.post(url + "export", json=dict(scope, revision=1, format=output))
+            report.raise_for_status()
+            self.assertIn("attachment", report.headers["content-disposition"])
+            self.assertIn("no-store", report.headers["cache-control"])
+            for private in (pdf, word, "A001", "paper.pdf", "ledger.docx"):
+                self.assertNotIn(private, report.text)
+            if output == "json":
+                self.assertEqual(report.json()["records"], records)
+                self.assertEqual(report.json()["summary"]["pending"], 0)
+            else:
+                summary, *rows = csv.DictReader(StringIO(report.content.decode("utf-8-sig")))
+                self.assertEqual(summary["pending"], "0")
+                self.assertEqual([{key: item[key] for key in records[0]} for item in rows],
+                                 [{key: str(value) for key, value in item.items()} for item in records])
+        return selection
+
+    def check_templates(self, pdf, word):
+        form = {"task_ids": f"{pdf},{word}", "sheet_name": "Data"}
+        files = {"template_file": ("book#1.xlsx", excel_form())}
+        preview = self.api("/autofill/preview", data=form, files=files)
+        self.assertEqual(preview["sheets"], ["Summary", "Data", "Rates"])
+        self.assertEqual(preview["sheet_name"], "Data")
+        filled = self.api("/autofill/batch", data=form, files=files)
+        self.assertEqual(filled["fill_summary"]["written_rows"], 4)
+        content = self.client.get(filled["download_url"]).raise_for_status().content
+        expected = [("A001", 12), ("P002", 0), ("A001", 10), ("W002", 8)]
+        book = load_workbook(BytesIO(content))
+        try:
+            self.assertEqual(book["Summary"]["A1"].value, "='Data'!$C$6")
+            self.assertEqual(list(book["Data"].values)[1:-1],
+                             [(key, amount, f"=B{i}*'Rates'!$A$1") for i, (key, amount) in enumerate(expected, 2)])
+            self.assertEqual(book["Data"]["C6"].value, "=SUM(C2:C5)")
+        finally:
+            book.close()
+        document = Document()
+        table = document.add_table(rows=2, cols=2)
+        table.cell(0, 0).text, table.cell(0, 1).text = "ID", "Amount"
+        output = self.api("/autofill/batch", data={"task_ids": form["task_ids"]},
+                          files={"template_file": ("table.docx", office_bytes(document))})
+        content = self.client.get(output["download_url"]).raise_for_status().content
+        rows = Document(BytesIO(content)).tables[0].rows
+        self.assertEqual([tuple(c.text for c in row.cells) for row in rows[1:]],
+                         [(key, str(amount)) for key, amount in expected])
+
+    def check_storage(self, excel):
+        edited = self.api("/table/edit/save", json={"html": "<table><tr><td>Fixture</td></tr></table>"})
+        expired = self.history / edited["filename"]
+        old = time.time() - 45 * 86400
+        os.utime(expired, (old, old))
+        preview = self.api("/storage/preview")
+        self.assertEqual([file["name"] for file in preview["candidates"]], [expired.name])
+        token = {"token": preview["token"]}
+        cleanup = self.api("/storage/cleanup", json=token)
+        self.assertEqual((cleanup["deleted"], cleanup["failed"], expired.exists()), (1, 0, False))
+        self.api("/storage/cleanup", json=token, status=409)
+        # Generate reclaimable space purely in this disposable SQLite database.
+        with self.engine.begin() as db:
+            db.exec_driver_sql("CREATE TABLE disposable (data BLOB)")
+            db.exec_driver_sql("INSERT INTO disposable VALUES (zeroblob(524288))")
+            db.exec_driver_sql("DROP TABLE disposable")
+        compact = self.api("/storage/vacuum", method="POST")
+        self.assertGreater(compact["vacuum"]["reclaimed_bytes"], 0)
+        self.assertEqual(compact["database_health"]["freelist_count"], 0)
+        audit = self.api("/storage/preview")["recent_cleanups"]
+        self.assertEqual([event["action"] for event in audit[:2]], ["vacuum", "cleanup"])
+        result = self.api(f"/task/{excel}/result/page?offset=300&version=3")
+        self.assertEqual(result["rows"][-1]["Amount"], 41)
+        with self.engine.connect() as db:
+            self.assertEqual(db.exec_driver_sql("PRAGMA quick_check").scalar_one(), "ok")
+
+    def test_generated_files_end_to_end(self):
+        pdf, word, excel = self.mixed_batch()
+        self.check_budget()
+        self.check_reviews(excel)
+        selection = self.check_duplicates(pdf, word)
+        # Ignoring a duplicate is a review decision, not a deletion from template output.
+        self.check_templates(pdf, word)
+        self.check_storage(excel)
+        groups = self.api("/results/duplicates/groups", json=selection)
+        self.assertEqual((groups["revision"], groups["kept"], groups["ignored"]), (1, 1, 1))

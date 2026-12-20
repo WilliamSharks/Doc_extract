@@ -1211,6 +1211,17 @@ async def check_duplicate_rows(request: Request, db: Session = Depends(main_exce
     return await run_in_threadpool(batch_duplicates.check, db, payload)
 
 
+@app.post("/results/duplicates/groups")
+@app.post("/results/duplicates/detail")
+@app.post("/results/duplicates/decide")
+@app.post("/results/duplicates/export")
+async def review_duplicate_rows(request: Request, db: Session = Depends(main_excel.get_db, scope="function")):
+    from backend import batch_duplicates, duplicate_review
+    payload = await batch_duplicates.read_request(request)
+    action = request.scope["route"].path.rsplit("/", 1)[-1]
+    return await run_in_threadpool(duplicate_review.handle, db, action, payload)
+
+
 @app.post("/task/{task_id}/cancel")
 async def cancel_task(task_id: str, db: Session = Depends(main_excel.get_db), queued_only: bool = False):
     return await main_excel.cancel_task(task_id=task_id, db=db, queued_only=queued_only)

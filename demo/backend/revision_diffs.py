@@ -7,7 +7,6 @@ import re
 from tempfile import SpooledTemporaryFile
 
 from fastapi import HTTPException
-from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -240,21 +239,6 @@ def compare(db, task_id, start, end, changed_only, offset, limit, *, window=Fals
         return dict(page, changed=changed, total=changed if changed_only else view.size, cells=cells)
 
 
-class _Download(StreamingResponse):
-    def __init__(self, stream, output):
-        self.stream = stream
-        super().__init__(iter(lambda: stream.read(65536), ""),
-                         media_type="text/csv" if output == "csv" else "application/json",
-                         headers={"Content-Disposition": f'attachment; filename="Result_Changes.{output}"',
-                                  "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
-
-    async def __call__(self, scope, receive, send):
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            self.stream.close()
-
-
 def export(db, task_ids, output, start, end):
     if output not in ("csv", "json"):
         raise HTTPException(400, "Choose CSV or JSON for the comparison export.")
@@ -293,7 +277,7 @@ def export(db, task_ids, output, start, end):
             if output == "json":
                 stream.write("]}")
             stream.seek(0)
-            return _Download(stream, output)
+            return result_exports.SpooledDownload(stream, output, "Result_Changes")
         except BaseException:
             stream.close()
             raise

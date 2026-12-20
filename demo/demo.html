@@ -622,7 +622,7 @@
     #qualityTablePager { margin: 8px 0; padding: 10px 12px; background: #f3f7fa; border-radius: 10px; font-size: 13px; }
     #qualityTablePager input { width: 70px; padding: 6px; border: 1px solid var(--line); border-radius: 6px; }
     #qualityTablePager p { flex-basis: 100%; margin: 0; color: var(--sub); }
-    #previewPanel.result-readonly > :not(.history-toolbar, #resultPagePanel, #revisionPanel),
+    #previewPanel.result-readonly > :not(.history-toolbar, #resultPagePanel, #revisionPanel, #duplicateGroupPanel),
     #previewPanel.result-readonly #revisionPanel > :not(#revisionDiffPanel, #revisionSaveLine, #revisionDraftStatus, #revisionDraftManage, #revisionMergePanel),
     #previewPanel.result-readonly:not(.page-editing) #revisionPanel > :not(#revisionDiffPanel),
     #previewPanel.result-readonly #revisionDiffRollbackLine,
@@ -646,6 +646,27 @@
     #resultPageChanges { font-size: 13px; color: #894300; }
     #pageReviewPanel, #duplicatePanel { padding: 12px; background: #f5f9fd; border: 1px solid var(--line); border-radius: 8px; margin: 10px 0; }
     #duplicateRows button { overflow-wrap: anywhere; white-space: normal; max-width: 100%; }
+    #duplicateGroupPanel { min-width: 0; overflow-wrap: anywhere; }
+    #duplicateGroupPanel .quality-line { margin: 6px 0; }
+    #duplicateGroupPanel .btn { white-space: normal; max-width: 100%; overflow-wrap: anywhere; }
+    #duplicateGroupChoice { max-width: min(290px,100%); }
+    #duplicateGroupList { display: grid; gap: 6px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); }
+    #duplicateGroupList button { display: block; text-align: left; height: auto; line-height: 1.5; }
+    #duplicateGroupList small { display: block; color: var(--sub); }
+    #duplicateGroupPanel [aria-pressed="true"] { background: #e2efff; border-color: var(--accent); color: #134e8a; }
+    #duplicateGroupStatus, #duplicateGroupLimit { color: #884509; }
+    #duplicateGroupScroll { max-height: 55vh; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+    #duplicateGroupGrid { display: table; width: 100%; font-size: 13px; }
+    #duplicateGroupGrid [role="row"] { display: table-row; }
+    #duplicateGroupGrid [role="row"] > div { display: table-cell; min-width: 135px; max-width: 28rem; vertical-align: top;
+      white-space: pre-wrap; padding: 8px; border-bottom: 1px solid var(--line); background: white; }
+    #duplicateGroupGrid [role="row"] > div:first-child { position: sticky; left: 0; min-width: min(205px, 45vw);
+      width: 205px; z-index: 1; background: #f5f9fd; box-shadow: 1px 0 var(--line); }
+    #duplicateGroupGrid [role="row"] > [role="columnheader"] { position: sticky; top: 0; z-index: 2; font-weight: 600; background: #eef3f9; }
+    #duplicateGroupGrid [role="columnheader"]:first-child { z-index: 3; }
+    #duplicateGroupGrid [role="row"] > [data-different] { background: #fff0d8; box-shadow: inset 3px 0 #bd6208; }
+    #duplicateGroupGrid strong { display: block; color: #864503; }
+    #duplicateGroupGrid .btn { font-size: 12px; min-height: 28px; height: auto; margin: 4px 3px 0 0; padding: 4px 7px; }
     #pageReviewRows { max-height: 255px; overflow: auto; }
     #pageReviewRows .quality-line { margin: 0; padding: 7px 0; border-top: 1px solid var(--line); }
     #pageReviewRows .quality-line > span { flex: 1 1 220px; overflow-wrap: anywhere; }
@@ -3274,6 +3295,59 @@
               </div>
             </div>
 
+            <section class="quality-box hidden" id="duplicateGroupPanel" aria-labelledby="duplicateGroupToggle">
+              <button class="btn" type="button" id="duplicateGroupToggle" aria-expanded="false" aria-controls="duplicateGroupBody" data-zh="重复组复核">Review duplicate groups</button>
+              <div class="hidden" id="duplicateGroupBody">
+                <p data-zh="仅比较不同文件的已保存版本，未保存的修改不参与。保留、忽略或重置会立即保存复核标记，不会删除数据或改变提取结果导出。">Compares saved versions across files. Unsaved edits are excluded. Keep, Ignore and Reset save review markers immediately. They do not delete rows or change extraction exports.</p>
+                <div class="quality-line">
+                  <label for="duplicateGroupMode" data-zh="匹配依据">Match by</label>
+                  <select id="duplicateGroupMode">
+                    <option value="row" data-zh="整行一致">Entire row</option>
+                    <option value="fields" data-zh="公共字段组合">Shared fields</option>
+                  </select>
+                  <button type="button" class="btn primary" id="duplicateGroupApply" data-zh="应用并重新查重">Apply and recheck</button>
+                </div>
+                <div id="duplicateGroupFields" class="hidden">
+                  <p data-zh="选择 1 至 8 个公共字段。仅比较所选字段均非空的明细行。不同匹配依据的标记分别保存。">Choose 1 to 8 shared fields. Rows must have a value in every selected field. Each matching rule has its own review markers.</p>
+                  <div class="quality-line">
+                    <label for="duplicateGroupChoice" data-zh="公共字段">Shared field</label>
+                    <select id="duplicateGroupChoice"></select>
+                    <button type="button" class="btn" id="duplicateGroupAdd" data-zh="添加字段">Add field</button>
+                  </div>
+                  <div class="quality-line" id="duplicateGroupTags"></div>
+                </div>
+                <div role="status" id="duplicateGroupStatus"></div>
+                <div id="duplicateGroupResults" class="hidden">
+                  <p id="duplicateGroupReportInfo" data-zh="报告只含汇总、组号、文件序号、行号和复核状态，不含原始单元格值。组号、文件序号和行号均从 1 开始。文件按当前结果列表排序，跳过的文件也占序号。">Reports contain only a summary, group number, file number, row number and review status. No original cell values are exported. All numbers start at 1. Files follow the current result order, including skipped files.</p>
+                  <div class="quality-line">
+                    <strong id="duplicateGroupSummary"></strong>
+                    <button type="button" class="btn" id="duplicateGroupCsv" data-zh="导出所有组 CSV">Export all groups as CSV</button>
+                    <button type="button" class="btn" id="duplicateGroupJson" data-zh="导出所有组 JSON">Export all groups as JSON</button>
+                  </div>
+                  <div class="quality-line" id="duplicateGroupBrowse">
+                    <span data-zh="选择重复组查看成员">Select a group to compare rows</span>
+                    <button type="button" class="btn" id="duplicateGroupPrev" data-zh="上一页组">Previous groups</button>
+                    <span id="duplicateGroupRange"></span>
+                    <button type="button" class="btn" id="duplicateGroupNext" data-zh="下一页组">Next groups</button>
+                  </div>
+                  <div id="duplicateGroupList"></div>
+                  <div id="duplicateGroupDetail" class="hidden">
+                    <div class="quality-line">
+                      <strong id="duplicateGroupTitle"></strong>
+                      <button type="button" class="btn" id="duplicateGroupMemberPrev" data-zh="上一页成员">Previous members</button>
+                      <span id="duplicateGroupMemberRange"></span>
+                      <button type="button" class="btn" id="duplicateGroupMemberNext" data-zh="下一页成员">Next members</button>
+                    </div>
+                    <p data-zh="以本组第一行为对照。橙色标出显示值不同的单元格。">The first row is the reference. Orange cells show differences in the displayed values.</p>
+                    <p id="duplicateGroupLimit" class="hidden" data-zh="部分字段或值已截断或遮蔽，请核对原始文件后再决定。">Some fields or values are truncated or masked. Check the source files before deciding.</p>
+                    <div id="duplicateGroupScroll" tabindex="0">
+                      <div id="duplicateGroupGrid" role="table" aria-label="Rows in this duplicate group" data-zh-aria-label="本组重复行对比"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
             <section class="quality-box hidden" id="resultPagePanel" aria-label="Paged results" data-zh-aria-label="分页结果">
               <div class="quality-line">
                 <span data-zh="分页结果">Paged results</span>
@@ -4346,6 +4420,11 @@
         "分页复核请求无效，请检查筛选条件和修改内容。": "Invalid result quality request.",
         "跨文件查重请求无效，请选择 2 至 100 个不同的结果。": "Invalid duplicate check request. Select 2 to 100 different results.",
         "跨文件查重请求过大，请减少所选文件。": "The duplicate check is too large. Select fewer results.",
+        "最多选择 8 个不同字段，每个字段在每张明细表中必须恰好匹配一列。": "Choose up to 8 different fields, each with one matching column in every table.",
+        "重复组复核请求无效，请检查所选文件和字段。": "Invalid duplicate review request.",
+        "结果或重复组标记已更新，请重新查重后再试。": "The results or duplicate decisions have changed. Recheck the groups and try again.",
+        "无法读取或保存重复组复核标记，请稍后重试。": "Could not load or save the duplicate review. Try again later.",
+        "重复组报告超过导出上限，请减少所选文件。": "The duplicate report exceeds the export limit. Select fewer files.",
         "无法检查跨文件重复行，请稍后重试。": "Could not check duplicate rows. Try again later.",
         "请求参数无效。": "Invalid request parameters.",
         "任务 ID 过多，每次最多提交 1,000 个。": "Too many task IDs. Submit at most 1,000 at a time.",
@@ -4932,7 +5011,8 @@
       }
       refresh();
       bind(document);
-      return { msg, english, chinese, text, choose, error, reason, failure, count, span, attr, set, bind, updateHeadings };
+      return { msg, english, chinese, text, choose, error, reason, failure, count, span, attr, set, bind, updateHeadings,
+        knownMessage: value => chineseMessages.has(value) || Object.hasOwn(translations,value) };
     })();
   </script>
 
@@ -12904,6 +12984,346 @@
       return {open, clear, active:() => !!state};
     })();
 
+    // Duplicate decisions belong to saved task versions, independently of editor drafts.
+    const duplicateGroups = (() => {
+      const el = key => document.getElementById("duplicateGroup" + key);
+      const endpoint = API_BASE + "/results/duplicates/";
+      const version = result => result.result_page?.version ?? result.revision?.version ?? 0;
+      const integer = n => Number.isSafeInteger(n) && n >= 0;
+      const status = key => ({keep:ui.choose("保留","Keep"), ignore:ui.choose("忽略","Ignore"),
+        pending:ui.choose("待复核","Pending")})[key];
+      const validStatus = key => ["keep","ignore","pending"].includes(key);
+      const invalid = () => ui.error("重复组数据不完整，请重新查重。","Incomplete group data. Recheck the groups.");
+      const current = v => !!v && view === v && v.run === activeRun && v.results === currentResults &&
+        v.items.length === currentResults.length && v.items.every(({task_id,version:rev},i) =>
+          currentResults[i].task_id === task_id && version(currentResults[i].result) === rev);
+      const range = data => (data.offset + 1) + "–" + Math.min(data.total,data.offset + data.limit) + " / " + data.total;
+      const selected = v => v.data?.groups.find(g => g.group === v.detail?.group);
+      const available = v => current(v) && !v.busy && !resultRevisions.busy();
+      const prefsKey = "a23.duplicate-fields.v1";
+      let view = null, preferences = [];
+      function commonFields(results) {
+        let common;
+        for (const {result} of results) {
+          if (result.mode !== "rows") continue;
+          const names = new Set(resultQuality.columns(result));
+          for (const row of result.rows || []) for (const name of Object.keys(row || {})) names.add(name);
+          const fields = new Map();
+          for (const name of names) {
+            if (typeof name !== "string") continue;
+            const {key,skip} = resultQuality.rule(name);
+            const label = key.replace(/[\W_]/gu, "");
+            if (skip || !key || Array.from(name).length > 32767 || /[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]/u.test(name) ||
+                /(?:apikey|apitoken|accesstoken|accesskey|secretkey|clientsecret|privatekey|password|token|secret|authorization|filepath|sourcepath)$/.test(label) ||
+                /^(taskid|batchid|trace|traceitems|sourcedocument|sourcetrace)$/.test(label) ||
+                /密钥|秘钥|口令|密码|令牌|文件路径|本地路径|__a23_llm_|[a-z]:[\\/]|\\\\|file:\/|(?:^|\s)\/(?:[^/\s]+\/)+/i.test(key) ||
+                /(?:^|[^\w])(?:sk[-_][\w-]{6,}|akia[a-z0-9]{16}|gh[pousr]_\w{20,}|bearer\s+\S+|(?:api[_ -]?key|token|secret|key|password|auth)\s*[:=])/i.test(key)) continue;
+            fields.set(key,fields.has(key) ? null : name);
+          }
+          if (!common) common = fields;
+          for (const key of common.keys()) if (!fields.get(key)) common.delete(key);
+        }
+        return [...(common?.values() || [])];
+      }
+
+      // Only a batch/schema fingerprint and column positions are preferences.
+      // Neither the names nor any member values or decisions enter browser storage.
+      function restore(v) {
+        v.pref = businessRules.key([API_BASE,v.items.map(item => item.task_id),v.fields]);
+        try {
+          const saved = JSON.parse(localStorage.getItem(prefsKey));
+          if (Array.isArray(saved)) preferences = saved.slice(0,16).filter(p => Array.isArray(p) && p.length === 2 &&
+            typeof p[0] === "string" && /^v1_[a-z0-9]+_[a-z0-9]+$/.test(p[0]) &&
+            Array.isArray(p[1]) && p[1].length <= 8 && p[1].every(integer));
+        } catch (_) {}
+        const columns = preferences.find(p => p[0] === v.pref)?.[1] || [];
+        v.picks = [...new Set(columns.filter(i => i < v.fields.length))];
+        v.custom = !!v.picks.length;
+      }
+      function remember(v) {
+        const columns = v.custom ? v.picks.slice() : [];
+        if (!columns.length && !preferences.some(p => p[0] === v.pref)) return;
+        preferences = preferences.filter(p => p[0] !== v.pref);
+        if (columns.length) preferences.unshift([v.pref,columns]);
+        preferences.length = Math.min(preferences.length,16);
+        try { localStorage.setItem(prefsKey,JSON.stringify(preferences)); } catch (_) {}
+      }
+      function close(hide = false) {
+        view = null;
+        el("Toggle").setAttribute("aria-expanded","false");
+        el("Panel").classList.toggle("hidden",hide);
+        el("Body").classList.add("hidden");
+        for (const name of ["Grid","List","Tags","Choice"]) el(name).innerHTML = "";
+        ui.set(el("Status"),"");
+      }
+      function sync() {
+        const hidden = currentResults.length < 2 || currentResults.length > 100 ||
+          currentResults.filter(item => item.result?.mode === "rows").length < 2;
+        if (hidden || !current(view)) close(hidden);
+      }
+      function label(v,item) {
+        const {name,number} = v.tasks.get(item.task_id);
+        return ui.choose("文件 " + number,"File " + number) + " · " + escapeHtml(name) + " · " +
+          ui.choose("第 " + (item.row+1) + " 行","Row " + (item.row+1));
+      }
+      function counts(data,size) {
+        return ui.choose("待复核 " + (size-data.kept-data.ignored) + " · 保留 " + data.kept + " · 忽略 " + data.ignored,
+          (size-data.kept-data.ignored) + " pending · " + data.kept + " kept · " + data.ignored + " ignored");
+      }
+      function drawDetail(v) {
+        const data = v.detail;
+        el("Detail").classList.toggle("hidden",!data);
+        el("Grid").innerHTML = "";
+        if (!data) return;
+        el("Title").textContent = ui.choose("第 " + (data.group+1) + " 组","Group " + (data.group+1)) +
+          " · " + counts(selected(v),data.total);
+        el("MemberRange").textContent = range(data);
+        el("Limit").classList.toggle("hidden",!data.truncated);
+        const members = data.offset ? [data.first,...data.rows] : data.rows;
+        const header = [ui.choose("文件与行号","File and row"),...data.columns].map(name =>
+          '<div role="columnheader">' + escapeHtml(name) + '</div>').join("");
+        el("Grid").innerHTML = '<div role="row">' + header + '</div>' + members.map(member => {
+          const title = (member.index ? "" : ui.choose("对照行 · ","Reference · ")) + label(v,member);
+          const buttons = ["keep","ignore","pending"].map(key =>
+            '<button type="button" class="btn" data-member="' + member.index + '" data-decision="' + key +
+            '" aria-pressed="' + (key === member.status) + '" ' + (key === member.status ? "disabled" : "") + '>' +
+            (key === "pending" ? ui.choose("重置","Reset") : status(key)) + '</button>').join("");
+          const cells = member.values.map((value,i) => {
+            const different = value !== data.first.values[i];
+            const display = value === "[Redacted]" ? ui.choose("[已遮蔽]","[Redacted]") : escapeHtml(value) || ui.choose("（空）","(empty)");
+            return '<div role="cell"' + (different ? ' data-different="1"><strong>' +
+              ui.choose("不同","Different") + '</strong>' : '>') + display + '</div>';
+          }).join("");
+          return '<div role="row"><div role="rowheader">' + title + '<br>' + status(member.status) + '<br>' + buttons + '</div>' + cells + '</div>';
+        }).join("");
+      }
+      function draw(v) {
+        if (!current(v)) return;
+        el("Mode").value = v.custom ? "fields" : "row";
+        el("Fields").classList.toggle("hidden",!v.custom);
+        const choice = el("Choice").value;
+        const options = v.fields.map((_,i) => i).filter(i => !v.picks.includes(i));
+        el("Choice").innerHTML = options.map(i => '<option value="' + i + '">' + escapeHtml(v.fields[i]) + '</option>').join("");
+        el("Choice").value = choice && options.includes(Number(choice)) ? choice : String(options[0] ?? "");
+        el("Tags").innerHTML = v.picks.map(i => '<button type="button" class="btn" data-remove="' + i + '">' +
+          ui.choose("移除 ","Remove ") + escapeHtml(v.fields[i]) + ' ×</button>').join("");
+        const data = v.data;
+        el("Results").classList.toggle("hidden",!data);
+        el("Browse").classList.toggle("hidden",!data?.total);
+        el("ReportInfo").classList.toggle("hidden",!data?.total);
+        el("List").innerHTML = el("Summary").textContent = el("Range").textContent = "";
+        if (data) {
+          el("Summary").textContent = ui.choose("已查 " + data.files + " 个文件，跳过 " + data.skipped + " 个。共 " + data.total + " 组 " + data.rows + " 行",
+            data.files + " files checked · " + data.skipped + " skipped · " + ui.count(data.total,"group") + " · " + ui.count(data.rows,"row")) +
+            " · " + counts(data,data.rows);
+          if (data.total) el("Range").textContent = range(data);
+          el("List").innerHTML = data.groups.map(g =>
+            '<button type="button" class="btn" data-group="' + g.group + '" aria-pressed="' + (g === selected(v)) + '">' +
+            ui.choose("第 " + (g.group+1) + " 组 · " + g.size + " 行","Group " + (g.group+1) + " · " + g.size + " rows") +
+            " · " + label(v,g) + '<small>' + counts(g,g.size) + '</small></button>').join("");
+        }
+        drawDetail(v);
+        controls();
+      }
+      function controls() {
+        const v = view;
+        if (!current(v)) return;
+        const busy = !available(v), data = v.data, detail = v.detail;
+        el("Mode").disabled = el("Tags").inert = el("List").inert = el("Grid").inert = busy;
+        el("Choice").disabled = el("Add").disabled = busy || v.picks.length >= 8 || v.picks.length === v.fields.length;
+        el("Apply").disabled = busy || (v.custom && !v.picks.length);
+        el("Csv").disabled = el("Json").disabled = busy || !data?.total;
+        el("Prev").disabled = busy || !data?.offset;
+        el("Next").disabled = busy || !data || data.offset + data.limit >= data.total;
+        el("MemberPrev").disabled = busy || !detail?.offset;
+        el("MemberNext").disabled = busy || !detail || detail.offset + detail.limit >= detail.total;
+        ui.set(el("Status"),v.message || "");
+      }
+
+      function validRow(v,row) {
+        const task = row && v.tasks.get(row.task_id);
+        return task && integer(row.row) && row.row < task.total;
+      }
+      const tally = (g,size) => integer(g.kept) && integer(g.ignored) && g.kept + g.ignored <= size;
+      function validateGroups(v,data,offset) {
+        if (typeof data?.snapshot !== "string" || !/^[0-9a-f]{64}$/.test(data.snapshot) || !integer(data.revision) ||
+            data.offset !== offset || data.limit !== 10 || !integer(data.total) || data.total < offset ||
+            !integer(data.rows) || data.rows < 2 * data.total || !tally(data,data.rows) ||
+            data.files !== v.tasks.size || data.skipped !== v.items.length - data.files ||
+            !Array.isArray(data.groups) || data.groups.length !== Math.min(data.limit,data.total-offset) ||
+            data.groups.some((g,i) => !validRow(v,g) || g.group !== offset+i || !integer(g.size) || g.size < 2 ||
+              g.size > data.rows || !tally(g,g.size) || g.kept > data.kept || g.ignored > data.ignored)) throw invalid();
+      }
+      function validateDetail(v,data,group,offset) {
+        const valid = (m,i) => validRow(v,m) && m.index === i && validStatus(m.status) && Array.isArray(m.values) &&
+          m.values.length === data.columns.length && m.values.every(value => typeof value === "string");
+        if (data?.snapshot !== v.data.snapshot || data?.revision !== v.data.revision) throw {status:409};
+        if (data.group !== group.group || data.offset !== offset || data.limit !== 10 || data.total !== group.size ||
+            !Array.isArray(data.columns) || data.columns.length > 64 || data.columns.some(c => typeof c !== "string") ||
+            typeof data.truncated !== "boolean" || !valid(data.first,0) || data.first.task_id !== group.task_id ||
+            data.first.row !== group.row || !Array.isArray(data.rows) || data.rows.length !== Math.min(data.limit,data.total-offset) ||
+            data.rows.some((row,i) => !valid(row,offset+i))) throw invalid();
+        const first = data.rows[0];
+        if (!offset && (first.task_id !== data.first.task_id || first.row !== data.first.row || first.status !== data.first.status ||
+            first.values.some((val,i) => val !== data.first.values[i]))) throw invalid();
+      }
+      function body(v,extra) {
+        return {method:"POST",cache:"no-store",headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({items:v.items,fields:v.custom ? v.picks.map(i => v.fields[i]) : [],...extra})};
+      }
+      async function request(v,loading,action,operation) {
+        if (!available(v)) return;
+        v.busy = true;
+        v.message = loading;
+        controls();
+        try {
+          await operation();
+        } catch (error) {
+          if (!current(v)) return;
+          // An interrupted write might already have been committed. Re-read before retrying.
+          if (error?.status === 409 || action === "decide" || action === "groups") v.data = v.detail = null;
+          if (action === "detail") v.detail = null;
+          const reason = ui.reason(error);
+          v.message = error?.status === 409 ?
+            ui.msg("结果或复核标记已变化，请重新查重。若结果版本已更新，请先重新载入批次。",
+              "Results or review markers changed. Recheck the groups. Reload the batch if a result version changed.") :
+            action === "decide" ?
+              ui.msg("无法确认标记是否保存，请重新查重后核对。","Could not verify the save. Recheck the groups before retrying.") :
+            error?.uiMessage || ui.knownMessage(reason) ? reason :
+            ui.msg("重复组请求失败，请重新查重后重试。","Duplicate review request failed. Recheck the groups and try again.");
+        } finally {
+          if (current(v)) { v.busy = false; draw(v); }
+        }
+      }
+      function groups(v,offset=0) {
+        return request(v,ui.msg("正在查找重复组…","Checking duplicate groups…"),"groups",async () => {
+          const data = await apiJson(endpoint + "groups",body(v,{offset,limit:10}));
+          if (!current(v)) return;
+          validateGroups(v,data,offset);
+          v.data = data;
+          v.detail = null;
+          v.message = data.total ? "" : ui.msg("未发现跨文件重复组。","No duplicate groups across files.");
+          remember(v);
+        });
+      }
+      function detail(v,group,offset=0) {
+        if (!group) return;
+        return request(v,ui.msg("正在读取组成员…","Loading group members…"),"detail",async () => {
+          const data = await apiJson(endpoint + "detail",body(v,{snapshot:v.data.snapshot,group:group.group,offset,limit:10}));
+          if (!current(v)) return;
+          validateDetail(v,data,group,offset);
+          v.detail = data;
+          v.message = "";
+          el("Scroll").scrollTop = el("Scroll").scrollLeft = 0;
+        });
+      }
+      function decide(v,index,key) {
+        const detail = v?.detail, group = v && selected(v);
+        const member = detail && (index === 0 ? detail.first : detail.rows.find(m => m.index === index));
+        if (!group || !member || !validStatus(key) || member.status === key) return;
+        return request(v,ui.msg("正在保存复核标记…","Saving the review marker…"),"decide",async () => {
+          const {snapshot,revision} = v.data;
+          const data = await apiJson(endpoint + "decide",body(v,{snapshot,revision,group:group.group,changes:[{index,status:key}]}));
+          if (!current(v)) return;
+          const delta = value => Number(key === value) - Number(member.status === value);
+          if (data?.snapshot !== snapshot || data.group !== group.group || data.revision !== revision+1 ||
+              data.kept !== group.kept + delta("keep") || data.ignored !== group.ignored + delta("ignore") ||
+              !tally(data,group.size)) throw invalid();
+          v.data.kept += delta("keep");
+          v.data.ignored += delta("ignore");
+          v.data.revision = detail.revision = data.revision;
+          group.kept = data.kept;
+          group.ignored = data.ignored;
+          member.status = key;
+          if (index === 0 && !detail.offset) detail.rows[0].status = key;
+          v.message = ui.msg("复核标记已保存。","Review marker saved.");
+        });
+      }
+      function download(v,format) {
+        if (!v?.data?.total) return;
+        return request(v,ui.msg("正在生成报告…","Preparing report…"),"export",async () => {
+          const {snapshot,revision} = v.data;
+          const response = await apiFetch(endpoint + "export",body(v,{snapshot,revision,format}));
+          if (!current(v)) return;
+          if (!response.ok) {
+            const detail = (await response.json().catch(() => null))?.detail;
+            throw Object.assign(new Error(typeof detail === "string" ? detail : ""),{status:response.status});
+          }
+          const type = format === "csv" ? "text/csv" : "application/json";
+          if (response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !== type ||
+              !/^attachment\b/i.test(response.headers.get("Content-Disposition") || "")) throw invalid();
+          const blob = await response.blob();
+          if (!current(v)) return;
+          const link = document.createElement("a");
+          link.download = "duplicate-review." + format;
+          link.href = URL.createObjectURL(blob);
+          document.body.appendChild(link);
+          try { link.click(); }
+          finally { link.remove(); setTimeout(() => URL.revokeObjectURL(link.href),60000); }
+          v.message = ui.msg("已开始下载全部重复组。","Download started for all duplicate groups.");
+        });
+      }
+
+      function changed(v) {
+        v.data = v.detail = null;
+        v.message = v.custom && !v.fields.length ? ui.msg("没有可用的公共字段，请改用整行匹配。",
+          "No shared fields are available. Match the entire row instead.") :
+          ui.msg("匹配依据已修改，请点击“应用并重新查重”。","Matching rule changed. Select Apply and recheck.");
+        draw(v);
+      }
+      el("Toggle").addEventListener("click", () => {
+        if (view) return close();
+        if (el("Panel").classList.contains("hidden") || resultRevisions.busy()) return;
+        const names = currentTaskFilenames(), tasks = new Map();
+        const items = currentResults.map(({task_id,result},i) => {
+          if (result.mode === "rows") tasks.set(task_id,{number:i+1,name:names[i] || result.source_file || task_id,
+            total:result.result_page?.total ?? result.rows?.length ?? 0});
+          return {task_id,version:version(result)};
+        });
+        const v = view = {items,tasks,results:currentResults,run:activeRun,fields:commonFields(currentResults)};
+        restore(v);
+        el("Body").classList.remove("hidden");
+        el("Toggle").setAttribute("aria-expanded","true");
+        draw(v);
+        void groups(v);
+      });
+      el("Mode").addEventListener("change",() => {
+        if (!available(view)) return;
+        view.custom = el("Mode").value === "fields";
+        changed(view);
+      });
+      el("Add").addEventListener("click",() => {
+        const i = Number(el("Choice").value);
+        if (!available(view) || !view.custom || !view.fields[i] || view.picks.length >= 8 || view.picks.includes(i)) return;
+        view.picks.push(i);
+        changed(view);
+      });
+      el("Tags").addEventListener("click",e => {
+        if (!available(view) || e.target.dataset.remove === undefined) return;
+        view.picks = view.picks.filter(i => i !== Number(e.target.dataset.remove));
+        changed(view);
+      });
+      el("Apply").addEventListener("click",() => { if (!el("Apply").disabled) void groups(view); });
+      el("List").addEventListener("click",e => {
+        const target = e.target.closest?.("[data-group]") || e.target;
+        const group = view?.data?.groups.find(g => g.group === Number(target.dataset.group));
+        if (group) void detail(view,group);
+      });
+      el("Grid").addEventListener("click",e => {
+        void decide(view,Number(e.target.dataset.member),e.target.dataset.decision);
+      });
+      for (const [id,sign] of [["Prev",-1],["Next",1]]) {
+        el(id).addEventListener("click",() => {
+          if (view?.data && !el(id).disabled) void groups(view,view.data.offset + sign*view.data.limit);
+        });
+        el("Member"+id).addEventListener("click",() => {
+          if (view?.detail && !el("Member"+id).disabled) void detail(view,selected(view),view.detail.offset + sign*view.detail.limit);
+        });
+      }
+      for (const format of ["Csv","Json"]) el(format).addEventListener("click",() => download(view,format.toLowerCase()));
+      return {close,sync,controls,redraw:() => draw(view)};
+    })();
+
     let resetRevisionComparison = () => {};
     function readFullResult(taskId, original = false) {
       return apiJson(API_BASE + "/task/" + encodeURIComponent(taskId) + "/result" + (original ? "?original=true" : ""),
@@ -12928,6 +13348,7 @@
           el(name).disabled = !enabled || !!operation || (name === "Restore" && !selected()?.result.revision?.has_original);
         }
         resultPager.refreshControls();
+        duplicateGroups.controls();
       }
 
       function history() {
@@ -12944,12 +13365,14 @@
           ui.choose("暂无修改记录。", "No revisions yet.");
         controls();
         resetRevisionComparison();
+        duplicateGroups.sync();
       }
 
       function clear() {
         operation = original = null;
         revisionDrafts.clear();
         revisionMerge.clear();
+        duplicateGroups.close(true);
         dirty = enabled = false;
         editNumber = 0;
         el("Original").classList.add("hidden");
@@ -14469,6 +14892,7 @@
       function clear() {
         if (view) review.close(view);
         if (view) duplicates.close(view);
+        duplicateGroups.close(true);
         if (view?.editing) {
           revisionDrafts.flush();
           resultRevisions.clear();
@@ -14599,12 +15023,14 @@
         el("Panel").classList.remove("hidden");
         el("Simple").classList.remove("hidden");
         el("Duplicates").classList.toggle("hidden", v.items.length < 2);
+        duplicateGroups.sync();
         el("Draft").classList.toggle("hidden", !revisionDrafts.hasAny(currentResults));
         select(v, 0);
         return true;
       }
       function conflict(v, index) {
         duplicates.close(v);
+        duplicateGroups.close(true);
         v.conflicts.add(index);
         if (index !== v.index) return select(v, index);
         v.stale = true;
@@ -14650,6 +15076,7 @@
             v.first[v.index] = page;
             duplicates.close(v);
             v.items[v.index].result = page;
+            duplicateGroups.sync();
             v.checkedRules.delete(v.items[v.index].task_id);
             v.conflicts.delete(v.index);
             select(v, v.index);
@@ -14760,6 +15187,7 @@
       for (const id of ["languageSelect","llmGatewayLanguageSelect"]) {
         document.getElementById(id).addEventListener("change", () => {
           if (current(view)) { draw(view); review.draw(view); duplicates.render(view); }
+          duplicateGroups.redraw();
         });
       }
       return {begin, clear, complete, active:() => current(view), selected:() => view.items[view.index],

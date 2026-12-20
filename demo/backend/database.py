@@ -84,6 +84,25 @@ class ResultRevisionHistory(Base):
     snapshot = Column(LargeBinary, nullable=False)
 
 
+class DuplicateReview(Base):
+    """One revision counter per ordered selection, saved document snapshot and match rule."""
+    __tablename__ = "duplicate_reviews"
+
+    snapshot = Column(String(64), primary_key=True)
+    revision = Column(BigInteger, nullable=False)
+    updated_at = Column(DateTime, nullable=False, default=_naive_utc_now, onupdate=_naive_utc_now)
+
+
+class DuplicateDecision(Base):
+    """Sparse decisions only. Never duplicate underlying document values or filenames."""
+    __tablename__ = "duplicate_decisions"
+
+    snapshot = Column(String(64), primary_key=True)
+    group_number = Column(Integer, primary_key=True)
+    member = Column(Integer, primary_key=True)
+    status = Column(String(6), nullable=False)
+
+
 class ParseTaskOwner(Base):
     """Only queued and running tasks need a worker claim."""
     __tablename__ = "parse_task_owners"

@@ -5225,3 +5225,263 @@ test('a draft replaced while recovery awaits a page survives later edits and ser
   assert.equal(sent.changes[0].value,'this tab edited');
   assert.deepEqual(draftItems(p.local),[newer.item]);
 });
+
+const duplicateSnapshot = 'd'.repeat(64);
+function duplicateSummary({offset=0,revision=0,kept=0,ignored=0,total=1,size=2,skipped=0}={}) {
+  const groups = Array.from({length:Math.min(10,total-offset)},(_,i) => ({
+    group:offset+i,size:offset+i ? 2 : size,task_id:'one',row:(offset+i)*2,
+    kept:offset+i ? 0 : kept, ignored:offset+i ? 0 : ignored
+  }));
+  return {snapshot:duplicateSnapshot,revision,files:2,skipped,total,rows:size+(total-1)*2,
+    kept,ignored,offset,limit:10,groups};
+}
+
+function duplicateDetail({revision=0,offset=0,total=2,firstStatus='pending',lastStatus='pending'}={}) {
+  const member = index => ({index,task_id:index ? 'two' : 'one',row:index ? index-1 : 0,
+    status:index===0 ? firstStatus : index===total-1 ? lastStatus : 'pending',
+    values:['A',index ? '<img src=x onerror=attack()>' : 'original', '[Redacted]']});
+  return {snapshot:duplicateSnapshot,revision,group:0,total,offset,limit:10,columns:['ID','<header>','Masked'],
+    truncated:true,first:member(0),rows:Array.from({length:Math.min(10,total-offset)},(_,i)=>member(i+offset))};
+}
+
+async function duplicateClick(p,control,dataset) {
+  p.field('duplicateGroup'+control).dataset = dataset;
+  await p.click('duplicateGroup'+control);
+}
+
+function duplicateDocuments() {
+  const fields = Array.from({length:8},(_,i)=>'Extra'+i);
+  const excluded = ['API Key','source_file','password','__A23_LLM_CONFIG__:secret','文件路径','task_id','sk-123456789'];
+  return ['one','two'].map((task_id,i)=>({task_id,result:{
+    mode:'rows',source_file:i ? 'second.xlsx' : '<doc>.xlsx',revision:{version:i+1},
+    columns:[i ? 'ＩＤ' : ' ID ','Name','NAME',...fields,...excluded],
+    rows:[{Name:'private row',Sparse:'local value'}]
+  }}));
+}
+
+test('duplicate groups support normalized, unique shared fields in full preview and persist only column positions',async()=>{
+  async function open(savedStorage) {
+    const p = await reviewEditor(duplicateDocuments(),{savedStorage});
+    const calls = [];
+    revisionPage(p,async(url,options)=>{
+      const call = {path:new URL(url).pathname,body:JSON.parse(options.body),options};
+      calls.push(call);
+      if (call.path.endsWith('/detail')) return duplicateDetail({revision:2,lastStatus:'ignore'});
+      return duplicateSummary({revision:2,ignored:1});
+    });
+    assert.ok(!p.field('duplicateGroupPanel').classes.has('hidden'));
+    assert.equal(calls.length,0);
+    await p.click('duplicateGroupToggle');
+    return {...p,calls};
+  }
+  const p = await open();
+  assert.deepEqual(p.calls[0].body,{items:[{task_id:'one',version:1},{task_id:'two',version:2}],fields:[],offset:0,limit:10});
+  assert.equal(p.calls[0].path,'/results/duplicates/groups');
+  assert.match(p.field('duplicateGroupList').innerHTML,/&lt;doc&gt;\.xlsx/);
+  assert.doesNotMatch(p.field('duplicateGroupList').innerHTML,/<doc>/);
+  p.select('duplicateGroupMode','fields');
+  const choices = p.field('duplicateGroupChoice').innerHTML;
+  assert.match(choices,/ ID .*Sparse/);
+  assert.doesNotMatch(choices,/Name|NAME|API Key|source_file|password|secret|文件路径|task_id|sk-/);
+  assert.equal(p.field('duplicateGroupApply').disabled,true);
+  assert.equal(p.field('duplicateGroupCsv').disabled,true);
+  for (let i=0;i<9;i++) await p.click('duplicateGroupAdd');
+  assert.equal(p.field('duplicateGroupAdd').disabled,true);
+  assert.equal((p.field('duplicateGroupTags').innerHTML.match(/data-remove/g)||[]).length,8);
+  assert.equal(p.calls.length,1);
+  await duplicateClick(p,'Tags',{remove:'1'});
+  assert.equal(p.field('duplicateGroupAdd').disabled,false);
+  await p.click('duplicateGroupApply');
+  const expected = [' ID ','Extra1','Extra2','Extra3','Extra4','Extra5','Extra6'];
+  assert.deepEqual(p.calls[1].body.fields,expected);
+  assert.ok(p.calls.every(c=>c.options.method==='POST' && c.options.cache==='no-store'));
+  const saved = p.local.getItem('a23.duplicate-fields.v1');
+  assert.doesNotMatch(saved,/private|Sparse|Extra|one|two|value|ID|xlsx|secret/);
+  assert.deepEqual(JSON.parse(saved)[0][1],[0,2,3,4,5,6,7]);
+  const again = await open(p.local);
+  assert.equal(again.field('duplicateGroupMode').value,'fields');
+  assert.deepEqual(again.calls[0].body.fields,expected);
+  await duplicateClick(again,'List',{group:'0'});
+  assert.match(again.field('duplicateGroupGrid').innerHTML,/Ignore/);
+  assert.match(again.field('duplicateGroupSummary').textContent,/1 ignored/);
+  again.select('duplicateGroupMode','row');
+  await again.click('duplicateGroupApply');
+  assert.deepEqual(again.calls.at(-1).body.fields,[]);
+  assert.deepEqual(JSON.parse(again.local.getItem('a23.duplicate-fields.v1')),[]);
+});
+
+test('duplicate groups paginate members and groups, mark rows once, retain draft edits and reset on revision save',async()=>{
+  const p = await serverPreview(['one','notes','two']);
+  await p.reply('/task/one/result',pagedRows());
+  await p.reply('/task/notes/result',{mode:'fields',status:'completed',fields:{Other:'private'}});
+  await p.reply('/task/two/result',pagedRows(0,{version:3}));
+  await p.click('resultPageEdit');
+  typePageValue(p,1,'Name','draft never posted');
+  const summary = opts => duplicateSummary({size:11,total:11,skipped:1,...opts});
+  const request = () => JSON.parse(p.requests[0].body);
+  const grid = () => p.field('duplicateGroupGrid').innerHTML;
+  await p.click('duplicateGroupToggle');
+  const items = [{task_id:'one',version:2},{task_id:'notes',version:0},{task_id:'two',version:3}];
+  assert.deepEqual(request(),{items,fields:[],offset:0,limit:10});
+  await p.reply('/results/duplicates/groups',summary());
+  assert.match(p.field('duplicateGroupSummary').textContent,/2 files checked.*1 skipped.*11 groups.*31 rows/);
+  await p.click('duplicateGroupNext');
+  assert.equal(request().offset,10);
+  await p.reply('/results/duplicates/groups',summary({offset:10}));
+  assert.equal(p.field('duplicateGroupRange').textContent,'11–11 / 11');
+  await p.click('duplicateGroupPrev');
+  await p.reply('/results/duplicates/groups',summary());
+  await duplicateClick(p,'List',{group:'0'});
+  assert.deepEqual(request(),{items,fields:[],snapshot:duplicateSnapshot,group:0,offset:0,limit:10});
+  await p.reply('/results/duplicates/detail',duplicateDetail({total:11}));
+  assert.match(grid(),/&lt;header&gt;.*Reference.*one\.pdf · Row 1.*data-different.*Different.*&lt;img/);
+  assert.doesNotMatch(grid(),/<img|<header>/);
+  assert.ok(!p.field('duplicateGroupLimit').classes.has('hidden'));
+  await p.click('duplicateGroupMemberNext');
+  assert.equal(request().offset,10);
+  await p.reply('/results/duplicates/detail',duplicateDetail({total:11,offset:10}));
+  assert.equal(p.field('duplicateGroupMemberRange').textContent,'11–11 / 11');
+  assert.match(grid(),/Reference.*File 1 · one\.pdf · Row 1.*File 3 · two\.pdf · Row 10/);
+  assert.match(p.field('duplicateGroupReportInfo').textContent,/No original cell values.*start at 1.*including skipped files/);
+  p.select('languageSelect','zh');
+  assert.match(grid(),/对照行.*文件 1.*第 1 行.*文件 3.*第 10 行.*不同.*已遮蔽/);
+  assert.match(p.field('duplicateGroupReportInfo').textContent,/不含原始单元格值.*从 1 开始.*跳过的文件也占序号/);
+  assert.match(p.field('duplicateGroupTitle').textContent,/第 1 组.*待复核 11/);
+  const action = (index,status) => duplicateClick(p,'Grid',{member:String(index),decision:status});
+  for (const [revision,index,status,kept,ignored] of [[0,0,'keep',1,0],[1,10,'ignore',1,1],[2,10,'pending',1,0]]) {
+    await action(index,status);
+    await action(index,status);
+    assert.equal(p.requests.length,1);
+    assert.deepEqual(request(),{items,fields:[],snapshot:duplicateSnapshot,revision,group:0,changes:[{index,status}]});
+    assert.equal(p.field('duplicateGroupJson').disabled,true);
+    await p.reply('/results/duplicates/decide',{snapshot:duplicateSnapshot,group:0,revision:revision+1,kept,ignored});
+    assert.match(p.field('duplicateGroupSummary').textContent,new RegExp('保留 '+kept+' · 忽略 '+ignored));
+    assert.match(p.field('duplicateGroupStatus').textContent,/已保存/);
+  }
+  assert.match(grid(),/data-member="0" data-decision="keep" aria-pressed="true"/);
+  await p.click('duplicateGroupMemberPrev');
+  await p.reply('/results/duplicates/detail',duplicateDetail({total:11,firstStatus:'keep',revision:3}));
+  assert.match(p.grid(),/draft never posted/);
+  assert.equal(p.evaluate('resultRevisions.dirty()'),true);
+  await p.click('resultPageSave');
+  await acknowledgePages(p);
+  assert.ok(p.field('duplicateGroupBody').classes.has('hidden'));
+  assert.equal(grid(),'');
+  await p.click('duplicateGroupToggle');
+  assert.equal(request().items[0].version,3);
+  await p.reply('/results/duplicates/groups',summary());
+  assert.equal(p.requests.length,0);
+});
+
+test('duplicate review drops obsolete replies, suppresses invalid rows and recovers after decision conflicts',async()=>{
+  const p = await serverPreview(['one','two']);
+  await p.reply('/task/one/result',pagedRows());
+  await p.reply('/task/two/result',pagedRows());
+  await p.click('duplicateGroupToggle');
+  await p.click('duplicateGroupToggle');
+  await p.reply('/results/duplicates/groups',duplicateSummary());
+  assert.equal(p.field('duplicateGroupList').innerHTML,'');
+  await p.click('duplicateGroupToggle');
+  const invalid = duplicateSummary();
+  invalid.groups[0].task_id='other';
+  await p.reply('/results/duplicates/groups',invalid);
+  assert.match(p.field('duplicateGroupStatus').textContent,/Incomplete group data/);
+  await p.click('duplicateGroupApply');
+  await p.reply('/results/duplicates/groups',duplicateSummary());
+  await duplicateClick(p,'List',{group:'0'});
+  const wrong = duplicateDetail();
+  wrong.rows[1].row = 305;
+  await p.reply('/results/duplicates/detail',wrong);
+  assert.equal(p.field('duplicateGroupGrid').innerHTML,'');
+  await duplicateClick(p,'List',{group:'0'});
+  await p.reply('/results/duplicates/detail',duplicateDetail());
+  await duplicateClick(p,'Grid',{member:'1',decision:'ignore'});
+  await p.reply('/results/duplicates/decide',Object.assign(new Error('private C:\\private\\keys'),{status:409}));
+  assert.match(p.field('duplicateGroupStatus').textContent,/Recheck the groups/);
+  assert.equal(p.field('duplicateGroupGrid').innerHTML,'');
+  await p.click('duplicateGroupCsv');
+  assert.equal(p.requests.length,0);
+  await p.click('duplicateGroupApply');
+  await p.reply('/results/duplicates/groups',duplicateSummary({revision:1,kept:1}));
+  await duplicateClick(p,'List',{group:'0'});
+  await p.reply('/results/duplicates/detail',duplicateDetail({revision:2}));
+  assert.match(p.field('duplicateGroupStatus').textContent,/Recheck the groups/);
+  await p.click('duplicateGroupApply');
+  await p.reply('/results/duplicates/groups',new Error('Unsupported reference results format: private_name'));
+  assert.doesNotMatch(p.field('duplicateGroupStatus').textContent,/private/);
+  await p.click('duplicateGroupApply');
+  p.evaluate('resetRunResults(currentMode())');
+  await p.reply('/results/duplicates/groups',duplicateSummary());
+  assert.ok(p.field('duplicateGroupPanel').classes.has('hidden'));
+  assert.equal(p.field('duplicateGroupList').innerHTML,'');
+});
+
+test('duplicate reports use authenticated POST and safe filenames, rejecting stale, non-attachment and failed bodies',async()=>{
+  const p = await reviewEditor(duplicateDocuments());
+  const win = p.evaluate('window');
+  revisionPage(p,async()=>duplicateSummary({revision:7}));
+  const reports = [], calls = [];
+  let finish, mode='ok';
+  p.document.createElement=()=>({click(){ reports.push(this.download); },remove(){}});
+  win.fetch=async(url,options)=>{
+    calls.push({url:new URL(url),options,body:JSON.parse(options.body)});
+    if (mode==='over') return {ok:false,status:413,json:async()=>({detail:'The duplicate report exceeds the export limit. Select fewer files.'})};
+    if (mode==='changed') return {ok:false,status:409,json:async()=>({detail:'private error'})};
+    return {ok:true,status:200,headers:new Headers({'Content-Type':mode==='html'?'text/html':
+      calls.at(-1).body.format==='csv'?'text/csv; charset=utf-8':'application/json',
+      'Content-Disposition':mode==='inline'?'inline':'attachment; filename="bad.exe"'}),
+      blob:()=>new Promise(resolve=>{finish=()=>resolve(new Blob(['report']));})};
+  };
+  await p.click('duplicateGroupToggle');
+  await p.click('duplicateGroupCsv');
+  await p.click('duplicateGroupJson');
+  assert.equal(calls.length,1);
+  assert.deepEqual(calls[0].body,{items:[{task_id:'one',version:1},{task_id:'two',version:2}],
+    fields:[],snapshot:duplicateSnapshot,revision:7,format:'csv'});
+  await p.click('duplicateGroupToggle');
+  finish();
+  await tick();
+  assert.deepEqual(reports,[]);
+  await p.click('duplicateGroupToggle');
+  for (const format of ['Json','Csv']) {
+    await p.click('duplicateGroup'+format);
+    finish();
+    await tick();
+  }
+  assert.deepEqual(reports,['duplicate-review.json','duplicate-review.csv']);
+  for (mode of ['html','inline','over']) await p.click('duplicateGroupCsv');
+  p.select('languageSelect','zh');
+  assert.match(p.field('duplicateGroupStatus').textContent,/报告超过导出上限/);
+  mode='changed';
+  await p.click('duplicateGroupJson');
+  assert.match(p.field('duplicateGroupStatus').textContent,/重新查重/);
+  assert.equal(p.field('duplicateGroupCsv').disabled,true);
+  assert.equal(reports.length,2);
+  assert.ok(calls.every(({url,options})=>url.pathname==='/results/duplicates/export' && !url.search &&
+    options.method==='POST' && options.credentials==='include' && options.redirect==='error' && options.cache==='no-store'));
+});
+
+test('duplicate review always uses saved columns and row numbers even after local structural edits', async()=>{
+  const p = await reviewEditor(duplicateDocuments());
+  const calls = [];
+  revisionPage(p,async(url,options)=>{
+    calls.push(JSON.parse(options.body));
+    return url.endsWith('/detail') ? duplicateDetail() : duplicateSummary();
+  });
+  p.headers[0].textContent = 'local renamed header';
+  p.rows.pop();
+  p.evaluate('qualityReview.recheck(); resultRevisions.changed()');
+  assert.equal(p.evaluate('resultRevisions.dirty()'),true);
+  await p.click('duplicateGroupToggle');
+  p.select('duplicateGroupMode','fields');
+  assert.match(p.field('duplicateGroupChoice').innerHTML,/ ID /);
+  assert.doesNotMatch(p.field('duplicateGroupChoice').innerHTML,/local renamed/);
+  await p.click('duplicateGroupAdd');
+  await p.click('duplicateGroupApply');
+  assert.deepEqual(calls[1].fields,[' ID ']);
+  await duplicateClick(p,'List',{group:'0'});
+  assert.match(p.field('duplicateGroupGrid').innerHTML,/File 2 · second.xlsx · Row 1/);
+  assert.equal(p.rows.length,1);
+  assert.equal(p.headers[0].textContent,'local renamed header');
+  assert.equal(p.evaluate('resultRevisions.dirty()'),true);
+});

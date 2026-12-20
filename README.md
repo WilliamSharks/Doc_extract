@@ -153,6 +153,16 @@ Cross-file summaries accept 2–100 results with at most 1,000,000 detail rows i
 
 `A23_QUALITY_PAGE_SIZE` sets the number of matching rows per review page (5–50, default 10). The file totals include all pending and confirmed rows. The filtered count and navigation apply to the current selection. If a row has more than 20 reasons, the list flags the omission and includes a reason matching the filter.
 
+### Compare and mark duplicate groups
+
+1. In a full or paged batch preview with at least two tables, open **Review duplicate groups**. It compares saved versions only. Save any edits you want to include first.
+2. Start with **Entire row** or choose **Shared fields**, add 1–8 business columns and select **Apply and recheck**. Each selected name must identify exactly one column in every table. Only rows with a nonempty scalar value in every selected column qualify. A zero or false value counts as present.
+3. Open a group to compare its members against the first row. Highlighted cells differ from that reference. Each group spans at least two files and includes all matching rows, including repeats in the first file. The comparison can mask sensitive data and shows up to 64 columns and 512 characters per cell. Check the source if a warning appears.
+4. Choose **Keep**, **Ignore** or **Reset** on a member. The server saves each marker immediately. These markers leave the extraction, quality confirmations, ordinary exports and filled templates unchanged. Reopen the same saved results in the same order with the same matching rule to recover decisions. Changing the files, their revisions or the field combination starts a separate review. If another reviewer changes a marker, recheck before saving again.
+5. Download all groups as CSV or JSON. Reports contain totals, normalized matching field names and each member's group, file number, row and status (`pending`, `keep` or `ignore`). Numbers start at 1. File numbers include skipped results in the original selection. Reports omit filenames, task IDs and document values. CSV protects formula-like field names.
+
+The browser remembers up to 16 field selections as column positions and fingerprints. The server keeps the decision records until reset and retains the revision counter. Set `A23_DUPLICATE_EXPORT_MAX_ROWS` to 1–1,000,000 to limit report size by member count. The default and invalid-value fallback are 1,000,000. An oversized report is rejected in full.
+
 ### Review extracted results
 
 1. Choose **Review extracted results** after a single extraction or batch. The page checks the available results locally, without model requests or confidence scores. Open **Only show rows needing review** to focus on flagged rows.
@@ -260,6 +270,7 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `backend/result_pages.py`, `backend/revision_merge.py` | Version-checked preview pages and three-way merge planning |
 | `backend/result_quality.py`, `backend/quality_rules.py` | File-level quality checks, filtered review pages and business rules |
 | `backend/quality_index.py`, `backend/batch_duplicates.py` | Bounded SQLite review indexes and paged cross-file matches |
+| `backend/duplicate_review.py` | Group comparisons, versioned member decisions and safe duplicate reports |
 | `backend/editor_html.py` | Passive document markup and table expansion limits |
 | `backend/revision_windows.py` | SQLite updates and historical reads for sparse edits to large row tables |
 | `backend/editor_settings.py` | Validated browser draft retention and capacity settings |
@@ -277,10 +288,13 @@ Run these commands from `demo/` in the source tree. The portable package omits t
 
 ```bash
 python -B -W default -m unittest discover -s tests -v
+python -B -W default -m unittest tests.test_offline_acceptance -v
 node tests/local_autoconfig_ui.cjs
 python tools/benchmark_core.py
 ```
 
 With Node.js installed, the suite also starts a temporary HTTP server on a random loopback port and runs the served page's scripts to check uploads, queueing, cancellation, result checks, cleanup records and database compaction. This test uses an isolated database and temporary files. It does not render a browser or call a live model. The suite also checks the Windows file list, pinned dependencies and runtime checksum list offline without creating a package. To exercise the full model workflow, install the dependencies in `requirements.txt` and configure a cloud API or a local model service.
+
+The second command reruns just the generated-document acceptance test included in discovery. It starts a real loopback server, replaces the model transport with fixed responses and generates its own XLSX, DOCX and PDF files. It checks mixed uploads and retry, budget enforcement, paged review, conflict resolution, rollback, duplicate decisions and downloads, both template formats, cleanup and SQLite maintenance in a disposable workspace.
 
 See `ARCHITECTURE.md` and `OPTIMIZATION_NOTES.md` beside `main.py` for implementation details, performance measurements, and compatibility information.

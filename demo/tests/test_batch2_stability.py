@@ -250,7 +250,8 @@ from sqlalchemy import inspect
 from backend.database import Base, engine
 assert set(Base.metadata.tables) == {'parse_tasks', 'batch_results', 'parse_batches', 'parse_task_owners',
                                      'storage_cleanup_audit', 'parse_task_metrics', 'task_model_usage', 'daily_model_usage',
-                                     'daily_model_breakdown', 'result_revisions', 'result_revision_history'}
+                                     'daily_model_breakdown', 'result_revisions', 'result_revision_history',
+                                     'duplicate_reviews', 'duplicate_decisions'}
 assert set(inspect(engine).get_table_names()) == set(Base.metadata.tables)
 for _ in range(2):
     with engine.connect() as connection:

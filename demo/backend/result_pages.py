@@ -5,7 +5,7 @@ import re
 import sqlite3
 
 from fastapi import HTTPException
-from sqlalchemy import select, text
+from sqlalchemy import bindparam, select, text
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from backend import batch_history, result_revisions, storage_cleanup
@@ -140,6 +140,38 @@ def iter_rows(db, task_id, original=False, *, offset=0, limit=None, raw=False):
     data, _ = _legacy(db, task_id, original, raw=raw)
     for row in (data.get('rows') or [])[offset:None if limit is None else offset + limit]:
         yield _row(row)
+
+
+def selected_rows(db, task_id, positions):
+    """Project only the requested group members, including sparse, nonadjacent rows."""
+    if not positions:
+        return
+    if db.get_bind().dialect.name == 'sqlite':
+        # Cover the whole page for this file with one cursor. Never pass cell
+        # keys or a JSON path supplied by the browser into the SQL expression.
+        sql = _DOC + """
+            SELECT e.key, e.type, e.value FROM doc CROSS JOIN json_each(payload, '$.rows') e
+            WHERE e.key IN :positions
+        """
+        statement = text(sql).bindparams(bindparam('positions', expanding=True))
+        try:
+            with db.execute(statement, dict(task_id=task_id, original=False, positions=list(positions))) as cursor:
+                for pos, kind, value in cursor:
+                    if kind != 'object':
+                        raise HTTPException(409, _INCOMPLETE)
+                    yield pos, _row(_loads(value))
+            return
+        except OperationalError as exc:
+            if not _without_json1(exc):
+                raise
+    data, _ = _legacy(db, task_id, False)
+    rows = data.get('rows')
+    if not isinstance(rows, list):
+        raise HTTPException(409, _INCOMPLETE)
+    for pos in positions:
+        if pos >= len(rows):
+            raise HTTPException(409, _INCOMPLETE)
+        yield pos, _row(rows[pos])
 
 
 def _field_values(db, params, raw):
