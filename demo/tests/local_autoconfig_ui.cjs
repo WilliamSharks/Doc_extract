@@ -1022,6 +1022,7 @@ test('PDF headings, captions, merged labels and ambiguous grids keep page ranges
     ['pdf_table_caption','Possible table captions or notes','已保留疑似表题或表注'],
     ['pdf_multilevel_header','Multi-level headers were combined','已按层级组合多级表头'],
     ['pdf_header_uncertain','The merged header boundaries','多级表头的合并范围或列名不明确'],
+    ['pdf_header_changed','Header levels, groups or column names changed','表头层级、分组范围或列名与上一页不同'],
     ['pdf_header_inherited','Multi-level headers were carried forward','已沿用多级表头'],
     ['pdf_rowspan','Group labels were carried down','已在纵向合并范围内沿用分组文字'],
     ['pdf_rowspan_uncertain','Some vertically merged values','纵向合并值不宜自动填入明细']
@@ -1045,7 +1046,7 @@ test('reading notices are bilingual, per-file and outside business rows and mark
   await p.start('a');
   p.poll();
   await p.reply('/task/a/result', {status:'parsed',mode:'rows',columns:['ID'],rows:[{ID:0}],reading_notices:[
-    {code:'word_comments'}, {code:'word_revisions'}, {code:'word_depth'},
+    {code:'word_comments'}, {code:'word_revisions'}, {code:'word_depth'}, {code:'word_notes'}, {code:'word_repeated_header'},
     {code:'excel_hidden',hidden:2,very_hidden:1}, {code:'excel_uncached',sheet:'<b>X</b>',count:1,cells:['B3']},
     {code:'pdf_ocr',count:2,total:6,pages:[2,4]}, {code:'pdf_empty',count:1,total:6,pages:[5]},
     {code:'pdf_unreadable',count:1,total:6,pages:[6]}, {code:'pdf_limit',first:5,total:6},
@@ -1058,6 +1059,8 @@ test('reading notices are bilingual, per-file and outside business rows and mark
   for (const label of ['Word comments','Inserted text','8 levels','very hidden sheets (1)','B3','<b>X</b>',
     'Pages 2, 4 (2/6)','OCR','blank pages','Could not read','text limit','first 32']) assert.ok(english.includes(label),label);
   assert.doesNotMatch(english, /do not show/);
+  assert.match(english, /Word footnotes or endnotes detected/);
+  assert.match(english, /Matching repeated Word header rows were skipped/);
   assert.match(english, /Pages 2 \(1\/6\) The column count differs from the previous page\. Tables were kept separate/);
   assert.match(english, /Pages 3 \(1\/6\) Table continuity across pages is unclear\. Tables were kept separate/);
   assert.match(english, /Pages 4 \(1\/6\) A row may span two pages\. The fragments were kept separate/);
@@ -1065,6 +1068,8 @@ test('reading notices are bilingual, per-file and outside business rows and mark
   assert.equal(box.innerHTML, undefined);
   p.select('languageSelect', 'zh');
   assert.match(box.textContent, /第 2 页（1\/6 页）表格列数与上一页不同，已按独立表格保留/);
+  assert.match(box.textContent, /Word 脚注或尾注/);
+  assert.match(box.textContent, /已跳过 Word 表格中标记明确且内容一致的重复表头/);
   assert.match(box.textContent, /第 3 页（1\/6 页）无法确认表格是否接续上一页，已按独立表格保留/);
   assert.match(box.textContent, /第 4 页（1\/6 页）疑似跨页断行，已分段保留。请对照上一页末行与本页首行核对/);
   assert.match(box.textContent, /第 1, 3 页（2\/6 页）疑似无边框表格，已保留原文/);

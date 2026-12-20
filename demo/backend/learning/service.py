@@ -29,8 +29,8 @@ import threading
 import time
 import uuid
 
-from backend.parser import DocumentReadError, read_docx_file, read_text_file
-from backend.excel_layout import selected_sheets
+from backend.parser import DocumentReadError, WordLayout, read_docx_file, read_text_file
+from backend.excel_layout import selected_sheets, source_value
 from backend.file_storage import directory_ok
 
 try:
@@ -148,11 +148,11 @@ _LARGE = "The reference table exceeds the safety limit."
 def _bounded_rows(sheet, remaining):
     if (sheet.max_row or 1) * (sheet.max_column or 1) > remaining[0]:
         raise LearningError(_LARGE)
-    for row in sheet.iter_rows(values_only=True):
+    for row in sheet.iter_rows():
         remaining[0] -= max(len(row), 1)
         if remaining[0] < 0:
             raise LearningError(_LARGE)
-        yield row
+        yield tuple(source_value(cell) for cell in row)
 
 
 def extract_source_text(path: Path) -> str:
@@ -325,12 +325,16 @@ def extract_target_table(path: Path) -> dict[str, Any]:
             raise LearningError("Reading reference results in DOCX format requires python-docx.")
         with path.open("rb") as stream:
             d = docx.Document(stream)
-        if not d.tables:
-            raise LearningError("No table found in the reference DOCX file.")
-        best_table = max(d.tables, key=lambda t: len(t.rows) * (len(t.columns) if t.rows else 0))
-        if len(best_table.rows) * len(best_table.columns) > _MAX_CELLS:
-            raise LearningError(_LARGE)
-        return _matrix_to_rows([[_cell_text(c.text) for c in row.cells] for row in best_table.rows])
+        try:
+            layout = WordLayout(d)
+            if not d.tables:
+                raise LearningError("No table found in the reference DOCX file.")
+            best_table = max(d.tables, key=lambda t: len(t.rows) * (len(t.columns) if t.rows else 0))
+            if len(best_table.rows) * len(best_table.columns) > _MAX_CELLS:
+                raise LearningError(_LARGE)
+            return _matrix_to_rows(list(layout.logical_rows(best_table)))
+        except DocumentReadError as exc:
+            raise LearningError(str(exc)) from exc
     if ext == ".json":
         from backend.api_security import JsonDepth
         try:

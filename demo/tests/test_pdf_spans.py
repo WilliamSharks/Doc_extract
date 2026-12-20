@@ -10,7 +10,7 @@ from backend.pdf_tables import drop_header_echoes
 from tests.isolated_runtime import TEST_ROOT, load_test_app, offline_network
 from tests.test_pdf_columns import CJK
 from tests.test_pdf_golden import grid, pdf_bytes
-from tests.test_pdf_headers import FIELDS, merged
+from tests.test_pdf_headers import FIELDS, merged, three_levels
 from tests.test_pdf_margins import label
 
 
@@ -19,6 +19,16 @@ VALUES = [("B100", "10", "1", "North"), ("B101", "12", "2", "North"),
           ("B102", "15", "4", "East"), ("B103", "9", "3", "West"),
           ("B104", "18", "3", "South"), ("B105", "", "5", "East")]
 EXPECTED = [dict(zip(FIELDS, row, strict=True)) for row in VALUES]
+RENAMED = ["Code", "Sales / Net", "Sales / Fee", "Region"]
+SUMMARY = ("Level 2 Summary", "24", "7", "")
+CHANGED_FIELDS = FIELDS + ["Sales / Fee"]
+CHANGED_ROWS = [*EXPECTED[:3], dict(zip(FIELDS, SUMMARY, strict=True)), dict(zip(RENAMED, VALUES[4], strict=True))]
+
+
+def changed_pdf():
+    # Page two has the same visible names, printed literally in one tier.
+    flat = grid([FIELDS, VALUES[2], SUMMARY]).replace(b"20 252 m 460 252", b"20 252 m 350 252")
+    return pdf_bytes(merged(VALUES[:2]), flat, grid([RENAMED, VALUES[4]]))
 
 
 def span_pdf():
@@ -50,6 +60,123 @@ class PdfSpanTests(unittest.TestCase):
         }))
         root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=TEST_ROOT)))
         self.path = root / "分页明细.pdf"
+
+    def test_same_flattened_names_and_renamed_field_start_independent_tables(self):
+        self.path.write_bytes(changed_pdf())
+        repeated = set()
+        with layout.capture() as notices:
+            result = self.app.pdf_extract_pdf_rows(self.path, repeated_headers=repeated)
+            text = self.app.pdf__read_file_for_langchain(self.path)
+            trace = self.app.pdf_build_pdf_source_trace(self.path, self.path.name)["source_trace"]
+        self.assertEqual(result["rows"], CHANGED_ROWS)
+        self.assertEqual(result["columns"], CHANGED_FIELDS)
+        self.assertEqual([(p["tables"][0]["header_page"], p["tables"][0]["header_row"])
+                          for p in trace["pages"]], [(1, 2), (2, 1), (3, 1)])
+        self.assertNotIn("续表", text)
+        self.assertEqual(text.count(" | ".join(FIELDS)), 2)
+        self.assertIn(" | ".join(RENAMED), text)
+        self.assertEqual(repeated, set())
+        self.assertEqual(notices, [
+            dict(code="pdf_multilevel_header", count=1, pages=[1], total=3),
+            dict(code="pdf_header_changed", count=2, pages=[2, 3], total=3),
+            dict(code="pdf_rowspan_uncertain", count=1, pages=[2], total=3),
+        ])
+
+    def test_tiers_are_compared_even_when_display_paths_are_identical(self):
+        two_levels = merged([VALUES[2]], parent="Ledger / Sales").replace(b"(Region)", b"(Ledger / Region)")
+        for name, first, second in (
+                ("flat to merged", grid([FIELDS, *VALUES[:2]]), merged([VALUES[2]])),
+                ("three to two", three_levels(), two_levels),
+                ("different parent", merged(VALUES[:2], parent="Q / Sales"),
+                 merged([VALUES[2]], parent="Q", children=("Sales / Net", "Sales / Tax")))):
+            with self.subTest(name=name), layout.capture() as notices:
+                self.path.write_bytes(pdf_bytes(first, second))
+                self.assertNotIn("续表", self.app.pdf__read_file_for_langchain(self.path))
+                trace = self.app.pdf_build_pdf_source_trace(self.path, self.path.name)["source_trace"]
+                tables = [p["tables"][0] for p in trace["pages"]]
+                self.assertEqual(tables[0]["headers"], tables[1]["headers"])
+                self.assertEqual(tables[1]["header_page"], 2)
+                self.assertIn(dict(code="pdf_header_changed", count=1, pages=[2], total=2), notices)
+
+    def test_change_after_leaf_continuation_withdraws_ambiguous_echo_evidence(self):
+        self.path.write_bytes(pdf_bytes(merged(VALUES[:2]), merged([VALUES[2]]), grid([LEAVES, VALUES[3]]),
+                                        grid([FIELDS, VALUES[4]]), grid([FIELDS, VALUES[5]])))
+        repeated = set()
+        with layout.capture() as notices:
+            result = self.app.pdf_extract_pdf_rows(self.path, repeated_headers=repeated)
+            trace = self.app.pdf_build_pdf_source_trace(self.path, self.path.name)["source_trace"]
+        self.assertEqual(result["rows"], EXPECTED)
+        self.assertEqual([p["tables"][0]["header_page"] for p in trace["pages"]], [1, 1, 1, 4, 4])
+        self.assertIn(dict(code="pdf_header_changed", count=1, pages=[4], total=5), notices)
+        self.assertEqual(repeated, set())
+        echo = dict(zip(FIELDS, FIELDS))
+        model = dict(mode="rows", rows=[echo, EXPECTED[0]])
+        drop_header_echoes(model, repeated)
+        self.assertEqual(model["rows"], [echo, EXPECTED[0]])
+
+    def test_literal_slash_in_a_child_label_does_not_create_an_extra_level(self):
+        first = merged(VALUES[:2], parent="Q", children=("Sales / Net", "Sales / Tax"))
+        for second, continued in ((FIELDS, True), (LEAVES, False)):
+            with self.subTest(fields=second), layout.capture() as notices:
+                self.path.write_bytes(pdf_bytes(first, grid([second, VALUES[2]])))
+                trace = self.app.pdf_build_pdf_source_trace(self.path, self.path.name)["source_trace"]
+                header_page = trace["pages"][1]["tables"][0]["header_page"]
+                self.assertEqual(header_page, 1 if continued else 2)
+                aligned, _ = self.app.pdf__extract_aligned_pdf_table_rows(self.path, LEAVES)
+                self.assertEqual([r["Tax"] for r in aligned], ["", "", "" if continued else "4"])
+                code = "pdf_header_inherited" if continued else "pdf_header_changed"
+                self.assertIn(dict(code=code, pages=[2], count=1, total=2), notices)
+
+    def test_changed_key_and_width_disable_stale_template_guesses_on_following_pages(self):
+        old = ["Code", "Tax", "Region"]
+        self.path.write_bytes(pdf_bytes(
+            grid([old, ("B1", "3", "North")]),
+            grid([("Code", "Tax USD", "Region"), ("B2", "5", "West")]),
+            grid([("B3", "6", "West")]),
+            grid([("Code", "Tax EUR", "Net", "Region"), ("B4", "7", "9", "East")]),
+        ))
+        with layout.capture() as notices:
+            result = self.app.pdf_extract_pdf_rows(self.path)
+            aligned, _ = self.app.pdf__extract_aligned_pdf_table_rows(self.path, old)
+        self.assertEqual([r["Tax USD"] for r in result["rows"][1:3]], ["5", "6"])
+        self.assertEqual(result["rows"][3]["Tax EUR"], "7")
+        self.assertEqual([(r["Code"], r["Tax"], r["Region"]) for r in aligned], [
+            ("B1", "3", "North"), ("B2", "", "West"), ("B3", "", "West"), ("B4", "", "East")])
+        self.assertEqual(notices, [dict(code="pdf_header_changed", count=1, pages=[2], total=4),
+                                   dict(code="pdf_table_width", count=1, pages=[4], total=4)])
+
+    def test_multilingual_group_summaries_invalidate_the_whole_region_span(self):
+        markers = ["二级小计", "部门合计", "区域总计", "本区汇总", "組別彙總", "全部總計",
+                   "Level 1 Sub-Total", "Section SUM", "GrandTotal", "L2_Summary",
+                   "2.1 S U M M A R Y", "Net Totals", "Group Roll-Up", "L2 Aggregate"]
+        regular = ["Summer", "Summaryville"]
+        body = grid([("Code", "Amount", "Region"), ("A1", "8", "East"), ("", "15", ""), ("A3", "7", "")])
+        for y in (252, 228):
+            body = body.replace(f"20 {y} m 350 {y}".encode(), f"20 {y} m 240 {y}".encode())
+        pages = []
+        for marker in markers + regular:
+            word = (label(marker, 28, 236) if marker.isascii() else
+                    f"BT /F2 8 Tf 28 236 Td <{marker.encode('utf-16be').hex()}> Tj ET\n".encode("ascii"))
+            pages.append(body + b"\n" + word)
+        self.path.write_bytes(pdf_bytes(*pages, extra_fonts=CJK))
+        with layout.capture() as notices:
+            rows = self.app.pdf_extract_pdf_rows(self.path)["rows"]
+        self.assertEqual([r["Code"] for r in rows[1::3]], markers + regular)
+        self.assertEqual([r["Region"] for r in rows],
+                         ["East", "", ""] * len(markers) + ["East"] * (3 * len(regular)))
+        self.assertIn(dict(code="pdf_rowspan_uncertain", count=len(markers),
+                           pages=list(range(1, 1 + len(markers))), total=len(pages)), notices)
+
+    def test_merged_summary_protects_lower_rows_of_overlapping_spans(self):
+        rows = [("Code", "Group", "Region", "Amount"), ("A1", "Summary", "North", "8"),
+                ("A2", "", "East", "10"), ("A3", "", "", "11")]
+        sheet = grid(rows).replace(b"20 252 m 460 252", b"20 252 m 130 252 l S\n240 252 m 460 252")
+        sheet = sheet.replace(b"20 228 m 460 228", b"20 228 m 130 228 l S\n350 228 m 460 228")
+        self.path.write_bytes(pdf_bytes(sheet))
+        with layout.capture() as notices:
+            result = self.app.pdf_extract_pdf_rows(self.path)
+        self.assertEqual([tuple(r.values()) for r in result["rows"]], rows[1:])
+        self.assertEqual(notices, [dict(code="pdf_rowspan_uncertain", count=1, pages=[1], total=1)])
 
     def test_leaf_continuation_group_sources_and_no_amount_fill(self):
         self.path.write_bytes(span_pdf())

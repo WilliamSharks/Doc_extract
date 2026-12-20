@@ -31,7 +31,7 @@ from backend.api_security import create_app, validate_save
 from backend import file_storage as storage
 from backend.layout import notice
 from backend.pdf_margins import body_page
-from backend.pdf_tables import PAGE_FIELDS, TableReader, drop_header_echoes, trace_index, take_trace
+from backend.pdf_tables import PAGE_FIELDS, TableReader, drop_header_echoes, header_key, trace_index, take_trace
 from backend.parser import DocumentReadError
 from backend.llm_gateway import build_openai_client, public_task_result, redact_model_text, task_result_json, task_status_response
 from backend.model_endpoint import ModelRequestError, model_request_errors
@@ -1698,20 +1698,25 @@ def pdf__header_similarity_score(left: str, right: str) -> int:
     return overlap * 10
 
 def pdf__map_pdf_table_headers_to_template(table_headers: pdf_List[str], template_headers: pdf_List[str],
-                                           *, multilevel=False) -> pdf_Dict[int, str]:
+                                           *, leaves=(), exact_only=False) -> pdf_Dict[int, str]:
     mapping: pdf_Dict[int, str] = {}
     used = set()
     threshold = int(pdf_os.getenv('PDF_TABLE_HEADER_MATCH_SCORE', '60'))
-    if multilevel:
+    if leaves or exact_only:
         # Resolve a full path before a unique leaf. A bare "Tax" is ambiguous
-        # when both "East / Tax" and "West / Tax" are present.
+        # when both "East / Tax" and "West / Tax" are present. After a schema
+        # change, do not infer a stale target from leaf names or substrings.
         from collections import Counter
+        key_of = header_key if exact_only else pdf_normalize_label
         targets = {}
         for target in template_headers:
-            key = pdf_normalize_label(target)
+            key = key_of(target)
             targets[key] = target if key not in targets else ''
-        for paths in (table_headers, [field.rsplit(' / ', 1)[-1] for field in table_headers]):
-            names = [pdf_normalize_label(path) for path in paths]
+        candidates = [table_headers]
+        if not exact_only:
+            candidates.append(leaves)
+        for paths in candidates:
+            names = [key_of(path) for path in paths]
             counts = Counter(names)
             for idx, name in enumerate(names):
                 target = targets.get(name)
@@ -1760,11 +1765,13 @@ def pdf__extract_aligned_pdf_table_rows(file_path: str, template_headers: pdf_Li
                     continue
                 best_header_idx = -1
                 best_mapping: pdf_Dict[int, str] = {}
-                candidates = ([(table.header_index, table.header)] if table.continued or table.multilevel
+                candidates = ([(table.header_index, table.header)]
+                              if table.continued or table.multilevel or table.changed_header
                               else enumerate(table.rows[:5]))
                 for row_idx, headers in candidates:
                     mapping = pdf__map_pdf_table_headers_to_template(headers, template_headers,
-                                                                     multilevel=table.multilevel)
+                                                                     leaves=table.leaves,
+                                                                     exact_only=table.changed_header)
                     if len(mapping) > len(best_mapping):
                         best_mapping = mapping
                         best_header_idx = row_idx

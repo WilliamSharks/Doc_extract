@@ -1,13 +1,15 @@
 
 import codecs
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+import csv
+from itertools import chain, groupby, islice
 import os
 import re
 from io import StringIO
 from pathlib import Path
 from typing import List
 
-import pandas as pd
+from openpyxl import load_workbook
 from docx import Document
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.oxml.ns import qn
@@ -117,14 +119,72 @@ def parse_text_file(file_path: str) -> str:
 MAX_WORD_TABLE_DEPTH = 8
 _WORD_LIMIT = "The expanded Office document exceeds the safety limit."
 _COMMENT_MARKS = tuple(qn("w:" + tag) for tag in ("commentReference", "commentRangeStart", "commentRangeEnd"))
+_NOTE_MARKS = (qn("w:footnoteReference"), qn("w:endnoteReference"))
+_MARK_PREFIX = re.compile(r"(?:[*＊]{1,3}|[¹²³⁰⁴-⁹]{1,3}|[†‡※⁎①-⑳]|\[\d{1,3}\]|【\d{1,3}】)")
+_ON = {"1", "true", "on"}
+_MAX_HEADER_ROWS = 8
 _WORD_WRAPPERS = tuple(qn("w:" + tag) for tag in ("ins", "moveTo", "del", "moveFrom", "cellDel", "sdt"))
+
+
+def _marked_header(item):
+    row, _ = item
+    marker = row._tr.find(qn("w:trPr") + "/" + qn("w:tblHeader"))
+    return marker is not None and marker.get(qn("w:val"), "1") in _ON
+
+
+def _header_key(rows):
+    """Require a complete, bounded group of text labels and the same physical grid."""
+    if len(rows) > _MAX_HEADER_ROWS:
+        return None
+    key = []
+    distinct = False
+    for row, values in rows:
+        labels = [text for text in values if text]
+        if (not labels or any(len(s) > 120 or "\n" in s or not any(c.isalpha() for c in s) for s in labels)
+                or next(row._tr.iter(qn("w:tbl")), None) is not None):
+            return None
+        distinct |= len(set(labels)) >= 2
+        shape = tuple((tc.grid_span, tc.vMerge) for tc in row._tr.tc_lst)
+        key.append((row.grid_cols_before, row.grid_cols_after, shape, tuple(values)))
+    return key if distinct else None
+
+
+def _remove_custom_mark(ref):
+    # An automatic reference has no literal text. Only a custom reference
+    # explicitly designates a following marker. Never strip ordinary superscripts.
+    if ref.get(qn("w:customMarkFollows")) not in _ON or ref.getparent().tag != qn("w:r"):
+        return
+    marker = ref.getnext()
+    if marker is None:
+        # Some writers put the mark in its own dedicated reference run.
+        run = ref.getparent().getnext()
+        if run is None or run.tag != qn("w:r"):
+            return
+        style = run.find(qn("w:rPr") + "/" + qn("w:rStyle"))
+        expected = "FootnoteReference" if ref.tag == _NOTE_MARKS[0] else "EndnoteReference"
+        if style is None or style.get(qn("w:val")) != expected:
+            return
+        marker = next((child for child in run if child.tag != qn("w:rPr")), None)
+    if marker is None or marker.tag != qn("w:t"):
+        return
+    # Writers can coalesce a marker and ordinary text in one w:t. A plain
+    # digit must stand alone; trimming a numeric prefix could change an amount.
+    text = marker.text or ""
+    match = _MARK_PREFIX.match(text)
+    if match:
+        marker.text = text[match.end():]
+    elif len(text) == 1 and text.isdecimal():
+        marker.getparent().remove(marker)
+    else:
+        return
+    del ref.attrib[qn("w:customMarkFollows")]
 
 
 class WordLayout:
     """Read one private, unsaved document. Never modify a template or the source file."""
 
     def __init__(self, document):
-        self.truncated = self.revisions = self.comments = False
+        self.truncated = self.revisions = self.comments = self.notes = False
         self.remaining_cells = 1_000_000
         self.remaining_repeats = 16 * 1024 * 1024
         self._final_view(document.element)
@@ -135,6 +195,8 @@ class WordLayout:
                 self._final_view(rel.target_part.element)
         if self.comments:
             notice("word_comments")
+        if self.notes:
+            notice("word_notes")
         if self.revisions:
             notice("word_revisions")
 
@@ -164,6 +226,11 @@ class WordLayout:
                 for child in list(content):
                     change.addprevious(child)
             parent.remove(change)
+        # Never follow the relationship to an annotation story. Read only
+        # references surviving the revision pass, including those in tables.
+        for ref in list(root.iter(*_NOTE_MARKS)):
+            self.notes = True
+            _remove_custom_mark(ref)
 
     def paragraphs(self, part):
         lines = [_clean_text(para.text) for para in part.paragraphs]
@@ -181,9 +248,36 @@ class WordLayout:
         return [line for line in lines if line]
 
     def table_lines(self, table, depth=1):
-        return [" | ".join(row) for row in self.table_rows(table, depth) if row]
+        return [" | ".join(row) for row in self.logical_rows(table, depth) if row]
+
+    def logical_rows(self, table, depth=1):
+        """A rendered page break never creates a row. Only omit proven physical copies."""
+        header, detail = None, False
+        groups = groupby(self._rows(table, depth, logical=True), _marked_header)
+        for index, (marked, group) in enumerate(groups):
+            if marked and (index == 0 or (header and detail)):
+                # A partial or oversized group stays intact, as does any
+                # unmarked row, even when its values equal the heading.
+                sample = list(islice(group, _MAX_HEADER_ROWS + 1))
+                key = _header_key(sample)
+                if index == 0:
+                    header = key
+                elif key == header:
+                    notice("word_repeated_header")
+                    detail = False
+                    continue
+                group = chain(sample, group)
+            for _, values in group:
+                if not marked and values:
+                    detail = True
+                yield values
 
     def table_rows(self, table, depth=1):
+        """Keep all source rows in the preview, with their original coordinates."""
+        for _, values in self._rows(table, depth, logical=False):
+            yield values
+
+    def _rows(self, table, depth, *, logical):
         """Visit each physical XML cell once and carry only plain vertical labels."""
         if depth > MAX_WORD_TABLE_DEPTH:
             self.truncated = True
@@ -205,7 +299,8 @@ class WordLayout:
                 lines, labels = [], []
                 for block in _Cell(tc, table).iter_inner_content():
                     if isinstance(block, Table):
-                        lines.extend(self.table_lines(block, depth + 1))
+                        nested = self.logical_rows if logical else self.table_rows
+                        lines.extend(" | ".join(row) for row in nested(block, depth + 1) if row)
                     else:
                         text = block.text
                         lines.append(text)
@@ -226,7 +321,7 @@ class WordLayout:
                 values.extend([""] * (span - 1))
             previous = continued
             # Preserve row numbers in trace previews without inventing records.
-            yield values if has_own_text else []
+            yield row, values if has_own_text else []
 
 
 @contextmanager
@@ -299,43 +394,28 @@ def parse_docx_file(file_path: str) -> str:
         return f"{READ_ERROR} {exc}"
 
 
-def _normalize_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    df = df.fillna("")
-    df.columns = [str(c).strip() for c in df.columns]
-    return df
-
-
 def parse_xlsx_file(file_path: str) -> str:
-    from backend.excel_layout import inspect_sheet, selected_sheets
+    from backend.excel_layout import inspect_sheet, selected_sheets, source_value
 
     try:
-        # ExcelFile 按工作表逐个解析，避免 ``sheet_name=None`` 一次性把所有
-        # DataFrame 常驻内存；输出格式和原实现保持一致。
+        # Preserve formatted IDs, percentages and literal strings such as "NA".
+        # Inferring a type for an entire column can silently change those values.
         parts = []
-        with pd.ExcelFile(file_path) as workbook:
-            if not workbook.sheet_names:
+        with office_source(file_path) as stream, closing(load_workbook(
+                stream, data_only=True, read_only=True, keep_links=False)) as workbook:
+            if not workbook.worksheets:
                 return f"{READ_ERROR} The Excel workbook is empty."
-            for sheet in selected_sheets(workbook.book):
+            for sheet in selected_sheets(workbook):
                 inspect_sheet(sheet, include_merges=False)
-                sheet_name = sheet.title
-                df = workbook.parse(sheet_name=sheet_name)
-                if df is None:
-                    continue
-                df = _normalize_dataframe(df)
-                if df.empty and len(df.columns) == 0:
-                    continue
-
-                csv_buf = StringIO()
-                df.to_csv(csv_buf, index=False)
-                csv_text = csv_buf.getvalue().strip()
-
-                part = [
-                    f"【工作表】{sheet_name}",
-                    "【表格内容（CSV）】",
-                    csv_text if csv_text else "[空表]"
-                ]
-                parts.append("\n".join(part))
+                sheet.reset_dimensions()  # Ignore stale or inflated used ranges.
+                with StringIO(newline="") as csv_buf:
+                    writer = csv.writer(csv_buf)
+                    for row in sheet.iter_rows():
+                        if any(cell.value is not None for cell in row):
+                            writer.writerow(source_value(cell) for cell in row)
+                    if csv_buf.tell():
+                        csv_text = csv_buf.getvalue().rstrip("\r\n")
+                        parts.append(f"【工作表】{sheet.title}\n【表格内容（CSV）】\n{csv_text}")
 
         return "\n\n".join(parts) if parts else f"{READ_ERROR} The Excel workbook has no readable sheets."
 

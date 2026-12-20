@@ -1,4 +1,6 @@
-"""Source selection and bounded diagnostics for read-only Excel worksheets."""
+"""Source selection, value formats and bounded diagnostics for read-only Excel worksheets."""
+from datetime import datetime, time
+from decimal import Decimal
 import re
 from xml.etree.ElementTree import iterparse
 
@@ -12,6 +14,60 @@ from backend.layout import notice, source_sheet
 NO_CACHED_ROWS = ('No readable data rows found in the Excel workbook. Some formulas have no cached values. '
                   'Recalculate and save the workbook in Excel, then upload it again.')
 _FORMULA, _VALUE, _CELL, _MERGE = (f'{{{SHEET_MAIN_NS}}}{tag}' for tag in ('f', 'v', 'c', 'mergeCell'))
+
+# Only recognize complete, unambiguous single-section formats. Excel's
+# conditional sections, scaling commas and locale directives use other rules.
+_NUMBER = re.compile(
+    r'(?P<prefix>"[\w .¥￥$€£-]{1,24}"|[¥￥$€£])?'
+    r'(?P<integer>0{1,32}|#,##0)'
+    r'(?:\.(?P<decimal>0{1,16}#{0,16}|#{1,16}))?'
+    r'(?P<percent>%)?(?P<suffix>"[\w .¥￥$€£%-]{1,24}")?'
+)
+
+
+def percent_format(mask):
+    """Only a real percent token scales a number, not a quoted percent sign."""
+    return bool(mask and len(mask) <= 128 and (match := _NUMBER.fullmatch(mask)) and match['percent'])
+
+
+def source_value(cell):
+    """Preserve typed values unless a supported display convention adds meaning.
+
+    openpyxl already handles workbook epochs, typed dates and cached formulas.
+    Numeric masks add minimum precision only. Never round away stored digits.
+    """
+    value = cell.value
+    if isinstance(value, datetime):
+        # Avoid a spurious midnight on date-only fields. Retain any real time
+        # and an explicitly requested time, even if it happens to be midnight.
+        mask = cell.number_format or ''
+        if value.time() != time.min or len(mask) > 128:
+            return value
+        mask = re.sub(r'"[^"]*"|\\.|\[\$[^]]*\]', '', mask).lower()
+        if ('y' in mask or 'd' in mask) and not re.search(r'[hs:;]|\[m+\]', mask):
+            return value.date().isoformat()
+        return value
+    if type(value) not in (int, float) or not cell.has_style:
+        return value
+    mask = cell.number_format or ''
+    if len(mask) > 128 or not (match := _NUMBER.fullmatch(mask)):
+        return value
+    number = Decimal(str(value))
+    if not number.is_finite():
+        return value
+    if match['percent']:
+        # Shift the decimal point exactly, independent of binary float errors
+        # and the caller's active decimal context.
+        sign, digits, exponent = number.as_tuple()
+        number = Decimal((sign, digits, exponent + 2))
+    grouped = match['integer'] == '#,##0'
+    whole, _, tail = format(number.copy_abs(), ',f' if grouped else 'f').partition('.')
+    if not grouped:
+        whole = whole.zfill(len(match['integer']))
+    tail = tail.rstrip('0').ljust((match['decimal'] or '').count('0'), '0')
+    prefix = (match['prefix'] or '').strip('"')
+    suffix = (match['percent'] or '') + (match['suffix'] or '').strip('"')
+    return ('-' if value < 0 else '') + prefix + whole + ('.' + tail if tail else '') + suffix
 
 
 def sheet_info(stream):

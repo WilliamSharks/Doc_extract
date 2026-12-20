@@ -119,9 +119,21 @@ def run_with_keys(command, root, env, origin):
             return call('Runtime.evaluate', expression=expression, returnByValue=True)['result']['value']
 
         def resize(viewport):
-            # Keep a 1366 x 768 physical content area at both laptop scales.
-            width, height, scale = {'desktop': (1024, 768, 1), 'narrow': (390, 844, 1),
-                                    'dpi125': (1093, 614, 1.25), 'dpi150': (911, 512, 1.5)}[viewport]
+            # Keep the same physical content area when scaling the laptop viewport.
+            if viewport in ('desktop', 'narrow'):
+                call('Emulation.setEmulatedMedia', features=[])
+                width, height = (1024, 768) if viewport == 'desktop' else (390, 844)
+                scale = 1
+            else:
+                match = re.fullmatch(r'(dpi|forced)(125|150|175|200)', viewport)
+                if not match:
+                    raise ValueError('Unexpected browser viewport')
+                scale = int(match[2]) / 100
+                width, height = round(1366 / scale), round(768 / scale)
+                contrast = 'active' if match[1] == 'forced' else 'none'
+                call('Emulation.setEmulatedMedia', features=[
+                    dict(name='forced-colors', value=contrast),
+                    dict(name='prefers-color-scheme', value='dark' if scale == 1.75 else 'light')])
             call('Emulation.setDeviceMetricsOverride', width=width, height=height, deviceScaleFactor=scale, mobile=False)
 
         try:

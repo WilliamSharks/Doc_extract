@@ -2,14 +2,19 @@
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
 import re
+import unicodedata
 
 from backend.layout import notice
 from backend.pdf_layout import PageLayout, body_layout
 from backend.pdf_margins import Margins
 
 
+def header_key(value):
+    return "".join(value.split()).casefold()
+
+
 def _labels(cells):
-    return tuple("".join(value.split()).casefold() for value in cells)
+    return tuple(header_key(value) for value in cells)
 
 
 def drop_header_echoes(result, repeated_headers):
@@ -117,6 +122,8 @@ class Fragment:
     rotated: bool = False
     multilevel: bool = False
     uncertain_header: bool = False
+    changed_header: bool = False
+    leaves: tuple = ()
     repeated: set = field(default_factory=set)
     inherited: dict = field(default_factory=dict)
 
@@ -197,11 +204,13 @@ def _merged_header(physical, rows):
     boundaries = {x: col for col, x in enumerate(edges)}
     paths = [[] for _ in top]
     active = [None] * width
+    shape = []
     for depth in range(1, min(4, len(physical))):
         band = physical[depth - 1]
         y, next_y = band.bbox[1], physical[depth].bbox[1]
         if len(band.cells) != width or len(rows[depth - 1]) != width:
             return ()
+        layer = []
         for start, box in enumerate(band.cells):
             parent = active[start]
             if box is None:
@@ -217,11 +226,15 @@ def _merged_header(physical, rows):
             label = " ".join(rows[depth - 1][start].split())
             if not label or len(label) > 80 or _kind(label) != "text":
                 return ()
+            # Keep physical boundaries separate from display paths. A literal
+            # slash in one label can render just like two different levels.
+            layer.append((start, end, header_key(label)))
             for col in range(start, end):
                 if active[col] != parent:
                     return ()
                 paths[col].append(label)
                 active[col] = (start, end, lower)
+        shape.append(tuple(layer))
         if any(end - start > 1 for start, end, _ in active):
             continue
         if depth < 2 or any(bottom != next_y for _, _, bottom in active):
@@ -231,11 +244,11 @@ def _merged_header(physical, rows):
             return ()
         if not vertical and not any(_kind(v) != "text" for row in rows[depth:depth + 2] for v in row if v):
             return ()  # Without a vertical span, all-text data can resemble a second tier.
-        return fields, depth - 1, edges
+        return fields, depth - 1, edges, tuple(shape)
     return ()
 
 
-def _detail_grid(physical, rows, start, edges, header):
+def _detail_grid(physical, rows, start, edges, hierarchy):
     """Prove each missing cell is covered by an earlier box in exactly one column.
 
     Complete repeated tiers are allowed only if the resulting paths and physical
@@ -250,10 +263,10 @@ def _detail_grid(physical, rows, start, edges, header):
         row = physical[index]
         if len(row.cells) != len(edges) - 1 or len(rows[index]) != len(row.cells):
             return None
-        if header and not active and None in row.cells:
+        if hierarchy and not active and None in row.cells:
             # Three tiers plus two candidate records suffice to validate a repeat.
             again = _merged_header(physical[index:index + 5], rows[index:index + 5])
-            if again and again[2] == edges and _labels(again[0]) == _labels(header):
+            if again and again[2] == edges and again[3] == hierarchy:
                 repeated.update(range(index, index + again[1] + 1))
                 continue
         top = row.bbox[1]
@@ -281,16 +294,35 @@ _GROUP_FIELDS = frozenset((
     "country", "branch", "district", "team", "地区", "区域", "分组", "组别", "部门", "类别",
     "分类", "品类", "城市", "省份", "国家", "分公司", "网点", "团队",
 ))
-_TOTAL = re.compile(r"\b(?:grand\s*)?(?:sub[-\s]*)?totals?\b|[合总小累]\s*计|汇\s*总", re.I)
+_TRADITIONAL = str.maketrans("總計匯彙", "总计汇汇")
+_CHINESE_TOTAL = re.compile(r"[合总小累共分]计|汇总|合共|总共|总和|加总")
+_ENGLISH_TOTAL = re.compile(
+    r"\b(?:(?:grand(?:sub)?|sub|group|section|department|running|overall|cumulative|net) ?)?"
+    r"(?:t ?o ?t ?a ?l|s ?u ?m(?: ?m ?a ?r ?(?:y|i ?e ?s))?|roll ?up|aggregate)s?\b")
 
 
 def _has_total(cells):
-    return any(_TOTAL.search(value) for value in cells)
+    # PDF layout can put spaces, punctuation or even cell boundaries inside
+    # a summary label. Treat digits and level prefixes as word boundaries.
+    text = unicodedata.normalize("NFKC", " ".join(cells)).translate(_TRADITIONAL)
+    if _CHINESE_TOTAL.search(re.sub(r"[\W_]+", "", text)):
+        return True
+    text = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", text)
+    return bool(_ENGLISH_TOTAL.search(re.sub("[^a-z]+", " ", text.casefold())))
+
+
+def _physical_leaves(hierarchy, width):
+    # A literal slash inside a cell is not a parent/child delimiter.
+    leaves = [""] * width
+    for layer in hierarchy:
+        for start, end, label in layer:
+            if end == start + 1:
+                leaves[start] = label
+    return tuple(leaves)
 
 
 def _leaf_match(labels, fields):
-    return len(labels) == len(fields) and all(
-        not value or value == field.rsplit("/", 1)[-1] for value, field in zip(labels, fields))
+    return len(labels) == len(fields) and all(not v or v == f for v, f in zip(labels, fields))
 
 
 def _inherit_groups(fragment, spans):
@@ -298,10 +330,17 @@ def _inherit_groups(fragment, spans):
     labels = fragment.header_labels()
     if not labels or len(labels) > 128:
         return True
+    leaves = fragment.leaves or labels
+    # A vertically merged summary may be empty on the physical rows below
+    # its origin. Protect all those rows, including spans in other columns.
+    totals = {}
+    for col, first, last in spans:
+        if _has_total([fragment.rows[first][col]]):
+            totals.update(dict.fromkeys(range(first, last + 1), True))
     uncertain = False
     for col, first, last in spans:
         value = fragment.rows[first][col]
-        field_name = labels[col].rsplit("/", 1)[-1] if fragment.multilevel else labels[col]
+        field_name = leaves[col]
         safe = (first > fragment.header_index and last - first <= 512
                 and field_name in _GROUP_FIELDS
                 and 0 < len(value) <= 80 and any(ch.isalpha() for ch in value)
@@ -309,8 +348,10 @@ def _inherit_groups(fragment, spans):
         if safe:
             for i in range(first, last + 1):
                 row = fragment.rows[i]
-                if (not any(v for j, v in enumerate(row) if j != col) or _leaf_match(_labels(row), labels)
-                        or _has_total(row)):
+                if i not in totals:
+                    totals[i] = _has_total(row)
+                if (totals[i] or not any(v for j, v in enumerate(row) if j != col)
+                        or _leaf_match(_labels(row), leaves)):
                     safe = False
                     break
         if safe:
@@ -331,7 +372,24 @@ class _Tail:
     near_bottom: bool
     clear: bool
     dense: bool
-    multilevel: bool
+    hierarchy: tuple
+    changed_header: bool
+
+
+def _header_changed(previous, fragment, hierarchy, labels, prior):
+    """Separate a new explicit header from plausible heading-free detail rows."""
+    if not prior or not labels or len(labels) != len(prior):
+        return False
+    if labels == prior:
+        return hierarchy != previous.hierarchy
+    if hierarchy or (previous.hierarchy and fragment.header_labels()):
+        return True
+    if sorted(labels) == sorted(prior):
+        return False  # The existing reordering path already keeps these tables separate.
+    # Replacing a few key fields can leave a row looking like typed data,
+    # especially in columns headed by years or short codes.
+    shared = set(labels) & set(prior)
+    return (len(shared) >= 2 or bool(fragment.header_labels())) and len(shared) * 2 >= len(prior)
 
 
 def _aligned(tail, edges, page, table, suppressed):
@@ -366,7 +424,11 @@ def _can_continue(tail, fragment, *, start=0):
     if not tail.near_bottom and not _consecutive(tail.last[0], first[0]):
         return False
     for index, row in enumerate(fragment.rows):
-        if index < start or index in fragment.repeated or not any(row) or _labels(row) == labels:
+        if index < start or index in fragment.repeated or not any(row):
+            continue
+        if _labels(row) == labels:
+            if tail.hierarchy:
+                return False  # A flat row cannot prove repetition of multiple tiers.
             continue
         # A row of labels or a change in a typed column is ambiguous, even
         # when the grids line up. Require two comparable values per row.
@@ -397,6 +459,13 @@ class TableReader:
         self.warnings = {}
         self._page_warnings = set()
         self.repeated_headers = repeated_headers
+        self._ambiguous_echoes = set()
+
+    def _record_repeat(self, labels):
+        if self.repeated_headers is not None:
+            key = frozenset(labels)
+            if key not in self._ambiguous_echoes:
+                self.repeated_headers.add(key)
 
     def report(self, total):
         for code, group in self.warnings.items():
@@ -459,16 +528,15 @@ class TableReader:
             merged = _merged_header(physical, rows)
             edges = merged[2] if merged else _edges(physical)
             aligned = not index and previous and _aligned(previous, edges, page, table, self.layout.suppressed)
-            hierarchy = merged[0] if merged else None
-            if not hierarchy and aligned and previous.multilevel:
-                hierarchy = previous.header
+            shape = merged[3] if merged else ()
+            hierarchy = shape or (previous.hierarchy if aligned else ())
             start = merged[1] + 1 if merged else 0
             detail = _detail_grid(physical, rows, start, edges, hierarchy)
             if (merged == () or (detail is None and hierarchy and (merged or not fragment.header_labels()))):
                 self._reject_header(fragment, number)
                 continue
             if merged:
-                fragment.header, fragment.header_index, edges = merged
+                fragment.header, fragment.header_index = merged[:2]
                 fragment.multilevel = True
                 self._warn("pdf_multilevel_header", number)
             if detail is None:
@@ -482,16 +550,29 @@ class TableReader:
             if index == 0 and previous:
                 labels, prior = _labels(fragment.header), _labels(previous.header)
                 starts_with_header = fragment.multilevel or leading is fragment.header
-                repeated = bool(prior and labels == prior and starts_with_header)
-                leaf_only = (previous.multilevel and not fragment.multilevel and prior and starts_with_header
-                             and _leaf_match(labels, prior))
+                leaf_only = (previous.hierarchy and not fragment.multilevel and prior and starts_with_header
+                             and _leaf_match(labels, _physical_leaves(previous.hierarchy, len(prior))))
+                changed = (starts_with_header and not leaf_only
+                           and _header_changed(previous, fragment, shape, labels, prior))
+                repeated = bool(prior and labels == prior and starts_with_header and not changed)
                 candidate = next((row for _, row in fragment.records()), []) if repeated else leading
-                split = (aligned and not leaf_only and previous.near_bottom and (repeated or not fragment.multilevel)
+                split = (aligned and not changed and not leaf_only and previous.near_bottom
+                         and (repeated or not fragment.multilevel)
                          and _split_row(previous.last, candidate))
                 if split:
                     self._warn("pdf_split_row", number)
                 if len(leading) != previous.width:
+                    fragment.changed_header = True
                     self._warn("pdf_table_width", number)
+                elif changed:
+                    fragment.changed_header = True
+                    self._warn("pdf_header_changed", number)
+                    if self.repeated_headers is not None and frozenset(labels) == frozenset(prior):
+                        # Model rows do not carry the physical header structure.
+                        # Withdraw even earlier proof if two structures share one key.
+                        key = frozenset(labels)
+                        self._ambiguous_echoes.add(key)
+                        self.repeated_headers.discard(key)
                 elif split and not repeated:
                     # Neither turn a fragment into a header nor stitch two rows.
                     # A later explicit header can independently anchor complete rows.
@@ -508,7 +589,7 @@ class TableReader:
                     if aligned:
                         fragment.continued = True
                         fragment.header_page = previous.header_page
-                        fragment.multilevel |= previous.multilevel
+                        fragment.multilevel = bool(previous.hierarchy)
                 elif leaf_only:
                     # Unqualified leaf names can occur in a different table.
                     # Demand a unique full match, geometry, sequence and types.
@@ -538,19 +619,23 @@ class TableReader:
                         fragment.header, fragment.header_index = previous.header, -1
                         fragment.continued = True
                         fragment.header_page = previous.header_page
-                        fragment.multilevel = previous.multilevel
+                        fragment.multilevel = bool(previous.hierarchy)
                 else:
                     self._warn("pdf_table_uncertain", number)
+                if fragment.continued:
+                    fragment.changed_header = previous.changed_header
+                    shape = previous.hierarchy
                 if (self.repeated_headers is not None and fragment.continued
                         and (merged or any(_labels(row) == prior for row in rows))):
-                    self.repeated_headers.add(frozenset(prior))
+                    self._record_repeat(prior)
             if fragment.repeated:
                 if not fragment.multilevel:
                     self._reject_header(fragment, number)
                     continue
                 self._warn("pdf_header_inherited", number)
-                if self.repeated_headers is not None:
-                    self.repeated_headers.add(frozenset(_labels(fragment.header)))
+                self._record_repeat(_labels(fragment.header))
+            if shape:
+                fragment.leaves = _physical_leaves(shape, len(fragment.header))
             if spans:
                 if _inherit_groups(fragment, spans):
                     self._warn("pdf_rowspan_uncertain", number)
@@ -570,5 +655,5 @@ class TableReader:
                                                 for c in page.chars if id(c) not in self.layout.suppressed)
                 self.tail = _Tail(len(leading), header, fragment.header_page, edges, last,
                                    bool(edges) and bottom >= page.height * 0.70, clear, self.layout.dense,
-                                   fragment.multilevel)
+                                   shape, fragment.changed_header)
         return fragments

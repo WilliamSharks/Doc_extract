@@ -1,6 +1,7 @@
 """Golden values for generated Office documents. No model or network is used."""
 from contextlib import closing
-from io import BytesIO
+import csv
+from io import BytesIO, StringIO
 import os
 from pathlib import Path
 import tempfile
@@ -81,6 +82,45 @@ class OfficeGoldenTests(unittest.TestCase):
         self.main = load_test_app()
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=TEST_ROOT)))
         self.enterContext(patch.dict(os.environ, {"HISTORY_FILE_DIR": str(self.root / "history")}))
+
+    def test_office_reference_examples_preserve_labels_and_exclude_notes(self):
+        from backend.learning.service import extract_source_text, extract_target_table
+        from tests.test_excel_formats import EXPECTED_ROWS, formatted_workbook
+        from tests.test_word_notes import LEDGER_ROWS, noted_ledger
+
+        path = self.root / "格式与脚注.docx"
+        path.write_bytes(noted_ledger())
+        self.assertEqual(extract_source_text(path), "ID | Amount\nW001 | 12.50\nW002 | 0")
+        self.assertEqual(extract_target_table(path)["rows"], LEDGER_ROWS)
+        path = self.root / "结算.xlsx"
+        path.write_bytes(formatted_workbook())
+        sample = extract_source_text(path)
+        text = extract_all_text(str(path))
+        self.assertTrue(text.startswith("【工作表】结算\n【表格内容（CSV）】"))
+        # Raw text keeps the physical blanks below the two merged anchors.
+        physical = [list(row.values()) for row in EXPECTED_ROWS]
+        physical[1][:2] = ["", ""]
+        self.assertEqual(list(csv.reader(StringIO(text.split("\n", 2)[2])))[-3:], physical)
+        for row in physical:
+            self.assertIn(" | ".join(row), sample)
+
+    def test_literal_excel_identifiers_survive_csv_and_sample_readers(self):
+        from backend.learning.service import extract_target_table
+        from openpyxl import Workbook
+
+        path = self.root / "样本编号.xlsx"
+        with closing(Workbook()) as book:
+            book.active.append(["Code", "Rate", "Area"])
+            book.active.append(["0001", 0.125, "NA"])
+            book.active.append(["0002", 0, "东,西"])
+            for cell in book.active["B"][1:]:
+                cell.number_format = "0.00%"
+            book.save(path)
+        raw = extract_all_text(str(path)).split("\n", 2)[2]
+        expected = [{"Code": "0001", "Rate": "12.50%", "Area": "NA"},
+                    {"Code": "0002", "Rate": "0.00%", "Area": "东,西"}]
+        self.assertEqual(list(csv.DictReader(StringIO(raw))), expected)
+        self.assertEqual(extract_target_table(path)["rows"], expected)
 
     def test_word_final_view_nested_fields_and_parent_cell_anchors(self):
         path = self.root / "样例采购单.docx"

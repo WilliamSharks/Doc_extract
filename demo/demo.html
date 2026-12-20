@@ -217,6 +217,17 @@
       display: inline-flex;
     }
 
+    /* Long provider names must not force the other toolbar actions off screen. */
+    .model-select-wrap {
+      min-width: 0;
+      max-width: 100%;
+    }
+
+    .model-select-wrap select {
+      min-width: 0;
+      text-overflow: ellipsis;
+    }
+
     .language-picker label,
     .model-select-wrap label {
       font-size: 13px;
@@ -2766,6 +2777,54 @@
         margin-top: 2px;
       }
     }
+
+    /* Use the user's contrast palette. Borders and line styles still convey
+       selection and review state when the browser suppresses shadows. */
+    @media (forced-colors: active) {
+      :focus-visible {
+        outline: 3px solid Highlight !important;
+        outline-offset: 2px !important;
+      }
+      :is([contenteditable="true"], [contenteditable="plaintext-only"], #llmGatewayPage):focus-visible {
+        outline-offset: -3px !important;
+      }
+      .language-picker:focus-within { outline: none; }
+      .llm-simple-card, [role="dialog"][aria-modal="false"] {
+        background: Canvas;
+        color: CanvasText;
+        border: 2px solid CanvasText;
+      }
+      button, .btn, [role="button"] {
+        background: ButtonFace !important;
+        color: ButtonText !important;
+        border: 1px solid ButtonText !important;
+        transition: none !important;
+      }
+      button:is(.active, [aria-pressed="true"]), .btn.primary, .llm-gateway-btn.primary {
+        border-width: 2px !important;
+        text-decoration: underline;
+        text-underline-offset: 0.15em;
+      }
+      button:disabled, [role="button"][aria-disabled="true"] {
+        color: GrayText !important;
+        border-color: GrayText !important;
+        border-style: dashed !important;
+        opacity: 1 !important;
+      }
+      .llm-gateway-badge, .progress-status, .mapping-tag, .a23-review-state, .trace-quality,
+      .llm-gateway-status:not(:empty), [role="alert"]:not(:empty) {
+        border: 1px solid CanvasText;
+        background: Canvas !important;
+        color: CanvasText !important;
+      }
+      #docEditor [data-qmark="pending"], #resultPageGrid [data-edited="1"],
+      #duplicateGroupGrid [data-different], #revisionDiffGrid .diff-change > div:nth-child(2) {
+        border-inline-start: 3px dashed CanvasText !important;
+      }
+      #docEditor [data-qmark="reviewed"], #revisionDiffGrid .diff-change > div:last-child {
+        border-inline-start: 3px double CanvasText !important;
+      }
+    }
   </style>
 
 </head>
@@ -3361,7 +3420,7 @@
                       <span id="duplicateGroupMemberRange"></span>
                       <button type="button" class="btn" id="duplicateGroupMemberNext" data-zh="下一页成员">Next members</button>
                     </div>
-                    <p data-zh="以本组第一行为对照。橙色标出显示值不同的单元格。">The first row is the reference. Orange cells show differences in the displayed values.</p>
+                    <p data-zh="以本组第一行为对照。不同的值用橙色标出，高对比度模式下用虚线标出。">The first row is the reference. Differences appear in orange or with a dashed edge in high contrast mode.</p>
                     <p id="duplicateGroupLimit" class="hidden" data-zh="部分字段或值已截断或遮蔽，请核对原始文件后再决定。">Some fields or values are truncated or masked. Check the source files before deciding.</p>
                     <div id="duplicateGroupScroll" tabindex="0">
                       <div id="duplicateGroupGrid" role="table" aria-label="Rows in this duplicate group" data-zh-aria-label="本组重复行对比"></div>
@@ -3453,7 +3512,7 @@
               <div id="resultPageScroll" tabindex="0">
                 <div id="resultPageGrid" aria-describedby="resultPageChanges" role="table" aria-label="Current page" data-zh-aria-label="当前页数据"></div>
               </div>
-              <p data-zh="橙色标记未保存的单元格。导出和模板填充使用全部已保存结果。增删行列、AI 编辑和原文定位需加载完整结果。">Orange marks unsaved cells. Exports and templates use all saved results. Load full results for structural or AI edits and source lookup.</p>
+              <p data-zh="未保存的单元格用橙色标记，高对比度模式下用虚线标记。导出和模板填充使用全部已保存结果。增删行列、AI 编辑和原文定位需加载完整结果。">Unsaved cells appear in orange or with a dashed edge in high contrast mode. Exports and templates use all saved results. Load full results for structural or AI edits and source lookup.</p>
             </section>
 
             <details id="businessPanel" class="quality-box">
@@ -3536,7 +3595,7 @@
                 <button type="button" class="btn" id="qualityPrevious" data-zh="上一页">Previous</button>
                 <button type="button" class="btn" id="qualityNext" data-zh="下一页">Next</button>
               </div>
-              <p data-zh="橙框表示待复核，绿框表示已确认。修改提取值或确认后，请保存修订。筛选不会删除其他行。">Orange outlines need review. Green outlines are confirmed. Save revisions after editing values or confirming rows. Filters keep all other rows intact.</p>
+              <p data-zh="橙框表示待复核，绿框表示已确认。高对比度模式下分别使用虚线和双线。修改提取值或确认后，请保存修订。筛选不会删除其他行。">Orange outlines need review. Green outlines are confirmed. High contrast mode uses a dashed edge for pending items and a double line for confirmed items. Save revisions after editing values or confirming rows. Filters keep all other rows intact.</p>
             </section>
 
             <section id="revisionPanel" class="quality-box hidden" aria-label="Saved revisions" data-zh-aria-label="已保存的修订">
@@ -16425,6 +16484,12 @@
             "Word revisions detected. Inserted text was included and deleted text excluded. Review the resulting text.");
         case "word_comments":
           return ui.choose("已排除 Word 批注及其作者信息。", "Word comments and their authors were excluded.");
+        case "word_notes":
+          return ui.choose("检测到 Word 脚注或尾注。正文已排除注释和可确认的引用标记，请对照原件核对。",
+            "Word footnotes or endnotes detected. Notes and recognizable reference marks were excluded. Check the original document.");
+        case "word_repeated_header":
+          return ui.choose("已跳过 Word 表格中标记明确且内容一致的重复表头。原文预览保留原始行。",
+            "Matching repeated Word header rows were skipped. The source preview retains the original rows.");
         case "word_depth":
           return ui.choose("已跳过超过 8 层的嵌套表格，请减少嵌套层级后重新上传。",
             "Tables nested beyond 8 levels were skipped. Flatten the tables and upload again.");
@@ -16446,6 +16511,7 @@
         case "pdf_table_caption":
         case "pdf_multilevel_header":
         case "pdf_header_uncertain":
+        case "pdf_header_changed":
         case "pdf_header_inherited":
         case "pdf_rowspan":
         case "pdf_rowspan_uncertain":
@@ -16463,6 +16529,8 @@
               "Multi-level headers were combined. Check the parent and child labels."],
             pdf_header_uncertain: ["多级表头的合并范围或列名不明确，已保留原网格。请对照原表核对字段与首行数据。",
               "The merged header boundaries or column names are unclear. The original grid was kept. Check the fields and first data row."],
+            pdf_header_changed: ["表头层级、分组范围或列名与上一页不同，已分表读取。请核对列名和对应数据。",
+              "Header levels, groups or column names changed from the previous page. The tables were read separately. Check the fields and their values."],
             pdf_header_inherited: ["已沿用多级表头，重复表头未计入明细。请核对续表的列名。",
               "Multi-level headers were carried forward. Repeated labels were excluded from the data. Check the column names."],
             pdf_rowspan: ["已在纵向合并范围内沿用分组文字。请核对各行所属分组。",

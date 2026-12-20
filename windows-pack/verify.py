@@ -45,6 +45,7 @@ LOCAL_TEST_SCRIPTS = {'browser_smoke.py', 'browser_flow.js', 'browser_revisions.
                       'browser_ime.js', 'browser_dpi.js',
                       'test_pdf_captions.py', 'test_pdf_headers.py', 'test_pdf_spans.py',
                       'test_batch_soak.py', 'test_office_golden.py',
+                      'test_excel_formats.py', 'test_word_notes.py',
                       'test_pdf_golden.py', 'test_pdf_margins.py', 'test_pdf_columns.py'}
 # Public, blank deployment settings only. Compatibility aliases and parser tuning
 # knobs are not template entries. Some have different semantics when set to "".

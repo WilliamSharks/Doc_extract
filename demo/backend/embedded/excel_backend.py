@@ -56,11 +56,14 @@ def excel__read_file_for_langchain(file_path: str) -> str:
                 chunks = []
                 for ws in excel_layout.selected_sheets(wb)[:3]:
                     excel_layout.inspect_sheet(ws, include_merges=False)
+                    ws.reset_dimensions()  # Avoid padding sparse rows to an inflated worksheet width.
                     rows = []
-                    for idx, row in enumerate(ws.iter_rows(values_only=True)):
-                        if idx >= 80:
-                            break
-                        vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
+                    for row in ws.iter_rows(max_row=80):
+                        # Keep the column positions below merged anchors and
+                        # around uncached formulas. Only trim empty row tails.
+                        vals = [excel__source_text(excel_layout.source_value(cell)) for cell in row]
+                        while vals and not vals[-1]:
+                            vals.pop()
                         if vals:
                             rows.append(' | '.join(vals))
                     if rows:
@@ -227,13 +230,13 @@ def excel__build_xlsx_trace_source(file_path: str, source_filename: str) -> exce
             max_cols = excel__trace_effective_limit(ws.max_column or 16384, excel_TRACE_XLSX_MAX_COLS)
             header_by_col: excel_Dict[int, str] = {}
             for probe in ws.iter_rows(min_row=1, max_row=min(max_rows, 12), max_col=max_cols):
-                values = ['' if c.value is None else str(c.value).strip() for c in probe]
+                values = [excel__source_text(excel_layout.source_value(c)) for c in probe]
                 non_empty = [v for v in values if v]
                 if len(non_empty) >= 2:
                     header_by_col = {idx + 1: value for idx, value in enumerate(values) if value}
                     break
             for row_index, row in enumerate(ws.iter_rows(min_row=1, max_row=max_rows, max_col=max_cols), 1):
-                row_values = ['' if cell.value is None else str(cell.value) for cell in row]
+                row_values = ['' if cell.value is None else str(excel_layout.source_value(cell)) for cell in row]
                 row_non_empty = [excel_text.strip() for excel_text in row_values if str(excel_text).strip()]
                 row_has_value = bool(row_non_empty)
                 if not row_has_value:
@@ -1394,20 +1397,43 @@ def excel_classify_template_headers_by_ai(template_headers: excel_List[str], eng
         pass
     return (headers[:], {h: h for h in headers})
 
+class _NumericText(str):
+    """An Excel number with display text is still numeric for header detection."""
+    __slots__ = ()
+
+
 def excel__sheet_row_values(ws) -> excel_List[excel_Tuple[excel_Any, ...]]:
-    return list(ws.iter_rows(values_only=True))
+    def header_value(cell):
+        shown = excel_layout.source_value(cell)
+        if shown is not None and cell.data_type == 'd':
+            return _NumericText(str(shown))
+        if isinstance(shown, str) and not isinstance(cell.value, str):
+            return _NumericText(shown)
+        return shown
+
+    # Keep the numeric marker only for header candidates and their following
+    # row. Never retain ReadOnlyCell objects or worksheets in the row cache.
+    rows = []
+    for index, cells in enumerate(ws.iter_rows()):
+        probe = excel_EXCEL_HEADER_SCAN_LIMIT <= 0 or index <= excel_EXCEL_HEADER_SCAN_LIMIT
+        rows.append(tuple(map(header_value if probe else excel_layout.source_value, cells)))
+    return rows
 
 def excel__pick_best_header_index(raw_rows: excel_List[excel_Tuple[excel_Any, ...]]):
     if not raw_rows:
         return None
 
     def _is_numeric_like(text: str) -> bool:
-        return bool(excel_re.fullmatch('[0-9.\\-/%]+', str(text or '').strip()))
+        return isinstance(text, _NumericText) or bool(excel_re.fullmatch('[0-9.\\-/%]+', text))
+
+    def scan(row):
+        return [x if isinstance(x, _NumericText) else excel__source_text(x) for x in row]
+
     best_header_idx = None
     best_score = -10 ** 9
     scan_limit = excel__effective_scan_limit(len(raw_rows), excel_EXCEL_HEADER_SCAN_LIMIT)
     for idx in range(scan_limit):
-        row = [str(x).strip() if x is not None else '' for x in raw_rows[idx]]
+        row = scan(raw_rows[idx])
         non_empty_cells = [x for x in row if x]
         non_empty = len(non_empty_cells)
         if non_empty < 2:
@@ -1424,7 +1450,7 @@ def excel__pick_best_header_index(raw_rows: excel_List[excel_Tuple[excel_Any, ..
             score -= 20
         next_row = raw_rows[idx + 1] if idx + 1 < len(raw_rows) else None
         if next_row:
-            next_cells = [str(x).strip() if x is not None else '' for x in next_row]
+            next_cells = scan(next_row)
             next_non_empty = [x for x in next_cells if x]
             next_numeric = sum((1 for x in next_non_empty if _is_numeric_like(x)))
             if next_numeric >= max(1, len(next_non_empty) // 2):
@@ -1486,7 +1512,7 @@ def excel__source_headers(rows, spans):
             if left >= len(parents) or not parents[left]:
                 continue
             labels = rows[top + 1][left:right]
-            if sum(isinstance(value, str) and bool(value.strip()) for value in labels) < 2:
+            if sum(type(value) is str and bool(value.strip()) for value in labels) < 2:
                 continue
             grouped = True
             for col in range(left, min(right, len(children))):
@@ -2379,7 +2405,12 @@ def _write_template_records(ws, records, engine_name, mapping=None):
         filled = _fill_form(names, cells, rows)
     else:
         if sheet_uses_formulas(ws):
-            restore_measures(rows, headers)
+            percent_headers = {
+                header for header in headers
+                if (cell := ws._cells.get((info['row_index'] + 1, columns_by_header[header]))) is not None
+                and excel_layout.percent_format(cell.number_format)
+            }
+            restore_measures(rows, headers, percent_headers=percent_headers)
         filled = excel_fill_rows_into_template_by_ai_mapping(
             ws, rows, headers, info['row_index'], engine_name, column_indices=[columns_by_header[h] for h in headers])
     if not filled.get('header_hits') and not filled.get('placeholder_hits'):

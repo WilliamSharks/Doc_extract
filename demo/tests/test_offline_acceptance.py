@@ -603,6 +603,65 @@ class OfflineAcceptanceTests(unittest.TestCase):
                                      [(1, 3), (1, 3), (2, 2), (2, 3), (3, 3), (3, 4)]])
         self.assertEqual(self.api(f"/export/json?task_id={task}"), {"columns": FIELDS, "rows": EXPECTED})
 
+    def test_changed_pdf_headers_and_subtotals_are_independent_over_http(self):
+        from tests.test_pdf_spans import changed_pdf, CHANGED_FIELDS, CHANGED_ROWS, FIELDS, RENAMED
+
+        rows = [{key: row.get(key, "") for key in CHANGED_FIELDS} for row in CHANGED_ROWS]
+        self.api("/llm/config/save", json={"provider": "lmstudio", "model": "fixture",
+                                           "base_url": "http://127.0.0.1:1234/v1"})
+        with patch.object(self, "model", return_value=self.model_response(rows)) as model:
+            batch = self.api("/llm/parse/batch", files={"files": ("层级变化.pdf", changed_pdf())})
+            task = batch["tasks"][0]["task_id"]
+            url = f"/task/{task}/result"
+            result = self.settle(url)
+        self.assertEqual(result["status"], "parsed")
+        model.assert_called_once()
+        prompt = json.loads(model.call_args.args[0].content)["messages"][-1]["content"]
+        self.assertEqual(prompt.count(" | ".join(FIELDS)), 2)
+        self.assertEqual(prompt.count(" | ".join(RENAMED)), 1)
+        self.assertNotIn("Level 2 Summary | 24 | 7 | East", prompt)
+        page = self.api(url + "/page?offset=3&limit=2&version=0")
+        notices = {"pdf_multilevel_header": [1], "pdf_header_changed": [2, 3], "pdf_rowspan_uncertain": [2]}
+        for response in (result, page):
+            self.assertCountEqual(response["reading_notices"], [
+                dict(code=code, pages=pages, count=len(pages), total=3) for code, pages in notices.items()])
+        self.assertEqual(page["rows"], rows[3:])
+        self.assertEqual(self.api(f"/export/json?task_id={task}"), {"columns": CHANGED_FIELDS, "rows": rows})
+
+    def test_office_formats_and_word_annotations_through_batch_and_download(self):
+        from tests.test_excel_formats import formatted_workbook, formatted_template, EXPECTED_ROWS, EXPECTED_COLUMNS
+        from tests.test_word_notes import noted_ledger, LEDGER_ROWS
+
+        self.api("/llm/config/save", json={"provider": "lmstudio", "model": "fixture",
+                                           "base_url": "http://127.0.0.1:1234/v1"})
+        files = [("files", ("带脚注.docx", noted_ledger())), ("files", ("结算.xlsx", formatted_workbook()))]
+        with patch.object(self, "model", return_value=self.model_response(LEDGER_ROWS)) as model:
+            batch = self.api("/llm/parse/batch", files=files)
+            settled = self.settle("/batches/" + batch["batch_id"])
+        self.assertEqual([t["status"] for t in settled["tasks"]], ["parsed", "parsed"])
+        word, excel = [t["task_id"] for t in settled["tasks"]]
+        model.assert_called_once()
+        prompt = json.loads(model.call_args.args[0].content)["messages"][-1]["content"]
+        self.assertEqual(prompt.count("ID | Amount"), 1)
+        self.assertIn("W001 | 12.50\nW002 | 0", prompt)
+        self.assertNotIn("private-", prompt)
+        page = self.api(f"/task/{word}/result/page?offset=1&limit=1&version=0")
+        self.assertEqual(page["rows"], LEDGER_ROWS[1:])
+        self.assertCountEqual(page["reading_notices"], [
+            dict(code=c) for c in ("word_comments", "word_notes", "word_repeated_header")])
+        self.assertEqual(self.api(f"/export/json?task_id={word}")["rows"], LEDGER_ROWS)
+        self.assertEqual(self.api(f"/export/json?task_id={excel}"),
+                         {"columns": EXPECTED_COLUMNS, "rows": EXPECTED_ROWS})
+        output = self.api("/autofill", data={"task_id": excel},
+                          files={"template_file": (EXCEL_TEMPLATE, formatted_template())})
+        path = self.downloaded_file(output, EXCEL_TEMPLATE)
+        book = load_workbook(BytesIO(path.read_bytes()))
+        try:
+            self.assertEqual(list(book.active.values)[1:], [
+                tuple(row[k] or None for k in EXPECTED_COLUMNS) for row in EXPECTED_ROWS])
+        finally:
+            book.close()
+
     def test_generated_files_end_to_end(self):
         pdf, word, excel = self.mixed_batch()
         self.check_budget()

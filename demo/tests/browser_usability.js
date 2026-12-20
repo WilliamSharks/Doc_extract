@@ -3,8 +3,9 @@ async function usabilityFlow(bytes) {
   const cell = coord => $('[data-page-cell="' + coord + '"]');
   async function resize(name) {
     root.dataset.viewport = name;
-    await until("resize-" + name, () => name === "narrow" ?
-      innerWidth === 390 && innerHeight === 844 : innerWidth === 1024 && innerHeight === 768);
+    const [width, height, ratio] = {narrow:[390,844,1], desktop:[1024,768,1], forced200:[683,384,2]}[name];
+    await until("resize-" + name, () => innerWidth === width && innerHeight === height &&
+      devicePixelRatio === ratio && (name !== "forced200" || matchMedia("(forced-colors: active)").matches));
     await new Promise(resolve => requestAnimationFrame(resolve));
   }
   function bounds(label, ...nodes) {
@@ -80,6 +81,21 @@ async function usabilityFlow(bytes) {
   await press("Tab", "amount");
   focused("0:Amount");
   editCell("0:Amount", "128.75");
+  await resize("forced200");
+  bounds("high-contrast", $("#previewPanel"), $("#resultPagePanel"), $("#resultPageScroll"));
+  for (const id of ["Next", "Review", "Export", "Save"]) accessible($("#resultPage" + id), id);
+  const edited = cell("0:Amount");
+  accessible(edited, "edited-amount");
+  check(getComputedStyle(edited).borderInlineStartStyle === "dashed", "high-contrast-edit");
+  await press("Shift+Tab", "high-contrast-id");
+  focused("0:ID");
+  await press("Tab", "high-contrast-amount");
+  focused("0:Amount");
+  const ring = getComputedStyle(edited);
+  check(edited.matches(":focus-visible") && ring.outlineStyle === "solid" &&
+    parseFloat(ring.outlineWidth) >= 3 && parseFloat(ring.outlineOffset) <= -3 &&
+    ring.outlineColor !== ring.backgroundColor, "high-contrast-cell-outline");
+  await resize("desktop");
   await press("Enter", "next-row");
   focused("1:Amount");
   check(cell("0:Amount").textContent === "128.75", "no-newline");

@@ -261,13 +261,23 @@ def align_rows(rows, headers):
 _MEASURES = {"数量", "单价", "金额", "总金额", "合计", "小计", "数值", "收入", "成本", "利润", "人口"}
 
 
-def restore_measures(rows, headers):
-    """Excel SUM ignores text. Restore plain numbers only in known measure columns."""
-    measures = [header for header in headers if (meaning := _meaning(header)) and meaning[-1] in _MEASURES]
+def restore_measures(rows, headers, *, percent_headers=()):
+    """Restore safe formula inputs, leaving identifiers and ambiguous formats as text."""
+    measures = {header for header in headers if (meaning := _meaning(header)) and meaning[-1] in _MEASURES}
+    candidates = measures.union(percent_headers)
     for row in rows:
-        for header in measures:
+        for header in candidates:
             value = row.get(header)
-            if (isinstance(value, str) and len(value) <= 17
-                    and re.fullmatch(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?", value)
-                    and len(value.lstrip("-").replace(".", "")) <= 15):
-                row[header] = float(value) if "." in value else int(value)
+            if not isinstance(value, str) or len(value) > 22:
+                continue
+            percent = value.endswith("%") and header in percent_headers
+            if not percent and header not in measures:
+                continue
+            text = value[:-1] if percent else value
+            if not re.fullmatch(r"-?(?:0|[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+)(?:\.[0-9]+)?", text):
+                continue
+            text = text.replace(",", "")
+            if len(text.lstrip("-").replace(".", "")) <= 15:
+                # Scale exactly once before binary conversion. The template's
+                # percent format displays 0.125 as 12.50% and SUM sees 0.125.
+                row[header] = float(text + "e-2") if percent else (float(text) if "." in text else int(text))
