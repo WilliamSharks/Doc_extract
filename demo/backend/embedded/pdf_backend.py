@@ -97,8 +97,10 @@ def pdf__page_content(page, page_idx: int, total_pages: int, *, failures=None, r
     parts = []
     reader = reader or TableReader()
     tables = reader.read(page, page_idx, failures)
-    with body_page(page, reader.suppressed) as body:
-        text = pdf__page_text(body, failures=failures).strip()
+    text = reader.layout.ordered_text
+    if not text:
+        with body_page(page, reader.layout.suppressed) as body:
+            text = pdf__page_text(body, failures=failures).strip()
     # Deduplicate only the structured block. A matching text line can be
     # a genuine heading outside the table.
     if text:
@@ -106,7 +108,8 @@ def pdf__page_content(page, page_idx: int, total_pages: int, *, failures=None, r
     for table_idx, table in enumerate(tables, start=1):
         lines = table.model_lines()
         if lines:
-            parts.append(f'--- [第 {page_idx} 页 结构化表格] [表格 {table_idx}] ---')
+            kind = '旋转页原始网格，行列方向待核对，请勿猜测表头' if table.rotated else '结构化表格'
+            parts.append(f'--- [第 {page_idx} 页 {kind}] [表格 {table_idx}] ---')
             parts.extend(lines)
             parts.append('---')
     if not parts:

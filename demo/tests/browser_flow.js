@@ -123,6 +123,7 @@
       visible($("#languageSelect")) && !document.body.classList.contains("llm-gateway-active"));
     check(sessionStorage.getItem(key) !== "failed", "previous-page");
     switch ("__CASE__") {
+      case "usability": return usabilityFlow(bytes);
       case "quality": return qualityFlow();
       case "duplicates": return duplicatesFlow(bytes);
       case "template": return templateFlow(bytes);

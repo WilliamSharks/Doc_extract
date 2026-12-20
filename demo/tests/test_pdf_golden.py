@@ -50,7 +50,7 @@ def grid(rows):
     return "\n".join(commands).encode("ascii")
 
 
-def pdf_bytes(*pages):
+def pdf_bytes(*pages, rotations=None, extra_fonts=b""):
     """Assemble a PDF with built-in Courier and a tiny synthetic raster."""
     refs = b" ".join(b"%d 0 R" % (5 + 2 * i) for i in range(len(pages)))
     objects = [
@@ -60,10 +60,11 @@ def pdf_bytes(*pages):
         b"<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray "
         b"/BitsPerComponent 8 /Length 4 >>\nstream\n\xff\xe0\xe0\xff\nendstream",
     ]
-    for content in pages:
+    for number, content in enumerate(pages, 1):
+        rotate = b"/Rotate %d " % rotations[number] if rotations and number in rotations else b""
         objects.append(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 480 320] "
-                       b"/Resources << /Font << /F1 3 0 R >> /XObject << /Im1 4 0 R >> >> "
-                       b"/Contents %d 0 R >>" % (len(objects) + 2))
+                       b"%s/Resources << /Font << /F1 3 0 R %s>> /XObject << /Im1 4 0 R >> >> "
+                       b"/Contents %d 0 R >>" % (rotate, extra_fonts, len(objects) + 2))
         objects.append(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content))
     data = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
     offsets = []

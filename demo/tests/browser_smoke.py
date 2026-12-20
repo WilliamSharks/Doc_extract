@@ -30,7 +30,7 @@ def browser_path():
     raise SystemExit('No Windows Edge or Chrome found. This optional smoke requires an existing browser.')
 
 
-def run_browser(binary, root, origin, downloads):
+def run_browser(binary, root, origin, downloads, case):
     prefs = root / 'profile' / 'Default' / 'Preferences'
     prefs.parent.mkdir(parents=True)
     settings = {'default_directory': str(downloads), 'prompt_for_download': False, 'directory_upgrade': True}
@@ -47,26 +47,33 @@ def run_browser(binary, root, origin, downloads):
         command = [binary, '--headless=new', f'--user-data-dir={root / "profile"}', '--no-first-run',
                    '--no-default-browser-check', '--disable-background-networking', '--disable-extensions',
                    '--disable-sync', '--disable-component-update', '--disable-breakpad', '--disable-crash-reporter',
-                   '--window-size=1600,1100', '--disable-crashpad-for-testing',
+                   '--disable-crashpad-for-testing',
                    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
-                   f'--proxy-server=http://127.0.0.1:{sink.getsockname()[1]}', '--proxy-bypass-list=<-loopback>;' + origin,
-                   '--dump-dom', '--timeout=10000', '--virtual-time-budget=60000', origin + '/']
-        result = subprocess.run(command, cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True,
-                                timeout=22, creationflags=subprocess.CREATE_NO_WINDOW)
-    marker = re.search(rb'<html\b[^>]*\bdata-smoke="(\w+)"', result.stdout[:1024])
-    if result.stdout.strip() == b'<html><head></head><body></body></html>':
-        return False
+                   f'--proxy-server=http://127.0.0.1:{sink.getsockname()[1]}', '--proxy-bypass-list=<-loopback>;' + origin]
+        if case == 'usability':
+            from tests.browser_keys import run_with_keys
+            html = run_with_keys(command + ['--window-size=1024,768'], root, env, origin)
+        else:
+            command.extend(['--window-size=1600,1100', '--dump-dom', '--timeout=10000',
+                            '--virtual-time-budget=60000', origin + '/'])
+            result = subprocess.run(command, cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                                    timeout=22, creationflags=subprocess.CREATE_NO_WINDOW)
+            html = result.stdout
+            if html.strip() == b'<html><head></head><body></body></html>':
+                return False
+            if result.returncode:
+                raise RuntimeError(f'Browser smoke exited with code {result.returncode}')
+    marker = re.search(rb'<html\b[^>]*\bdata-smoke="(\w+)"', html[:1024])
     if not marker or marker[1] != b'ready':
         status = marker[1].decode() if marker else 'no instrumented DOM'
-        detail = re.findall(rb'data-(?:step|failure)="[a-zA-Z0-9-]+"', result.stdout[:1024])
+        detail = re.findall(rb'data-(?:step|failure)="[a-zA-Z0-9-]+"', html[:1024])
         raise RuntimeError(f'Browser smoke failed ({status}, {detail})')
-    result.check_returncode()
     return True
 
 
 SCRIPTS = {'export': '', 'draft': 'browser_revisions.js', 'conflict': 'browser_revisions.js',
            'batch': 'browser_batch.js', 'quality': 'browser_quality.js',
-           'duplicates': 'browser_duplicates.js', 'template': 'browser_template.js'}
+           'duplicates': 'browser_duplicates.js', 'template': 'browser_template.js', 'usability': 'browser_usability.js'}
 
 
 def batch_reader(cancelled, reads):
@@ -115,7 +122,7 @@ def check_requests(case, responses, tasks, reads, protected):
     exact = {'/': loads, '/auth/local-session': loads, '/llm/config/status': loads,
              '/source/sheets': int(single), '/upload': int(single), '/llm/parse': int(single),
              '/llm/parse/batch': int(not single), '/export/excel': int(case == 'export'),
-             '/results/revisions': {'export': 1, 'conflict': 2, 'quality': 1}.get(case, 0),
+             '/results/revisions': {'export': 1, 'conflict': 2, 'quality': 1, 'usability': 1}.get(case, 0),
              '/results/revisions/plan': int(case == 'conflict'), '/task/*/cancel': int(case == 'batch'),
              '/batches/*/retry': 2 if case == 'batch' else 0}
     if case == 'duplicates':
@@ -132,11 +139,17 @@ def check_requests(case, responses, tasks, reads, protected):
     if case == 'batch':
         check_batch(reads)
         return
-    pages = {'conflict': 2, 'quality': 2, 'template': 0, 'duplicates': 0}.get(case, 3)
+    pages = {'conflict': 2, 'quality': 2, 'template': 0, 'duplicates': 0, 'usability': 1}.get(case, 3)
     count = 1 if single else 2
     if (len(tasks) != count or responses['/task/*/result', 200] < loads * count
             or responses['/task/*/result/page', 200] < pages):
         raise RuntimeError(f'{case}: expected repeated reads of the same tasks')
+    if case == 'usability':
+        from backend.database import ParseTask, SessionLocal
+        with SessionLocal() as db:
+            rows = json.loads(db.get(ParseTask, next(iter(tasks))).result_json)['rows']
+            if len(rows) != 305 or [str(row['Amount']) for row in rows[:2]] != ['128.75', '1']:
+                raise RuntimeError('Keyboard edit or cancellation was not preserved in the saved result')
     if case == 'quality':
         from backend.database import ResultRevision, SessionLocal
         with SessionLocal() as db:
@@ -248,7 +261,7 @@ def run_flow(binary, case, root, app):
                     serving.result()
                     raise RuntimeError('Server exited before browser launch')
                 with tempfile.TemporaryDirectory(dir=root) as folder:
-                    if run_browser(binary, Path(folder), f'http://{host}:{port}', downloads):
+                    if run_browser(binary, Path(folder), f'http://{host}:{port}', downloads, case):
                         break
                 if requested:
                     raise RuntimeError('Browser returned an empty DOM after reaching the app')

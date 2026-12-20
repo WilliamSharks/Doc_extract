@@ -777,6 +777,26 @@ test('stale sheet responses do not affect replacements and missing choices never
   assert.ok(!p.field('startBtn').disabled);
 });
 
+test('PDF column order, uncertain columns, rotation and bilingual table notices switch languages with page numbers', async () => {
+  const p = await extractionPage('simple');
+  await p.start('layout');
+  p.poll();
+  const codes = ['pdf_columns', 'pdf_columns_uncertain', 'pdf_rotation', 'pdf_dense_table'];
+  await p.reply('/task/layout/result', {status:'parsed',mode:'rows',columns:['城市'],rows:[{城市:'北京'}],
+    reading_notices:codes.map((code,i) => ({code,total:4,count:1,pages:[i+1]}))});
+  const box = p.field('readingNotice');
+  const en = box.textContent;
+  for (const [i, text] of ['Two text columns', 'Possible two-column layout', 'Rotated page or text',
+    'Possible dense table with Chinese and English'].entries()) assert.ok(en.includes('Pages '+(i+1)+' (1/4) '+text));
+  p.select('languageSelect','zh');
+  for (const [i, text] of ['识别到双栏正文，已按先左栏、后右栏', '疑似双栏排版，分栏边界不明确',
+    '检测到旋转页面或文字', '疑似中英文混排的密集表格'].entries())
+    assert.ok(box.textContent.includes('第 '+(i+1)+' 页（1/4 页）'+text));
+  p.select('languageSelect','en');
+  assert.equal(box.textContent,en);
+  assert.deepEqual([...p.evaluate('currentResults[0].result.columns')],['城市']);
+});
+
 test('reading notices are bilingual, per-file and outside business rows and markup', async () => {
   const p = await extractionPage('simple');
   await p.start('a');
@@ -4114,6 +4134,38 @@ test('server checks page pending issues independently, switch languages and loca
   await p.reply(path,findings([]));
   assert.match(p.field('pageReviewStatus').textContent,/没有符合/);
   assert.ok(p.field('pageReviewNext').disabled);
+});
+
+test('Escape restores an earlier unsaved amount and its review decision without interrupting IME or Shift+Enter', async () => {
+  const p = await serverPreview();
+  await p.reply('/task/one/result', pagedRows());
+  await p.click('resultPageEdit');
+  const grid = p.field('resultPageGrid');
+  assert.match(p.field('resultPageChanges').textContent, /Shift\+Enter.*Esc/);
+  p.select('languageSelect', 'zh');
+  assert.match(p.field('resultPageChanges').textContent, /Tab 切换单元格.*Esc 取消/);
+  typePageValue(p, 1, 'Amount', '123');
+  await p.click('resultPageReview');
+  const path = '/task/one/result/quality';
+  await p.reply(path, findings([finding(1)]));
+  await reviewAction(p, 0, 'toggle');
+  await p.reply(path, findings([], {confirmed:1}));
+  const payload = () => JSON.parse(p.evaluate('JSON.stringify(resultPager.payload()[0])'));
+  const before = payload();
+  assert.deepEqual(before.review_delta.confirmed, [1]);
+  grid.dispatchEvent(new Event('focusin'));
+  typePageValue(p, 1, 'Amount', '456');
+  const key = (key, extra = {}) => grid.dispatchEvent(Object.assign(new Event('keydown', {cancelable:true}), {key}, extra));
+  assert.equal(key('Escape', {isComposing:true}), true);
+  assert.equal(key('Enter', {keyCode:229}), true);
+  assert.equal(key('Enter', {shiftKey:true}), true);
+  assert.equal(key('Tab'), true);
+  assert.deepEqual(payload().review_delta.pending, [1]);
+  assert.equal(grid.textContent, '456');
+  assert.equal(key('Escape'), false);
+  assert.equal(grid.textContent, '123');
+  assert.equal(grid.dataset.edited, '1');
+  assert.deepEqual(payload(), before);
 });
 
 test('page decisions for two files save only absolute review deltas and editing a confirmed row reopens it',async()=>{

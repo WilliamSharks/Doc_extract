@@ -507,6 +507,33 @@ class OfflineAcceptanceTests(unittest.TestCase):
         self.assertEqual(self.api(f"/export/json?task_id={task}"),
                          {"columns": list(EXPECTED[0]), "rows": EXPECTED})
 
+    def test_pdf_layout_order_and_notices_through_model_preview_and_export(self):
+        from tests.test_pdf_columns import LEDGER, LEFT, RIGHT, layout_pdf
+
+        self.api("/llm/config/save", json={"provider": "lmstudio", "model": "fixture",
+                                           "base_url": "http://127.0.0.1:1234/v1"})
+        rows = [dict(zip(LEDGER[0], row, strict=True)) for row in LEDGER[1:]]
+        with patch.object(self, "model", return_value=self.model_response(rows)) as model:
+            batch = self.api("/llm/parse/batch", files={"files": ("双栏与混排.pdf", layout_pdf())})
+            task = batch["tasks"][0]["task_id"]
+            url = f"/task/{task}/result"
+            result = self.settle(url)
+        self.assertEqual(result["status"], "parsed")
+        model.assert_called_once()
+        prompt = json.loads(model.call_args.args[0].content)["messages"][-1]["content"]
+        first = prompt.split("[--- 第 2 页", 1)[0]
+        positions = [first.index(line) for line in LEFT + RIGHT]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("A101 | 西安 | 80", prompt)
+        codes = ["pdf_columns", "pdf_columns_uncertain", "pdf_rotation", "pdf_dense_table"]
+        for code in codes:
+            self.assertNotIn(code, prompt)
+        for response in (result, self.api(url + "/page?offset=1&limit=1&version=0")):
+            self.assertCountEqual(response["reading_notices"], [
+                dict(code=code, total=4, count=1, pages=[i]) for i, code in enumerate(codes, 1)])
+        self.assertEqual(self.api(f"/export/json?task_id={task}"),
+                         {"columns": list(LEDGER[0]), "rows": rows})
+
     def test_generated_files_end_to_end(self):
         pdf, word, excel = self.mixed_batch()
         self.check_budget()

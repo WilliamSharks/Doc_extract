@@ -15,7 +15,7 @@ _BUSINESS = re.compile(
     r"|合计|小计|总计|金额|账号|数量|单价|订单|发票|编号", re.I)
 
 
-def _lines(chars):
+def lines_by_baseline(chars):
     """Group upright visible glyphs by baseline, then separate widely spaced columns."""
     line = []
     for char in sorted(chars, key=lambda c: c["bottom"]):
@@ -38,7 +38,7 @@ def _columns(line):
     return cells
 
 
-def _text(cell):
+def cell_text(cell):
     text = []
     for i, char in enumerate(cell):
         if i and char["x0"] - cell[i - 1]["x1"] > 2:
@@ -48,7 +48,7 @@ def _text(cell):
 
 
 def _key(cell, number, total, width):
-    text = _text(cell)
+    text = cell_text(cell)
     if len(text) > 90:
         return None
     marker = re.fullmatch(r"[-–—]\s*(.+?)\s*[-–—]", text)
@@ -65,9 +65,14 @@ def _key(cell, number, total, width):
     return text
 
 
-def _supported(page):
-    return (hasattr(type(page), "filter") and not page.rotation and 0 < len(page.chars) <= _MAX_CHARS
-            and all(c["upright"] for c in page.chars))
+def inspectable(page):
+    return hasattr(type(page), "filter") and 0 < len(page.chars) <= _MAX_CHARS
+
+
+def tilted(char):
+    # pdfplumber can report upside-down text as upright. Inspect the
+    # horizontal scale in the text matrix in addition to the axis swap.
+    return char["text"].strip() and (not char["upright"] or char.get("matrix", (1,))[0] < 0)
 
 
 def _band(page):
@@ -91,7 +96,7 @@ def _candidates(page, number, total):
         # Include a small inner buffer. Never peel a line off an adjacent
         # paragraph, even if that paragraph straddles the edge of the band.
         edge = [c for c in page.chars if 0 <= distance(c) <= band + 14]
-        lines = list(_lines(edge))
+        lines = list(lines_by_baseline(edge))
         if bottom:
             lines.reverse()
         for i, cells in enumerate(lines):
@@ -123,7 +128,7 @@ def _candidates(page, number, total):
                 yield key, cell
 
 
-def _inside(char, boxes):
+def inside(char, boxes):
     return any(char["x0"] < right and char["x1"] > left and char["top"] < bottom and char["bottom"] > top
                for left, top, right, bottom in boxes)
 
@@ -145,7 +150,7 @@ class Margins:
             if not hasattr(type(page), "filter"):
                 continue
             try:
-                if _supported(page):
+                if inspectable(page) and not page.rotation and not any(map(tilted, page.chars)):
                     keys = {key for key, _ in _candidates(page, pos + 1, self.total)}
                     if keys and _has_body(page):
                         alongside_body.update(keys)
@@ -166,7 +171,7 @@ class Margins:
         if not self.keys:
             return set()
         return {id(c) for key, cell in _candidates(page, number, self.total)
-                if key in self.keys and not any(_inside(char, boxes) for char in cell) for c in cell}
+                if key in self.keys and not any(inside(char, boxes) for char in cell) for c in cell}
 
 
 @contextmanager
@@ -181,35 +186,3 @@ def body_page(page, suppressed):
         return
     with closing(filtered):
         yield filtered
-
-
-def body_layout(page, number, tables, margins):
-    """Return suppressed glyph identities, possible unruled columns, and edge text."""
-    if not _supported(page):
-        return set(), False, "", ""
-    boxes = [table.bbox for table, _ in tables if table is not None]
-    suppressed = margins.suppress(page, number, boxes)
-    if tables:
-        return suppressed, False, "", ""
-    chars = (c for c in page.chars if id(c) not in suppressed)
-    before = after = ""
-    previous = ()
-    aligned = 0
-    borderless = False
-    for cells in _lines(chars):
-        first = cells[0][0]
-        if len(cells) == 1:
-            if first["top"] <= page.height * .15 and not before:
-                before = _text(cells[0])
-            if first["bottom"] >= page.height * .85:
-                after = _text(cells[0])
-        starts = tuple(cell[0]["x0"] for cell in cells)
-        if len(starts) >= 3 and len(starts) == len(previous) and all(
-                abs(a - b) <= 4 for a, b in zip(starts, previous)):
-            aligned += 1
-            if aligned >= 3:
-                borderless = True
-        else:
-            aligned = 1
-        previous = starts
-    return suppressed, borderless, before, after

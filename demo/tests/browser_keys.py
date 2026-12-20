@@ -1,0 +1,146 @@
+"""Trusted keyboard input for the isolated Windows browser smoke, over anonymous pipes."""
+import json
+import os
+import re
+import subprocess
+import time
+from contextlib import ExitStack, suppress
+
+
+_POLL = """(() => {
+  const d = document.documentElement.dataset;
+  const key = d.press, viewport = d.viewport;
+  if (key) delete d.press;
+  if (viewport) delete d.viewport;
+  return {key, viewport, step:d.step, status:d.smoke};
+})()"""
+
+
+def run_with_keys(command, root, env, origin):
+    """Launch the disposable browser with the smoke runner's existing isolation flags."""
+    import _winapi
+    import msvcrt
+
+    if not re.fullmatch(r'http://127\.0\.0\.1:[0-9]+', origin):
+        raise ValueError('Keyboard smoke requires a loopback HTTP origin')
+    # Edge checks that --user-data-dir differs from the Windows default profile.
+    # In an isolated home it needs real AppData folders to make that comparison.
+    home = root / 'Home'
+    local, roaming = home / 'AppData' / 'Local', home / 'AppData' / 'Roaming'
+    local.mkdir(parents=True)
+    roaming.mkdir(parents=True)
+    env = dict(env, HOME=str(home), USERPROFILE=str(home), LOCALAPPDATA=str(local), APPDATA=str(roaming),
+               HOMEDRIVE=home.drive, HOMEPATH=str(home)[len(home.drive):])
+    with ExitStack() as parent:
+        with ExitStack() as child:
+            reader, outgoing = os.pipe()
+            parent.callback(os.close, reader)
+            child.callback(os.close, outgoing)
+            incoming, writer = os.pipe()
+            child.callback(os.close, incoming)
+            parent.callback(os.close, writer)
+            handles = [msvcrt.get_osfhandle(fd) for fd in (incoming, outgoing)]
+            for handle in handles:
+                os.set_handle_inheritable(handle, True)
+            startup = subprocess.STARTUPINFO(lpAttributeList={'handle_list': handles})
+            args = [*command, '--remote-debugging-pipe',
+                    f'--remote-debugging-io-pipes={handles[0]},{handles[1]}', 'about:blank']
+            process = subprocess.Popen(args, cwd=root, env=env, startupinfo=startup,
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+
+        step = 'launch'
+        deadline = time.monotonic() + 30
+        channel = msvcrt.get_osfhandle(reader)
+        buffer = bytearray()
+        serial = 0
+        session = None
+        loaded = set()
+
+        def read_message():
+            # CDP pipe messages end with NUL. Poll before reading to bound hung browsers.
+            start = 0
+            while (end := buffer.find(b'\0', start)) < 0:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f'Keyboard smoke timed out at {step}')
+                available, _ = _winapi.PeekNamedPipe(channel, 0)
+                if not available:
+                    time.sleep(0.005)
+                    continue
+                start = len(buffer)
+                buffer.extend(os.read(reader, available))
+            message = json.loads(buffer[:end])
+            del buffer[:end + 1]
+            method = message.get('method')
+            if method in ('Runtime.exceptionThrown', 'Runtime.consoleAPICalled'):
+                raise RuntimeError(f'Keyboard smoke received {method} at {step}')
+            if method == 'Page.lifecycleEvent' and message['params']['name'] == 'load':
+                loaded.add(message['params']['loaderId'])
+            return message
+
+        def call(method, **params):
+            nonlocal serial
+            serial += 1
+            request = dict(id=serial, method=method, params=params)
+            if session:
+                request['sessionId'] = session
+            os.write(writer, json.dumps(request).encode() + b'\0')
+            while (reply := read_message()).get('id') != serial:
+                pass
+            if 'error' in reply or 'exceptionDetails' in reply['result']:
+                raise RuntimeError(f'Keyboard smoke failed in {method} at {step}')
+            return reply['result']
+
+        def evaluate(expression):
+            return call('Runtime.evaluate', expression=expression, returnByValue=True)['result']['value']
+
+        def resize(viewport):
+            width, height = {'desktop': (1024, 768), 'narrow': (390, 844)}[viewport]
+            call('Emulation.setDeviceMetricsOverride', width=width, height=height, deviceScaleFactor=1, mobile=False)
+
+        try:
+            target = call('Target.createTarget', url='about:blank')['targetId']
+            session = call('Target.attachToTarget', targetId=target, flatten=True)['sessionId']
+            resize('desktop')
+            call('Page.bringToFront')
+            call('Page.enable')
+            call('Runtime.enable')
+            call('Page.setLifecycleEventsEnabled', enabled=True)
+            step = 'navigate'
+            navigation = call('Page.navigate', url=origin + '/')
+            if 'errorText' in navigation:
+                raise RuntimeError('Keyboard smoke navigation failed')
+            # The load notification can precede the navigation reply. Exclude
+            # the initial about:blank page by matching the navigation's loader.
+            while navigation['loaderId'] not in loaded:
+                read_message()
+            while True:
+                state = evaluate(_POLL)
+                step = state.get('step', 'page')
+                if state.get('status') in ('ready', 'failed'):
+                    html = evaluate('document.documentElement.cloneNode(false).outerHTML')
+                    break
+                if viewport := state.get('viewport'):
+                    resize(viewport)
+                elif key := state.get('key'):
+                    code = {'Tab': 9, 'Enter': 13, 'Escape': 27}[key]
+                    event = dict(key=key, code=key, windowsVirtualKeyCode=code, nativeVirtualKeyCode=code)
+                    if key == 'Enter':
+                        call('Input.dispatchKeyEvent', type='keyDown', text='\r', **event)
+                    else:
+                        call('Input.dispatchKeyEvent', type='rawKeyDown', **event)
+                    call('Input.dispatchKeyEvent', type='keyUp', **event)
+                else:
+                    time.sleep(0.025)
+        finally:
+            if process.poll() is None:
+                with suppress(OSError):
+                    os.write(writer, b'{"id":0,"method":"Browser.close"}\0')
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+        if process.returncode:
+            raise RuntimeError(f'Keyboard smoke browser exited with code {process.returncode}')
+        return html.encode('utf-8')

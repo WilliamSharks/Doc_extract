@@ -4,7 +4,8 @@ from dataclasses import dataclass
 import re
 
 from backend.layout import notice
-from backend.pdf_margins import Margins, body_layout
+from backend.pdf_layout import PageLayout, body_layout
+from backend.pdf_margins import Margins
 
 
 def _labels(cells):
@@ -101,6 +102,7 @@ class Fragment:
     header_index: int
     header_page: int
     continued: bool = False
+    rotated: bool = False
 
     def header_labels(self):
         """Do not suppress equal data rows mistaken for an independent header."""
@@ -157,6 +159,7 @@ class _Tail:
     last: list
     near_bottom: bool
     clear: bool
+    dense: bool
 
 
 def _aligned(tail, edges, page, table, suppressed):
@@ -217,8 +220,7 @@ class TableReader:
     def __init__(self, repeated_headers=None, *, pages=()):
         self.tail = None
         self.margins = Margins(pages)
-        self.suppressed = set()
-        self.last_line = ""
+        self.layout = PageLayout()
         self.warnings = {}
         self.repeated_headers = repeated_headers
 
@@ -234,8 +236,7 @@ class TableReader:
 
     def read(self, page, number, failures=None):
         previous, self.tail = self.tail, None
-        previous_line, self.last_line = self.last_line, ""
-        self.suppressed = set()
+        previous_line, self.layout = self.layout.last, PageLayout()
         try:
             # find_tables() exposes ruled geometry. Text-only adapters with
             # extract_tables() cannot establish a headerless continuation.
@@ -248,17 +249,22 @@ class TableReader:
                 failures.append("tables")
             return []
         try:
-            self.suppressed, borderless, first_line, self.last_line = body_layout(page, number, tables, self.margins)
+            self.layout = body_layout(page, number, tables, self.margins)
         except Exception:
             # Unusable coordinates must not prevent extraction of the original text.
-            borderless, first_line = False, ""
-        if borderless:
-            self._warn("pdf_borderless", number)
-        if _split_word(previous_line, first_line):
+            pass
+        for code in self.layout.notices:
+            self._warn(code, number)
+        if _split_word(previous_line, self.layout.first):
             self._warn("pdf_split_row", number)
         fragments = []
         for index, (table, raw) in enumerate(tables):
             rows = [[str(v).strip() if v is not None else "" for v in row or []] for row in raw or []]
+            if index in self.layout.rotated_tables:
+                # A rotated grid can be transposed. Keep it for review, without
+                # interpreting a physical column as a row of field names.
+                fragments.append(Fragment(rows, [], -1, number, rotated=True))
+                continue
             leading = next((row for row in rows if any(row)), [])
             first = next((i for i, cells in enumerate(rows) if sum(bool(v) for v in cells) >= 2), -1)
             fragment = Fragment(rows, rows[first] if first >= 0 else [], first, number)
@@ -268,7 +274,7 @@ class TableReader:
             edges = _grid(table)
             if index == 0 and previous:
                 labels, prior = _labels(fragment.header), _labels(previous.header)
-                aligned = _aligned(previous, edges, page, table, self.suppressed)
+                aligned = _aligned(previous, edges, page, table, self.layout.suppressed)
                 repeated = bool(prior and labels == prior and leading is fragment.header)
                 candidate = next((row for _, row in fragment.records()), []) if repeated else leading
                 split = aligned and previous.near_bottom and _split_row(previous.last, candidate)
@@ -297,9 +303,16 @@ class TableReader:
                     canonical = dict(zip(prior, previous.header))
                     fragment.header = [canonical[label] for label in labels]
                 elif aligned and _can_continue(previous, fragment):
-                    fragment.header, fragment.header_index = previous.header, -1
-                    fragment.continued = True
-                    fragment.header_page = previous.header_page
+                    if ((previous.dense or self.layout.dense)
+                            and not _consecutive(previous.last[0], fragment.header[0])):
+                        # A shared position alone is weak evidence in a crowded
+                        # bilingual grid. Never promote a candidate record to a header.
+                        fragment.header, fragment.header_index = [], -1
+                        self._warn("pdf_table_uncertain", number)
+                    else:
+                        fragment.header, fragment.header_index = previous.header, -1
+                        fragment.continued = True
+                        fragment.header_page = previous.header_page
                 else:
                     self._warn("pdf_table_uncertain", number)
                 if (self.repeated_headers is not None and fragment.continued
@@ -315,7 +328,7 @@ class TableReader:
                     header = []
                 bottom = table.bbox[3] if table is not None else 0
                 clear = bool(edges) and not any(c["text"].strip() and c["top"] > bottom
-                                                for c in page.chars if id(c) not in self.suppressed)
+                                                for c in page.chars if id(c) not in self.layout.suppressed)
                 self.tail = _Tail(len(leading), header, fragment.header_page, edges, last,
-                                   bool(edges) and bottom >= page.height * 0.70, clear)
+                                   bool(edges) and bottom >= page.height * 0.70, clear, self.layout.dense)
         return fragments

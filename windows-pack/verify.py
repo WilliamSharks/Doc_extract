@@ -33,7 +33,7 @@ MODULES = '''__init__ api_security batch_history data_writer database database_m
 generic_regex_rule_library llm_controller llm_gateway local_config model_endpoint model_limits model_usage parser
 template_matching excel_template word_template storage_cleanup usage_reports result_revisions result_exports
 revision_history revision_diffs result_pages revision_merge editor_settings result_quality quality_rules revision_windows
-batch_duplicates duplicate_review duplicate_retention quality_index editor_html pdf_tables pdf_margins
+batch_duplicates duplicate_review duplicate_retention quality_index editor_html pdf_tables pdf_margins pdf_layout
 embedded/__init__ embedded/docx_backend embedded/excel_backend embedded/pdf_backend
 learning/__init__ learning/router learning/service unified/__init__ unified/application'''.split()
 PRODUCT_FILES = (*ROOT_FILES, *(f'backend/{m}.py' for m in MODULES), 'learning_data/README.txt')
@@ -41,7 +41,8 @@ PRODUCT_FILES = (*ROOT_FILES, *(f'backend/{m}.py' for m in MODULES), 'learning_d
 # Dependencies and the embedded standard library have their own file checks.
 LOCAL_TEST_SCRIPTS = {'browser_smoke.py', 'browser_flow.js', 'browser_revisions.js', 'browser_batch.js',
                       'browser_fixtures.py', 'browser_quality.js', 'browser_duplicates.js', 'browser_template.js',
-                      'test_office_golden.py', 'test_pdf_golden.py', 'test_pdf_margins.py'}
+                      'browser_keys.py', 'browser_usability.js', 'test_office_golden.py',
+                      'test_pdf_golden.py', 'test_pdf_margins.py', 'test_pdf_columns.py'}
 # Public, blank deployment settings only. Compatibility aliases and parser tuning
 # knobs are not template entries. Some have different semantics when set to "".
 PUBLIC_SETTINGS = frozenset('''

@@ -147,6 +147,8 @@ Recent operations include successful, blocked and failed compactions. The report
 - **Tables spanning PDF pages** can reuse the previous page's headers when adjacent ruled tables have matching column positions, compatible data types and evidence of continuity. A repeated heading is excluded from structured data. The source preview retains the original page and row positions. If column counts differ or continuity is unclear, the tables stay separate. Check the indicated pages against the original, especially the first data row. Blank and image-only pages interrupt continuation.
 - **PDF margins** are checked on documents with at least three pages. The reader omits recurring, isolated headers, footers and matching page counters from extraction text. It checks physical position and preserves matching body text and table cells. The original page preview remains available for comparison. Unusual margins, rotated pages and uncertain counters may still appear.
 - **PDF layout warnings** identify possible borderless columns or a record split across a page break. Check column alignment in the source. For a split, compare the indicated page's first row with the previous page's last row. The reader keeps the fragments separate and leaves unruled text available for review.
+- **Two-column PDF text** is read down the left column and then down the right when the two blocks are distinct and every line can be verified. If a heading crosses the gap or the evidence is ambiguous, check the indicated pages for reading order. The source preview keeps the physical layout.
+- **Rotation and dense tables** have separate page notices. A rotated grid is available for comparison but cannot supply inferred headers to the next page. Check text orientation and the rows at page breaks, especially in compact tables containing Chinese and English.
 
 ### Preview and edit large results
 
@@ -154,7 +156,7 @@ For results over 300 rows or fields, 6,000 cells or 1 MiB of saved JSON, the bro
 
 Set `A23_RESULT_PAGE_SIZE` to 10–200 rows or fields before starting the service. The default is 100, including when the setting is invalid.
 
-1. Choose **Edit by page** and click a value. Orange highlights show unsaved edits. Changing pages or files keeps the edits in memory. Extra columns marked with an asterisk remain outside the declared export columns.
+1. Choose **Edit by page** and click a value, or press **Enter** on that button to focus the first editable cell. **Tab** moves between cells, **Enter** moves down within the page and **Shift+Enter** inserts a line break. **Esc** restores the value and review decision from when the cell received focus. Orange highlights show unsaved edits. Changing pages or files keeps the edits in memory. Extra columns marked with an asterisk remain outside the declared export columns.
 2. Choose **Review by page** to check the selected file. **Only show rows needing review** starts enabled. Filter by issue type or page through matching rows. **Locate** opens the matching cell, including its column group. **Locate first match** shows the earlier occurrence of a duplicate.
 3. Correct a value and choose **Recheck**. The service checks the file with your unsaved edits, without saving or calling a model. Choose **Confirm review** to accept a row. Clear the pending filter to see confirmed rows and use **Reopen** to cancel a confirmation. Editing a confirmed row reopens it.
 4. Choose **Save changes across pages** to submit changed cells and review decisions across the batch. If another editor saved changes, compare and merge your edits. When you have no edits to that file, choose **Load latest version**.
@@ -281,6 +283,7 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `backend/layout.py`, `backend/excel_layout.py` | Per-file reading notices, source worksheet selection and formula cache checks |
 | `backend/pdf_tables.py` | PDF table continuity, repeated header checks and exact source row matching |
 | `backend/pdf_margins.py` | Repeated PDF margins, page counters and possible unruled columns |
+| `backend/pdf_layout.py` | Verified two-column reading order, rotation checks and dense Chinese and English tables |
 | `backend/generic_regex_rule_library.py` | Local pattern matching rules |
 | `backend/learning/` | Reference examples, evidence alignment, and few-shot learning |
 | `backend/database.py`, `backend/database_maintenance.py` | SQLAlchemy data layer, SQLite health counters and guarded manual compaction |
@@ -325,5 +328,6 @@ On Windows, run `python -B -W default tests/browser_smoke.py` from `demo/` separ
 - `quality` filters exceptions, corrects and confirms a record on page 24, then checks the saved review after reload.
 - `duplicates` compares two fields across files, saves keep and ignore decisions, reloads and reads both reports from disk. Checks cover CSV formula protection and the exact public fields in JSON.
 - `template` selects the target sheet, corrects a mapping, saves and reapplies a named rule, then verifies the downloaded workbook's values and cross-sheet formula.
+- `usability` checks uploads and result controls at 1024 × 768 and 390 × 844 CSS pixels, including long filenames and horizontal scrolling inside the table. It uses real browser key events to navigate, edit and cancel changes, then verifies the saved values in the test database. It requires an installed browser that supports the Chromium debugging pipe. No debugging port is opened.
 
 See `ARCHITECTURE.md` and `OPTIMIZATION_NOTES.md` beside `main.py` for implementation details, performance measurements, and compatibility information.

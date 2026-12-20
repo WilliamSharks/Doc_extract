@@ -444,8 +444,17 @@
       transition: 0.2s ease;
     }
 
-    .file-chip:hover .file-chip-remove {
+    .file-chip:hover .file-chip-remove,
+    .file-chip:focus-within .file-chip-remove {
       opacity: 1;
+    }
+
+    @media (hover: none) {
+      .file-chip-remove { opacity: 1; }
+    }
+
+    @media (max-width: 640px) {
+      .file-chip-name { white-space: normal; overflow-wrap: anywhere; }
     }
 
     .file-chip-remove:hover {
@@ -632,7 +641,7 @@
     #resultPageJump { width: 86px; }
     #resultPageStatus, #resultPageDraft { color: #8a4800; }
     #resultPageRange { font-variant-numeric: tabular-nums; }
-    #resultPageScroll { max-height: min(62vh, 720px); overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+    #resultPageScroll { max-height: min(62vh, 720px); overflow: auto; scroll-padding: 40px 4px 4px 60px; border: 1px solid var(--line); border-radius: 8px; }
     #resultPageGrid { display: table; width: 100%; font-size: 13px; }
     #resultPageGrid [role="row"] { display: table-row; }
     #resultPageGrid [role="row"]:nth-child(odd) { background: #f6f9fd; }
@@ -14487,10 +14496,11 @@
           ui.choose(files + " 个文件共 " + count + " 格未保存" + (decisions ? "，另有 " + decisions + " 行复核决定" : "") + "。翻页或切换文件会保留修改。",
             count + " unsaved across " + ui.count(files, "file") + (decisions ? " · " + ui.count(decisions,"review decision") : "") +
             ". Edits stay when you change pages or files.") :
-          ui.choose("点击提取值即可编辑。修改后该行需重新复核。", "Click a value to edit. Changes reopen the affected row for review.");
+          ui.choose("Tab 切换单元格，Enter 移到下一行，Shift+Enter 换行，Esc 取消本次单元格修改。修改后该行需重新复核。",
+            "Tab moves between cells. Enter moves down. Shift+Enter inserts a line break. Esc cancels the current edit. Changes reopen the row for review.");
         el("Save").disabled = !files || resultRevisions.busy() || !!v.request || v.loadingAll;
       }
-      function activate() {
+      function activate(event) {
         const v = view;
         if (!current(v) || v.editing || v.loadingAll || v.request || !v.page || v.stale) return;
         v.editing = true;
@@ -14501,8 +14511,9 @@
         resultRevisions.begin(true);
         draw(v);
         if (revisionDrafts.pending()) document.getElementById("revisionDraftBox").scrollIntoView?.({block:"nearest"});
+        else if (event?.detail === 0) el("Grid").querySelector("[data-page-cell]")?.focus();
       }
-      function edit(row, field, value) {
+      function edit(row, field, value, decision = "pending") {
         const v = view;
         if (!current(v) || !v.editing || v.stale || v.loadingAll || v.request || resultRevisions.busy() ||
             typeof value !== "string" || !Number.isSafeInteger(row) || row < v.offset || row >= Math.min(v.total, v.offset + v.limit)) return false;
@@ -14515,7 +14526,7 @@
         if (changes.size) v.edits.set(id,changes);
         else v.edits.delete(id);
         const decisions = v.decisions.get(id);
-        if (decisions?.rows.has(row)) decisions.rows.set(row,"pending");
+        if (decisions?.rows.has(row)) decisions.rows.set(row,decision);
         review.edited(v);
         resultRevisions.changed();
         showCount(v);
@@ -15274,12 +15285,46 @@
           else { view.left += sign * width; draw(view); }
         });
       }
-      el("Grid").addEventListener("input", event => {
-        const cell = event.target, key = cell.dataset.pageCell;
+      // A focus session can begin on an existing unsaved edit or a confirmed row.
+      // Remember both so Escape never resets earlier work to the server snapshot.
+      const beforeEdit = new WeakMap();
+      function rememberCell(cell) {
+        const target = view?.targets.get(cell.dataset.pageCell);
+        if (!target) return;
+        const id = view.items[view.index].task_id;
+        beforeEdit.set(cell, {value:cell.textContent, decision:view.decisions.get(id)?.rows.get(target.row)});
+      }
+      function recordCell(cell, value, decision) {
+        const key = cell.dataset.pageCell;
         const target = view?.targets.get(key);
-        if (!target || !edit(target.row, target.field, cell.textContent)) return;
+        if (!target || !edit(target.row, target.field, value, decision)) return false;
         if (view.edits.get(view.items[view.index].task_id)?.has(key)) cell.dataset.edited = "1";
         else delete cell.dataset.edited;
+        return true;
+      }
+      el("Grid").addEventListener("focusin", event => rememberCell(event.target));
+      el("Grid").addEventListener("input", event => {
+        const cell = event.target, before = beforeEdit.get(cell);
+        if (recordCell(cell, cell.textContent) && before) before.changed = true;
+      });
+      el("Grid").addEventListener("keydown", event => {
+        const cell = event.target, before = beforeEdit.get(cell);
+        if (!before || el("Grid").inert || event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+            event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+        if (event.key === "Escape") {
+          event.preventDefault();
+          if (before.changed && recordCell(cell, before.value, before.decision)) {
+            cell.textContent = before.value;
+            before.changed = false;
+          }
+        } else if (event.key === "Enter") {
+          event.preventDefault();
+          const row = cell.parentElement;
+          const column = [...row.children].indexOf(cell);
+          const next = row.nextElementSibling?.children[column];
+          if (next?.dataset.pageCell) next.focus();
+          else rememberCell(cell);
+        }
       });
       el("Edit").addEventListener("click", activate);
       el("Save").addEventListener("click", () => resultRevisions.save());
@@ -16255,22 +16300,37 @@
         case "pdf_table_uncertain":
         case "pdf_split_row":
         case "pdf_borderless":
+        case "pdf_columns":
+        case "pdf_columns_uncertain":
+        case "pdf_rotation":
+        case "pdf_dense_table":
         case "pdf_unreadable": {
           if (!Array.isArray(item.pages) || !item.pages.length) return "";
           const pages = item.pages.slice(0, 60).join(", ") + (n > item.pages.length ? "…" : "");
-          const hint = item.code === "pdf_table_width" ? ui.choose("表格列数与上一页不同，已按独立表格保留。请核对表头和首行数据。",
-            "The column count differs from the previous page. Tables were kept separate. Check the headers and first data row.") :
-            item.code === "pdf_table_uncertain" ? ui.choose("无法确认表格是否接续上一页，已按独立表格保留。请核对表头和首行数据。",
-              "Table continuity across pages is unclear. Tables were kept separate. Check the headers and first data row.") :
-            item.code === "pdf_split_row" ? ui.choose("疑似跨页断行，已分段保留。请对照上一页末行与本页首行核对。",
-              "A row may span two pages. The fragments were kept separate. Compare the last row of the previous page with the first row here.") :
-            item.code === "pdf_borderless" ? ui.choose("疑似无边框表格，已保留原文。请对照原件核对行列对齐情况。",
-              "Possible borderless table. The text was retained. Check row and column alignment against the original.") :
-            item.code === "pdf_ocr" ? ui.choose("有图像但未读到文字或表格，疑似扫描页。请先进行文字识别（OCR）再上传。",
-            "Images without readable text or tables. These may be scanned pages. Run OCR and upload again.") :
-            item.code === "pdf_empty" ? ui.choose("未读到文字或表格，可能为空白页，请核对原文，必要时进行 OCR。",
-              "No readable text or tables. Check for blank pages and run OCR if needed.") :
-              ui.choose("读取异常，请检查原文，必要时进行 OCR。", "Could not read these pages. Check the original and run OCR if needed.");
+          const hints = {
+            pdf_columns: ["识别到双栏正文，已按先左栏、后右栏的顺序读取。",
+              "Two text columns detected. The left column was read before the right column."],
+            pdf_columns_uncertain: ["疑似双栏排版，分栏边界不明确。已保留原顺序，请核对段落顺序。",
+              "Possible two-column layout. Column boundaries are unclear. Check the original reading order."],
+            pdf_rotation: ["检测到旋转页面或文字。请对照原件核对文字方向和表格行列。",
+              "Rotated page or text detected. Check text orientation and table alignment against the original."],
+            pdf_dense_table: ["疑似中英文混排的密集表格。请核对列位置和跨页处的记录。",
+              "Possible dense table with Chinese and English text. Check column alignment and rows at page breaks."],
+            pdf_table_width: ["表格列数与上一页不同，已按独立表格保留。请核对表头和首行数据。",
+              "The column count differs from the previous page. Tables were kept separate. Check the headers and first data row."],
+            pdf_table_uncertain: ["无法确认表格是否接续上一页，已按独立表格保留。请核对表头和首行数据。",
+              "Table continuity across pages is unclear. Tables were kept separate. Check the headers and first data row."],
+            pdf_split_row: ["疑似跨页断行，已分段保留。请对照上一页末行与本页首行核对。",
+              "A row may span two pages. The fragments were kept separate. Compare the last row of the previous page with the first row here."],
+            pdf_borderless: ["疑似无边框表格，已保留原文。请对照原件核对行列对齐情况。",
+              "Possible borderless table. The text was retained. Check row and column alignment against the original."],
+            pdf_ocr: ["有图像但未读到文字或表格，疑似扫描页。请先进行文字识别（OCR）再上传。",
+              "Images without readable text or tables. These may be scanned pages. Run OCR and upload again."],
+            pdf_empty: ["未读到文字或表格，可能为空白页，请核对原文，必要时进行 OCR。",
+              "No readable text or tables. Check for blank pages and run OCR if needed."],
+            pdf_unreadable: ["读取异常，请检查原文，必要时进行 OCR。", "Could not read these pages. Check the original and run OCR if needed."]
+          };
+          const hint = ui.choose(...hints[item.code]);
           return ui.choose(`第 ${pages} 页（${n}/${item.total} 页）`, `Pages ${pages} (${n}/${item.total}) `) + hint;
         }
         case "layout_limit":
