@@ -115,9 +115,12 @@ def _index(archive, member, offset):
         if _identity(archive, member) != key:
             raise ValueError('Worksheet changed during preview.')
         with _lock:
-            _cache[key] = anchors
-            while len(_cache) > _MAX_SHEETS:
+            # The builder stripe excludes another insertion for this key.
+            # Make room before publication so even a transient 33rd entry
+            # is impossible. Active readers retain their own array reference.
+            if len(_cache) >= _MAX_SHEETS:
                 _cache.popitem(last=False)
+            _cache[key] = anchors
         return anchors
 
 

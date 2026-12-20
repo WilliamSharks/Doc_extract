@@ -1,5 +1,6 @@
 """Offline snapshot round trip through an isolated, newly started application."""
 from contextlib import closing, redirect_stderr, redirect_stdout
+import errno
 from io import StringIO
 import json
 import os
@@ -18,6 +19,25 @@ from sqlalchemy import create_engine
 from tests.isolated_runtime import TEST_ROOT, offline_network
 from backend import data_snapshot as snapshots, database, snapshot_archive
 from backend.learning.service import LearningService
+
+
+_CRASH = """
+import os
+import sys
+from backend import data_snapshot, snapshot_archive
+
+copy = snapshot_archive.shutil.copyfileobj
+def interrupted(src, out, size):
+    if out.name.endswith('.txt'):
+        out.write(src.read(2))
+        out.flush()
+        os.fsync(out.fileno())
+        os._exit(71)  # No Python cleanup, lease must be released by the OS.
+    copy(src, out, size)
+
+snapshot_archive.shutil.copyfileobj = interrupted
+data_snapshot.restore_snapshot(*sys.argv[1:])
+"""
 
 
 _PROBE = """
@@ -89,14 +109,14 @@ class DataSnapshotTests(unittest.TestCase):
     def create(self):
         return snapshots.create_snapshot(self.root, self.archive)
 
-    def cli(self, *args, cwd=None):
+    def cli(self, *args, cwd=None, returncode=0):
         env = {key: os.environ[key] for key in ('PATH', 'SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE') if key in os.environ}
         env.update({k: str(self.base) for k in ('TEMP', 'TMP', 'TMPDIR', 'HOME', 'USERPROFILE')})
         env.update(PYTHON_DOTENV_DISABLED='1', PYTHONUTF8='1')
         output = subprocess.run([sys.executable, '-B', '-W', 'default', *args], timeout=60,
                                 capture_output=True, encoding='utf-8', env=env,
                                 cwd=cwd or Path(__file__).resolve().parents[1])
-        self.assertEqual((output.returncode, output.stderr), (0, ''), output.stderr)
+        self.assertEqual((output.returncode, output.stderr), (returncode, ''), output.stderr)
         return output.stdout
 
     def start_restored(self, directory, probe):
@@ -181,6 +201,98 @@ class DataSnapshotTests(unittest.TestCase):
                 self.assertIn(str(report['required_bytes']), err.getvalue())
                 self.assertNotIn(str(self.base), err.getvalue())
                 self.assertEqual(set(self.base.iterdir()), before)
+
+    def failed_restore(self, source, *options):
+        args = ['data_snapshot', 'restore', str(source), str(self.restored), *options]
+        before = set(self.base.iterdir())
+        with patch.object(sys, 'argv', args), redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()) as out:
+            self.assertEqual(snapshots.main(), 1)
+        self.assertEqual(out.getvalue(), '')
+        self.assertEqual(set(self.base.iterdir()), before)
+        self.assertFalse(self.restored.exists())
+        self.assertNotIn(str(self.base), err.getvalue())
+        self.assertNotIn(self.original.name, err.getvalue())
+        self.assertNotIn('Traceback', err.getvalue())
+        self.assertEqual(self.original.read_bytes(), b'Amount: 20')
+        self.assertEqual(self.writer.execute('PRAGMA integrity_check').fetchone(), ('ok',))
+        return err.getvalue()
+
+    def test_disk_full_mid_copy_discards_prior_files_and_reports_safe_error(self):
+        self.create()
+        copy = shutil.copyfileobj
+        original = self.archive.read_bytes()
+
+        def partial(src, out, size):
+            path = Path(out.name)
+            if path.name == self.original.name:
+                self.assertTrue((path.parents[1] / self.db.name).is_file())
+                out.write(src.read(3))
+                out.flush()
+                raise OSError(errno.ENOSPC, 'injected full disk', str(path))
+            copy(src, out, size)
+
+        with patch.object(shutil, 'copyfileobj', partial):
+            error = self.failed_restore(self.archive)
+        self.assertIn('Not enough disk space', error)
+        self.assertIn('磁盘空间不足', error)
+        self.assertEqual(self.archive.read_bytes(), original)
+        snapshots.restore_snapshot(self.archive, self.restored)
+        self.assertEqual((self.restored / 'test_files' / self.original.name).read_bytes(), b'Amount: 20')
+
+    def test_process_crash_only_real_retry_of_verified_restore_reclaims_partial_stage(self):
+        self.create()
+        self.cli('-c', _CRASH, self.archive, self.restored, returncode=71)
+        stage, = self.base.glob('.a23-restore-*')
+        partial = stage / 'data' / 'test_files' / self.original.name
+        self.assertEqual(partial.read_bytes(), b'Am')
+        self.assertFalse(self.restored.exists())
+        # Neither preview, an invalid archive nor a different destination owns the old stage.
+        snapshots.restore_snapshot(self.archive, self.restored, dry_run=True)
+        damaged = self.base / 'bad.zip'
+        damaged.write_bytes(self.archive.read_bytes().replace(b'Amount: 20', b'Amount: 99'))
+        self.assertIn('快照校验失败', self.failed_restore(damaged))
+        other = self.base / 'other'
+        snapshots.restore_snapshot(self.archive, other)
+        self.assertEqual(partial.read_bytes(), b'Am')
+        # Simulate a disk that only has room after stale data is removed.
+        before = set(self.base.iterdir())
+        with patch.object(shutil, 'disk_usage', side_effect=[Mock(free=1), Mock(free=2**32)]) as disk, \
+                patch.object(sys, 'argv', ['data_snapshot', 'restore', str(self.archive), str(self.restored)]), \
+                redirect_stdout(StringIO()) as out:
+            self.assertEqual(snapshots.main(), 0)
+        self.assertEqual(disk.call_count, 2)
+        self.assertIn('Cleaned 1 interrupted restore', out.getvalue())
+        self.assertIn('已清理 1 个', out.getvalue())
+        self.assertNotIn(str(self.base), out.getvalue())
+        self.assertEqual(set(self.base.iterdir()), before - {stage} | {self.restored})
+        for directory in (self.restored, other):
+            self.assertEqual((directory / 'test_files' / self.original.name).read_bytes(), b'Amount: 20')
+            with closing(sqlite3.connect(directory / self.db.name)) as db:
+                self.assertEqual(db.execute('PRAGMA integrity_check').fetchall(), [('ok',)])
+
+    def test_corrupt_sqlite_with_rebuilt_crc_and_sha256_never_reaches_destination(self):
+        manifest = self.create()
+        known = self.base / 'good'
+        snapshots.restore_snapshot(self.archive, known)
+        files = {item['path']: known / item['path'] for item in manifest['files']}
+        damaged = self.base / 'corrupt.db'
+        original = files[self.db.name].read_bytes()
+        for byte in (0, 100):  # Signature, then the first B-tree page beyond the header.
+            with self.subTest(byte=byte):
+                altered = bytearray(original)
+                altered[byte] = 0xff
+                damaged.write_bytes(altered)
+                bad = self.base / f'corrupt-{byte}.zip'
+                snapshot_archive.create_archive(bad, {**files, self.db.name: damaged}, manifest['metadata'])
+                if byte == 0:
+                    self.assertIn('SQLite', self.failed_restore(bad, '--dry-run'))
+                else:
+                    preview = snapshots.restore_snapshot(bad, self.restored, dry_run=True)
+                    self.assertEqual(preview['sqlite_integrity_check'], 'deferred')
+                error = self.failed_restore(bad)
+                self.assertIn('SQLite database', error)
+                self.assertIn('已损坏', error)
+                self.assertEqual(files[self.db.name].read_bytes(), original)
 
     def test_historical_snapshots_migrate_only_on_fresh_app_startup(self):
         from tests.test_schema_upgrade import _ORIGINAL, _USAGE, _REVIEWS

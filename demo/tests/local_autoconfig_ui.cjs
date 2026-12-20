@@ -3301,6 +3301,8 @@ test('paged installment audit fetches bounded details and ignores closed or mism
   assert.deepEqual(body(),{version:2,changes:[],rules:[rule],offset:0,limit:10,audit:{row:0,rule:0,view:'entries'}});
   const entries=Array.from({length:11},(_,row)=>({...expected.entries[0],row}));
   await p.reply(path,{version:2,audit:{...expected,total:11,entries:entries.slice(0,10)}});
+  await p.reply('/task/one/versions',{version:2,versions:[{version:2},{version:0}]});
+  assert.doesNotMatch(p.field('financeAuditVersion').innerHTML,/value="1"/);
   await p.click('financeAuditNext');
   assert.equal(body().offset,10);
   await p.reply(path,{version:2,audit:{...expected,total:11,offset:10,entries:entries.slice(10)}});
@@ -3314,6 +3316,7 @@ test('paged installment audit fetches bounded details and ignores closed or mism
   assert.equal(p.field('financeAuditScroll').innerHTML,'');
   await p.click('pageReviewAudit');
   await p.reply(path,{version:3,audit:expected});
+  await p.reply('/task/one/versions',{version:2,versions:[{version:2},{version:1},{version:0}]});
   assert.match(p.field('financeAuditStatus').textContent,/Incomplete installment/);
   await p.click('financeAuditCheck');
   const invalid=structuredClone(expected);
@@ -3322,7 +3325,135 @@ test('paged installment audit fetches bounded details and ignores closed or mism
   assert.equal(p.field('financeAuditScroll').innerHTML,'');
   p.select('languageSelect','zh');
   assert.match(p.field('financeAuditStatus').textContent,/明细不完整/);
+  p.select('financeAuditVersion','1');
+  assert.deepEqual(body().audit,{row:0,rule:0,view:'entries',version:1});
+  p.select('financeAuditVersion','0');
+  await p.reply(path,{version:1,row_count:8,audit:expected});
+  assert.ok(p.field('financeAuditResult').classes.has('hidden'));
+  assert.equal(body().audit.version,0);
+  await p.reply(path,{version:0,row_count:8,audit:expected});
+  assert.match(p.field('financeAuditSummary').textContent,/数据版本 v0/);
+  await p.click('financeAuditAllocations');
+  assert.equal(body().audit.version,0);
+  assert.equal(body().audit.view,'allocations');
+  await p.reply(path,{version:0,row_count:8,audit:{...expected,view:'allocations',total:0,entries:[],paid:null,reason:'payment'}});
+  assert.equal(p.field('financeAuditCsv').disabled,true);
+  assert.equal(p.field('financeAuditJson').disabled,true);
   assert.equal(p.requests.length,0);
+});
+
+async function openAuditEditor() {
+  const {columns,rows,rule,expected}=require('./finance_cases.json').audit;
+  const localRule={...rule};
+  delete localRule.as_of;
+  const active={version:1,name:'private rule set',rules:[localRule]};
+  const ledger=rows.map(values=>Object.fromEntries(columns.map((k,i)=>[k,values[i]])));
+  const docs=['one','two'].map(task_id=>({task_id,result:{mode:'rows',rows:structuredClone(ledger),
+    revision:{version:3,pending:[],confirmed:[]}}}));
+  const p=await reviewEditor(docs,{savedStorage:storage([[businessStorage,JSON.stringify({sets:[active],active})]])});
+  const reads=[],downloads=[],posts=[],wait=[];
+  revisionPage(p,async (url,opts)=>{
+    const path=new URL(url).pathname;
+    if (path.endsWith('/versions')) return {version:3,versions:[{version:3},{version:1},{version:0}]};
+    const body=JSON.parse(opts.body);
+    reads.push({path,body});
+    const row=body.audit.row, version=body.audit.version ?? 3;
+    const detail=body.audit.view==='allocations'?{view:'allocations',total:0,entries:[]}:{};
+    return {version,row_count:version===1?12:8,audit:{...expected,row,...detail}};
+  });
+  p.evaluate('window').downloadBlob=(blob,name)=>downloads.push(name);
+  p.evaluate('window').fetch=(url,opts)=>new Promise(resolve=>{
+    posts.push({url:new URL(url),opts,body:JSON.parse(opts.body)});
+    wait.push(async(response={})=>{
+      resolve({ok:true,headers:new Headers({'Content-Type':posts.at(-1).body.audit.format==='csv'?'text/csv; charset=utf-8':'application/json',
+        'Content-Disposition':'attachment; filename="wrong.exe"'}),blob:async()=>new Blob(['audit']),...response});
+      await tick();
+    });
+  });
+  p.edit(3,2,'65');
+  await p.click('qualityAudit');
+  return {...p,reads,downloads,posts,finish:response=>wait.shift()(response)};
+}
+
+test('audit downloads bind the checked date, head and draft while original and retained snapshots omit edits',async()=>{
+  const p=await openAuditEditor();
+  const versions=p.field('financeAuditVersion');
+  assert.match(versions.innerHTML,/With draft based on v3.*Saved v3.*Saved v1.*Original/);
+  assert.doesNotMatch(versions.innerHTML,/value="2"/);
+  assert.equal(p.reads.at(-1).body.rules[0].as_of,undefined);
+  await p.click('financeAuditAllocations');
+  assert.equal(p.reads.at(-1).body.rules[0].as_of,'2026-07-07');
+  await p.click('financeAuditJson');
+  await p.click('financeAuditCsv');
+  assert.equal(p.posts.length,1);
+  const {body}=p.posts[0];
+  assert.deepEqual(body.audit,{row:0,rule:0,format:'json'});
+  assert.equal(body.version,3);
+  assert.equal(body.rules[0].as_of,'2026-07-07');
+  assert.deepEqual(body.changes,[{row:3,field:'Paid',value:'65'}]);
+  assert.ok(!('limit' in body || 'offset' in body));
+  await p.finish();
+  assert.match(p.field('financeAuditDownload').textContent,/download started/);
+  for(const version of [1,0,3]){
+    p.select('financeAuditVersion',String(version));
+    await tick();
+    assert.equal(p.reads.at(-1).body.audit.version,version);
+    assert.deepEqual(p.reads.at(-1).body.changes,[]);
+    assert.equal(p.field('financeAuditRow').max,version===1?'12':'8');
+    assert.doesNotMatch(p.field('financeAuditSummary').textContent,/unsaved/);
+    if(version===1){
+      p.type('financeAuditRow','12');
+      await p.click('financeAuditCheck');
+      assert.equal(p.reads.at(-1).body.audit.row,11);
+    }
+    await p.click('financeAuditCsv');
+    const report=p.posts.at(-1).body;
+    assert.equal(report.version,3);
+    assert.deepEqual(report.audit,{row:version===1?11:0,rule:0,version,format:'csv'});
+    assert.deepEqual(report.changes,[]);
+    await p.finish();
+    p.type('financeAuditRow','1');
+  }
+  assert.deepEqual(p.downloads,['installment-audit-v3-draft.json','installment-audit-v1.csv',
+    'installment-audit-v0.csv','installment-audit-v3.csv']);
+  assert.ok(p.posts.every(({url,opts})=>url.pathname==='/task/one/result/quality' && !url.search &&
+    opts.credentials==='include' && opts.method==='POST' && opts.redirect==='error' && opts.cache==='no-store' &&
+    !/private rule set/.test(opts.body)));
+  p.select('languageSelect','zh');
+  assert.match(versions.innerHTML,/含草稿.*已保存 v1.*原始结果/);
+  assert.equal(versions.value,'3');
+  assert.equal(p.evaluate('resultRevisions.dirty()'),true);
+});
+
+test('audit download rejects expired versions, invalid attachments and late responses after file switches',async()=>{
+  const p=await openAuditEditor();
+  const discarded=[];
+  const wrong={headers:new Headers({'Content-Type':'text/html'}),body:{cancel(){discarded.push(1);}}};
+  await p.click('financeAuditCsv');
+  p.select('financeAuditFile','1');
+  await p.finish(wrong);
+  assert.equal(p.field('financeAuditDownload').textContent,'');
+  await p.click('financeAuditCheck');
+  await p.click('financeAuditJson');
+  assert.equal(p.posts.at(-1).url.pathname,'/task/two/result/quality');
+  await p.finish(wrong);
+  assert.equal(discarded.length,2);
+  assert.match(p.field('financeAuditDownload').textContent,/Invalid audit report/);
+  await p.click('financeAuditJson');
+  await p.finish({ok:false,status:413,json:async()=>({detail:'The installment report exceeds 64 MiB. Split the ledger and try again.'})});
+  p.select('languageSelect','zh');
+  assert.match(p.field('financeAuditDownload').textContent,/报告超过 64 MiB/);
+  await p.click('financeAuditJson');
+  await p.finish({ok:false,status:409,json:async()=>({detail:'Cannot export an incomplete installment breakdown. Check the ledger first.'})});
+  assert.match(p.field('financeAuditDownload').textContent,/分期明细不完整/);
+  p.select('financeAuditVersion','1');
+  await tick();
+  await p.click('financeAuditCsv');
+  await p.finish({ok:false,status:409,json:async()=>({detail:'private'})});
+  assert.match(p.field('financeAuditStatus').textContent,/版本已变更或不可用/);
+  assert.equal(p.field('financeAuditCsv').disabled,true);
+  assert.ok(p.field('financeAuditResult').classes.has('hidden'));
+  assert.deepEqual(p.downloads,[]);
 });
 
 test('financial golden cases agree across paged and full editors, including half cents and credits', async () => {

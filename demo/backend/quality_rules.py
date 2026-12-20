@@ -438,12 +438,12 @@ def _payment_entry(data, rule, fields, day, cutoff, unit, raw, declared, *, evid
     return entry, currency, values.get(rule['column']), reason
 
 
-def installment_audit(request, rules, columns, anchor, records, offset, limit):
+def installment_audit(request, rules, columns, anchor, records, offset, limit, *, report=None):
     """Read one requested ledger with exactly the same binding and parsing as the quality pass."""
     rule = rules.installments[request['rule']]
     day = date.fromisoformat(rule['as_of']) if 'as_of' in rule else rules.today
     cutoff = finance.warning_cutoff(day, rule)
-    audit = finance.InstallmentAudit(request, rule, day, cutoff, offset, limit)
+    audit = finance.InstallmentAudit(request, rule, day, cutoff, offset, limit, report=report)
     contract = _text(anchor.get(rule['contract']))
     if not contract or len(contract) > 128 or len(contract.encode('utf-16-le')) > 256:
         return audit.invalid('payment')

@@ -1294,7 +1294,8 @@ def get_result_page(
 
 
 @app.post("/task/{task_id}/result/quality")
-async def check_result_quality(task_id: str, request: Request, response: Response, db: Session = Depends(main_excel.get_db)):
+async def check_result_quality(task_id: str, request: Request, response: Response,
+                               db: Session = Depends(main_excel.get_db, scope="function")):
     from backend import result_quality
     response.headers["Cache-Control"] = "private, no-store"
     try:

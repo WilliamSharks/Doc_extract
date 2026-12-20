@@ -4,6 +4,7 @@ Run python -B -W default -m tests.test_business_scale -v for measurements.
 Append --large to raise the measured batch from 384 to 1,200 detail rows.
 Use --trace-10k instead for the separate 10,000-row XLSX tracing benchmark.
 Use --trace-50k to measure extraction, random jumps, all segments and concurrent readers.
+Use --trace-lru to alternate among 40 worksheets of 50,000 rows across ten files.
 """
 import argparse
 from collections import OrderedDict
@@ -32,7 +33,7 @@ from openpyxl import Workbook, load_workbook
 
 from tests import test_offline_acceptance as acceptance
 from tests.isolated_runtime import load_test_app, offline_network
-from tests.test_batch_soak import open_files, process_probe
+from tests.test_batch_soak import excessive_growth, open_files, process_probe
 from tests.test_business_benchmark import LEDGER, PAYMENTS
 from backend import quality_index
 
@@ -40,6 +41,7 @@ from backend import quality_index
 _ROWS = 384
 _TRACE_10K = False
 _TRACE_50K = False
+_TRACE_LRU = False
 _MIB = 1024 * 1024
 _MASK = "#,##0.00;(#,##0.00)"
 _CURRENCIES = ("CNY", "USD", "EUR")
@@ -161,6 +163,16 @@ class ProcessWindow:
     def poll(self):
         while not self.stop.wait(0.01):
             self.sample()
+
+
+class OffsetCacheProbe(OrderedDict):
+    """Count insertions under the cache lock, including any transient overflow."""
+    writes = peak = 0
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self.writes += 1
+        self.peak = max(self.peak, len(self))
 
 
 class BusinessScaleUnitTests(unittest.TestCase):
@@ -372,6 +384,121 @@ class BusinessScaleUnitTests(unittest.TestCase):
             if None not in handles:
                 self.assertLessEqual(handles[1] - handles[0], 64, handles)
                 self.assertLessEqual(handles[2] - handles[0], 16, handles)
+
+    def test_source_offsets_under_concurrent_lru_eviction(self):
+        self.enterContext(offline_network())
+        load_test_app()
+        from backend.embedded import excel_backend as excel
+
+        anchors = excel.excel_segments
+        self.assertEqual(anchors._MAX_SHEETS, 32)
+        cache = OffsetCacheProbe()
+        self.enterContext(patch.object(anchors, "_cache", cache))
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        rows, limit = (50_000, 200) if _TRACE_LRU else (1280, 8)
+        sheets = 4
+        paths = [folder / f"账本-{i}.xlsx" for i in range(10)]
+        total = len(paths) * sheets
+        # Alternate readers switching between files with a simultaneous
+        # request for every sheet, exceeding the cache capacity in one wave.
+        readers = (8, total, 8, total, 8) if _TRACE_LRU else (8,)
+        # Reuse identical sheet names across files. Every value encodes the
+        # workbook, sheet index and physical row, including after a rebuild.
+        for i, path in enumerate(paths):
+            book = Workbook(write_only=True)
+            for tab in range(sheets):
+                sheet = book.create_sheet(f"分期{tab}")
+                base = (i + tab * len(paths) + 1) * 100_000
+                for n in range(1, rows + 1):
+                    sheet.append([base + n])
+            book.save(path)
+            book.close()
+
+        ids = re.compile(r'data-source-cell="分期(\d+)!A(\d+)"[^>]*>(\d+)</td>')
+
+        def read(slot, turn=0):
+            tab, index = divmod(slot, len(paths))
+            path = paths[index]
+            offset = rows - limit - (slot * 97 + turn * 7919) % (rows - limit - max(1024, rows // 2))
+            page = excel.excel_source_segment(path, path.name, sheet=tab, offset=offset, limit=limit)
+            self.assertFalse(page["truncated"])
+            self.assertEqual(page["next_offset"], offset + limit if offset + limit < rows else None)
+            self.assertEqual([(int(t), int(n), int(k)) for t, n, k in ids.findall(page["html"])],
+                             [(tab, n, (slot + 1) * 100_000 + n) for n in range(offset + 1, offset + limit + 1)])
+
+        def parallel(slots, turn, workers):
+            ready = Barrier(workers)
+
+            def worker(index):
+                ready.wait(timeout=10)
+                for slot in slots[index::workers]:
+                    read(slot, turn)
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(worker, range(workers)))
+
+        # Exercise the real capacity. Touch the oldest, then open sheet 33:
+        # the second-oldest should be the only victim, even during insertion.
+        for slot in range(32):
+            read(slot)
+        self.assertEqual(len(cache), 32)
+        first, victim = list(cache)[:2]
+        original = cache[victim].tobytes()
+        read(0, 1)
+        read(32)
+        self.assertEqual(cache.peak, 32)
+        self.assertIn(first, cache)
+        self.assertNotIn(victim, cache)
+        parallel([1] * 8, 1, 8)
+        self.assertEqual(cache.writes, 34)
+        self.assertEqual(cache[victim].tobytes(), original)
+
+        gc.collect()
+        self.assertFalse(open_files(folder))
+        monitor = ProcessWindow()
+        settled, seconds, builds = [], [], []
+        with ThreadPoolExecutor(max_workers=1) as sampler:
+            poll = sampler.submit(monitor.poll)
+            try:
+                for turn, workers in enumerate(readers):
+                    before = cache.writes
+                    start = time.perf_counter()
+                    parallel(range(total), turn, workers)
+                    seconds.append(time.perf_counter() - start)
+                    builds.append(cache.writes - before)
+                    self.assertGreaterEqual(builds[-1], total - 32)
+                    self.assertLessEqual(builds[-1], total)
+                    self.assertEqual((len(cache), cache.peak), (32, 32))
+                    self.assertTrue(all(a and len(a) == (rows + 127) // 128 for a in cache.values()))
+                    self.assertFalse(open_files(folder))
+                    gc.collect()
+                    with monitor.lock:
+                        settled.append(monitor.probe())
+            finally:
+                monitor.stop.set()
+                poll.result(timeout=5)
+        self.assertEqual(set(folder.iterdir()), set(paths))
+        rss, handles = zip(monitor.baseline, monitor.peak, *settled, monitor.probe())
+        if _TRACE_LRU:
+            print("Books / sheets / rows per sheet / readers by round", len(paths), total, rows, readers)
+            print("Seconds per round", [round(x, 3) for x in seconds], "builds", builds, "samples", monitor.samples)
+            print("Peak sheets / retained offset bytes", cache.peak, sum(len(a) * a.itemsize for a in cache.values()))
+            print("RSS MiB (warm, sampled peak, after each round, final)",
+                  [round(x / _MIB, 2) for x in rss] if None not in rss else "unavailable")
+            print("Windows handles (warm, sampled peak, after each round, final)",
+                  list(handles) if None not in handles else "unavailable")
+            self.assertGreater(monitor.samples, 5)
+        if sys.platform == "win32":
+            self.assertNotIn(None, rss)
+            self.assertNotIn(None, handles)
+        if None not in rss:
+            self.assertLess(rss[1] - rss[0], 96 * _MIB, rss)
+            self.assertFalse(excessive_growth([rss[0], *rss[2:]], 32 * _MIB, 4 * _MIB), rss)
+        if None not in handles:
+            # Thread handles, synchronization events and input streams exist
+            # only during a burst. Keep the same post-join limit at both sizes.
+            self.assertLessEqual(handles[1] - handles[0], 16 + 6 * max(readers), handles)
+            self.assertFalse(excessive_growth([handles[0], *handles[2:]], 16, 2), handles)
 
     def test_source_offsets_isolate_sheets_files_and_borrowed_streams(self):
         self.enterContext(offline_network())
@@ -1006,12 +1133,16 @@ if __name__ == "__main__":
     modes.add_argument("--large", action="store_true")
     modes.add_argument("--trace-10k", action="store_true")
     modes.add_argument("--trace-50k", action="store_true")
+    modes.add_argument("--trace-lru", action="store_true")
     options, rest = parser.parse_known_args(sys.argv[1:])
     if options.large:
         _ROWS = 1200
     _TRACE_10K = options.trace_10k
     _TRACE_50K = options.trace_50k
+    _TRACE_LRU = options.trace_lru
     target = "BusinessScaleUnitTests.test_multisheet_source_index_after_filtering" if _TRACE_10K else None
     if _TRACE_50K:
         target = "BusinessScaleUnitTests.test_segmented_source_preview"
+    if _TRACE_LRU:
+        target = "BusinessScaleUnitTests.test_source_offsets_under_concurrent_lru_eviction"
     unittest.main(argv=[sys.argv[0], *rest], defaultTest=target)

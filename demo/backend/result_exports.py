@@ -38,14 +38,17 @@ class SpooledDownload(StreamingResponse):
             self.stream.close()
 
 
+def _spool():
+    from backend.storage_cleanup import temp_dir
+
+    return SpooledTemporaryFile(max_size=2**20, mode="w+", encoding="utf-8", newline="", dir=temp_dir())
+
+
 @contextmanager
 def build_report(output, filename):
     """Close failed reports here. Only a finished report passes ownership to the response."""
-    from backend.storage_cleanup import temp_dir
-
     with ExitStack() as cleanup:
-        stream = cleanup.enter_context(SpooledTemporaryFile(
-            max_size=2**20, mode="w+", encoding="utf-8", newline="", dir=temp_dir()))
+        stream = cleanup.enter_context(_spool())
         yield SpooledDownload(stream, output, filename)
         stream.seek(0)
         cleanup.pop_all()  # SpooledDownload closes it on completion or disconnect.
@@ -160,6 +163,96 @@ def _csv_cell(value):
                 return "'" + value
             break
     return value
+
+
+_AUDIT_LIMIT = 64 * 1024 * 1024
+_AUDIT_FIELDS = ("currency", "as_of", "allocation", "grace_mode", "grace_days", "row", "rule",
+                 "gross", "refund", "paid", "due", "unpaid", "overdue", "reason")
+_AUDIT_COLUMNS = ("record", "version", "draft", *_AUDIT_FIELDS, "date", "net", "included", "due_date",
+                  "deadline", "planned", "allocated", "balance", "holidays", "workdays",
+                  "payment_row", "plan_row", "amount")
+
+
+def _check_report_size(size):
+    if size > _AUDIT_LIMIT:
+        raise HTTPException(413, "The installment report exceeds 64 MiB. Split the ledger and try again.")
+
+
+class _InstallmentReport:
+    """Collect both views in one ledger pass, before sending any response bytes."""
+
+    def __init__(self, response, entries, links):
+        self.response, self.entries, self.links = response, entries, links
+        self.staged = self.written = 0
+        # FIFO balances become known only after the last receipt. Keep these
+        # pairs for at most the ledger's bounded plan count, never whole rows.
+        self.balances = {}
+
+    def _append(self, spool, item):
+        line = _json(item) + "\n"
+        self.staged += len(line.encode("utf-8"))
+        _check_report_size(self.staged)
+        spool.write(line)
+
+    def entry(self, item):
+        self._append(self.entries, item)
+
+    def link(self, item):
+        self._append(self.links, item)
+
+    def plan(self, row, applied, balance):
+        self.staged += len(applied) + len(balance)
+        _check_report_size(self.staged)
+        self.balances[row] = applied, balance
+
+    def write(self, text):
+        """Bound the final encoded output as well, including CSV quoting."""
+        self.written += len(text.encode("utf-8"))
+        _check_report_size(self.written)
+        return self.response.stream.write(text)
+
+    def _rows(self, stream):
+        stream.seek(0)
+        for line in stream:
+            item = json.loads(line)
+            if stream is self.entries and item["row"] in self.balances:
+                item["allocated"], item["balance"] = self.balances.pop(item["row"])
+            yield item
+
+    def finish(self, output, version, draft, audit):
+        if audit["paid"] is None:
+            # An invalid receipt late in the file can invalidate earlier entries.
+            raise HTTPException(409, "Cannot export an incomplete installment breakdown. Check the ledger first.")
+        summary = {key: audit[key] for key in _AUDIT_FIELDS}
+        if output == "csv":
+            self.write("\ufeff")
+            writer = csv.writer(self, quoting=csv.QUOTE_ALL)
+            writer.writerow(_AUDIT_COLUMNS)
+            common = {k: summary[k] for k in ("currency", "as_of", "allocation", "grace_mode", "grace_days", "rule")}
+            common.update(version=version, draft=draft)
+            for kind, items in (("summary", (summary,)), ("entry", self._rows(self.entries)),
+                                ("allocation", self._rows(self.links))):
+                for item in items:
+                    row = dict(common, record=kind, **item)
+                    writer.writerow(_csv_cell(_json(v) if isinstance(v, bool) else v)
+                                    for v in map(row.get, _AUDIT_COLUMNS))
+        else:
+            self.write('{"version":' + str(version) + ',"draft":' + _json(draft) + ',"audit":{')
+            for key, value in summary.items():
+                self.write(_json(key) + ":" + _json(value) + ",")
+            self.write('"entries":[')
+            for i, item in enumerate(self._rows(self.entries)):
+                self.write(("," if i else "") + _json(item))
+            self.write('],"allocations":[')
+            for i, item in enumerate(self._rows(self.links)):
+                self.write(("," if i else "") + _json(item))
+            self.write("]}}")
+
+
+@contextmanager
+def installment_report(output):
+    with build_report(output, "Installment_Audit") as response, _spool() as entries, _spool() as links:
+        yield _InstallmentReport(response, entries, links)
 
 
 def _chunks(output, columns, tables):

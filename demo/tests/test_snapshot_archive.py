@@ -250,6 +250,46 @@ class SnapshotArchiveTests(unittest.TestCase):
             archive.restore_archive(self.path, self.restored, Mock(side_effect=KeyboardInterrupt()))
         self.assertEqual(set(self.root.iterdir()), {self.input, self.path})
 
+    def test_reclaim_spares_live_stage_copied_markers_links_and_foreign_content(self):
+        manifest = self.build()
+        bundle = self.enterContext(ZipFile(self.path))
+        with archive._restore_stage(self.restored, manifest) as stage:
+            owned = stage / self.name
+            owned.parent.mkdir()
+            owned.write_bytes(b'ori')
+            # A process still owns this stage. A copied marker must not confer
+            # authority to remove a different tree, even with expected names.
+            copied = self.root / '.a23-restore-copy'
+            copied.mkdir()
+            lock = copied / archive._LEASE
+            lock.write_bytes(archive._stage_marker(stage.parent, self.restored, manifest))
+            candidate = copied / 'data' / self.name
+            candidate.parent.mkdir(parents=True)
+            candidate.write_bytes(b'ori')
+            self.assertEqual(archive._reclaim(self.restored, bundle, manifest, ()), 0)
+            self.assertEqual(owned.read_bytes(), b'ori')
+            self.assertEqual(candidate.read_bytes(), b'ori')
+
+        lock.write_bytes(archive._stage_marker(copied, self.restored, manifest))
+        extra = candidate.parent / 'business.txt'
+        extra.write_bytes(b'private')
+        self.assertEqual(archive._reclaim(self.restored, bundle, manifest, ()), 0)
+        self.assertEqual(extra.read_bytes(), b'private')
+        extra.unlink()
+        original = Path.lstat
+
+        def reparse(path):
+            if path == candidate.parent:
+                return Mock(st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT, st_mode=stat.S_IFDIR)
+            return original(path)
+
+        with patch.object(Path, 'lstat', reparse):
+            self.assertEqual(archive._reclaim(self.restored, bundle, manifest, ()), 0)
+        candidate.write_bytes(b'mine')
+        self.assertEqual(archive._reclaim(self.restored, bundle, manifest, ()), 0)
+        self.assertEqual(candidate.read_bytes(), b'mine')
+        self.assertEqual(self.input.read_bytes(), b'original')
+
     def test_preexisting_and_late_competing_destinations_are_never_replaced(self):
         def competitor():
             self.path.write_bytes(b'other')

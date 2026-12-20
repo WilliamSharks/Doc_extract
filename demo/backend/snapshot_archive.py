@@ -371,16 +371,132 @@ def verified_restore(source, destination):
             raise InvalidSnapshot('Invalid or damaged snapshot.') from None
 
 
-def restore_archive(source, destination, prepare):
+_STAGE_PREFIX = '.a23-restore-'
+_LEASE = '.a23-restore.lock'
+
+
+def _stage_marker(folder, target, manifest):
+    """Bind the private directory to one destination and verified snapshot, without recording paths."""
+    info = checked_path(folder, directory=True).lstat()
+    record = [folder.name, info.st_dev, info.st_ino, target.as_posix(), manifest['manifest_sha256']]
+    return b'A23 restore v1\n' + hashlib.sha256(_encode(record)).hexdigest().encode('ascii')
+
+
+def _lock(stream):
+    """Hold an exclusive, non-blocking OS lock until the handle closes, including a process crash."""
+    if os.name == 'nt':
+        import msvcrt
+        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@contextmanager
+def _restore_stage(target, manifest):
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=_STAGE_PREFIX) as name:
+        folder = Path(name)
+        token = _stage_marker(folder, target, manifest)
+        with (folder / _LEASE).open('xb') as stream:
+            _lock(stream)
+            # No payload is written until the marker is on disk. A normal
+            # exception rolls back through TemporaryDirectory immediately.
+            stream.write(token)
+            stream.flush()
+            os.fsync(stream.fileno())
+            stage = folder / 'data'
+            stage.mkdir(mode=0o700)
+            yield stage
+
+
+def _staged_paths(folder, archive, manifest, empty_dirs):
+    """Accept only a subset of known paths, including an interrupted last write."""
+    stage = folder / 'data'
+    records = {stage / entry['path']: entry for entry in manifest['files']}
+    directories = {stage, *(stage / name for name in empty_dirs)}
+    for path in (*records, *directories):
+        _require(path.is_relative_to(stage) and '..' not in path.parts)
+        while path.parent != folder:
+            path = path.parent
+            directories.add(path)
+    files, folders = [], []
+
+    def visit(directory):
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                if path == folder / _LEASE:
+                    continue
+                info = path.lstat()
+                if path in directories:
+                    _regular(info, directory=True)
+                    visit(path)
+                    folders.append((path, info))
+                else:
+                    _require(path in records and info.st_size <= records[path]['size'])
+                    # A user may have replaced a partially written file. Only
+                    # remove an exact prefix of the verified original bytes.
+                    stamp = _stamp(info)
+                    with _read_file(path, stamp) as actual, archive.open(records[path]['path']) as expected:
+                        while chunk := actual.read(_CHUNK):
+                            _require(chunk == expected.read(len(chunk)))
+                    files.append((path, stamp))
+
+    visit(folder)
+    return files, folders
+
+
+def _discard_interrupted(folder, target, archive, manifest, empty_dirs):
+    """Never use the directory prefix alone as authority to remove a tree."""
+    token = _stage_marker(folder, target, manifest)
+    marker = checked_path(folder / _LEASE)
+    stamp = _stamp(marker.lstat())
+    _require(folder.lstat().st_ino and stamp[1] and stamp[2] == len(token))
+    with marker.open('r+b') as stream:
+        _lock(stream)
+        _require(_stamp(os.fstat(stream.fileno())) == stamp and stream.read(len(token) + 1) == token)
+        files, dirs = _staged_paths(folder, archive, manifest, empty_dirs)
+        _require(_stage_marker(folder, target, manifest) == token and _stamp(marker.lstat()) == stamp)
+        for path, original in files:
+            _require(_stamp(checked_path(path).lstat()) == original)
+            path.unlink()
+        for path, original in dirs:
+            _require(os.path.samestat(checked_path(path, directory=True).lstat(), original))
+            path.rmdir()
+    _require(_stamp(checked_path(marker).lstat()) == stamp)
+    marker.unlink()
+    folder.rmdir()
+
+
+def _reclaim(target, archive, manifest, empty_dirs):
+    count = 0
+    with os.scandir(target.parent) as entries:
+        for entry in entries:
+            if not entry.name.startswith(_STAGE_PREFIX):
+                continue
+            try:
+                _discard_interrupted(Path(entry.path), target, archive, manifest, empty_dirs)
+            except (InvalidSnapshot, OSError):
+                # Foreign, changed, inaccessible or still locked by a live
+                # restore. Never force deletion or change file permissions.
+                continue
+            count += 1
+    return count
+
+
+def restore_archive(source, destination, prepare, *, empty_dirs=(), on_reclaimed=None):
     """Verify, measure and only then allocate a private stage on the destination disk."""
     target = _absolute(destination)
     with ExitStack() as cleanup:
         with verified_restore(source, target) as (archive, manifest, space):
+            reclaimed = _reclaim(target, archive, manifest, empty_dirs)
+            if reclaimed:
+                if on_reclaimed:
+                    on_reclaimed(reclaimed)
+                space = _space(target.parent, manifest['files'])
             if not space['enough_space']:
                 raise InsufficientSpace(space)
-            folder = cleanup.enter_context(tempfile.TemporaryDirectory(dir=target.parent, prefix='.a23-restore-'))
-            stage = Path(folder) / 'data'
-            stage.mkdir(mode=0o700)
+            stage = cleanup.enter_context(_restore_stage(target, manifest))
             _verify(archive, manifest, stage)
         # The reader has rechecked the source file identity and closed the ZIP.
         prepare(stage, manifest['metadata'])

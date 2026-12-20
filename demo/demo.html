@@ -3717,14 +3717,23 @@
               <div class="quality-line">
                 <label for="financeAuditFile" data-zh="文件">File</label><select id="financeAuditFile"></select>
                 <label for="financeAuditRule" data-zh="分期规则">Installment rule</label><select id="financeAuditRule"></select>
+                <label for="financeAuditVersion" data-zh="数据版本">Data version</label>
+                <select id="financeAuditVersion" aria-describedby="financeAuditVersionNote"></select>
                 <label for="financeAuditRow" data-zh="文件内的结果行号">Result row in file</label>
                 <input type="number" id="financeAuditRow" value="1" step="1" min="1">
                 <button id="financeAuditCheck" class="btn primary" type="button" data-zh="查看计算依据">Show calculation</button>
               </div>
-              <p data-zh="按所选行的合同、币种和文件核对，包含未保存的改动。行号从 1 开始。空缺或无法核实的金额显示为 —。">Checks use the selected row’s contract, currency and file, including unsaved edits. Row numbers start at 1. A dash means the amount is absent or cannot be verified.</p>
+              <p data-zh="按所选结果行的合同和币种核对。历史版本按当前规则和核对日重算，不含草稿。行号从 1 开始。空缺或无法核实的金额显示为 —。">Checks use the selected result row’s contract and currency. Saved versions use the current rule and review date without draft edits. Rows start at 1. A dash marks missing or unverifiable amounts.</p>
+              <div id="financeAuditVersionNote" role="status"></div>
               <div id="financeAuditStatus" role="status" aria-live="polite"></div>
               <div id="financeAuditResult" class="hidden">
                 <p id="financeAuditSummary"></p>
+                <div class="quality-line">
+                  <button class="btn" type="button" id="financeAuditJson" data-zh="导出审计 JSON">Export audit JSON</button>
+                  <button class="btn" type="button" id="financeAuditCsv" data-zh="导出审计 CSV">Export audit CSV</button>
+                  <span data-zh="导出该文件内同合同、同币种的全部收付与分摊。导出行号从 0 开始，界面从 1 开始。">Includes all transactions and allocations for this contract and currency in the file. Exported rows start at 0. Displayed rows start at 1.</span>
+                </div>
+                <div id="financeAuditDownload" role="status"></div>
                 <dl id="financeAuditTotals"></dl>
                 <p id="financeAuditBasis"></p>
                 <div class="quality-line">
@@ -5199,6 +5208,8 @@
         "读取结果分页失败，请稍后重试。": "Could not load the result page. Try again later.",
         "结果的行列结构已变化，无法安全合并。请保留本地草稿并检查最新结果。": "The result layout changed. Keep the local draft and check the latest result before merging.",
         "分页复核请求无效，请检查筛选条件和修改内容。": "Invalid result quality request.",
+        "分期审计报告超过 64 MiB，请拆分台账后重试。": "The installment report exceeds 64 MiB. Split the ledger and try again.",
+        "分期明细不完整，请核对台账后再导出。": "Cannot export an incomplete installment breakdown. Check the ledger first.",
         "跨文件查重请求无效，请选择 2 至 100 个不同的结果。": "Invalid duplicate check request. Select 2 to 100 different results.",
         "跨文件查重请求过大，请减少所选文件。": "The duplicate check is too large. Select fewer results.",
         "最多选择 8 个不同字段，每个字段在每张明细表中必须恰好匹配一列。": "Choose up to 8 different fields, each with one matching column in every table.",
@@ -12905,20 +12916,80 @@
         if (!state) return;
         const {opener, toggle} = state;
         clear();
+        state.history?.abort?.();
         state = null;
         toggle.setAttribute("aria-expanded","false");
         el("Panel").classList.add("hidden");
-        el("File").innerHTML = el("Rule").innerHTML = "";
+        el("File").innerHTML = el("Rule").innerHTML = el("Version").innerHTML = "";
+        ui.set(el("VersionNote"),"");
         if (focus) returnFocus(opener,toggle);
       }
       function clear() {
         state.request?.abort?.();
-        state.request = state.data = null;
+        state.request = state.data = state.basis = null;
         el("Result").classList.add("hidden");
         el("Totals").innerHTML = el("Scroll").innerHTML = "";
         el("Summary").textContent = el("Range").textContent = el("Basis").textContent = "";
         ui.set(el("Status"),"");
-        el("Check").disabled = false;
+        ui.set(el("Download"),"");
+        controls();
+      }
+      const controller = () => typeof AbortController === "function" ? new AbortController() : {};
+      const active = s => state === s && s.results === currentResults && s.run === activeRun;
+      const endpoint = s => API_BASE + "/task/" + encodeURIComponent(s.file.id);
+      function controls() {
+        el("Check").disabled = !!state.request;
+        el("Json").disabled = el("Csv").disabled = !!state.request || state.data?.paid == null;
+      }
+      function versions() {
+        if (!state) return;
+        const {file,selected,hasEdits,retained} = state, head = file.version;
+        const original = pick("原始结果","Original") + " (v0)";
+        const saved = n => n ? pick("已保存","Saved") + " v" + n : original;
+        const options = [["current",hasEdits ? pick("含草稿，基于 v","With draft based on v") + head :
+          hasEdits == null ? pick("当前数据","Current data") : saved(head)]];
+        if (hasEdits) options.push([head,saved(head)]);
+        for (const v of retained) options.push([v,saved(v)]);
+        if (head) options.push([0,original]);
+        el("Version").innerHTML = options.map(([value,label]) => '<option value="' + value + '">' +
+          escapeHtml(label) + '</option>').join("");
+        el("Version").value = String(selected ?? "current");
+        el("Version").disabled = options.length < 2;
+      }
+      async function loadVersions(s) {
+        if (s.file.version < 2) return;
+        const request = s.history = controller();
+        const current = () => active(s) && s.history === request;
+        ui.set(el("VersionNote"),ui.msg("正在读取可用版本…","Loading available versions…"));
+        try {
+          const data = await apiJson(endpoint(s) + "/versions",{cache:"no-store",signal:request.signal});
+          if (!current()) return;
+          if (data?.version !== s.file.version) {
+            clear();
+            throw ui.error("服务端版本已变更，请刷新结果。","The saved version changed. Reload the results.");
+          }
+          const ids = Array.isArray(data.versions) ? data.versions.map(item => item?.version) : [];
+          if (!ids.includes(0) || !ids.includes(data.version) || new Set(ids).size !== ids.length ||
+              ids.some(n => !Number.isSafeInteger(n) || n < 0 || n > data.version)) {
+            throw ui.error("版本列表无效，请重试。","Invalid version list. Try again.");
+          }
+          s.retained = ids.filter(n => n > 0 && n < data.version).sort((a,b) => b-a);
+          versions();
+          ui.set(el("VersionNote"),"");
+        } catch (error) {
+          if (current()) ui.set(el("VersionNote"),ui.failure("读取版本失败，请重新打开明细","Reopen the breakdown to reload versions",error));
+        }
+      }
+      function setFile() {
+        const s = state;
+        s.history?.abort?.();
+        s.history = s.selected = null;
+        s.file = s.files[Number(el("File").value)];
+        s.hasEdits = null;
+        s.retained = [];
+        el("Row").max = String(s.file.count);
+        ui.set(el("VersionNote"),"");
+        versions();
       }
       function validate(response,query,count) {
         const a = response?.audit;
@@ -12933,7 +13004,8 @@
           ["gross","refund","net","planned","allocated","balance"].every(key => amount(x[key])) &&
           ["date","due_date","deadline"].every(key => x[key] === null || date(x[key])) &&
           dates(x.holidays) && dates(x.workdays);
-        if (!a || response.version !== query.version || a.rule !== 0 || a.row !== query.audit.row ||
+        if (!a || response.version !== (query.audit.version ?? query.version) ||
+            !Number.isSafeInteger(count) || !row(a.row) || a.rule !== 0 || a.row !== query.audit.row ||
             a.view !== query.audit.view || a.offset !== query.offset || a.limit !== limit ||
             !Number.isSafeInteger(a.total) || a.total < 0 || !Array.isArray(a.entries) ||
             a.entries.length !== Math.max(0,Math.min(limit,a.total - a.offset)) ||
@@ -12973,6 +13045,7 @@
           "</tr></thead><tbody>" + cells.join("") + "</tbody></table>";
       }
       function render() {
+        versions();
         const a = state?.data;
         if (!a) return;
         const allocations = a.view === "allocations", fifo = a.allocation === "fifo";
@@ -12983,7 +13056,7 @@
           pick("核对日 ","As of ") + a.as_of, a.currency || pick("币种未知","Currency unknown"),
           fifo ? pick("按到期日分摊","Earliest due first") : pick("逐行核对","Check each row"),
           pick("宽限天数 ","Grace period (days) ") + a.grace_days + " · " + mode,
-          pick("已保存版本 ","Saved version ") + state.version,
+          pick("数据版本 v","Data version v") + state.version,
           state.edited ? pick("含未保存修改","Includes unsaved edits") : ""
         ].filter(Boolean).join(" · ");
         const labels = pick(["累计付款","退款与红冲","净已付","已到期应付","剩余欠付（含宽限期内）","已满宽限期的欠付"],
@@ -13005,28 +13078,38 @@
       async function query(view = "entries", offset = 0) {
         const s = state;
         if (!s || s.request || resultRevisions.busy()) return;
-        const file = s.files[Number(el("File").value)], rule = s.rules[Number(el("Rule").value)];
+        const file = s.file, rule = s.rules[Number(el("Rule").value)];
         const row = Number(el("Row").value) - 1;
-        if (!file || !rule || !Number.isSafeInteger(row) || row < 0 || row >= file.count) {
+        if (!file || !rule || !Number.isSafeInteger(row) || row < 0 || (s.selected == null && row >= file.count)) {
           clear();
           ui.set(el("Status"),ui.msg("请输入当前文件内的有效行号。","Enter a valid row number for this file."));
           return;
         }
-        const request = s.request = typeof AbortController === "function" ? new AbortController() : {};
-        const current = () => state === s && s.request === request && s.results === currentResults && s.run === activeRun;
-        el("Check").disabled = true;
+        const request = s.request = controller();
+        const current = () => active(s) && s.request === request;
+        controls();
+        ui.set(el("Download"),"");
         ui.set(el("Status"),ui.msg("正在核对分期明细…","Checking installments…"));
         try {
-          const {version,changes} = s.read(file.id);
-          const body = {version,changes,rules:[rule],offset,limit,audit:{row,rule:0,view}};
-          const result = await apiJson(API_BASE + "/task/" + encodeURIComponent(file.id) + "/result/quality", {
+          const audit = {row,rule:0};
+          if (s.selected !== null) audit.version = s.selected;
+          const draft = s.selected === null ? s.read(file.id) : {version:file.version,changes:[]};
+          const navigating = s.data && (offset !== s.data.offset || view !== s.data.view);
+          const basis = {version:draft.version,changes:draft.changes,rules:navigating ? s.basis.rules : [rule],audit};
+          const body = {...basis,offset,limit,audit:{...audit,view}};
+          const result = await apiJson(endpoint(s) + "/result/quality", {
             method:"POST",cache:"no-store",signal:request.signal,headers:{"Content-Type":"application/json"},
             body:JSON.stringify(body)
           });
           if (!current()) return;
-          s.data = validate(result,body,file.count);
-          s.version = version;
-          s.edited = changes.length > 0;
+          const count = s.selected === null ? file.count : result?.row_count;
+          s.data = validate(result,body,count);
+          el("Row").max = String(count);
+          s.version = result.version;
+          s.edited = draft.changes.length > 0;
+          if (s.selected === null) s.hasEdits = s.edited;
+          // Freeze the displayed ledger and review date, even if the download crosses midnight.
+          s.basis = {...basis,rules:[{...rule,as_of:s.data.as_of}]};
           render();
         } catch (error) {
           if (current()) {
@@ -13035,7 +13118,46 @@
             ui.set(el("Status"),ui.failure("无法读取分期明细","Could not load installment breakdown",error));
           }
         } finally {
-          if (current()) { s.request = null; el("Check").disabled = false; }
+          if (current()) { s.request = null; controls(); }
+        }
+      }
+      async function download(format) {
+        const s = state;
+        if (!s?.basis || s.data?.paid == null || s.request || resultRevisions.busy()) return;
+        const request = s.request = controller();
+        const current = () => active(s) && s.request === request;
+        controls();
+        ui.set(el("Download"),ui.msg("正在导出全部收付与分摊…","Exporting all transactions and allocations…"));
+        try {
+          const response = await apiFetch(endpoint(s) + "/result/quality", {
+            method:"POST",cache:"no-store",signal:request.signal,headers:{"Content-Type":"application/json"},
+            body:JSON.stringify({...s.basis,audit:{...s.basis.audit,format}})
+          });
+          if (!current()) return discardDownload(response);
+          if (!response.ok) {
+            const detail = (await response.json().catch(() => null))?.detail;
+            throw Object.assign(new Error(typeof detail === "string" ? detail : ""),{status:response.status});
+          }
+          const type = format === "csv" ? "text/csv" : "application/json";
+          if (response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !== type ||
+              !/^attachment\b/i.test(response.headers.get("Content-Disposition") || "")) {
+            await discardDownload(response);
+            throw ui.error("审计报告格式无效。","Invalid audit report format.");
+          }
+          const blob = await response.blob();
+          if (!current()) return;
+          if (!blob.size) throw ui.error("审计报告为空。","The audit report is empty.");
+          downloadBlob(blob,"installment-audit-v" + s.version + (s.edited ? "-draft" : "") + "." + format);
+          ui.set(el("Download"),ui.msg("已开始下载审计报告。","Audit report download started."));
+        } catch (error) {
+          if (!current()) return;
+          if (error.status === 409 && error.message !== "Cannot export an incomplete installment breakdown. Check the ledger first.") {
+            clear();
+            ui.set(el("Status"),ui.msg("审计版本已变更或不可用，请刷新结果后重试。",
+              "The audit version changed or is unavailable. Reload the results and retry."));
+          } else ui.set(el("Download"),ui.failure("审计导出失败","Could not export audit report",error));
+        } finally {
+          if (current()) { s.request = null; controls(); }
         }
       }
       function open({files,id,row,rules,read,opener,toggle,column,paged}) {
@@ -13053,19 +13175,30 @@
         el("Rule").value = String(Math.max(0,rules.findIndex(r => r.column === column)));
         el("Rule").disabled = rules.length === 1;
         el("Row").value = String(row + 1);
-        el("Row").max = String(files[Number(el("File").value)].count);
+        setFile();
         toggle.setAttribute("aria-expanded","true");
         el("Panel").classList.remove("hidden");
         el("Title").focus();
         el("Panel").scrollIntoView?.({block:"nearest"});
         void query();
+        void loadVersions(state);
       }
       el("Close").addEventListener("click",() => close(true));
+      el("Json").addEventListener("click",() => download("json"));
+      el("Csv").addEventListener("click",() => download("csv"));
       el("File").addEventListener("change",() => {
         if (!state) return;
         clear();
-        el("Row").max = String(state.files[Number(el("File").value)].count);
+        setFile();
         el("Row").value = "1";
+        void loadVersions(state);
+      });
+      el("Version").addEventListener("change",() => {
+        if (!state) return;
+        clear();
+        state.selected = el("Version").value === "current" ? null : Number(el("Version").value);
+        el("Row").max = state.selected === null ? String(state.file.count) : "";
+        void query();
       });
       el("Rule").addEventListener("change",() => { if (state) clear(); });
       el("Row").addEventListener("input",() => { if (state) clear(); });
@@ -13630,7 +13763,7 @@
         const entry = entries.get(index);
         if (index !== undefined && !entry) return;
         const choices = currentResults.filter(({result}) => result?.mode === "rows" && result.rows?.length)
-          .map(({task_id:id,result}) => ({id,name:files.get(id),count:result.rows.length}));
+          .map(({task_id:id,result}) => ({id,name:files.get(id),count:result.rows.length,version:taskData.get(id).version}));
         const rules = activeRules().filter(r => r.type === "installments");
         const column = entry?.reasons.find(i => i.code === "business" && rules.some(r => r.column === i.column))?.column;
         financeAudit.open({files:choices,id:entry?.taskId,row:entry?.row ?? 0,rules,column,opener,toggle:el("Audit"),
@@ -16245,7 +16378,7 @@
           const task = v.items[v.index], id = task.task_id;
           const rules = s.rules.filter(r => r.type === "installments");
           const column = entry?.issues.find(i => i.code === "business" && rules.some(r => r.column === i.column))?.column;
-          financeAudit.open({files:[{id,name:task.result.source_file || id,count:v.total}],
+          financeAudit.open({files:[{id,name:task.result.source_file || id,count:v.total,version:revisionOf(v.first[v.index])}],
             id,row:entry?.row ?? v.offset,rules,column,opener,toggle:field("Audit"),paged:true,
             read:() => taskDraft(v,id)});
         }

@@ -1,5 +1,9 @@
 """Offline, versioned checks for the server-side review queue."""
+import asyncio
+import csv
 from datetime import date
+import errno
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -12,7 +16,8 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app, offline_network
-from backend import batch_history, database, result_pages, result_quality, result_revisions, storage_cleanup
+from backend import (batch_history, database, result_exports, result_pages, result_quality,
+                     result_revisions, revision_history, storage_cleanup)
 from backend.database import ParseTask, ResultRevision
 
 
@@ -42,8 +47,8 @@ class ResultQualityTests(unittest.TestCase):
         self.assertEqual(response.headers['cache-control'], 'private, no-store')
         return response.json()
 
-    def revise(self, **edit):
-        item = dict(task_id='sample', version=0, **edit)
+    def revise(self, version=0, **edit):
+        item = dict(task_id='sample', version=version, **edit)
         self.client.post('/results/revisions', json={'items': [item]}).raise_for_status()
 
     def test_types_normalization_and_issues_follow_editor_order(self):
@@ -235,6 +240,169 @@ class ResultQualityTests(unittest.TestCase):
         rows[5]['Refund'] = {'value': 20}
         self.put(dict(mode='rows', rows=rows, source_document={'html': 'private document'}))
         return case
+
+    def _report(self, rule, fmt='json', *, head=0, status=200, audit=None, **params):
+        request = dict(version=head, rules=[rule], audit={'row': 0, 'rule': 0, 'format': fmt, **(audit or {})},
+                       **params)
+        response = self.client.post('/task/sample/result/quality', json=request)
+        self.assertEqual(response.status_code, status, response.text[:300])
+        self.assertEqual(response.headers['cache-control'], 'private, no-store')
+        if status == 200:
+            self.assertEqual(response.headers['content-disposition'], f'attachment; filename="Installment_Audit.{fmt}"')
+            self.assertEqual(response.headers['x-content-type-options'], 'nosniff')
+            self.assertTrue(response.headers['content-type'].startswith('text/csv' if fmt == 'csv' else 'application/json'))
+        else:
+            self.assertNotIn('content-disposition', response.headers)
+        for secret in ('private', 'AX', 'token-secret', 'sample.xlsx'):
+            self.assertNotIn(secret, response.text)
+        return response
+
+    def test_audit_export_combines_both_views_once_and_escapes_negative_cells(self):
+        case = self._audit_fixture()
+        rule = case['rule']
+        expected = {k: v for k, v in case['expected'].items() if k not in ('view', 'offset', 'limit', 'total')}
+        with patch.object(result_pages, 'iter_rows', wraps=result_pages.iter_rows) as read:
+            result = self._report(rule, audit=dict(view='allocations'), offset=2, limit=1)
+            read.assert_called_once()
+        self.assertEqual(result.json(), dict(version=0, draft=False,
+                                             audit=dict(expected, allocations=case['allocations'])))
+        raw = self._report(rule, 'csv', audit=dict(version=0), offset=9, limit=2).content
+        self.assertTrue(raw.startswith(b'\xef\xbb\xbf'))
+        records = list(csv.DictReader(StringIO(raw.decode('utf-8-sig'))))
+        self.assertEqual([r['record'] for r in records], ['summary'] + ['entry'] * 7 + ['allocation'] * 3)
+        self.assertEqual({(r['version'], r['draft'], r['currency'], r['as_of']) for r in records},
+                         {('0', 'false', 'CNY', '2026-07-07')})
+        self.assertEqual([records[0][key] for key in ('gross', 'refund', 'paid', 'due', 'unpaid', 'overdue')],
+                         ['100', '20', '80', '100', '20', '20'])
+        self.assertEqual((records[1]['deadline'], records[1]['holidays'], records[1]['workdays']),
+                         ('2026-07-07', '["2026-07-06"]', '["2026-07-04"]'))
+        self.assertEqual([records[6][key] for key in ('row', 'refund', 'net')], ['5', '20', "'-20"])
+        self.assertEqual(records[7]['included'], 'false')
+        self.assertEqual([(r['payment_row'], r['plan_row'], r['amount']) for r in records[-3:]],
+                         [('4', '1', '30'), ('3', '1', '10'), ('3', '0', '40')])
+        self.assertFalse(any(cell.startswith(('=', '+', '-', '@')) for r in records for cell in r.values()))
+        self.assertEqual(self.engine.pool.checkedout(), 0)
+
+    def test_audit_original_retained_current_and_draft_calculations_never_mix(self):
+        rule = self._audit_fixture()['rule']
+        first = dict(row=3, field='Paid', value=80)
+        second = dict(row=5, field='Refund', value=2)
+        self.revise(changes=[first])
+        self.revise(version=1, changes=[second])
+        for target, paid in enumerate(('80', '90', '108')):
+            with self.subTest(target=target):
+                selecting = dict(row=0, rule=0, version=target)
+                page = self.check(version=2, rules=[rule], audit=selecting)
+                self.assertEqual((page['version'], page['row_count'], page['audit']['paid']), (target, 8, paid))
+                result = self._report(rule, head=2, audit=selecting).json()
+                self.assertEqual((result['version'], result['draft'], result['audit']['paid']), (target, False, paid))
+                self.assertEqual(result['audit']['entries'], page['audit']['entries'])
+                self._report(rule, head=2, audit=selecting, changes=[second], status=400)
+        draft = self._report(rule, head=2, changes=[dict(second, value=4)]).json()
+        self.assertEqual((draft['version'], draft['draft'], draft['audit']['paid']), (2, True, '106'))
+        self.assertEqual(self._report(rule, head=2).json()['audit']['paid'], '108')
+        self._report(rule, head=1, audit=dict(version=0), status=409)
+        self._report(rule, head=2, audit=dict(version=3), status=409)
+        self.revise(version=2, changes=[dict(first, value=1)])
+        with patch.dict(os.environ, A23_REVISION_HISTORY_LIMIT='1'):
+            self._report(rule, head=3, audit=dict(version=1), status=409)
+            self.assertEqual(self._report(rule, head=3, audit=dict(version=0)).json()['audit']['paid'], '80')
+        with self.factory() as db:
+            db.query(database.ResultRevisionHistory).filter_by(task_id='sample', version=1).update({'snapshot': b'bad'})
+            db.commit()
+        self._report(rule, head=3, audit=dict(version=1), status=409)
+        self.assertEqual(self.engine.pool.checkedout(), 0)
+
+    def test_audit_large_retained_delta_uses_streamed_original_with_projected_patches(self):
+        rows = [dict(ID='X', CCY='CNY', Paid=1, Total=300) for _ in range(300)]
+        rows[0]['Paid'] = dict(value=1, quote='private')
+        self.put(dict(mode='rows', rows=rows, source_document={'html': 'private ' * 40000}))
+        rule = dict(type='installments', column='Total', contract='ID', payment='Paid')
+        self.revise(changes=[dict(row=299, field='Paid', value=9)])
+        self.revise(version=1, changes=[dict(row=0, field='Paid', value=2)])
+        with patch.object(revision_history, 'read_snapshot', side_effect=AssertionError('full read')), \
+                patch.object(result_pages, 'iter_rows', wraps=result_pages.iter_rows) as streamed:
+            details = self._report(rule, head=2, audit=dict(version=1)).json()['audit']
+            streamed.assert_called_once()
+        self.assertEqual((len(details['entries']), details['paid'], details['entries'][299]['gross']),
+                         (300, '308', '9'))
+        self.assertEqual(details['allocations'], [])
+        self.assertEqual(self.engine.pool.checkedout(), 0)
+
+    def test_audit_legacy_resize_uses_the_older_schema_and_its_own_row_count(self):
+        row = dict(ID='@token-secret', CCY='JPY', Paid=20, Total=20)
+        self.put(dict(mode='rows', rows=[row]))
+        rule = dict(type='installments', column='Total', contract='ID', payment='Paid')
+        for values in ([row, dict(row, ID='=private', Paid=10, Total=10)], [dict(Name='sample.xlsx')]):
+            self.client.post('/save', json=dict(task_id='sample', mode='rows', columns=list(values[0]),
+                                               rows=values)).raise_for_status()
+        selected = dict(version=1, row=1, rule=0)
+        result = self.check(version=2, audit=selected, rules=[rule])
+        self.assertEqual((result['row_count'], result['audit']['paid']), (2, '10'))
+        self.assertEqual(self._report(rule, head=2, audit=selected).json()['audit']['entries'][0]['row'], 1)
+        self._report(rule, head=2, audit=dict(version=1, row=2), status=400)
+        self._report(rule, head=2, audit=dict(version=0, row=1), status=400)
+
+    def test_audit_download_pins_version_across_wal_change_and_final_csv_size_check(self):
+        with self.engine.connect() as connection:
+            self.assertEqual(connection.exec_driver_sql('PRAGMA journal_mode=WAL').scalar(), 'wal')
+        original = result_pages.iter_rows
+        self.put(dict(mode='rows', rows=[dict(ID='K', CCY='USD', Paid=2, Total=3, Planned=3, Due='2026-07-01')]))
+        rule = dict(type='installments', column='Total', contract='ID', payment='Paid', as_of='2026-07-07')
+
+        def advance(*args):
+            with self.factory() as writer:
+                item = dict(task_id='sample', version=0, changes=[dict(row=0, field='Paid', value=3)])
+                result_revisions.apply(writer, {'items': [item]})
+            return original(*args)
+
+        with patch.object(result_pages, 'iter_rows', side_effect=advance):
+            data = self._report(rule).json()
+        self.assertEqual((data['version'], data['audit']['paid'], data['audit']['unpaid']), (0, '2', '1'))
+        self.assertEqual(data['audit']['allocations'], [dict(payment_row=0, plan_row=0, amount='2')])
+        self._report(rule, status=409)
+        raw = self._report(rule, 'csv', head=1).content
+        with patch.object(result_exports, '_AUDIT_LIMIT', len(raw)):
+            self.assertEqual(self._report(rule, 'csv', head=1).content, raw)
+        with patch.object(result_exports, '_AUDIT_LIMIT', len(raw)-1):
+            self._report(rule, 'csv', head=1, status=413)
+        self.assertEqual(self.engine.pool.checkedout(), 0)
+
+    def test_audit_export_validation_limits_and_failures_never_return_partial_files(self):
+        rule = self._audit_fixture()['rule']
+        for value in (None, False, '1', {}, -1, 2**63):
+            self._report(rule, audit=dict(version=value), status=400)
+        for value in (None, False, ['csv'], 'csv.exe', '../private'):
+            self._report(rule, fmt=value, status=400)
+        with api_client(self.app, authenticated=False) as guest:
+            body = dict(version=0, rules=[rule], audit=dict(row=0, rule=0, format='json'))
+            self.assertEqual(guest.post('/task/sample/result/quality', json=body).status_code, 401)
+        self._report(rule, changes=[dict(row=6, field='Date', value='private')], status=409)
+        with patch.object(result_exports, '_AUDIT_LIMIT', 5):
+            self._report(rule, status=413)
+        created = []
+
+        def spill(**kwargs):
+            stream = self.enterContext(tempfile.SpooledTemporaryFile(**{**kwargs, 'max_size': 50}))
+            created.append(stream)
+            return stream
+
+        with patch.object(result_exports, 'SpooledTemporaryFile', spill):
+            with patch.object(result_exports._InstallmentReport, 'link', side_effect=OSError(errno.ENOSPC, 'private')):
+                self._report(rule, status=507)
+            self.assertTrue(all(stream.closed for stream in created))
+            with self.factory() as db:
+                report = result_quality.check(db, 'sample', body)
+                self.assertFalse(db.in_transaction())
+
+            async def disconnect(*args):
+                raise RuntimeError('disconnected')
+
+            with self.assertRaisesRegex(RuntimeError, 'disconnected'):
+                asyncio.run(report({'type': 'http', 'asgi': {'spec_version': '2.4'}}, disconnect, disconnect))
+            self.assertTrue(all(stream.closed for stream in created))
+        self.assertEqual(self.engine.pool.checkedout(), 0)
+        self.assertFalse(list(storage_cleanup.temp_dir().iterdir()))
 
     def test_audit_golden_split_receipt_overrides_and_separate_currency(self):
         case = self._audit_fixture()

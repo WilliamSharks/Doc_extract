@@ -18,6 +18,7 @@ from backend.storage_errors import console_message
 _DB = 'A23_data.db'
 _CONFIG = 'configuration.json'
 _LEARNING = 'learning_data/settings.json'
+_EMPTY_DIRS = ('test_files', 'learning_data/originals', 'learning_data/targets', 'learning_data/samples')
 _METADATA = {'application': 'Smart Document Extraction', 'layout': 1}
 _HISTORY = {'.xlsx', '.docx', '.pdf', '.txt', '.md', '.csv', '.json', '.html', '.htm', '.doc'}
 # Only numeric operational settings may be inventoried. Never copy .env, model
@@ -46,6 +47,8 @@ _SECRET = re.compile(
     rb"""[\\"']{0,2}\s{0,8}[:=]\s{0,8}[\\"']{0,2}[^\s,"'\\}]{4,})""")
 _BUSY = 'Data changed or a task is active. Stop the service and retry. 数据有变动或任务尚未结束，请停服后重试。'
 _UNSAFE = 'Snapshot contents are invalid or unsafe. 快照内容无效或不安全。'
+_DAMAGED_DB = ('The SQLite database in the snapshot is invalid or damaged. Try another verified backup. '
+               '快照中的 SQLite 数据库无效或已损坏，请改用其他已验证的备份。')
 _SECRET_FOUND = 'Possible credential in stored data. Remove it before backup. 存储数据中疑似包含凭据，请移除后再备份。'
 
 
@@ -195,7 +198,8 @@ def _check_database(path, *, history=None, root=None):
         if history:
             db.commit()
             db.execute('VACUUM')  # Discard free pages, old absolute paths and deleted records.
-        _require(db.execute('PRAGMA integrity_check').fetchone() == ('ok',))
+        if db.execute('PRAGMA integrity_check').fetchone() != ('ok',):
+            raise SnapshotError(_DAMAGED_DB)
 
 
 def create_snapshot(root, destination, *, database=None, history=None):
@@ -251,7 +255,8 @@ def _check_payload(metadata, files, open_member):
     _require({_DB, _CONFIG}.issubset(files) and all(_member(name) for name in files))
     with open_member(_DB) as stream:
         header = stream.read(100)
-        _require(len(header) == 100 and header.startswith(b'SQLite format 3\x00'))
+        if len(header) != 100 or not header.startswith(b'SQLite format 3\x00'):
+            raise SnapshotError(_DAMAGED_DB)
     with open_member(_CONFIG) as stream:
         config = _json(stream)
     _require(all(k in _NUMERIC and isinstance(v, str) and _SETTING.fullmatch(v) for k, v in config.items()))
@@ -269,15 +274,20 @@ def _check_payload(metadata, files, open_member):
 def _prepare(stage, metadata):
     files = {p.relative_to(stage).as_posix(): p for p in stage.rglob('*') if p.is_file()}
     _check_payload(metadata, files, lambda name: files[name].open('rb'))
-    _check_database(files[_DB])
-    for folder in ('test_files', 'learning_data/originals', 'learning_data/targets', 'learning_data/samples'):
+    try:
+        _check_database(files[_DB])
+    except sqlite3.DatabaseError as exc:
+        if console_message(exc):
+            raise  # Preserve actionable disk, permissions and lock diagnostics.
+        raise SnapshotError(_DAMAGED_DB) from None
+    for folder in _EMPTY_DIRS:
         (stage / folder).mkdir(parents=True, exist_ok=True)
 
 
-def restore_snapshot(source, destination, *, dry_run=False):
+def restore_snapshot(source, destination, *, dry_run=False, on_reclaimed=None):
     """Preview never creates a directory or deserializes a whole database into RAM."""
     if not dry_run:
-        return archive.restore_archive(source, destination, _prepare)
+        return archive.restore_archive(source, destination, _prepare, empty_dirs=_EMPTY_DIRS, on_reclaimed=on_reclaimed)
     with archive.verified_restore(source, destination) as (bundle, manifest, space):
         files = {row['path']: row['size'] for row in manifest['files']}
         _check_payload(manifest['metadata'], files, bundle.open)
@@ -313,7 +323,11 @@ def main():
         if args.action == 'create':
             manifest = create_snapshot(args.root, args.archive, database=args.database, history=args.history)
         else:
-            manifest = restore_snapshot(args.archive, args.destination, dry_run=args.dry_run)
+            def report_recovery(count):
+                print(f'Cleaned {count} interrupted restore stage(s). 已清理 {count} 个中断恢复的暂存目录。')
+
+            manifest = restore_snapshot(args.archive, args.destination, dry_run=args.dry_run,
+                                        on_reclaimed=report_recovery)
             if args.dry_run:
                 manifest['note'] = ('No files written. SQLite integrity is checked during restore. '
                                     '未写入文件。正式恢复时检查 SQLite 完整性。')
@@ -326,6 +340,9 @@ def main():
     except archive.InsufficientSpace as exc:
         message = (f'Not enough disk space. Need {exc.required} bytes, available {exc.free} bytes. '
                    f'目标磁盘空间不足，需要 {exc.required} 字节，可用 {exc.free} 字节。')
+    except archive.InvalidSnapshot:
+        message = ('Unsafe path or invalid snapshot. Verify the archive and destination. '
+                   '路径不安全或快照校验失败，请检查归档和目标位置。')
     except SnapshotError as exc:
         message = str(exc)
     except (OSError, sqlite3.Error, ValueError, RecursionError, OverflowError) as exc:

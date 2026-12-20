@@ -13,8 +13,10 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from backend import finance, quality_index, quality_rules, result_pages, result_revisions as revisions
+from backend import (finance, quality_index, quality_rules, result_exports, result_pages,
+                     result_revisions as revisions, revision_history, revision_windows)
 from backend.database import ParseTask, ResultRevision
+from backend.storage_errors import storage_error
 
 
 _INVALID = 'Invalid result quality request.'
@@ -63,9 +65,12 @@ def _parameters(task_id, payload):
     rules = quality_rules.compile_rules(payload.get('rules', []))
     if 'audit' in payload:
         audit = payload['audit']
-        if (not isinstance(audit, dict) or not audit.keys() <= {'row', 'rule', 'view'}
+        if (not isinstance(audit, dict) or not audit.keys() <= {'row', 'rule', 'view', 'version', 'format'}
                 or type(audit.get('row')) is not int or not 0 <= audit['row'] < 2**63
                 or type(audit.get('rule')) is not int or audit['rule'] not in rules.installments
+                or ('version' in audit and (type(audit['version']) is not int or not 0 <= audit['version'] < 2**63
+                                            or item['changes'] or payload.get('review_delta')))
+                or ('format' in audit and audit['format'] not in ('json', 'csv'))
                 or audit.get('view', 'entries') not in ('entries', 'allocations')):
             raise HTTPException(400, _INVALID)
     return item, offset, limit, rules
@@ -165,15 +170,59 @@ def _decisions(db, item, count):
     return confirmed, pending, explicit, changed
 
 
-def _check(db, item, offset, limit, rules, code, pending_only, builder=None, audit=None):
+def _historical_rows(db, task_id, rows):
+    """Overlay sparse, independently verified history edits on the immutable baseline."""
+    if isinstance(rows, revision_windows.Rows):
+        with closing(result_pages.iter_rows(db, task_id, original=True)) as baseline:
+            for i, row in enumerate(baseline):
+                yield rows.values.get(i, row) or {}
+    else:
+        for row in rows:
+            yield row or {}
+
+
+def _historical_audit(db, item, audit, rules, offset, limit, report):
+    """Read a retained intermediate snapshot. Original and head stream directly instead."""
+    task_id, version = item['task_id'], audit['version']
+    head = revision_history._task(db, task_id)
+    if (head.version or 0) != item['version']:
+        raise HTTPException(409, result_pages._STALE)
+    if version > item['version']:
+        raise HTTPException(409, revision_history._UNAVAILABLE)
+    index = audit['row']
+    try:
+        if not revision_windows.candidate(db, item):
+            raise revision_windows.Unsupported
+        data, _ = revision_windows.historical_rows(db, task_id, version, {index})
+    except revision_windows.Unsupported:
+        # A legacy full replacement can have a different row count or schema.
+        _, data, _ = revision_history.read_snapshot(db, task_id, version)
+    rows, columns, _ = revisions._layout(data)
+    if rows is None or index >= len(rows):
+        raise HTTPException(400, _INVALID)
+    with closing(_historical_rows(db, task_id, rows)) as records:
+        details = quality_rules.installment_audit(audit, rules, columns, rows[index] or {}, records,
+                                                  offset, limit, report=report)
+    return dict(version=version, row_count=len(rows), audit=details)
+
+
+def _check(db, item, offset, limit, rules, code, pending_only, builder=None, audit=None, report=None):
     task_id, version = item['task_id'], item['version']
-    page = result_pages.read_page(db, task_id, version=version, offset=audit['row'] if audit else 0,
-                                  limit=1 if audit else 0)
+    target = audit.get('version', version) if audit else version
+    if target not in (0, version):
+        return _historical_audit(db, item, audit, rules, offset, limit, report)
+    original = target != version
+    page = result_pages.read_page(db, task_id, version=version, original=original,
+                                  offset=audit['row'] if audit else 0, limit=1 if audit else 0)
     count = page['result_page']['total']
     vertical = page['mode'] == 'fields'
     if audit and (vertical or audit['row'] >= count):
         raise HTTPException(400, _INVALID)
-    confirmed, pending, explicit, changed = _decisions(db, item, count)
+    # A legacy replacement's current review indices may exceed the original length.
+    if original:
+        confirmed, pending, explicit, changed = set(), set(), set(), False
+    else:
+        confirmed, pending, explicit, changed = _decisions(db, item, count)
     if vertical:
         # Cross-field rules need a single ordered map. This projection excludes
         # evidence, trace HTML and source documents even for very large inputs.
@@ -211,10 +260,8 @@ def _check(db, item, offset, limit, rules, code, pending_only, builder=None, aud
         business = rules.fields(values)
         records = ({key: val} for key, val in values.items())
     else:
-        schema, required = _schema(names)
-
         def projected(*, payment_pass=False):
-            with closing(result_pages.iter_rows(db, task_id)) as source:
+            with closing(result_pages.iter_rows(db, task_id, original)) as source:
                 for i, data in enumerate(source):
                     if payment_pass:
                         # A draft refund/date on a later page can reopen an
@@ -230,9 +277,14 @@ def _check(db, item, offset, limit, rules, code, pending_only, builder=None, aud
             # The anchor and stream must use the same draft overlay and version.
             anchor = overlay(audit['row'], page['rows'][0])
             with closing(projected()) as records:
-                details = quality_rules.installment_audit(audit, rules, columns, anchor, records, offset, limit)
-            return dict(version=version, audit=details)
+                details = quality_rules.installment_audit(audit, rules, columns, anchor, records, offset, limit,
+                                                          report=report)
+            result = dict(version=target, audit=details)
+            if 'version' in audit:
+                result['row_count'] = count
+            return result
 
+        schema, required = _schema(names)
         # The final payment may be on any page. Use the same read snapshot and
         # edit overlay for both passes without retaining the full table.
         if rules.installments:
@@ -290,7 +342,22 @@ def _cache_key(connection, item, rules):
 
 
 def check(db, task_id, payload):
-    item, offset, limit, rules = _parameters(task_id, payload)
+    params = _parameters(task_id, payload)
+    output = payload.get('audit', {}).get('format')
+    if not output:
+        return _read(db, task_id, payload, *params)
+    try:
+        with result_exports.installment_report(output) as report:
+            result = _read(db, task_id, payload, *params, report=report)
+            # The database snapshot has already been released. Never send
+            # bytes until the entire ledger and both detail views succeeded.
+            report.finish(output, result['version'], bool(payload.get('changes')), result['audit'])
+            return report.response
+    except OSError as exc:
+        raise (storage_error(exc) or HTTPException(503, _FAILED)) from None
+
+
+def _read(db, task_id, payload, item, offset, limit, rules, *, report=None):
     owned = False
     try:
         connection, owned = quality_index.read_snapshot(db)
@@ -311,7 +378,7 @@ def check(db, task_id, payload):
                     if head and head.status in ('parsed', 'completed') and (head.version or 0) == item['version']:
                         return quality_index.page(cached, item['version'], offset, limit, rules, code, pending_only)
                 builder = quality_index.Builder(rules, budget)
-        result = _check(db, item, offset, limit, rules, code, pending_only, builder, audit)
+        result = _check(db, item, offset, limit, rules, code, pending_only, builder, audit, report)
         if builder is not None:
             builder.store(key, result['rules_changed'])
         if connection.dialect.name != 'sqlite':
@@ -321,7 +388,7 @@ def check(db, task_id, payload):
                 raise HTTPException(409, result_pages._STALE)
         return result
     except (SQLAlchemyError, OSError) as exc:
-        raise HTTPException(503, _FAILED) from exc
+        raise (storage_error(exc) or HTTPException(503, _FAILED)) from exc
     except (ValueError, TypeError, RecursionError, ArithmeticError):
         raise HTTPException(409, result_pages._INCOMPLETE) from None
     finally:

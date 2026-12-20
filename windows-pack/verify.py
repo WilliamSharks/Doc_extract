@@ -44,7 +44,7 @@ LOCAL_TEST_SCRIPTS = {'isolated_runtime.py', 'local_autoconfig_ui.cjs', 'local_h
                       'review_fixture.cjs', 'benchmark_core.py'}
 # Exclude flattened browser scripts, financial fixtures (including versioned
 # copies for upgrade tests) and local tracing benchmarks.
-LOCAL_TEST_PREFIXES = ('test_', 'browser_', 'finance_cases.', 'finance_cases_', 'trace-10k.', 'trace-50k.')
+LOCAL_TEST_PREFIXES = ('test_', 'browser_', 'finance_cases.', 'finance_cases_', 'trace-10k.', 'trace-50k.', 'trace-lru.')
 # Public, blank deployment settings only. Compatibility aliases and parser tuning
 # knobs are not template entries. Some have different semantics when set to "".
 PUBLIC_SETTINGS = frozenset('''
@@ -160,6 +160,7 @@ def check_path(name):
     leaf = parts[-1]
     need(not (leaf.startswith(('.a23_token', '..a23_token.', 'a23_llm_config.local.json', '.a23_llm_config.local.json'))
               or '.local.json' in leaf or '.db' in leaf or re.search(r'\.sqlite(?:3)?(?:$|[-.])', leaf)
+              or re.fullmatch(r'installment[_-]audit(?:-v\d+(?:-draft)?)?(?: \(\d+\))?\.(?:csv|json)', leaf)
               or (leaf.startswith('.env') and name != '.env.example')
               or leaf.endswith(('-wal', '-shm', '.log', '.pyc', '.pyo', '.whl', '.go', '.bat', '.sh', '.tmp', '.lock',
                                 '_raw_llm.txt'))

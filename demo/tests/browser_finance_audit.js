@@ -18,18 +18,21 @@ async function financeAuditFlow(bytes) {
   await until("audit-preview", () => visible($("#qualityOpen")));
   click("#qualityOpen");
   await until("audit-rules", () => visible($("#qualityAudit")));
-  const confirm = window.confirm;
-  let prompts = 0;
-  try {
-    window.confirm = message => {
-      prompts++;
-      return message.includes("Nothing is saved");
-    };
-    click("#qualityAudit");
-  } finally {
-    window.confirm = confirm;
+  function openAudit() {
+    const confirm = window.confirm;
+    let prompts = 0;
+    try {
+      window.confirm = message => {
+        prompts++;
+        return message.includes("Nothing is saved");
+      };
+      click("#qualityAudit");
+    } finally {
+      window.confirm = confirm;
+    }
+    check(prompts === 1, "audit-consent");
   }
-  check(prompts === 1, "audit-consent");
+  openAudit();
   const grid = $("#financeAuditScroll");
   const amounts = () => Array.from($("#financeAuditTotals").querySelectorAll("dd"), n => n.textContent).join("/");
   await until("audit-receipts", () => visible($("#financeAuditResult")));
@@ -59,5 +62,38 @@ async function financeAuditFlow(bytes) {
   click("#financeAuditClose");
   check(!visible($("#financeAuditPanel")) && document.activeElement === $("#qualityAudit") &&
     !localDrafts().length, "audit-close");
+
+  // Two real saves leave v1 between the original (v0) and the current ledger (v2).
+  const payment = () => $('#docEditor tbody tr[data-qorigin="3"]').cells[2];
+  for (const [value, version] of [["80", 1], ["90", 2]]) {
+    const cell = payment();
+    cell.focus();
+    getSelection().selectAllChildren(cell);
+    check(document.execCommand("insertText", false, value) && cell.textContent === value, "audit-edit");
+    await until("audit-changed-" + version, () => !$("#revisionSave").disabled);
+    click("#revisionSave");
+    await until("audit-save-" + version, () => $("#revisionStatus").textContent === "Revisions and reviews saved." &&
+      $("#revisionHistory").textContent.startsWith("Version " + version + "\n"));
+  }
+  openAudit();
+  const versions = "#financeAuditVersion";
+  await until("audit-v2", () => visible($("#financeAuditResult")) && $(versions).querySelector('option[value="1"]'));
+  check(amounts() === "120/20/100/100/0/0", "audit-latest");
+  select(versions, "1");
+  await until("audit-v1", () => visible($("#financeAuditResult")) && amounts() === "110/20/90/100/10/10");
+  language("zh", "文档智能提取", "开始提取");
+  check($(versions).value === "1" && $("#financeAuditSummary").textContent.includes("数据版本 v1") &&
+    $("#financeAuditJson").textContent.includes("导出审计"), "audit-historical-language");
+  click("#financeAuditJson");
+  await waitDownload("json");
+  select(versions, "0");
+  await until("audit-original", () => visible($("#financeAuditResult")) && amounts() === "100/20/80/100/20/20");
+  language("en", "Smart Document Extraction", "Start extraction");
+  check($(versions).value === "0" && $("#financeAuditCsv").textContent === "Export audit CSV", "audit-original-en");
+  click("#financeAuditCsv");
+  await waitDownload("csv");
+  click("#financeAuditClose");
+  check(payment().textContent === "90" && !localDrafts().length &&
+    $("#revisionHistory").textContent.startsWith("Version 2\n"), "audit-no-rollback");
   root.dataset.smoke = "ready";
 }

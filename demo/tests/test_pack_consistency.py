@@ -60,7 +60,7 @@ class WindowsPackConsistencyTests(unittest.TestCase):
                          'tests/test_database_recovery.py',
                          'tests/isolated_runtime.py', 'tools/benchmark_core.py'} <= scripts)
         for script in sorted(scripts | {'tests/finance_cases.json.bak', 'tests/finance_cases_v1.json',
-                                        'tests/trace-10k.json', 'tests/trace-50k.json'}):
+                                        'tests/trace-10k.json', 'tests/trace-50k.json', 'tests/trace-lru.json'}):
             leaf = Path(script).name
             with self.subTest(script=script):
                 archive = self.archive_metadata(script)
@@ -75,6 +75,14 @@ class WindowsPackConsistencyTests(unittest.TestCase):
                             verify.read_product()
                 # A wheel may legitimately contain a module with the same basename.
                 verify.check_path(verify.SITE + 'example/' + leaf)
+
+    def test_installment_reports_and_restore_locks_are_private(self):
+        for name in ('Installment_Audit.json', 'installment-audit-v1-draft.csv',
+                     'logs/INSTALLMENT-AUDIT-V0 (2).JSON', '.a23-restore.lock'):
+            archive = self.archive_metadata(name)
+            with self.subTest(name=name), self.assertRaisesRegex(verify.Invalid, '违禁文件'):
+                verify.inspect(verify.archive_entries(archive), self.files)
+            archive.read.assert_not_called()
 
     def test_offline_snapshots_and_restore_staging_are_private(self):
         for folder in ('.a23-snapshots', '.a23-snapshot-abc', '.a23-restore-temp'):

@@ -102,14 +102,38 @@ def check_reports(files):
         raise RuntimeError("Unexpected duplicate CSV columns, formula protection or decisions")
 
 
+def check_audits(files):
+    """v1 changed one receipt. v0 still contains the unapplied historical credit."""
+    if {path.name for path in files.values()} != {"installment-audit-v1.json", "installment-audit-v0.csv"}:
+        raise RuntimeError("Audit downloads did not preserve their version labels")
+    case = json.loads(Path(__file__).with_name("finance_cases.json").read_text(encoding="utf-8"))["audit"]
+    expected = {k: v for k, v in case["expected"].items() if k not in ("view", "offset", "limit", "total")}
+    expected.update(gross="110", paid="90", unpaid="10", overdue="10", allocations=case["allocations"])
+    expected["entries"][0].update(allocated="50", balance="10")
+    expected["entries"][3].update(gross="80", net="80")
+    expected["allocations"][2]["amount"] = "50"
+    if json.loads(files["json"].read_text(encoding="utf-8")) != dict(version=1, draft=False, audit=expected):
+        raise RuntimeError("Intermediate audit report differs from the expected ledger")
+    with files["csv"].open(encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    if ([row["record"] for row in rows] != ["summary"] + ["entry"] * 7 + ["allocation"] * 3 or
+            any((row["version"], row["draft"], row["currency"]) != ("0", "false", "CNY") for row in rows) or
+            (rows[0]["paid"], rows[0]["unpaid"], rows[1]["deadline"]) != ("80", "20", "2026-07-07") or
+            rows[6]["net"] != "'-20" or [r["amount"] for r in rows[-3:]] != ["30", "10", "40"]):
+        raise RuntimeError("Original audit CSV did not preserve credit, grace period or allocations")
+
+
 def check_downloads(case, downloads):
     paths = list(downloads.iterdir())
     files = {path.suffix.lower().lstrip("."): path for path in paths}
-    expected = {"duplicates": {"csv", "json"}, "template": {"xlsx"}, "export": {"xlsx"}}.get(case, set())
+    expected = {"duplicates": {"csv", "json"}, "finance-audit": {"csv", "json"},
+                "template": {"xlsx"}, "export": {"xlsx"}}.get(case, set())
     if len(paths) != len(expected) or set(files) != expected:
         raise RuntimeError(f"{case}: missing, unexpected or incomplete download")
     if case == "duplicates":
         check_reports(files)
+    elif case == "finance-audit":
+        check_audits(files)
     elif "xlsx" in files:
         # Cached values alone cannot distinguish safe text from an executable formula.
         with closing(load_workbook(files["xlsx"], data_only=False)) as book:

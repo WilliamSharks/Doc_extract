@@ -129,7 +129,7 @@ def check_requests(case, responses, tasks, reads, protected):
              '/source/sheets': int(single), '/upload': int(single), '/llm/parse': int(single),
              '/llm/parse/batch': int(batch), '/export/excel': int(case == 'export'),
              '/results/revisions': {'export': 1, 'conflict': 2, 'quality': 1, 'usability': 1,
-                                    'keyboard': 2, 'ime': 2, 'finance-pages': 3}.get(case, 0),
+                                    'keyboard': 2, 'ime': 2, 'finance-pages': 3, 'finance-audit': 2}.get(case, 0),
              '/results/revisions/plan': int(conflict), '/task/*/cancel': int(case == 'batch'),
              '/batches/*/retry': 2 if case == 'batch' else 0}
     if case == 'duplicates':
@@ -139,7 +139,7 @@ def check_requests(case, responses, tasks, reads, protected):
         exact.update({'/results/duplicates/groups': 2, '/results/duplicates/detail': 1,
                       '/results/duplicates/decide': 0, '/results/duplicates/export': 0})
     if case == 'finance-audit':
-        exact['/task/*/result/quality'] = 3
+        exact.update({'/task/*/result/quality': 8, '/task/*/versions': 1})
     if case == 'template':
         exact.update({'/autofill/sheets': 1, '/autofill/preview': 3, '/autofill': 1, '/download/*': 1})
     if case in ('ime', 'dpi'):
@@ -147,7 +147,7 @@ def check_requests(case, responses, tasks, reads, protected):
     for path, expected in exact.items():
         if responses[path, 200] != expected:
             raise RuntimeError(f'{case}: expected {expected} successful requests for {path}, got {responses[path, 200]}')
-    files = {'export': 1, 'template': 1, 'duplicates': 2}.get(case, 0)
+    files = {'export': 1, 'template': 1, 'duplicates': 2, 'finance-audit': 2}.get(case, 0)
     if len(protected) != files or not all(protected):
         raise RuntimeError(f'{case}: expected {files} protected attachments without private URL parameters')
     if case == 'dpi':
@@ -261,7 +261,8 @@ def run_flow(binary, case, root, app):
                 responses[path, message['status']] += 1
                 if path == '/task/*/cancel' and message['status'] == 200 and scope['query_string'] == b'queued_only=true':
                     cancelled.set()
-                if path in ('/export/excel', '/results/duplicates/export', '/download/*'):
+                if (path in ('/export/excel', '/results/duplicates/export', '/download/*') or
+                        (path == '/task/*/result/quality' and b'content-disposition' in dict(message['headers']))):
                     headers = dict(message['headers'])
                     query = parse_qs(scope['query_string'].decode('ascii'), keep_blank_values=True)
                     expected = {'task_id': list(tasks)} if path == '/export/excel' else {}

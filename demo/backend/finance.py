@@ -511,10 +511,14 @@ def _money(value):
 class InstallmentAudit:
     """An on-demand page for just one contract and currency. No source text is returned."""
 
-    def __init__(self, request, rule, as_of, cutoff, offset, limit):
+    def __init__(self, request, rule, as_of, cutoff, offset, limit, *, report=None):
         self.rule, self.as_of, self.cutoff = rule, as_of, cutoff
         self.fifo = rule.get('allocation') == 'fifo'
-        self.links = request.get('view') == 'allocations'
+        self.report = report
+        self.links = report is not None or request.get('view') == 'allocations'
+        # Each report uses one rule. Repeated dates can reuse their holiday
+        # calculation without retaining any ledger values between requests.
+        self.deadline = lru_cache(maxsize=64)(lambda day: grace_deadline(day, rule))
         self.window = range(offset, offset + limit)
         self.group = Installments(plans=[] if self.fifo else None)
         self.count = self.total = 0
@@ -534,13 +538,17 @@ class InstallmentAudit:
                     unpaid=None, overdue=None, reason=reason, entries=[], total=0)
 
     def _link(self, payment, plan, amount):
-        if self.total in self.window:
+        if self.report is not None:
+            self.report.link(dict(payment_row=payment, plan_row=plan, amount=_money(amount)))
+        elif self.total in self.window:
             self.rows[self.total] = dict(payment_row=payment, plan_row=plan, amount=_money(amount))
         self.total += 1
 
     def _plan(self, row, day, amount, applied, balance, state=''):
         self.has_plan = True
-        if row in self.rows and not self.links:
+        if self.report is not None:
+            self.report.plan(row, _money(applied), _money(balance))
+        elif row in self.rows and not self.links:
             self.rows[row].update(allocated=_money(applied), balance=_money(balance))
         if not day and state not in ('due', 'future'):
             self.unknown = True
@@ -586,14 +594,18 @@ class InstallmentAudit:
                 # A dated, settled single-column installment contributes to
                 # both sides of the schedule. Undated receipts prove no due date.
                 planned = net
+        if self.report is not None or (not self.links and self.total in self.window):
+            deadline, holidays, workdays = self.deadline(day)
+            detail = dict(row=row, date=recorded.isoformat() if recorded else None,
+                          gross=_money(gross), refund=_money(credit), net=_money(net), included=included,
+                          due_date=day.isoformat() if day else None, deadline=deadline,
+                          planned=_money(planned), allocated=None, balance=None,
+                          holidays=holidays, workdays=workdays)
+            if self.report is not None:
+                self.report.entry(detail)
+            else:
+                self.rows[row] = detail
         if not self.links:
-            if self.total in self.window:
-                deadline, holidays, workdays = grace_deadline(day, self.rule)
-                self.rows[row] = dict(row=row, date=recorded.isoformat() if recorded else None,
-                                      gross=_money(gross), refund=_money(credit), net=_money(net), included=included,
-                                      due_date=day.isoformat() if day else None, deadline=deadline,
-                                      planned=_money(planned), allocated=None, balance=None,
-                                      holidays=holidays, workdays=workdays)
             self.total += 1
         self.count += 1
         if self.fifo:
