@@ -118,6 +118,31 @@ class BatchDuplicateTests(unittest.TestCase):
         for key in (['Amount'], ['Amount', '币种']):
             self.assertEqual(self.check('invoice', 'credit', fields=key)['total'], 0)
 
+    def test_yen_symbol_respects_explicit_currency_in_amount_keys(self):
+        self.put('yen', [{'Amount': '¥100', 'CCY': 'JPY'}])
+        self.put('payments', [{'Amount': '¥100', 'CCY': currency} for currency in ('CNY', '日元', 'KRW')])
+        rows = self.check('yen', 'payments', fields=['Amount'])['rows']
+        self.assertEqual(rows, [dict(task_id='payments', row=1, match_task_id='yen', match_row=0)])
+
+    def test_only_affected_currency_snapshots_reopen_after_adding_yen_support(self):
+        cny = {'Amount': '¥200', 'CCY': 'CNY'}
+        jpy = {'Amount': '¥100', 'CCY': 'JPY'}
+        for name in ('a', 'b'):
+            self.put(name, [jpy, cny])
+            self.put(name + 'cny', [cny])
+
+        def snapshots():
+            return [self.index('a'+suffix, 'b'+suffix, fields=['Amount'], use_cache=False)
+                    for suffix in ('', 'cny')]
+
+        with patch.object(batch_duplicates, '_EXTENDED_UNITS', frozenset()), patch.object(
+                batch_duplicates.finance, 'amount_currency', return_value='CNY'):
+            old, old_cny = snapshots()
+        new, new_cny = snapshots()
+        self.assertEqual((old.total, new.total), (1, 2))
+        self.assertNotEqual(old.snapshot, new.snapshot)
+        self.assertEqual(old_cny.snapshot, new_cny.snapshot)
+
     def test_groups_include_all_occurrences_only_when_a_second_file_matches(self):
         self.put('z', [{'x': x} for x in [1, 2, 2, 7, 7, 1]])
         self.put('f', dict(fields={'x': 1}))

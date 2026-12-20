@@ -50,6 +50,19 @@ def inputs(case):
                 "SECOND": duplicate_sheet("B", "right-note", 21)}
     if case == "finance":
         return {"FIXTURE": finance_sheet(False), "SECOND": finance_sheet(True)}
+    if case == "finance-pages":
+        # Three paid installments and one future balance span four server pages.
+        book = Workbook()
+        book.active.append(["Contract No", "Installment", "CCY", "Payment", "Contract Total",
+                            "Payment Status", "Due Date"])
+        installments = (0, 10, 20, 300)
+        for row in range(305):
+            if row in installments:
+                schedule = ["Upcoming", "2026-07-01"] if row == 300 else ["Paid", "2026-06-01"]
+                book.active.append(["C-7", str(installments.index(row) + 1), "CNY", 100, 400, *schedule])
+            else:
+                book.active.append([f"K{row}", "1", "USD", 100, 100, "Paid", "2026-06-30"])
+        return {"FIXTURE": office_bytes(book)}
     if case == "template":
         source = Workbook()
         source.active.title = "Ledger"

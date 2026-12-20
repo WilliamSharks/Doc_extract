@@ -1,4 +1,5 @@
 """Offline, versioned checks for the server-side review queue."""
+from datetime import date
 import json
 import os
 from pathlib import Path
@@ -127,6 +128,40 @@ class ResultQualityTests(unittest.TestCase):
         edited = self.check(rules=rules, code='business', changes=[dict(row=1, field='2', value='8')])
         self.assertEqual([row['row'] for row in edited['rows']], [0])
         self.assertEqual(self.check(code='date')['rows'][0]['row'], 3)
+
+    def test_instalment_schedule_golden_messages_and_edited_due_balance(self):
+        cases = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))
+        columns = ['Contract', 'Currency', 'Paid', 'Total', 'Planned Amount', 'Due Date', 'Payment Status']
+        rows = [dict(zip(columns, entry[:7], strict=True)) for entry in cases['schedule']]
+        self.put(dict(mode='rows', columns=columns, rows=rows))
+        rule = dict(type='installments', column='Total', contract='Contract', payment='Paid', as_of='2026-06-30')
+        expected = [(i, cases['messages'][r[-1]]) for i, r in enumerate(cases['schedule']) if r[-1]]
+        for offset in range(0, len(expected), 5):
+            page = self.check(code='business', rules=[rule], limit=5, offset=offset)
+            self.assertEqual(page['total'], len(expected))
+            self.assertEqual([(r['row'], [x['zh'], x['en']]) for r in page['rows']
+                              for x in r['issues'] if x['code'] == 'business'], expected[offset:offset+5])
+        changes = [dict(row=2, field='Due Date', value='2026-06-30'),
+                   dict(row=3, field='Paid', value='0.1'), dict(row=3, field='Payment Status', value='paid')]
+        page = self.check(code='business', rules=[rule], changes=changes)
+        self.assertEqual([x['row'] for x in page['rows'][:2]], [2, 4])
+        self.assertEqual(self.check(code='missing', rules=[rule])['total'], 0)
+
+    def test_cutoff_advances_cache_and_explicit_binding_resolves_ambiguous_columns(self):
+        row = dict(合同='A', 币种='JPY', 实付='', 合同总额=100, 计划额=100, 到期日='2026-06-30', 到期日期='2026-07-01')
+        self.put(dict(mode='rows', columns=list(row), rows=[row]))
+        rule = dict(type='installments', column='合同总额', contract='合同', payment='实付')
+        for extra in ({}, {'due': 'missing'}):
+            page = self.check(code='business', rules=[dict(rule, **extra)])
+            self.assertIn('无法确认', page['rows'][0]['issues'][-1]['zh'])
+        rule['due'] = '到期日'
+        with patch('backend.quality_rules.date') as clock:
+            clock.today.return_value = date(2026, 6, 29)
+            self.assertEqual(self.check(code='business', rules=[rule])['total'], 0)
+            clock.today.return_value = date(2026, 6, 30)
+            page = self.check(code='business', rules=[rule])
+            self.assertIn('欠付', page['rows'][0]['issues'][-1]['zh'])
+        self.assertEqual(self.check(code='business', rules=[dict(rule, as_of='2026-06-29')])['total'], 0)
 
     def test_interleaved_contracts_currency_isolation_paging_cache_and_drafts(self):
         cases = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))

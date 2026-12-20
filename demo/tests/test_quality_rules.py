@@ -31,10 +31,12 @@ class QualityRuleTests(unittest.TestCase):
         cases = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))
         with localcontext() as context:
             context.prec = 6
-            for kind, ccy, base, operand, result, tolerance, reason in cases['lines']:
+            for kind, ccy, base, operand, result, tolerance, reason, *modes in cases['lines'] + cases['precision']:
                 with self.subTest(kind=kind, currency=ccy, value=operand, result=result):
                     second = 'rate' if kind == 'tax' else kind
                     rule = dict(type=kind, column='Result', base='Base', tolerance=tolerance, **{second: 'Delta'})
+                    if modes:
+                        rule['rounding'], = modes
                     data = dict(Currency=ccy, Base=base, Delta=operand, Result=result)
                     check = compile_rules([rule])
                     expected = []
@@ -45,6 +47,10 @@ class QualityRuleTests(unittest.TestCase):
                     self.assertEqual(check.fields(data), {'Result': expected} if expected else {})
 
     def test_currency_evidence_in_headers_and_duplicate_or_missing_operands(self):
+        yen = dict(type='tax', base='Base (¥)', rate='Rate', column='Tax (¥)')
+        row = {'CCY': 'JPY', 'Base (¥)': 125, 'Rate': '10%', 'Tax (¥)': 13}
+        self.assertEqual(compile_rules([yen]).row(row), [])
+        self.assertIn('币种', compile_rules([yen]).row(dict(row, CCY='KRW'))[0]['zh'])
         rule = dict(type='refund', base='原额 (USD)', refund='退款 (USD)', column='净额 (USD)')
         data = {'原额 (USD)': '100', '退款 (USD)': -10, '净额 (USD)': 90}
         self.assertEqual(compile_rules([rule]).row(data), [])
@@ -55,6 +61,15 @@ class QualityRuleTests(unittest.TestCase):
                         dict(type='installments', column='T', contract='C', payment='C'),
                         dict(type='discount', base='B', column='D', discount='X', extra=1)):
             self.assertInvalid([invalid])
+
+    def test_reject_unknown_rounding_ambiguous_bindings_and_invalid_cutoffs(self):
+        tax = dict(type='tax', column='Tax', base='Base', rate='Rate')
+        schedule = dict(type='installments', column='Total', contract='ID', payment='Paid')
+        for bad in ('DOWN', 'half_even', [], None):
+            self.assertInvalid([dict(tax, rounding=bad)])
+        for extra in (dict(as_of='2026-02-29'), dict(as_of='20260101'), dict(due='ID'),
+                      dict(planned='Paid'), dict(status='s', due='s'), dict(rounding='HALF_UP')):
+            self.assertInvalid([{**schedule, **extra}])
 
     def assertInvalid(self, rules):
         with self.assertRaises(HTTPException) as caught:

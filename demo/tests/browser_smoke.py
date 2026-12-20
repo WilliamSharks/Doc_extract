@@ -50,7 +50,7 @@ def run_browser(binary, root, origin, downloads, case):
                    '--disable-crashpad-for-testing',
                    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
                    f'--proxy-server=http://127.0.0.1:{sink.getsockname()[1]}', '--proxy-bypass-list=<-loopback>;' + origin]
-        if case in ('usability', 'keyboard', 'ime', 'dpi', 'finance'):
+        if case in ('usability', 'keyboard', 'ime', 'dpi', 'finance', 'finance-pages'):
             from tests.browser_keys import run_with_keys
             html = run_with_keys(command + ['--window-size=1024,768'], root, env, origin)
         else:
@@ -73,7 +73,8 @@ def run_browser(binary, root, origin, downloads, case):
 
 SCRIPTS = {'export': '', 'draft': 'browser_revisions.js', 'conflict': 'browser_revisions.js',
            'batch': 'browser_batch.js', 'quality': 'browser_quality.js',
-           'duplicates': 'browser_duplicates.js', 'finance': 'browser_finance.js', 'template': 'browser_template.js',
+           'duplicates': 'browser_duplicates.js', 'finance': 'browser_finance.js',
+           'finance-pages': 'browser_finance_pages.js', 'template': 'browser_template.js',
            'usability': 'browser_usability.js', 'keyboard': 'browser_keyboard.js', 'ime': 'browser_ime.js',
            'dpi': 'browser_dpi.js'}
 
@@ -117,17 +118,18 @@ def check_batch(reads):
 def check_requests(case, responses, tasks, reads, protected):
     # Permit the intentional stale revision once. Never ignore another HTTP error.
     failures = {key: n for key, n in responses.items() if key[1] != 200}
-    if failures != ({('/results/revisions', 409): 1} if case == 'conflict' else {}):
+    conflict = case in ('conflict', 'finance-pages')
+    if failures != ({('/results/revisions', 409): 1} if conflict else {}):
         raise RuntimeError(f'{case}: unexpected HTTP errors {failures}')
-    loads = {'export': 2, 'draft': 3, 'quality': 2, 'duplicates': 2}.get(case, 1)
+    loads = {'export': 2, 'draft': 3, 'quality': 2, 'duplicates': 2, 'finance-pages': 3}.get(case, 1)
     batch = case in ('batch', 'duplicates', 'finance')
     single = not batch and case != 'dpi'
     exact = {'/': loads, '/auth/local-session': loads, '/llm/config/status': loads,
              '/source/sheets': int(single), '/upload': int(single), '/llm/parse': int(single),
              '/llm/parse/batch': int(batch), '/export/excel': int(case == 'export'),
              '/results/revisions': {'export': 1, 'conflict': 2, 'quality': 1, 'usability': 1,
-                                    'keyboard': 2, 'ime': 2}.get(case, 0),
-             '/results/revisions/plan': int(case == 'conflict'), '/task/*/cancel': int(case == 'batch'),
+                                    'keyboard': 2, 'ime': 2, 'finance-pages': 3}.get(case, 0),
+             '/results/revisions/plan': int(conflict), '/task/*/cancel': int(case == 'batch'),
              '/batches/*/retry': 2 if case == 'batch' else 0}
     if case == 'duplicates':
         exact.update({'/results/duplicates/groups': 3, '/results/duplicates/detail': 2,
@@ -158,6 +160,17 @@ def check_requests(case, responses, tasks, reads, protected):
     if (len(tasks) != count or responses['/task/*/result', 200] < loads * count
             or responses['/task/*/result/page', 200] < pages):
         raise RuntimeError(f'{case}: expected repeated reads of the same tasks')
+    if case == 'finance-pages':
+        from backend.database import ParseTask, ResultRevision, SessionLocal
+        with SessionLocal() as db:
+            task = next(iter(tasks))
+            revision = db.get(ResultRevision, task)
+            rows = json.loads(db.get(ParseTask, task).result_json)['rows']
+            payments = {0: '110', 10: '85', 20: '105'}
+            if (responses['/task/*/result/quality', 200] < 11 or not revision or revision.version != 3
+                    or [str(row['Payment']) for row in rows] != [payments.get(i, '100') for i in range(305)]
+                    or json.loads(revision.metadata_json)['pending'] != [0, 10, 20]):
+                raise RuntimeError('Incorrect installment reviews, saved amounts or version after merge')
     if case in ('usability', 'keyboard', 'ime'):
         from backend.database import ParseTask, ResultRevision, SessionLocal
         with SessionLocal() as db:
@@ -236,6 +249,9 @@ def run_flow(binary, case, root, app):
 
         if path.startswith('/download/'):
             path = '/download/*'
+        if case == 'finance-pages' and path == '/task/*/result':
+            if dict(scope['headers']).get(b'x-a23-preview') != b'1':
+                raise RuntimeError('Unexpected full result read during paged installment review')
 
         async def record(message):
             if message['type'] == 'http.response.start':
@@ -251,6 +267,15 @@ def run_flow(binary, case, root, app):
                         and b'no-store' in headers.get(b'cache-control', b'')
                         and headers.get(b'x-content-type-options') == b'nosniff'
                         and headers.get(b'content-disposition', b'').startswith(b'attachment;'))
+            # Regression for the final reload after saving version 3. Split a real
+            # HTTP response before <html> so documentElement stays null for several
+            # poll intervals. Only the browser load event may release the driver.
+            if (case == 'finance-pages' and path == '/' and responses['/', 200] == 3
+                    and message['type'] == 'http.response.body' and message['body'].startswith(b'<!DOCTYPE html>')):
+                cut = message['body'].index(b'<html')
+                await send(dict(message, body=message['body'][:cut], more_body=True))
+                await asyncio.sleep(0.2)
+                message = dict(message, body=message['body'][cut:])
             await send(message)
 
         await app(scope, receive, record)

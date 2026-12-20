@@ -3568,6 +3568,26 @@
                   <label><span id="businessOperand1Label"></span><input id="businessOperand1" list="businessColumns" maxlength="128" aria-describedby="businessHint businessCurrencyHint"></label>
                   <label><span id="businessOperand2Label"></span><input id="businessOperand2" list="businessColumns" maxlength="128" aria-describedby="businessHint businessCurrencyHint"></label>
                 </div>
+                <div class="quality-line hidden" id="businessRoundingFields">
+                  <label><span id="businessRoundingLabel" data-zh="舍入方式">Rounding method</span>
+                    <select id="businessRounding" aria-describedby="businessRoundingHint businessHint">
+                      <option value="HALF_UP" data-zh="四舍五入（中点远离零）">Half up (ties away from zero)</option>
+                      <option value="HALF_EVEN" data-zh="中点取偶（银行家舍入）">Half even (ties to even)</option>
+                    </select>
+                  </label>
+                  <p id="businessRoundingHint" data-zh="按币种自动确定小数位。JPY 和 KRW 为 0 位，KWD 和 BHD 为 3 位，其他币种默认为 2 位。">Precision follows the currency. JPY and KRW use 0 decimal places, KWD and BHD use 3, and other currencies default to 2.</p>
+                </div>
+                <div class="quality-line hidden" id="businessInstallmentFields">
+                  <label><span id="businessDueLabel" data-zh="到期日列（可选）">Due date column (optional)</span>
+                    <input id="businessDue" list="businessColumns" maxlength="128" placeholder="Auto-detect" data-zh-placeholder="自动识别" aria-describedby="businessInstallmentHint"></label>
+                  <label><span id="businessPaymentStatusLabel" data-zh="付款状态列（可选）">Payment status column (optional)</span>
+                    <input id="businessPaymentStatus" list="businessColumns" maxlength="128" placeholder="Auto-detect" data-zh-placeholder="自动识别" aria-describedby="businessInstallmentHint"></label>
+                  <label><span id="businessPlannedLabel" data-zh="本期计划额列（可选）">Planned amount column (optional)</span>
+                    <input id="businessPlanned" list="businessColumns" maxlength="128" placeholder="Auto-detect" data-zh-placeholder="自动识别" aria-describedby="businessInstallmentHint"></label>
+                  <label><span id="businessAsOfLabel" data-zh="核对日（默认为今天）">As of (today by default)</span>
+                    <input id="businessAsOf" type="date" aria-describedby="businessInstallmentHint"></label>
+                  <p id="businessInstallmentHint" data-zh="未填列名时自动识别常见列。有计划额列时，付款列填写实付金额，未到期差额不计欠付。没有计划额列时，待付或未来到期的金额视为计划，已付状态优先。没有状态和日期时按实付金额核对。">Leave column names blank to detect common headings. With a planned amount column, enter actual payments in the payment column. Future balances are not overdue. Without a plan column, pending or future payments count as planned unless marked paid. With no status or date, amounts count as paid.</p>
+                </div>
                 <div class="quality-line hidden" id="businessToleranceFields">
                   <label><span data-zh="允许的绝对误差，默认为 0">Absolute tolerance, default 0</span><input id="businessTolerance" inputmode="decimal"></label>
                 </div>
@@ -3908,17 +3928,30 @@
     // Mirror backend/finance.py for full-table and paged checks.
     const financeLabel = value => String(value ?? "").normalize("NFKC").toLowerCase()
       .replace(/[\s_./:()*\[\]-]/g, "").replace(/(?:必填|required)$/, "");
-    const fieldKey = value => financeLabel(value).replace(/(?:万元|元|cny|rmb|usd|eur|[¥$€£])$/, "");
+    const fieldKey = value => financeLabel(value).replace(/(?:万元|日元|韩元|元|cny|rmb|usd|eur|jpy|krw|kwd|bhd|gbp|[¥$€£₩])$/, "");
     const amountField = /^(?:金额|价款|总额|价格|单价|总价|价税合计|合计金额|税额|合同总额|退款后净额|折后净额|(?:折前|折后|折扣|折让|退款)额|(?:应收|应付|实付|支付|含税|不含税|未税|税前|税后|订单|发票|合同|销售|总|退款|冲销|红冲|分期|付款|折前|折后|退款后)金额|contracttotal|netafterrefund|(?:total|invoice|tax|gross|net|refund|discounted|instal{1,2}ment|payment|contract|taxinclusive|taxexclusive)?amount|amountdue|amount(?:including|excluding)tax|price|unitprice|totalprice|subtotal|balance|cost)$/;
     const currencyField = name => /^(?:币种|币别|货币|货币代码|结算币种|currency|currencycode|ccy)$/.test(financeLabel(name));
     const currencyAliases = new Map([["人民币","CNY"],["元","CNY"],["¥","CNY"],["RMB","CNY"],
-      ["美元","USD"],["$","USD"],["欧元","EUR"],["€","EUR"],["£","GBP"]]);
+      ["美元","USD"],["$","USD"],["欧元","EUR"],["€","EUR"],["£","GBP"],
+      ["日元","JPY"],["日圆","JPY"],["韩元","KRW"],["₩","KRW"],["科威特第纳尔","KWD"],["巴林第纳尔","BHD"]]);
     function currencyCode(value) {
       if (value.length > 32) return "!";
       const code = value.normalize("NFKC").trim().toUpperCase();
       return currencyAliases.get(code) || code;
     }
     const combineUnits = (a, b) => a && b && a !== b ? "!" : a || b;
+
+    // Use the date printed on the document, including when a timestamp has an offset.
+    function calendarDay(value) {
+      const parts = value.match(/^(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?:[ T](?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?)?$/);
+      const compact = parts ? null : value.match(/^(\d{4})(\d\d)(\d\d)$/) || value.match(/^(\d{4})年(\d{1,2})月(\d{1,2})日?$/);
+      if (!parts && !compact) return "";
+      const [y,m,d] = parts ? [parts[1],parts[3],parts[4]] : compact.slice(1);
+      const year = Number(y), month = Number(m), day = Number(d);
+      const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+      return year > 0 && day > 0 && day <= [0,31,leap ? 29 : 28,31,30,31,30,31,31,30,31,30,31][month]
+        ? [y, m.padStart(2,"0"), d.padStart(2,"0")].join("-") : "";
+    }
 
     // Match quality_rules.numeric_parts, including parentheses inside or outside a currency symbol.
     function numericParts(value, money = true, percent = true, display = false) {
@@ -3929,15 +3962,15 @@
       const rate = percent && raw.endsWith("%");
       if (rate) raw = raw.slice(0, -1).trimEnd();
       else if (money) {
-        const prefix = raw.match(/^([+-]?)\s*([¥$€£]|CNY|RMB|USD|EUR|人民币)\s*/i);
+        const prefix = raw.match(/^([+-]?)\s*([¥$€£₩]|CNY|RMB|USD|EUR|JPY|KRW|KWD|BHD|GBP|人民币|日元|韩元)\s*/i);
         if (prefix) {
           unit = currencyCode(prefix[2]);
           raw = prefix[1] + raw.slice(prefix[0].length);
         }
-        const suffix = raw.match(/(万元|元|[¥$€£]|CNY|RMB|USD|EUR)$/i);
+        const suffix = raw.match(/(万元|日元|韩元|元|[¥$€£₩]|CNY|RMB|USD|EUR|JPY|KRW|KWD|BHD|GBP)$/i);
         if (suffix) {
           if (suffix[1] === "万元" && !display) return null;
-          if (prefix && !(/^(?:¥|CNY|RMB|人民币)$/i.test(prefix[2]) && suffix[1].endsWith("元"))) return null;
+          if (prefix && !(/^(?:¥|CNY|RMB|人民币)$/i.test(prefix[2]) && /^(?:万元|元)$/.test(suffix[1]))) return null;
           unit = unit || currencyCode(suffix[1]);
           raw = raw.slice(0, suffix.index).trimEnd();
         }
@@ -4073,6 +4106,9 @@
         const extra = {required: [], range: ["min","max"], date: ["format"], regex: ["pattern"],
           sum: ["parts","tolerance"], subtotal: ["label","subtotal","total","tolerance"],
           ...Object.fromEntries(Object.entries(operands).map(([type, names]) => [type, [...names, "tolerance"]]))};
+        extra.tax.push("rounding");
+        extra.discount.push("rounding");
+        extra.installments.push("due","status","planned","as_of");
         if (typeof type !== "string" || !Object.hasOwn(extra, type)) reject("不支持此规则类型。", "Unsupported rule type.");
         keys(input, ["type","column",...extra[type]]);
         const rule = {type, column: name(input.column)};
@@ -4095,8 +4131,21 @@
         }
         if (operands[type]) {
           const fields = operands[type].map(key => rule[key] = name(input[key]));
-          if (new Set([rule.column,...fields]).size !== 3) {
-            reject("核对结果与两个来源字段必须互不相同。", "Choose three distinct fields for this check.");
+          if (Object.hasOwn(input, "rounding")) {
+            if (!["HALF_UP","HALF_EVEN"].includes(input.rounding)) reject("舍入方式无效。","Invalid rounding mode.");
+            if (input.rounding !== "HALF_UP") rule.rounding = input.rounding;
+          }
+          if (type === "installments") {
+            for (const key of ["due","status","planned"]) if (Object.hasOwn(input,key)) fields.push(rule[key] = name(input[key]));
+            if (Object.hasOwn(input,"as_of")) {
+              if (typeof input.as_of !== "string" || !validDate(input.as_of,"YYYY-MM-DD")) {
+                reject("核对日须为有效的 YYYY-MM-DD 日期。","Use a valid YYYY-MM-DD date for the review date.");
+              }
+              rule.as_of = input.as_of;
+            }
+          }
+          if (new Set([rule.column,...fields]).size !== fields.length + 1) {
+            reject("核对结果与来源字段必须互不相同。", "Choose distinct fields for this check.");
           }
         }
         if (type === "sum" || type === "subtotal" || operands[type]) {
@@ -4147,10 +4196,11 @@
 
       // Decimal integer coefficients keep cents exact across addition and incremental edits.
       const zero = {n: 0n, scale: 0};
-      function decimal(value) {
+      function decimal(value, rowCode = "") {
         const input = text(value);
         if (!input || input.length > 128) return null;
-        const parts = numericParts(input.normalize("NFKC"));
+        const normalized = input.normalize("NFKC");
+        const parts = numericParts(normalized);
         if (!parts) return null;
         const {raw, rate} = parts;
         const number = raw.match(/^([+-]?)(\d{1,3}(?:,\d{3})+|\d+|)(?:\.(\d+))?(?:[eE]([+-]?\d{1,3}))?$/);
@@ -4158,7 +4208,7 @@
         const fraction = number[3] || "";
         const digits = BigInt(number[2].replace(/,/g, "") + fraction);
         return {n: number[1] === "-" ? -digits : digits, scale: fraction.length - Number(number[4] || 0) + (rate ? 2 : 0),
-          unit: parts.unit, percent:rate};
+          unit: rowCode === "JPY" && normalized.includes("¥") ? "JPY" : parts.unit, percent:rate};
       }
       function add(a, b, sign = 1n) {
         const scale = Math.max(a.scale, b.scale);
@@ -4187,6 +4237,12 @@
       };
       const rowUnit = (read, names) => names.reduce((unit, name) => combineUnits(unit, currencyCode(read(name))), "");
       const financeMessages = {
+        rounding0: ["税额相差不超过 1 个货币单位，请核对整数舍入方式。","Tax differs by up to one currency unit. Check whole-unit rounding."],
+        rounding3: ["税额相差不超过 0.001 个货币单位，请核对三位小数的舍入方式。","Tax differs by up to 0.001 currency units. Check three-decimal rounding."],
+        overdue: ["本期已到期，仍有欠付金额。请核对实付额及付款状态。","This installment is due and has an unpaid balance. Check its payment and status."],
+        schedule: ["无法确认分期计划，请核对到期日、付款状态及计划额。","Cannot verify the installment schedule. Check the due date, payment status and planned amount."],
+        coverage: ["已付金额与待付计划合计不符，请核对合同总额及各期计划。","Payments and outstanding installments do not match the contract total. Check the schedule."],
+        overpaid: ["累计实付超过合同总额，请核对重复付款或冲销。","Payments exceed the contract total. Check for duplicate payments or missing credits."],
         invalid: ["请核对金额及比例，税率请用 13% 或 0.13 这样的格式。","Check amounts and rates. Enter a tax rate as 13% or 0.13."],
         currency: ["币种缺失或冲突。请填写统一币种，或为每笔金额注明币种。","Currency is missing or conflicting. Specify one currency for the row or label each amount."],
         tax: ["税额超出允许误差，请核对未税金额和税率。","Tax exceeds the allowed difference. Check the taxable amount and rate."],
@@ -4199,20 +4255,22 @@
         installments: ["分期累计付款与合同总额不符，请核对本文件中同币种的付款与冲销。","Installment payments do not match the contract total. Check payments and credits in this currency and file."],
         values: ["请填写有效的金额，折扣可用非负金额或百分比。","Enter valid amounts. A discount can be a nonnegative amount or a percentage."],
       };
-      const one = {n:1n, scale:0}, cent = {n:1n, scale:2};
-      function roundedProduct(a, b) {
+      const one = {n:1n, scale:0};
+      function roundedProduct(a, b, places, rounding) {
         const n = a.n * b.n, scale = a.scale + b.scale;
-        if (scale <= 2) return {n, scale};
-        const factor = 10n ** BigInt(scale - 2);
-        // BigInt division truncates toward zero. Half cents round away from zero.
-        return {n:(n + (n < 0n ? -1n : 1n) * (factor / 2n)) / factor, scale:2};
+        if (scale <= places) return {n, scale};
+        const factor = 10n ** BigInt(scale - places), absolute = n < 0n ? -n : n;
+        const whole = absolute / factor, twice = (absolute % factor) * 2n;
+        const up = twice > factor || (twice === factor && (rounding !== "HALF_EVEN" || whole % 2n === 1n));
+        return {n:(whole + (up ? 1n : 0n)) * (n < 0n ? -1n : 1n), scale:places};
       }
       function commonUnit(rowCode, amounts) {
         let code = rowCode;
         for (const [name, value] of amounts) {
           const label = financeLabel(name);
           if (label.endsWith("万元")) return "";
-          const own = combineUnits(currencyCode(label.match(/(?:元|cny|rmb|usd|eur|[¥$€£])$/)?.[0] || ""), value.unit);
+          const suffix = label.match(/(?:日元|韩元|元|cny|rmb|usd|eur|jpy|krw|kwd|bhd|gbp|[¥$€£₩])$/)?.[0] || "";
+          const own = combineUnits(rowCode === "JPY" && suffix === "¥" ? "JPY" : currencyCode(suffix), value.unit);
           if (!rowCode && !own) return "";
           code = combineUnits(code, own);
         }
@@ -4222,7 +4280,7 @@
         const {type, column, base} = rule, operand = rule[operands[type][1]];
         const raw = [column, base, operand].map(read);
         if (!raw.some(Boolean)) return;
-        const [actual, original, change] = raw.map(decimal);
+        const [actual, original, change] = raw.map(value => decimal(value, unit));
         const invalid = type === "tax" ? "invalid" : "values";
         if (!actual || !original || !change || actual.percent || original.percent) return invalid;
         const amounts = [[column, actual], [base, original]];
@@ -4231,36 +4289,107 @@
           if (change.unit || change.n < 0n || add(change, one, -1n).n > 0n) return invalid;
         } else if (change.percent || (type === "discount" && change.n < 0n)) return invalid;
         else amounts.push([operand, change]);
-        if (!commonUnit(unit, amounts)) return "currency";
+        const currency = commonUnit(unit, amounts);
+        if (!currency) return "currency";
+        const places = ["JPY","KRW"].includes(currency) ? 0 : ["KWD","BHD"].includes(currency) ? 3 : 2;
         let expected;
-        if (type === "tax") expected = roundedProduct(original, change);
+        if (type === "tax") expected = roundedProduct(original, change, places, rule.rounding);
         else {
           const deduction = {n:change.n < 0n ? -change.n : change.n, scale:change.scale};
           if (original.n < 0n || (!rate && add(deduction, original, -1n).n > 0n)) return "excess";
-          expected = rate ? roundedProduct(original, add(one, change, -1n)) : add(original, deduction, -1n);
+          expected = rate ? roundedProduct(original, add(one, change, -1n), places, rule.rounding) : add(original, deduction, -1n);
         }
         if (!exceedsTolerance(actual, expected, rule.allowed)) return;
-        return type === "tax" && !exceedsTolerance(actual, expected, cent) ? "rounding" : type;
+        if (type === "tax" && !exceedsTolerance(actual, expected, {n:1n,scale:places})) {
+          return places === 2 ? "rounding" : "rounding" + places;
+        }
+        return type;
+      }
+
+      const scheduleLabels = {
+        due: new Set("到期日 到期日期 付款到期日 应付日期 应付款日期 计划付款日 duedate paymentduedate installmentdue due".split(" ")),
+        status: new Set("付款状态 支付状态 结算状态 分期状态 状态 paymentstatus installmentstatus status".split(" ")),
+        planned: new Set("计划额 计划金额 本期应付 本期应付金额 应付金额 应付额 本期计划额 planned plannedamount scheduledamount amountdue".split(" ")),
+      };
+      const paymentStates = {
+        paid: new Set("已付 已支付 已付款 已结清 已完成 结清 paid settled completed fullypaid".split(" ")),
+        due: new Set("到期 已到期 逾期 已逾期 已到期未付 到期未付 逾期未付 欠付 到期欠付 overdue due pastdue".split(" ")),
+        future: new Set("未到期 尚未到期 未到期计划 notdue notyetdue upcoming future".split(" ")),
+        pending: new Set("待付 未付 待支付 未支付 未付款 计划 计划中 pending planned scheduled unpaid outstanding".split(" ")),
+        partial: new Set("部分付款 部分支付 部分已付 部分付 partial partiallypaid".split(" ")),
+      };
+      function scheduleFields(rule, columns) {
+        const fields = {};
+        const used = new Set([rule.column, rule.contract, rule.payment, rule.due, rule.status, rule.planned]);
+        for (const [key, names] of Object.entries(scheduleLabels)) {
+          if (rule[key]) {
+            if (!columns.has(rule[key])) return null;
+            fields[key] = rule[key];
+          } else {
+            const matches = [...columns].filter(name => !used.has(name) && names.has(financeLabel(name)));
+            if (matches.length > 1) return null;
+            if (matches.length) fields[key] = matches[0];
+          }
+        }
+        return fields;
+      }
+      function localDay() {
+        const now = new Date();
+        return [now.getFullYear(), String(now.getMonth()+1).padStart(2,"0"), String(now.getDate()).padStart(2,"0")].join("-");
+      }
+      function classifyPayment(actual, planned, status, due, asOf, tolerance) {
+        const state = status ? Object.keys(paymentStates).find(key => paymentStates[key].has(financeLabel(status))) : "";
+        if (state === undefined) return null;
+        const day = due ? calendarDay(due) : "";
+        if (due && !day) return null;
+        if (day && ((state === "due" && day > asOf) || (state === "future" && day <= asOf))) return null;
+        if (state === "partial" && (!planned || !actual || !day || actual.n <= 0n || add(planned,actual,-1n).n <= 0n)) return null;
+        if (state === "paid") {
+          if (!actual || (planned && exceedsTolerance(actual, planned, tolerance))) return null;
+          return {paid:actual};
+        }
+        const future = state === "future" || day > asOf;
+        const dueNow = state === "due" || (day && !future);
+        if (!planned && !state && actual && (!future || actual.n < 0n) && (!dueNow || actual.n)) return {paid:actual};
+        if (!future && !dueNow && !state && !planned) return null;
+        const paid = planned && actual ? actual : zero, target = planned || actual;
+        if (target && (target.n < 0n || paid.n < 0n || add(add(paid,target,-1n),tolerance,-1n).n > 0n)) return null;
+        const gap = add(target || zero,paid,-1n);
+        const remaining = gap.n > 0n ? gap : zero;
+        const unknown = !planned && !target?.n;
+        if (!dueNow && !future && state !== "pending" && remaining.n) return null;
+        return {paid, outstanding:remaining, unknown, overdue:dueNow && (unknown || exceedsTolerance(remaining,zero,tolerance))};
       }
 
       function installmentIndex(rows, group, rule) {
         // A contract can be interleaved with other currencies or contracts.
         // Keep one sum and counts of declared totals. Only its last row reports a difference.
         const groups = new Map(), errors = new Map(), endings = new Map(), incomplete = new Map();
+        const fields = scheduleFields(rule, group.names), asOf = rule.as_of || localDay();
+        const selected = Object.values(fields || {}), scheduled = selected.length > 0;
+        const watched = [rule.column,rule.contract,rule.payment,...selected,...group.currencies];
         function entry(row) {
           const read = name => cell(row, name);
           const contract = read(rule.contract), raw = read(rule.payment), declared = read(rule.column);
-          if (!contract && !raw && !declared) return null;
+          if (!contract && !raw && !declared && !(fields?.planned && read(fields.planned))) return null;
           if (!contract || contract.length > 128) return {error:"payment"};
-          const paid = decimal(raw), total = decimal(declared), unit = rowUnit(read, group.currencies);
+          const unit = rowUnit(read, group.currencies);
           const key = unit ? JSON.stringify([contract, unit]) : null;
-          if (!paid || paid.percent || (declared && (!total || total.percent))) {
-            return {error:"payment", key};
+          if (!fields) return {error:"schedule", key};
+          const optional = name => fields[name] ? read(fields[name]) : "";
+          const paid = decimal(raw,unit), total = decimal(declared,unit), plan = decimal(optional("planned"),unit);
+          const amounts = [];
+          for (const [name, text, number] of [[rule.payment,raw,paid],[rule.column,declared,total],
+                                             [fields.planned,optional("planned"),plan]]) {
+            if (!text) continue;
+            if (!number || number.percent) return {error:"payment", key};
+            amounts.push([name,number]);
           }
-          const amounts = [[rule.payment, paid]];
-          if (total) amounts.push([rule.column, total]);
+          if (!scheduled && !raw) return {error:"payment", key};
           const currency = commonUnit(unit, amounts);
-          return currency ? {key:JSON.stringify([contract, currency]), paid, total} : {error:"currency", key};
+          if (!currency) return {error:"currency", key};
+          const split = classifyPayment(paid,plan,optional("status"),optional("due"),asOf,rule.allowed);
+          return split ? {key:JSON.stringify([contract, currency]), ...split, total} : {error:"schedule",key};
         }
         function apply(i, item, sign, affected, keepPosition = false) {
           if (!item) return;
@@ -4276,7 +4405,12 @@
             return;
           }
           const {key, paid, total} = item;
-          if (!groups.has(key)) groups.set(key, {key, sum:zero, totals:new Map(), members:new Set(), last:-1});
+          if (item.overdue) {
+            if (sign > 0n) errors.set(i,"overdue");
+            else errors.delete(i);
+          }
+          if (!groups.has(key)) groups.set(key, {key, sum:zero, outstanding:zero, unknown:0,
+            totals:new Map(), members:new Set(), last:-1});
           const bucket = groups.get(key);
           if (bucket.last >= 0) affected?.add(bucket.last);
           endings.delete(bucket.last);
@@ -4292,6 +4426,8 @@
             }
           }
           bucket.sum = add(bucket.sum, paid, sign);
+          if (item.outstanding) bucket.outstanding = add(bucket.outstanding, item.outstanding, sign);
+          if (item.unknown) bucket.unknown += Number(sign);
           if (total) {
             const value = showAmount(total), count = (bucket.totals.get(value)?.count || 0) + Number(sign);
             if (count) bucket.totals.set(value, {total, count});
@@ -4303,7 +4439,7 @@
         for (const i of group.ids) apply(i, entry(rows[i]), 1n);
         return {
           update(i, old, next, affected) {
-            if (![rule.column, rule.contract, rule.payment, ...group.currencies].some(k => cell(old,k) !== cell(next,k))) return;
+            if (!watched.some(k => cell(old,k) !== cell(next,k))) return;
             const before = entry(old), after = entry(next);
             apply(i, before, -1n, affected, !after?.error && before?.key === after?.key);
             apply(i, after, 1n, affected);
@@ -4313,13 +4449,17 @@
             const bucket = endings.get(i);
             if (!bucket || incomplete.has(bucket.key)) return;
             if (bucket.totals.size !== 1) return "total";
-            if (exceedsTolerance(bucket.sum, bucket.totals.values().next().value.total, rule.allowed)) return "installments";
+            const total = bucket.totals.values().next().value.total;
+            if (scheduled && add(add(bucket.sum,total,-1n),rule.allowed,-1n).n > 0n) return "overpaid";
+            const covered = add(bucket.sum, bucket.outstanding);
+            if (bucket.unknown && add(total,covered,-1n).n > 0n) return;
+            if (exceedsTolerance(covered,total,rule.allowed)) return scheduled ? "coverage" : "installments";
           }
         };
       }
 
       function accumulate(bucket, raw, sign, unit) {
-        const amount = decimal(raw);
+        const amount = decimal(raw, unit);
         if (amount) {
           bucket.sum = add(bucket.sum, amount, BigInt(sign));
           bucket.count += sign;
@@ -4425,8 +4565,9 @@
               const bucket = group.totals.get(rule).buckets.get(i);
               if (!bucket) continue;
               const name = rule[bucket.marker];
-              const actual = decimal(read(column));
-              const unit = rule.money ? combineUnits(rowUnit(read, group.currencies), actual?.unit || "") : "";
+              const code = rule.money ? rowUnit(read, group.currencies) : "";
+              const actual = decimal(read(column), code);
+              const unit = rule.money ? combineUnits(code, actual?.unit || "") : "";
               const units = bucket.units;
               if (units && (units.size > 1 || units.has("!") || unit === "!" || (unit && units.size && !units.has(unit)))) {
                 mixed();
@@ -4460,10 +4601,11 @@
               // A summary with no component cells is checked by its own subtotal rule.
               if (!parts.some(Boolean) && (!value || summaries.some(item =>
                 item.column === column && group.totals.get(item)?.buckets.has(i)))) continue;
-              const amounts = parts.map(decimal), actual = decimal(value);
+              const code = rule.money ? rowUnit(read, group.currencies) : "";
+              const amounts = parts.map(part => decimal(part, code)), actual = decimal(value, code);
               const formula = rule.parts.join(" + ");
               const unit = rule.money ? [...amounts, actual].reduce((u, v) => combineUnits(u, v?.unit || ""),
-                rowUnit(read, group.currencies)) : "";
+                code) : "";
               if (unit === "!") {
                 mixed();
               } else if (!actual || amounts.some(amount => !amount)) {
@@ -4549,7 +4691,7 @@
         }
         return "v1_" + (a >>> 0).toString(36) + "_" + (b >>> 0).toString(36);
       }
-      return {create, validate, validateRule, formats, operands, key:rulesKey};
+      return {create, validate, validateRule, formats, operands, scheduleFields, key:rulesKey};
     })();
 
     // A local, deterministic check. No calls to a model, no writes to source values.
@@ -4566,15 +4708,6 @@
         // A rule may ignore units, but duplicate detection must distinguish them.
         return { name, key: text(name).toLowerCase(), kind, skip: origin.test(key),
           required: identity.test(key) || Boolean(kind) || /\*|必填|\brequired\b/i.test(text(name)) };
-      }
-
-      function validDate(value) {
-        const parts = value.match(/^(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?:[ T](?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?)?$/);
-        const compact = value.match(/^(\d{4})(\d\d)(\d\d)$/) || value.match(/^(\d{4})年(\d{1,2})月(\d{1,2})日?$/);
-        if (!parts && !compact) return false;
-        const [year, month, day] = (parts ? [parts[1], parts[3], parts[4]] : compact.slice(1)).map(Number);
-        const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
-        return year > 0 && day > 0 && day <= [0,31,leap ? 29 : 28,31,30,31,30,31,31,30,31,30,31][month];
       }
 
       function validNumber(value, money) {
@@ -4633,7 +4766,25 @@
       }
 
       function create(rows, rules = []) {
-        const totals = new Set(rules.filter(r => r.type === "installments").map(r => r.column));
+        const installments = rules.filter(r => r.type === "installments");
+        const optionalBySchema = new WeakMap();
+        function optionalScheduleField(schema, name) {
+          if (!installments.length) return false;
+          if (!optionalBySchema.has(schema)) {
+            const columns = new Set(schema.map(field => field.name)), optional = new Set();
+            for (const rule of installments) {
+              if (!columns.has(rule.column) && !(columns.has(rule.contract) && columns.has(rule.payment))) continue;
+              optional.add(rule.column);
+              const fields = businessRules.scheduleFields(rule, columns);
+              if (fields && Object.keys(fields).length) {
+                optional.add(rule.payment);
+                for (const field of Object.values(fields)) optional.add(field);
+              }
+            }
+            optionalBySchema.set(schema, optional);
+          }
+          return optionalBySchema.get(schema).has(name);
+        }
         const discounts = new Set(rules.filter(r => r.type === "discount").map(r => r.discount));
         // Keep whole-row signatures and the first live occurrence of each.
         // A cell edit touches other rows only when their duplicate reference changes.
@@ -4652,9 +4803,9 @@
             if (value) hasValue = true;
             if (!vertical) cells.push([key, value]);
             if (!value) {
-              const optional = !vertical && totals.has(name) && !/\*|必填|\brequired\b/i.test(text(name));
+              const optional = !vertical && optionalScheduleField(schema,name) && !/\*|必填|\brequired\b/i.test(text(name));
               if (required && !optional) marks.push({...base, column: name, code: "missing"});
-            } else if (kind && !(kind === "date" ? validDate(value) : validNumber(value, kind === "amount"))) {
+            } else if (kind && !(kind === "date" ? calendarDay(value) : validNumber(value, kind === "amount"))) {
               if (kind === "amount" && discounts.has(name) && value.endsWith("%") && validNumber(value, false)) continue;
               marks.push({...base, column: name, code: kind});
             }
@@ -14653,16 +14804,23 @@
         refund: [ui.msg("退款后净额列", "Net amount after refund"), ui.msg("原额列", "Original amount column"), ui.msg("退款金额列", "Refund amount column")],
         installments: [ui.msg("合同总额列", "Contract total column"), ui.msg("合同编号列", "Contract ID column"), ui.msg("当期付款额列", "Installment amount column")]
       };
+      const usesRounding = type => type === "tax" || type === "discount";
+      const installmentFields = [
+        ["Due", "due", ui.msg("到期日列", "Due date column")],
+        ["PaymentStatus", "status", ui.msg("付款状态列", "Payment status column")],
+        ["Planned", "planned", ui.msg("本期计划额列", "Planned amount column")],
+        ["AsOf", "as_of", ui.msg("核对日", "As of")]
+      ];
       const hints = {
         required: ui.msg("整份文档缺少该字段时，在首行提示一次。", "A missing field is flagged once on the first row of the document."),
         range: ui.msg("至少填写一个边界。空值请另加必填规则。", "Set at least one limit. Add a required rule to flag blanks."),
         sum: ui.msg("核对同一行或同一份字段结果中最多 16 个字段的和。", "Check up to 16 fields in the same row or the same document’s field list."),
         subtotal: ui.msg("每份文件独立核对。小计汇总上一个小计以来的明细，合计汇总上一个合计以来的明细。标签按原文匹配，至少填写一个。",
           "Checks run per file. Subtotals cover details since the previous subtotal. Totals include all details since the previous total. Enter at least one exact label."),
-        tax: ui.msg("未税金额乘以税率（如 13% 或 0.13），四舍五入到分。超出允许误差后，差额不超过 0.01 时提示舍入尾差，更大时提示税额不符。",
-          "Multiply the pre-tax amount by the rate (13% or 0.13) and round to two decimals. Beyond tolerance, differences up to 0.01 are flagged as rounding differences. Larger differences are tax mismatches."),
-        discount: ui.msg("从折前金额中扣除非负折扣额或按百分比计算折扣。按百分比计算时，折后净额四舍五入到分。",
-          "Deduct a nonnegative amount or percentage from the original price. For a percentage discount, round the net amount to two decimals."),
+        tax: ui.msg("未税金额乘以税率（如 13% 或 0.13），再按所选方式舍入。超出允许误差后，差额不超过一个最小货币单位时提示舍入尾差，更大时提示税额不符。",
+          "Multiply the pre-tax amount by the rate (13% or 0.13), then round. Beyond tolerance, differences up to one minor currency unit count as rounding differences. Larger differences are tax mismatches."),
+        discount: ui.msg("从折前金额中扣除非负折扣额或按百分比计算折扣。仅在按百分比计算时对折后净额舍入。",
+          "Deduct a nonnegative amount or percentage from the original price. Round the net amount only for percentage discounts."),
         refund: ui.msg("从原额中扣除退款金额的绝对值。正数退款和负数红冲均会减少净额。",
           "Subtract the absolute refund amount from the original amount. Both positive refunds and negative reversals reduce the net amount."),
         installments: ui.msg("每份文件按合同编号和币种汇总付款，负数冲销。末行核对合同总额。总额只需填写一次，多次填写须一致。",
@@ -14698,6 +14856,15 @@
         if (operands) detail = operands.map((key, i) =>
           ui.text(financeColumns[rule.type][i + 1]) + " “" + rule[key] + "”").join(" · ");
         if (rule.tolerance !== undefined) detail += " ± " + rule.tolerance;
+        if (usesRounding(rule.type)) {
+          detail += " · " + (rule.rounding === "HALF_EVEN" ? ui.choose("中点取偶", "Half even") : ui.choose("中点远离零", "Half up"));
+        }
+        if (rule.type === "installments") {
+          for (const [, key, label] of installmentFields) {
+            const value = rule[key] || (key === "as_of" ? ui.choose("今天", "today") : "");
+            if (value) detail += " · " + ui.text(label) + " “" + value + "”";
+          }
+        }
         return [rule.column, ui.text(labels[rule.type]), detail || rule.format || rule.pattern].filter(Boolean).join(" · ");
       }
       function updateInputs() {
@@ -14708,6 +14875,8 @@
         const columns = financeColumns[type];
         el("OperandFields").classList.toggle("hidden", !columns);
         el("CurrencyHint").classList.toggle("hidden", !columns);
+        el("RoundingFields").classList.toggle("hidden", !usesRounding(type));
+        el("InstallmentFields").classList.toggle("hidden", type !== "installments");
         if (columns) {
           ui.set(el("Operand1Label"), columns[1]);
           ui.set(el("Operand2Label"), columns[2]);
@@ -14737,6 +14906,13 @@
         el("Delete").disabled = el("Load").disabled = !sets.length;
         updateInputs();
       }
+      function setFinanceInputs(rule = {}) {
+        const [first, second] = businessRules.operands[rule.type] || [];
+        el("Operand1").value = rule[first] || "";
+        el("Operand2").value = rule[second] || "";
+        el("Rounding").value = rule.rounding || "HALF_UP";
+        for (const [id, key] of installmentFields) el(id).value = rule[key] || "";
+      }
       function edit(index = -1) {
         editing = index;
         const rule = draft[index] || {};
@@ -14747,9 +14923,7 @@
           ? JSON.stringify(rule.parts) : rule.parts?.join(", ") || "";
         el("Format").value = rule.format || businessRules.formats[0];
         el("Type").value = rule.type || "required";
-        const [first, second] = businessRules.operands[rule.type] || [];
-        el("Operand1").value = rule[first] || "";
-        el("Operand2").value = rule[second] || "";
+        setFinanceInputs(rule);
         updateInputs();
       }
       function load(set) {
@@ -14760,8 +14934,15 @@
         edit();
         draw();
       }
-      const pendingRule = () => editing >= 0 || el("Column").value.trim() ||
-        (financeColumns[el("Type").value] && ["Operand1","Operand2","Tolerance"].some(key => el(key).value.trim()));
+      function pendingRule() {
+        const type = el("Type").value;
+        if (editing >= 0 || el("Column").value.trim()) return true;
+        if (!financeColumns[type]) return false;
+        if (["Operand1","Operand2","Tolerance"].some(key => el(key).value.trim())) return true;
+        if (usesRounding(type)) return el("Rounding").value !== "HALF_UP";
+        return type === "installments" &&
+          (el("AsOf").validity?.badInput || installmentFields.some(([id]) => el(id).value.trim()));
+      }
       const canReplace = () => !(dirty || pendingRule()) ||
         confirm(ui.choose("放弃当前未保存的规则修改？", "Discard unsaved rule changes?"));
       function validated() {
@@ -14800,6 +14981,14 @@
         }
         const operands = businessRules.operands[type];
         if (operands) operands.forEach((key, i) => { rule[key] = el("Operand" + (i + 1)).value; });
+        if (usesRounding(type) && el("Rounding").value !== "HALF_UP") rule.rounding = el("Rounding").value;
+        if (type === "installments") {
+          if (el("AsOf").validity?.badInput) throw ui.error("请输入有效的核对日。", "Enter a valid date for this check.");
+          for (const [id, key] of installmentFields) {
+            const value = el(id).value.trim();
+            if (value) rule[key] = value;
+          }
+        }
         if (operands || type === "sum" || type === "subtotal") number("Tolerance");
         return businessRules.validateRule(rule);
       }
@@ -14817,7 +15006,7 @@
       el("Name").addEventListener("input", () => { dirty = true; version++; });
       el("Type").addEventListener("change", () => {
         // The shared inputs represent different fields after a type switch.
-        el("Operand1").value = el("Operand2").value = "";
+        setFinanceInputs();
         updateInputs();
       });
       el("List").addEventListener("click", event => {
@@ -15144,6 +15333,7 @@
         function controls(v,blocked) {
           const s = v.review;
           if (!s) return;
+          if (!blocked && s.awaiting && valid(v,s)) void query(v);
           const data = s.data, busy = blocked || !!s.request;
           for (const key of ["Only","Code","Refresh"]) field(key).disabled = busy;
           field("Prev").disabled = busy || !data?.offset;
@@ -15182,6 +15372,7 @@
           controls(v,resultRevisions.busy() || v.loadingAll || !!v.request || v.stale);
         }
         function close(v) {
+          clearTimeout(v.review?.timer);
           v.review = null;
           el("Review").setAttribute("aria-expanded","false");
           field("Panel").classList.add("hidden");
@@ -15189,10 +15380,24 @@
         }
         function edited(v) {
           const s = v.review;
-          if (!s || (!s.data && !s.request && s.changed)) return;
+          if (!s) return;
+          const auto = s.rules.some(rule => rule.type === "installments");
+          if (!auto && !s.data && !s.request && s.changed) return;
           s.request = s.data = null;
           s.changed = true;
-          s.message = ui.msg("已修改单元格。点击“重新检查”核对最新内容。","Values changed. Select Recheck to review the latest edits.");
+          s.message = auto ? ui.msg("已修改单元格，稍后自动核对分期付款。","Edits pending. Installments will be checked automatically.")
+            : ui.msg("已修改单元格。点击“重新检查”核对最新内容。","Values changed. Select Recheck to review the latest edits.");
+          if (auto) {
+            // A later edit, explicit check or save supersedes this snapshot.
+            // Navigation and saves resume deferred checks when controls unlock.
+            clearTimeout(s.timer);
+            s.awaiting = false;
+            s.timer = setTimeout(() => {
+              if (!valid(v,s) || !s.changed || v.stale) return;
+              if (v.request || v.loadingAll || resultRevisions.busy()) s.awaiting = true;
+              else void query(v);
+            }, 400);
+          }
           render(v);
         }
         function validate(data,v,version,offset) {
@@ -15213,6 +15418,8 @@
         async function query(v,offset = 0) {
           const s = v?.review;
           if (!valid(v,s) || v.request || v.loadingAll || v.stale) return;
+          clearTimeout(s.timer);
+          s.awaiting = false;
           const task = v.items[v.index], {version,changes,review_delta} = taskDraft(v,task.task_id);
           const request = s.request = {};
           const stillCurrent = () => valid(v,s) && request === s.request && revisionOf(v.first[v.index]) === version;

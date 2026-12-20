@@ -1,6 +1,5 @@
 """Read-only quality checks on one version of an extraction, with optional local edits."""
 from contextlib import closing
-from datetime import date
 import hashlib
 from itertools import islice
 import json
@@ -76,10 +75,6 @@ _TYPES = {
         r'数量|件数|人数|个数|总数|数值|数字|年龄|重量|单据数量|比例|(?:税率|taxrate|rate)%?|百分比|quantity|qty|count|number|age|weight|percentage|units|numericvalue'),
 }
 _ORIGIN = {'来源文件', '原文片段', '源文件', 'sourcefile', 'sourcefilename', 'sourceexcerpt'}
-_DATE = re.compile(r'(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?:[ T](?:[01]?\d|2[0-3]):[0-5]\d'
-                   r'(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?)?', re.ASCII)
-_COMPACT = re.compile(r'(\d{4})(\d\d)(\d\d)', re.ASCII)
-_CHINESE = re.compile(r'(\d{4})年(\d{1,2})月(\d{1,2})日?', re.ASCII)
 _NUMBER = re.compile(r'[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?', re.ASCII)
 
 
@@ -100,18 +95,6 @@ def _schema(columns):
             required.append((position, name))
         schema[name] = (position, kind)
     return schema, required
-
-
-def _valid_date(value):
-    parts = _DATE.fullmatch(value)
-    short = _COMPACT.fullmatch(value) or _CHINESE.fullmatch(value)
-    if not parts and not short:
-        return False
-    try:
-        date(*map(int, parts.group(1, 3, 4) if parts else short.groups()))
-        return True
-    except ValueError:
-        return False
 
 
 def _valid_number(value, money):
@@ -137,7 +120,7 @@ def _inspect(data, schema, required, rules, signatures, row):
             continue
         values[position] = value
         if kind == 'date':
-            if name not in rules.date_columns and not _valid_date(value):
+            if name not in rules.date_columns and not finance.calendar_day(value):
                 invalid.append((position, name, kind))
         elif kind and not _valid_number(value, kind == 'amount'):
             if kind == 'amount' and name in rules.discounts and value.endswith('%') and _valid_number(value, False):
@@ -217,11 +200,6 @@ def _check(db, item, offset, limit, rules, code, pending_only, builder=None):
         records = ({key: val} for key, val in values.items())
     else:
         schema, required = _schema(names)
-        if rules.installments:
-            # A contract total can be declared once. Preserve explicit required markers.
-            totals = {rule['column'] for rule in rules.installments.values()}
-            required = [(pos, name) for pos, name in required if name not in totals or
-                        re.search(r'\*|必填|\brequired\b', _text(name).lower(), re.ASCII)]
 
         def projected():
             with closing(result_pages.iter_rows(db, task_id)) as source:
@@ -232,7 +210,10 @@ def _check(db, item, offset, limit, rules, code, pending_only, builder=None):
         # edit overlay for both passes without retaining the full table.
         if rules.installments:
             with closing(projected()) as payments:
-                rules.prepare_installments(payments, columns)
+                optional = rules.prepare_installments(payments, columns)
+            # A schedule may leave actuals blank. Explicit required markers still apply.
+            required = [(pos, name) for pos, name in required if name not in optional or
+                        re.search(r'\*|必填|\brequired\b', _text(name).lower(), re.ASCII)]
         records = projected()
     signatures = None if vertical else {}
     rows = []
@@ -272,7 +253,9 @@ def _cache_key(connection, item, definitions, rules):
         return None
     # The browser's persistent rules_key alone cannot identify the rules.
     # Include the validated task/version, edits, decisions and actual definitions.
-    data = json.dumps([item, definitions, rules.work_left], sort_keys=True, separators=(',', ':'))
+    # A schedule can become due without a revision to the document.
+    day = rules.today.isoformat() if rules.today else None
+    data = json.dumps([item, definitions, rules.work_left, day], sort_keys=True, separators=(',', ':'))
     return 'quality', stamp, hashlib.sha256(data.encode()).digest()
 
 

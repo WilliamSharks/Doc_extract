@@ -14,8 +14,21 @@ _POLL = """(() => {
   if (viewport) delete d.viewport;
   if (ime) delete d.ime;
   if (wheel) delete d.wheel;
-  return {key, viewport, ime, wheel, step:d.step, status:d.smoke};
+  return {key, viewport, ime, wheel, step:d.step, status:d.smoke, reload:d.reload === "1"};
 })()"""
+
+
+def _reload_main_frame(call, read_message, loaded, frame, loader):
+    """Pause DOM polling until a new document has loaded in the same main frame."""
+    # call() consumes events while waiting for the command reply. The new load
+    # can arrive on either side of that reply. Exclude prior loads and iframes.
+    previous = loaded.copy()
+    call('Page.reload', loaderId=loader)
+    while True:
+        for frame_id, loader_id in loaded - previous:
+            if frame_id == frame and loader_id and loader_id != loader:
+                return loader_id
+        read_message()  # Same deadline, console and exception checks as the first load.
 
 
 def _press(call, chord):
@@ -99,7 +112,7 @@ def run_with_keys(command, root, env, origin):
             if method in ('Runtime.exceptionThrown', 'Runtime.consoleAPICalled'):
                 raise RuntimeError(f'Keyboard smoke received {method} at {step}')
             if method == 'Page.lifecycleEvent' and message['params']['name'] == 'load':
-                loaded.add(message['params']['loaderId'])
+                loaded.add((message['params']['frameId'], message['params']['loaderId']))
             return message
 
         def call(method, **params):
@@ -112,7 +125,12 @@ def run_with_keys(command, root, env, origin):
             while (reply := read_message()).get('id') != serial:
                 pass
             if 'error' in reply or 'exceptionDetails' in reply['result']:
-                raise RuntimeError(f'Keyboard smoke failed in {method} at {step}')
+                if 'error' in reply:
+                    reason = f"CDP error {reply['error']['code']}"
+                else:
+                    details = reply['result']['exceptionDetails']
+                    reason = details.get('exception', {}).get('className', 'JavaScript exception')
+                raise RuntimeError(f'Keyboard smoke failed in {method} at {step} ({reason})')
             return reply['result']
 
         def evaluate(expression):
@@ -150,7 +168,8 @@ def run_with_keys(command, root, env, origin):
                 raise RuntimeError('Keyboard smoke navigation failed')
             # The load notification can precede the navigation reply. Exclude
             # the initial about:blank page by matching the navigation's loader.
-            while navigation['loaderId'] not in loaded:
+            frame, loader = navigation['frameId'], navigation['loaderId']
+            while (frame, loader) not in loaded:
                 read_message()
             while True:
                 state = evaluate(_POLL)
@@ -158,7 +177,9 @@ def run_with_keys(command, root, env, origin):
                 if state.get('status') in ('ready', 'failed'):
                     html = evaluate('document.documentElement.cloneNode(false).outerHTML')
                     break
-                if viewport := state.get('viewport'):
+                if state['reload']:
+                    loader = _reload_main_frame(call, read_message, loaded, frame, loader)
+                elif viewport := state.get('viewport'):
                     resize(viewport)
                 elif wheel := state.get('wheel'):
                     call('Input.dispatchMouseEvent', type='mouseWheel', x=430, y=110, deltaX=0,

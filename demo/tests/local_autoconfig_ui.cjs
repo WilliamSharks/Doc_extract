@@ -3241,14 +3241,20 @@ test('financial golden cases agree across paged and full editors, including half
   const rules = p.evaluate('businessRules'), general = p.evaluate('resultQuality');
   const issue = reason => reason ? [fixture.messages[reason]] : [];
   const messages = (engine, i) => Array.from(engine.issues(i), item => [item.zh, item.en]);
-  for (const [type, Currency, Base, Delta, Result, tolerance, reason] of fixture.lines) {
+  for (const [type, Currency, Base, Delta, Result, tolerance, reason, rounding] of [...fixture.lines, ...fixture.precision]) {
     const rule = {type, column:'Result', base:'Base', [type === 'tax' ? 'rate' : type]:'Delta', tolerance};
+    if (rounding) rule.rounding = rounding;
     const data = {Currency, Base, Delta, Result};
     const check = rules.create([{taskId:'t', data}], [rule]);
     assert.deepEqual(messages(check, 0), issue(reason), JSON.stringify(data));
     const vertical = general.records([{task_id:'t',result:{fields:data}}]);
     assert.deepEqual(messages(rules.create(vertical, [rule]), 3), issue(reason));
   }
+  const yen = {type:'tax',base:'Base (¥)',rate:'Rate',column:'Tax (¥)'};
+  const row = {taskId:'t', data:{CCY:'JPY','Base (¥)':125,Rate:'10%','Tax (¥)':13}};
+  assert.deepEqual(messages(rules.create([row],[yen]),0),[]);
+  row.data.CCY = 'KRW';
+  assert.deepEqual(messages(rules.create([row],[yen]),0),issue('currency'));
   const discount = {type:'discount', column:'Net', base:'Base', discount:'折扣额'};
   const rows = general.records([{task_id:'t',result:{mode:'rows',rows:[{Base:20,折扣额:'50%',Net:10,CCY:'USD'}]}}]);
   assert.equal(general.create(rows,[discount]).issues(0).length,0);
@@ -3258,6 +3264,29 @@ test('financial golden cases agree across paged and full editors, including half
   assert.deepEqual(messages(tax,2),issue('tax'));
   assert.ok(tax.update(3,{...v[3],data:{CCY:''}}).has(2));
   assert.deepEqual(messages(tax,2),issue('currency'));
+});
+
+test('schedule checks use the same cutoff, per-currency balances and bilingual messages after edits', async () => {
+  const fixture = require('./finance_cases.json');
+  const p = await openPage('http://localhost/');
+  const rules = p.evaluate('businessRules'), general = p.evaluate('resultQuality');
+  const rule = {type:'installments',column:'Total',contract:'Contract',payment:'Paid',as_of:'2026-06-30'};
+  const data = fixture.schedule.map(([Contract,Currency,Paid,Total,planned,due,status]) =>
+    ({Contract,Currency,Paid,Total,'Planned Amount':planned,'Due Date':due,'Payment Status':status}));
+  const rows = general.records([{task_id:'a',result:{mode:'rows',rows:data}}]);
+  const engine = rules.create(rows,[rule]);
+  const issues = (i, source=engine) => Array.from(source.issues(i), x => [x.zh,x.en]);
+  fixture.schedule.forEach((row,i) => assert.deepEqual(issues(i),row[7] ? [fixture.messages[row[7]]] : [],String(i)));
+  assert.equal(general.create(rows,[rule]).issues(2).length,0);
+  for (const [i, changes, reason] of [[2,{'Due Date':'2026-06-30'},'overdue'],
+    [2,{Paid:40,'Payment Status':'Paid'},null], [3,{'Due Date':'2026-07-01'},null],
+    [3,{'Planned Amount':'0.101'},'coverage'], [3,{'Payment Status':'逾期'},'schedule']]) {
+    rows[i] = {...rows[i],data:{...rows[i].data,...changes}};
+    engine.update(i,rows[i]);
+    assert.deepEqual(issues(i),reason ? [fixture.messages[reason]] : []);
+    const rebuilt = rules.create(rows,[rule]);
+    rows.forEach((_,j) => assert.deepEqual(issues(j),issues(j,rebuilt),String(j)));
+  }
 });
 
 test('installments isolate documents and currencies and move terminal warnings on incremental edits', async () => {
@@ -6356,8 +6385,8 @@ test('financial rule form saves all four checks, reloads exact columns and keeps
 test('financial rule form translates field roles, calculation hints and validation without discarding input', async () => {
   const p = await openPage('http://localhost/');
   for (const [type,target,first,second,en,zh] of [
-    ['tax','税额列','未税金额列','税率列',/13% or 0\.13.*0\.01/,/13% 或 0\.13.*舍入尾差/],
-    ['discount','折后净额列','折前金额列','折扣额或折扣百分比列',/nonnegative.*two decimals/,/非负.*四舍五入/],
+    ['tax','税额列','未税金额列','税率列',/13% or 0\.13.*one minor currency unit/,/13% 或 0\.13.*最小货币单位.*舍入尾差/],
+    ['discount','折后净额列','折前金额列','折扣额或折扣百分比列',/nonnegative.*only for percentage discounts/,/非负.*仅在按百分比计算时.*舍入/],
     ['refund','退款后净额列','原额列','退款金额列',/absolute refund amount/,/绝对值.*负数红冲/],
     ['installments','合同总额列','合同编号列','当期付款额列',/contract ID and currency.*last row/,/合同编号和币种.*末行/],
   ]) {
@@ -6389,4 +6418,89 @@ test('financial rule form translates field roles, calculation hints and validati
   p.select('languageSelect','en');
   assert.match(p.field('businessStatus').textContent,/nonnegative/);
   assert.equal(p.local.getItem(businessStorage),null);
+});
+
+test('financial rule form preserves a chosen rounding method and omits the default from saved rules', async () => {
+  const p = await openPage('http://localhost/');
+  p.type('businessName','Rounding');
+  const checks = [
+    {type:'tax',column:'Tax',base:'Price',rate:'Rate',tolerance:0},
+    {type:'discount',column:'After',base:'Price',discount:'Discount',tolerance:0},
+  ];
+  for (const rule of checks) {
+    p.select('businessType',rule.type);
+    assert.equal(p.field('businessRoundingFields').classes.has('hidden'),false);
+    assert.ok(p.field('businessInstallmentFields').classes.has('hidden'));
+    assert.equal(p.field('businessRounding').value,'HALF_UP');
+    assert.match(p.field('businessRoundingHint').textContent,/JPY and KRW use 0.*KWD and BHD use 3.*default to 2/);
+    p.select('businessRounding','HALF_EVEN');
+    await p.click('businessSave');
+    assert.match(p.field('businessStatus').textContent,/current rule/);
+    p.type('businessColumn',rule.column);
+    p.type('businessOperand1',rule.base);
+    p.type('businessOperand2',rule.rate ?? rule.discount);
+    p.select('languageSelect','zh');
+    assert.equal(p.field('businessRounding').value,'HALF_EVEN');
+    assert.equal(p.field('businessRoundingLabel').textContent,'舍入方式');
+    assert.match(p.field('businessRoundingHint').textContent,/JPY 和 KRW 为 0 位.*KWD 和 BHD 为 3 位.*默认.*2 位/);
+    await p.click('businessAdd');
+    assert.match(p.field('businessList').innerHTML,/中点取偶/);
+    p.select('languageSelect','en');
+  }
+  await p.click('businessSave');
+  const saved = JSON.parse(p.local.getItem(businessStorage)).sets[0];
+  assert.deepEqual(saved.rules,checks.map(rule=>({...rule,rounding:'HALF_EVEN'})));
+  const restored = await openPage('http://localhost/',{savedStorage:p.local});
+  for (const i of [0,1]) {
+    editBusinessList(restored,{edit:String(i)});
+    assert.equal(restored.field('businessRounding').value,'HALF_EVEN');
+    restored.select('businessRounding','HALF_UP');
+    await restored.click('businessAdd');
+  }
+  await restored.click('businessApply');
+  assert.deepEqual(JSON.parse(restored.local.getItem(businessStorage)).active.rules,checks);
+  assert.match(restored.field('businessList').innerHTML,/Half up/);
+});
+
+test('financial rule form round-trips payment schedule fields and lets users return to automatic detection', async () => {
+  const p = await openPage('http://localhost/');
+  const basic = {type:'installments',column:'Total',contract:'Ref',payment:'Paid',tolerance:0};
+  const extras = {due:'Date <due>',status:'State',planned:'Planned',as_of:'2024-02-29'};
+  const ids = {due:'businessDue',status:'businessPaymentStatus',planned:'businessPlanned',as_of:'businessAsOf'};
+  p.type('businessName','Schedule');
+  p.select('businessType','installments');
+  assert.ok(p.field('businessRoundingFields').classes.has('hidden'));
+  assert.equal(p.field('businessInstallmentFields').classes.has('hidden'),false);
+  assert.match(p.field('businessInstallmentHint').textContent,/actual payments.*not overdue.*unless marked paid/);
+  assert.equal(p.field('businessDue').getAttribute('placeholder'),'Auto-detect');
+  for (const [key,id] of Object.entries(ids)) p.type(id,extras[key]);
+  await p.click('businessSave');
+  assert.match(p.field('businessStatus').textContent,/current rule/);
+  p.type('businessColumn',basic.column);
+  p.type('businessOperand1',basic.contract);
+  p.type('businessOperand2',basic.payment);
+  p.select('languageSelect','zh');
+  assert.match(p.field('businessInstallmentHint').textContent,/自动识别.*实付金额.*未到期差额不计欠付.*已付状态优先/);
+  assert.equal(p.field('businessPaymentStatus').getAttribute('placeholder'),'自动识别');
+  assert.match(p.field('businessAsOfLabel').textContent,/默认为今天/);
+  p.type('businessAsOf','2025-02-29');
+  await p.click('businessAdd');
+  assert.ok(p.field('businessStatus').classes.has('failed'));
+  p.type('businessAsOf',extras.as_of);
+  await p.click('businessAdd');
+  await p.click('businessSave');
+  assert.match(p.field('businessList').innerHTML,/Date &lt;due&gt;.*付款状态列.*State.*本期计划额列.*Planned.*核对日.*2024-02-29/);
+  assert.deepEqual(JSON.parse(p.local.getItem(businessStorage)).sets[0].rules,[{...basic,...extras}]);
+  const restored = await openPage('http://localhost/',{savedStorage:p.local});
+  editBusinessList(restored,{edit:'0'});
+  for (const [key,id] of Object.entries(ids)) {
+    assert.equal(restored.field(id).value,extras[key]);
+    restored.type(id,'');
+  }
+  await restored.click('businessAdd');
+  await restored.click('businessApply');
+  assert.deepEqual(JSON.parse(restored.local.getItem(businessStorage)).active.rules,[basic]);
+  assert.match(restored.field('businessList').innerHTML,/核对日 “今天”/);
+  restored.select('languageSelect','en');
+  assert.match(restored.field('businessList').innerHTML,/As of “today”/);
 });

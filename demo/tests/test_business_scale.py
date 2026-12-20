@@ -66,6 +66,32 @@ def ledgers(count):
     return files, expected
 
 
+def trace_workbook(count):
+    """Same invoices on two sheets, with a date filter that removes the merge anchors."""
+    book = Workbook()
+    expected = []
+    book.active.title = "东区"
+    for sheet in (book.active, book.create_sheet("西区")):
+        sheet.append(["批次", "日期", "单号", "结算", None, "零差额"])
+        sheet.append([None, None, None, "实收", "应收"])
+        for ref in ("A1:A2", "B1:B2", "C1:C2", "D1:E1", "F1:F2"):
+            sheet.merge_cells(ref)
+        for i in range(count // 8):
+            first = 3 + 5 * i
+            for j in range(4):
+                row = first + j
+                amount = i * 10 + j
+                sheet.append([f"B-{i:03}" if not j else None, f"2026-01-0{j+1}",
+                              f"INV-{amount:06}", amount, amount, 0])
+                if j in (1, 2):
+                    expected.append((sheet.title, row, first))
+            sheet.row_dimensions[first + 1].hidden = True
+            sheet.merge_cells(f"A{first}:A{first + 3}")
+            sheet.append([])
+        sheet.auto_filter.ref = f"A2:F{sheet.max_row}"
+    return acceptance.office_bytes(book), expected
+
+
 def excel_template():
     book = Workbook()
     summary = book.active
@@ -197,9 +223,123 @@ class BusinessScaleUnitTests(unittest.TestCase):
         ):
             with self.subTest(reason=reason), patch.object(excel, locate.__name__, wraps=locate) as search:
                 actual = excel.excel_build_trace_items_for_result(variant, filename, index)
-                self.assertEqual(search.call_count, len(items))
-                legacy = dict(variant, source_file_type="legacy")
-                self.assertEqual(actual, excel.excel_build_trace_items_for_result(legacy, filename, index))
+                def coordinates(records):
+                    return {(r["row_index"], r["field"]): r["source_selector"] for r in records}
+
+                # The original records retain their exact addresses across a
+                # filter or reordering. Plain JSON copies have no such evidence.
+                self.assertEqual(coordinates(actual), coordinates(items))
+                copied = json.loads(json.dumps(variant))
+                legacy = excel.excel_build_trace_items_for_result(copied, filename, index)
+                self.assertEqual([r["source_selector"] for r in legacy[:12]], [""] * 12)
+                self.assertEqual(coordinates(legacy[12:]), coordinates(items[12:]))
+                search.assert_not_called()
+
+    def test_multisheet_source_index_after_filtering(self):
+        self.enterContext(offline_network())
+        load_test_app()
+        from backend.embedded import excel_backend as excel
+
+        # Raise the preview limits only inside this test, so every generated
+        # row, including the very last one on the second sheet, is checked.
+        self.enterContext(patch.multiple(excel, excel_TRACE_XLSX_MAX_ROWS=2000, excel_TRACE_XLSX_MAX_SHEETS=2,
+                                         excel_TRACE_ITEM_LIMIT=20000, excel_TRACE_DOCUMENT_HTML_LIMIT=5_000_000))
+        raw, expected = trace_workbook(_ROWS)
+        started = time.perf_counter()
+        result = excel.excel_extract_excel_rows(BytesIO(raw))
+        result["rows"], result["date_filter"] = excel.excel_filter_rows_by_requirement_date_range(
+            result["rows"], result["columns"], "2026/1/2 至 2026/1/3")
+        excel.excel__refresh_rows_metadata(result)
+        self.assertTrue(result["date_filter"]["applied"])
+        self.assertEqual((result["source_row_count"], result["row_count"]), (_ROWS + _ROWS // 4 - 2, _ROWS // 2))
+        self.assertEqual(result["columns"], ["Source sheet", "批次", "日期", "单号", "结算 / 实收", "结算 / 应收", "零差额"])
+        name = "分区合并.xlsx"
+        preview = excel.excel__build_xlsx_trace_source(BytesIO(raw), name)
+        index = preview["cell_index"]
+
+        class CountedCells(list):
+            scans = 0
+
+            def __iter__(self):
+                self.scans += 1
+                return super().__iter__()
+
+        records = index["__cells__"] = CountedCells(index["__cells__"])
+        prepared = time.perf_counter()
+        native = excel.excel_build_trace_items_for_result(result, name, index)
+        located = time.perf_counter()
+        self.assertEqual(records.scans, 1)
+        serialized = json.loads(json.dumps(result))
+        restored = time.perf_counter()
+        copied = excel.excel_build_trace_items_for_result(serialized, name, index)
+        elapsed = (prepared - started, located - prepared, time.perf_counter() - restored)
+        self.assertEqual(records.scans, 2)
+        if __name__ == "__main__":
+            print("XLSX source rows / selected / items", _ROWS, len(expected), len(native),
+                  "seconds (read+filter+preview, native, JSON fallback)", [round(t, 3) for t in elapsed])
+        self.assertLess(sum(elapsed), 6 if _ROWS == 384 else 15)
+        for items in (native, copied):
+            self.assertEqual(len(items), 7 * len(expected))
+            for i, (title, number, anchor) in enumerate(expected):
+                addresses = ["", f"{title}!A{anchor}", *(f"{title}!{col}{number}" for col in "BCDEF")]
+                group = items[i * 7:i * 7 + 7]
+                self.assertEqual([item["source_selector"] for item in group], addresses)
+                self.assertEqual([item["source_row_selector"] for item in group], [f"{title}!{number}"] * 7)
+                self.assertEqual([item["value"] for item in group],
+                                 [serialized["rows"][i][field] for field in result["columns"]])
+
+    def test_clipped_previews_and_ambiguous_legacy_rows_do_not_guess(self):
+        self.enterContext(offline_network())
+        load_test_app()
+        from backend.embedded import excel_backend as excel
+
+        raw, _ = trace_workbook(8)
+        name = "分区合并.xlsx"
+        result = excel.excel_extract_excel_rows(BytesIO(raw))
+        index = excel.excel__build_xlsx_trace_source(BytesIO(raw), name)["cell_index"]
+        ambiguous = dict(result["rows"][1])
+        ambiguous.pop("Source sheet")
+        partial = dict(rows=[ambiguous], fields={"单号": "INV-000001"})
+        items = excel.excel_build_trace_items_for_result(partial, name, index)
+        self.assertTrue(items)
+        self.assertTrue(all(not r["source_selector"] and not r["source_row_selector"] for r in items))
+        with patch.multiple(excel, excel_TRACE_XLSX_MAX_SHEETS=1, excel_TRACE_XLSX_MAX_ROWS=4):
+            clipped = excel.excel__build_xlsx_trace_source(BytesIO(raw), name)["cell_index"]
+        for payload in (result, json.loads(json.dumps(result))):
+            items = excel.excel_build_trace_items_for_result(payload, name, clipped)
+            self.assertEqual(items[8]["source_selector"], "东区!A3")
+            self.assertTrue(all(not r["source_selector"] and not r["source_row_selector"] for r in items[14:]))
+        with patch.object(excel, "excel_TRACE_DOCUMENT_HTML_LIMIT", 500):
+            clipped = excel.excel__build_xlsx_trace_source(BytesIO(raw), name)
+            self.assertIn("trace-source-truncated", clipped["html"])
+            self.assertEqual(clipped["cell_index"]["__cells__"], [])
+
+    def test_sheet_field_collision_and_non_selective_fallback(self):
+        self.enterContext(offline_network())
+        load_test_app()
+        from backend.embedded import excel_backend as excel
+
+        book = Workbook()
+        for sheet in (book.active, book.create_sheet("备用")):
+            sheet.append(["Source sheet", "Qty"])
+            sheet.append([1, 2])
+            for _ in range(65):
+                sheet.append([3, 4])
+        data = acceptance.office_bytes(book)
+        source = excel.excel_extract_excel_rows(BytesIO(data))
+        copied = json.loads(json.dumps(source))
+        self.assertEqual(copied["columns"], ["Source sheet (input)", "Source sheet", "Qty"])
+        name = "两列.xlsx"
+        index = excel.excel__build_xlsx_trace_source(BytesIO(data), name)["cell_index"]
+        score = excel.excel__trace_score_source_row_for_result_row
+        with patch.object(excel, score.__name__, wraps=score) as scores:
+            items = excel.excel_build_trace_items_for_result(copied, name, index)
+            self.assertEqual(scores.call_count, 2)
+        for i, title in enumerate(("Sheet", "备用")):
+            start = i * 66 * 3
+            group = items[start:start + 66 * 3]
+            self.assertEqual([r["source_selector"] for r in group[:3]], ["", f"{title}!A2", f"{title}!B2"])
+            self.assertTrue(all(not r["source_selector"] and not r["source_row_selector"] for r in group[3:]))
 
 
 class BusinessScaleTests(unittest.TestCase):

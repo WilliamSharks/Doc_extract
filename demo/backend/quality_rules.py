@@ -19,6 +19,9 @@ _EXTRA = {
     'sum': {'parts', 'tolerance'}, 'subtotal': {'label', 'subtotal', 'total', 'tolerance'},
     **{kind: {*keys, 'tolerance'} for kind, keys in finance.OPERANDS.items()},
 }
+_EXTRA['tax'].add('rounding')
+_EXTRA['discount'].add('rounding')
+_EXTRA['installments'].update(finance.SCHEDULE_FIELDS, ['as_of'])
 _MAX_INSTALLMENT_GROUPS = 100_000
 _FORMATS = ('YYYY-MM-DD', 'YYYY/MM/DD', 'YYYY.MM.DD', 'YYYYMMDD', 'YYYY年MM月DD日',
             'DD/MM/YYYY', 'MM/DD/YYYY')
@@ -216,7 +219,24 @@ def _validate(item):
         if kind in finance.OPERANDS:
             for key in finance.OPERANDS[kind]:
                 rule[key] = _name(item.get(key))
-            if len({column, *(rule[key] for key in finance.OPERANDS[kind])}) != 3:
+            fields = [column, *(rule[key] for key in finance.OPERANDS[kind])]
+            if 'rounding' in item:
+                mode = item['rounding']
+                if not isinstance(mode, str) or mode not in finance.ROUNDING:
+                    _invalid()
+                if mode != 'HALF_UP':
+                    rule['rounding'] = mode
+            if kind == 'installments':
+                for key in finance.SCHEDULE_FIELDS:
+                    if key in item:
+                        rule[key] = _name(item[key])
+                        fields.append(rule[key])
+                if 'as_of' in item:
+                    value = item['as_of']
+                    if not isinstance(value, str) or not _valid_date(value, 'YYYY-MM-DD'):
+                        _invalid()
+                    rule['as_of'] = value
+            if len(set(fields)) != len(fields):
                 _invalid()
         elif kind == 'sum':
             parts = item.get('parts')
@@ -271,8 +291,8 @@ def _valid_date(value, fmt):
 
 
 _NUMBER = re.compile(r'([+-]?)([0-9]{1,3}(?:,[0-9]{3})+|[0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]{1,3}))?')
-_PREFIX = re.compile(r'^([+-]?)\s*([¥$€£]|CNY|RMB|USD|EUR|人民币)\s*', re.I)
-_SUFFIX = re.compile(r'(万元|元|[¥$€£]|CNY|RMB|USD|EUR)$', re.I)
+_PREFIX = re.compile(rf'^([+-]?)\s*({finance.PREFIX})\s*', re.I)
+_SUFFIX = re.compile(rf'(万元|{finance.SUFFIX})$', re.I)
 
 
 def numeric_parts(raw, *, money=True, percent=True, display=False):
@@ -292,7 +312,7 @@ def numeric_parts(raw, *, money=True, percent=True, display=False):
         if suffix:
             if suffix[1] == '万元' and not display:
                 return None  # No implicit conversion of amounts in ten-thousands.
-            if prefix and not (prefix[2].upper() in ('¥', 'CNY', 'RMB', '人民币') and suffix[1].endswith('元')):
+            if prefix and not (prefix[2].upper() in ('¥', 'CNY', 'RMB', '人民币') and suffix[1] in ('元', '万元')):
                 return None
             raw = raw[:suffix.start()].rstrip(_SPACE)
         if not negative and raw.startswith('(') and raw.endswith(')'):
@@ -305,7 +325,7 @@ def numeric_parts(raw, *, money=True, percent=True, display=False):
     return raw, rate
 
 
-def _number(raw: str) -> finance.Number | None:
+def _number(raw: str, row_unit='') -> finance.Number | None:
     if not raw or len(raw) > 128:
         return None
     original = unicodedata.normalize('NFKC', raw)
@@ -320,12 +340,37 @@ def _number(raw: str) -> finance.Number | None:
     if rate:
         sign, digits, exponent = amount.as_tuple()
         amount = Decimal((sign, digits, exponent - 2))
-    return finance.Number(amount, rate, finance.amount_currency(original))
+    return finance.Number(amount, rate, finance.amount_currency(original, row_unit=row_unit))
 
 
 def _amount(raw: str) -> Decimal | None:
     number = _number(raw)
     return number.value if number else None
+
+
+def _payment_entry(data, rule, fields, day, unit, raw, declared):
+    if fields is None:
+        return None, '', None, 'schedule'
+    planned = _text(data.get(fields.get('planned')))
+    amounts = []
+    for name, text in ((rule['payment'], raw), (rule['column'], declared), (fields.get('planned'), planned)):
+        if text:
+            parsed = _number(text, unit)
+            if not parsed or parsed.percent:
+                return None, '', None, 'payment'
+            amounts.append((name, parsed))
+    if not fields and not raw:
+        return None, '', None, 'payment'
+    currency = finance.common_unit(unit, amounts)
+    if not currency:
+        return None, '', None, 'currency'
+    values = {name: number.value for name, number in amounts}
+    entry = finance.classify_payment(
+        values.get(rule['payment']), values.get(fields.get('planned')),
+        _text(data.get(fields.get('status'))), _text(data.get(fields.get('due'))), day, rule['tolerance'])
+    if entry is None:
+        return None, '', None, 'schedule'
+    return entry, currency, values.get(rule['column']), None
 
 
 @dataclass
@@ -406,6 +451,7 @@ class RuleSet:
         self._financial = any(rule['type'] in finance.OPERANDS and rule['type'] != 'installments' for rule in rules)
         self.installments = {i: rule for i, rule in enumerate(rules) if rule['type'] == 'installments'}
         self._installment_issues = {}
+        self.today = date.today() if any('as_of' not in rule for rule in self.installments.values()) else None
         self._row = 0
         self._currency_names = None
         self._first = True
@@ -416,7 +462,14 @@ class RuleSet:
         active = {i: rule for i, rule in self.installments.items()
                   if rule['column'] in columns or {rule['contract'], rule['payment']} <= columns}
         if not active:
-            return
+            return set()
+        bindings = {i: finance.schedule_fields(rule, columns) for i, rule in active.items()}
+        dates = {i: date.fromisoformat(rule['as_of']) if 'as_of' in rule else self.today for i, rule in active.items()}
+        optional = {rule['column'] for rule in active.values()}
+        for i, fields in bindings.items():
+            if fields:
+                optional.update(fields.values())
+                optional.add(active[i]['payment'])
         names = finance.currency_columns(columns)
         groups, incomplete = {}, set()
         # Store a small integer per finding instead of the names, text or amounts.
@@ -429,27 +482,25 @@ class RuleSet:
                     column, payment = rule['column'], rule['payment']
                     contract = _text(data.get(rule['contract']))
                     raw, declared = _text(data.get(payment)), _text(data.get(column))
-                    if not (contract or raw or declared):
+                    fields = bindings[index]
+                    if not (contract or raw or declared or (fields and _text(data.get(fields.get('planned'))))):
                         continue
-                    paid, total = _number(raw), _number(declared)
                     valid_id = contract and len(contract) <= 128 and len(contract.encode('utf-16-le')) <= 256
-                    if not valid_id or not paid or paid.percent or (declared and (not total or total.percent)):
-                        issues[row, index] = 0
-                    else:
-                        amounts = [(payment, paid)]
-                        if total:
-                            amounts.append((column, total))
-                        currency = finance.common_unit(unit, amounts)
-                        if not currency:
-                            issues[row, index] = 1
-                        else:
-                            key = index, contract, currency
-                            if key not in groups:
-                                groups[key] = finance.Installments()
-                            groups[key].add(row, paid.value, total.value if total else None)
+                    entry, currency, total, reason = _payment_entry(
+                        data, rule, fields, dates[index], unit, raw, declared) if valid_id else (
+                            None, '', None, 'payment')
+                    if entry is not None:
+                        key = index, contract, currency
+                        if key not in groups:
+                            groups[key] = finance.Installments()
+                        groups[key].add(row, entry, total)
+                        if entry.overdue:
+                            reason = 'overdue'
+                    if reason:
+                        issues[row, index] = finance.REASONS['installments'].index(reason)
                     # Never report a shortfall from a knowingly incomplete ledger.
                     # The invalid payment itself already carries the actionable issue.
-                    if (row, index) in issues and valid_id and unit:
+                    if entry is None and valid_id and unit:
                         incomplete.add((index, contract, unit))
                     if len(groups) + len(issues) > _MAX_INSTALLMENT_GROUPS:
                         raise HTTPException(413, 'Too many installment groups or invalid entries. Split the file or use fewer rules.')
@@ -457,9 +508,10 @@ class RuleSet:
                 if key in incomplete:
                     continue
                 index = key[0]
-                reason = group.issue(active[index]['tolerance'])
+                reason = group.issue(active[index]['tolerance'], bool(bindings[index]))
                 if reason:
-                    issues[group.last, index] = finance.REASONS['installments'].index(reason)
+                    issues.setdefault((group.last, index), finance.REASONS['installments'].index(reason))
+        return optional
 
     def row(self, data, columns=None):
         found = self._check(data, columns, self._first, vertical=False)
@@ -496,7 +548,7 @@ class RuleSet:
 
         def number(name):
             if name not in numbers:
-                numbers[name] = _number(read(name))
+                numbers[name] = _number(read(name), unit)
             return numbers[name]
 
         def amount(name):

@@ -1,6 +1,7 @@
 """Financial labels and explicit currency evidence. No rate lookup or conversion."""
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_HALF_UP
+from datetime import date
+from decimal import Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP
 from functools import lru_cache
 import re
 import unicodedata
@@ -14,8 +15,12 @@ AMOUNT = re.compile(
     r'amountdue|amount(?:including|excluding)tax|price|unitprice|totalprice|subtotal|balance|cost')
 _CURRENCY = {'币种', '币别', '货币', '货币代码', '结算币种', 'currency', 'currencycode', 'ccy'}
 _CODES = {'人民币': 'CNY', '元': 'CNY', '¥': 'CNY', 'RMB': 'CNY', '美元': 'USD', '$': 'USD',
-          '欧元': 'EUR', '€': 'EUR', '£': 'GBP'}
-_UNIT = re.compile(r'^[+(-]?\s*(人民币|CNY|RMB|USD|EUR|[¥$€£])|([¥$€£元]|CNY|RMB|USD|EUR)\s*\)?$', re.I)
+          '欧元': 'EUR', '€': 'EUR', '£': 'GBP', '日元': 'JPY', '日圆': 'JPY',
+          '韩元': 'KRW', '₩': 'KRW', '科威特第纳尔': 'KWD', '巴林第纳尔': 'BHD'}
+MONEY_CODE = r'CNY|RMB|USD|EUR|JPY|KRW|KWD|BHD|GBP'
+PREFIX = rf'人民币|日元|韩元|{MONEY_CODE}|[¥$€£₩]'
+SUFFIX = rf'日元|韩元|{MONEY_CODE}|[¥$€£₩元]'
+_UNIT = re.compile(rf'^[+(-]?\s*({PREFIX})|({SUFFIX})\s*\)?$', re.I)
 CONFLICT = '!'
 
 
@@ -26,7 +31,7 @@ def label(name):
 
 
 def field_key(name):
-    return re.sub(r'(?:万元|元|cny|rmb|usd|eur|[¥$€£])$', '', label(name))
+    return re.sub(rf'(?:万元|{SUFFIX})$', '', label(name), flags=re.I)
 
 
 def currency_columns(columns):
@@ -64,17 +69,30 @@ def row_currency(row, names):
     return result
 
 
-def amount_currency(raw):
+def amount_currency(raw, *, row_unit=''):
     if not raw or len(raw) > 128:
         return ''
     match = _UNIT.search(unicodedata.normalize('NFKC', raw).replace('−', '-'))
-    return currency_code(match[1] or match[2]) if match else ''
+    unit = (match[1] or match[2]) if match else ''
+    return 'JPY' if unit == '¥' and row_unit == 'JPY' else currency_code(unit)
 
 
 # Opt-in rules use named operands, so the business labels can be arbitrary.
 OPERANDS = {'tax': ('base', 'rate'), 'discount': ('base', 'discount'),
             'refund': ('base', 'refund'), 'installments': ('contract', 'payment')}
 MESSAGES = {
+    'rounding0': ('税额相差不超过 1 个货币单位，请核对整数舍入方式。',
+                   'Tax differs by up to one currency unit. Check whole-unit rounding.'),
+    'rounding3': ('税额相差不超过 0.001 个货币单位，请核对三位小数的舍入方式。',
+                   'Tax differs by up to 0.001 currency units. Check three-decimal rounding.'),
+    'overdue': ('本期已到期，仍有欠付金额。请核对实付额及付款状态。',
+                 'This installment is due and has an unpaid balance. Check its payment and status.'),
+    'schedule': ('无法确认分期计划，请核对到期日、付款状态及计划额。',
+                  'Cannot verify the installment schedule. Check the due date, payment status and planned amount.'),
+    'coverage': ('已付金额与待付计划合计不符，请核对合同总额及各期计划。',
+                  'Payments and outstanding installments do not match the contract total. Check the schedule.'),
+    'overpaid': ('累计实付超过合同总额，请核对重复付款或冲销。',
+                  'Payments exceed the contract total. Check for duplicate payments or missing credits.'),
     'invalid': ('请核对金额及比例，税率请用 13% 或 0.13 这样的格式。',
                  'Check amounts and rates. Enter a tax rate as 13% or 0.13.'),
     'currency': ('币种缺失或冲突。请填写统一币种，或为每笔金额注明币种。',
@@ -99,12 +117,14 @@ MESSAGES = {
                 'Enter valid amounts. A discount can be a nonnegative amount or a percentage.'),
 }
 REASONS = {
-    'tax': ('invalid', 'currency', 'rounding', 'tax'),
+    'tax': ('invalid', 'currency', 'rounding', 'tax', 'rounding0', 'rounding3'),
     'discount': ('values', 'currency', 'excess', 'discount'),
     'refund': ('values', 'currency', 'excess', 'refund'),
-    'installments': ('payment', 'currency', 'total', 'installments'),
+    'installments': ('payment', 'currency', 'total', 'installments', 'overdue', 'schedule', 'coverage', 'overpaid'),
 }
-CENT = Decimal('0.01')
+ROUNDING = {'HALF_UP': ROUND_HALF_UP, 'HALF_EVEN': ROUND_HALF_EVEN}
+_QUANTUM = {'JPY': Decimal(1), 'KRW': Decimal(1), 'KWD': Decimal('0.001'), 'BHD': Decimal('0.001')}
+_DEFAULT_QUANTUM = Decimal('0.01')
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,11 +135,13 @@ class Number:
 
 
 @lru_cache(maxsize=256)
-def _header_unit(name):
+def _header_unit(name, yen=False):
     name = label(name)
     if name.endswith('万元'):
         return CONFLICT  # Scaling ten-thousands is not implicit.
-    match = re.search(r'(元|cny|rmb|usd|eur|[¥$€£])$', name)
+    match = re.search(rf'({SUFFIX})$', name, re.I)
+    if yen and match and match[1] == '¥':
+        return 'JPY'
     return currency_code(match[1]) if match else ''
 
 
@@ -127,7 +149,7 @@ def common_unit(row_unit, amounts):
     """Require a row unit or explicit evidence on *each* monetary input."""
     unit = row_unit
     for name, amount in amounts:
-        own = combine(_header_unit(name), amount.unit)
+        own = combine(_header_unit(name, row_unit == 'JPY'), amount.unit)
         if not row_unit and not own:
             return ''
         unit = combine(unit, own)
@@ -152,20 +174,123 @@ def line_issue(rule, read, number, row_unit):
         return invalid
     else:
         amounts.append((operand, change))
-    if not common_unit(row_unit, amounts):
+    unit = common_unit(row_unit, amounts)
+    if not unit:
         return 'currency'
+    quantum = _QUANTUM.get(unit, _DEFAULT_QUANTUM)
+    rounding = ROUNDING[rule.get('rounding', 'HALF_UP')]
     if kind == 'tax':
-        expected = (original.value * change.value).quantize(CENT, rounding=ROUND_HALF_UP)
+        expected = (original.value * change.value).quantize(quantum, rounding=rounding)
     elif original.value < 0 or (not is_rate and abs(change.value) > original.value):
         return 'excess'
     elif is_rate:
-        expected = (original.value * (1 - change.value)).quantize(CENT, rounding=ROUND_HALF_UP)
+        expected = (original.value * (1 - change.value)).quantize(quantum, rounding=rounding)
     else:
         expected = original.value - abs(change.value)
     difference = abs(actual.value - expected)
     if difference <= rule['tolerance']:
         return None
-    return 'rounding' if kind == 'tax' and difference <= CENT else kind
+    if kind == 'tax' and difference <= quantum:
+        return 'rounding' if quantum == _DEFAULT_QUANTUM else 'rounding0' if quantum == 1 else 'rounding3'
+    return kind
+
+
+SCHEDULE_FIELDS = {
+    'due': set('到期日 到期日期 付款到期日 应付日期 应付款日期 计划付款日 duedate paymentduedate installmentdue due'.split()),
+    'status': set('付款状态 支付状态 结算状态 分期状态 状态 paymentstatus installmentstatus status'.split()),
+    'planned': set('计划额 计划金额 本期应付 本期应付金额 应付金额 应付额 本期计划额 planned plannedamount scheduledamount amountdue'.split()),
+}
+_STATES = {
+    'paid': set('已付 已支付 已付款 已结清 已完成 结清 paid settled completed fullypaid'.split()),
+    'due': set('到期 已到期 逾期 已逾期 已到期未付 到期未付 逾期未付 欠付 到期欠付 overdue due pastdue'.split()),
+    'future': set('未到期 尚未到期 未到期计划 notdue notyetdue upcoming future'.split()),
+    'pending': set('待付 未付 待支付 未支付 未付款 计划 计划中 pending planned scheduled unpaid outstanding'.split()),
+    'partial': set('部分付款 部分支付 部分已付 部分付 partial partiallypaid'.split()),
+}
+_STATUS = {word: state for state, words in _STATES.items() for word in words}
+
+
+def schedule_fields(rule, columns):
+    """Resolve explicit bindings first. Ambiguous automatic matches need review."""
+    used = {rule[key] for key in ('column', 'contract', 'payment', *SCHEDULE_FIELDS) if key in rule}
+    fields = {}
+    for key, aliases in SCHEDULE_FIELDS.items():
+        if key in rule:
+            if rule[key] not in columns:
+                return None
+            fields[key] = rule[key]
+        else:
+            matches = [name for name in columns if name not in used and label(name) in aliases]
+            if len(matches) > 1:
+                return None
+            if matches:
+                fields[key] = matches[0]
+    return fields
+
+
+_DATE = re.compile(r'(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?:[ T](?:[01]?\d|2[0-3]):[0-5]\d'
+                   r'(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?)?', re.ASCII)
+_COMPACT = re.compile(r'(\d{4})(\d\d)(\d\d)', re.ASCII)
+_CHINESE = re.compile(r'(\d{4})年(\d{1,2})月(\d{1,2})日?', re.ASCII)
+
+
+def calendar_day(text):
+    """Use the displayed calendar date, without converting time zones."""
+    parts = _DATE.fullmatch(text)
+    short = None if parts else _COMPACT.fullmatch(text) or _CHINESE.fullmatch(text)
+    if not parts and not short:
+        return None
+    try:
+        return date(*map(int, parts.group(1, 3, 4) if parts else short.groups()))
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class Payment:
+    paid: Decimal
+    due: Decimal = Decimal(0)
+    future: Decimal = Decimal(0)
+    unknown_balance: bool = False
+    overdue: bool = False
+
+
+def classify_payment(actual, planned, status, due, as_of, tolerance):
+    """Separate actuals from outstanding amounts without guessing a missing plan."""
+    state = _STATUS.get(label(status)) if status else ''
+    day = calendar_day(due) if due else None
+    if state is None or (due and not day):
+        return None
+    if (state == 'due' and day and day > as_of) or (state == 'future' and day and day <= as_of):
+        return None
+    if state == 'partial' and (planned is None or actual is None or not day or not 0 < actual < planned):
+        return None
+    if state == 'paid':
+        if actual is None or (planned is not None and abs(actual - planned) > tolerance):
+            return None
+        return Payment(actual)
+
+    # A lone signed amount is an actual payment on a plain ledger. With a
+    # pending status or a future date it represents a scheduled installment.
+    future = state == 'future' or bool(day and day > as_of)
+    due_now = state == 'due' or bool(day and not future)
+    if planned is None and not state and actual is not None and (not future or actual < 0):
+        if not due_now or actual:
+            return Payment(actual)
+    if not future and not due_now and not state and planned is None:
+        return None
+    paid = actual if planned is not None and actual is not None else Decimal(0)
+    target = planned if planned is not None else actual
+    if target is not None and (target < 0 or paid < 0 or paid - target > tolerance):
+        return None
+    outstanding = max(Decimal(0), (target or Decimal(0)) - paid)
+    unknown = planned is None and not target
+    if not due_now and not future and state != 'pending' and outstanding:
+        return None
+    if due_now:
+        return Payment(paid, due=outstanding, unknown_balance=unknown,
+                       overdue=unknown or outstanding > tolerance)
+    return Payment(paid, future=outstanding, unknown_balance=unknown)
 
 
 @dataclass(slots=True)
@@ -173,20 +298,31 @@ class Installments:
     """One accumulator per contract and currency. A repeated total is a declaration."""
     last: int = 0
     paid: Decimal = Decimal(0)
+    due: Decimal = Decimal(0)
+    future: Decimal = Decimal(0)
+    unknown_balance: bool = False
     declared: Decimal | None = None
     inconsistent: bool = False
 
     def add(self, index, payment, total):
         self.last = index
-        self.paid += payment
+        self.paid += payment.paid
+        self.due += payment.due
+        self.future += payment.future
+        self.unknown_balance |= payment.unknown_balance
         if total is not None:
             if self.declared is not None and self.declared != total:
                 self.inconsistent = True
             self.declared = total
 
-    def issue(self, tolerance):
+    def issue(self, tolerance, scheduled):
         if self.inconsistent or self.declared is None:
             return 'total'
-        if abs(self.paid - self.declared) > tolerance:
+        if scheduled and self.paid - self.declared > tolerance:
+            return 'overpaid'
+        gap = self.declared - self.paid - self.due - self.future
+        if abs(gap) > tolerance and not (gap > 0 and self.unknown_balance):
+            if scheduled:
+                return 'coverage'
             return 'installments'
         return None

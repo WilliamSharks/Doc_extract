@@ -1,15 +1,4 @@
 // Inserted inside browser_flow.js in the temporary page only.
-function revisionTaskId() {
-  const record = JSON.parse(sessionStorage.getItem("a23.batch.resume.v1"));
-  check(record?.single && record.jobs.length === 1 && record.jobs[0].task_id, "single-task");
-  return record.jobs[0].task_id;
-}
-
-function localDrafts() {
-  return Object.keys(localStorage).filter(k => k.startsWith("a23.revision.draft.v1:"))
-    .map(k => JSON.parse(localStorage.getItem(k)).item);
-}
-
 async function draftFlow() {
   const stage = "smoke.draft.stage";
   const action = sessionStorage.getItem(stage);

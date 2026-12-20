@@ -146,6 +146,16 @@
     check(!root.dataset.failure, "download");
   }
 
+  function revisionTaskId() {
+    const record = JSON.parse(sessionStorage.getItem("a23.batch.resume.v1"));
+    check(record?.single && record.jobs.length === 1 && record.jobs[0].task_id, "single-task");
+    return record.jobs[0].task_id;
+  }
+  function localDrafts() {
+    return Object.keys(localStorage).filter(k => k.startsWith("a23.revision.draft.v1:"))
+      .map(k => JSON.parse(localStorage.getItem(k)).item);
+  }
+
   /*__SCENARIO__*/
   async function run() {
     await until("session", () => $("#a23AccessToken:disabled") && $("#llmGatewayStatus.ok") &&
@@ -159,6 +169,7 @@
       case "quality": return qualityFlow();
       case "duplicates": return duplicatesFlow(bytes);
       case "finance": return financeFlow(bytes);
+      case "finance-pages": return financePagesFlow(bytes);
       case "template": return templateFlow(bytes);
       case "draft": return draftFlow();
       case "conflict": return conflictFlow();

@@ -27,6 +27,9 @@ _MAX_ROWS = 1_000_000
 _ROW_BITS = 20
 _ROW_MASK = (1 << _ROW_BITS) - 1
 _HEADER = struct.Struct('=III32s')
+# New aliases, currency suffixes and the contextual yen sign can change group
+# membership. Keep existing v1 decisions for ledgers using only the old units.
+_EXTENDED_UNITS = frozenset(('JPY', 'KRW', 'KWD', 'BHD', 'GBP'))
 
 
 async def read_request(request):
@@ -114,6 +117,7 @@ def _signatures(columns, rows, fields, snapshot):
     positions = {name: i for i, (_, name) in enumerate(labels)}
     layout = hashlib.sha256(_encoded([label for label, _ in labels]))
     currency = ()
+    extended = False
     amounts = {name for name in positions if schema[name][1] == 'amount'} if fields else set()
     if amounts:
         # A numeric key alone must not join, for example, USD 100 and EUR 100.
@@ -123,11 +127,14 @@ def _signatures(columns, rows, fields, snapshot):
         if currency:
             snapshot.update(b'currency-key-v1')
             layout.update(b'currency-key-v1')
+            extended = any(finance.amount_currency(finance.label(name)) in _EXTENDED_UNITS for name in amounts)
     for row in rows:
         # Bind decisions to all saved values, even the ones outside the key.
         snapshot.update(_encoded(row))
         cells = []
         code = finance.row_currency(row, currency) if currency else ''
+        if currency and code in _EXTENDED_UNITS:
+            extended = True
         if currency and (not code or code == finance.CONFLICT):
             yield None
             continue
@@ -139,8 +146,12 @@ def _signatures(columns, rows, fields, snapshot):
             if isinstance(value, (dict, list)):
                 break
             value = result_quality._text(value)
-            if currency and name in amounts and finance.combine(code, finance.amount_currency(value)) == finance.CONFLICT:
-                break
+            if currency and name in amounts:
+                unit = finance.amount_currency(value, row_unit=code)
+                if unit in _EXTENDED_UNITS:
+                    extended = True
+                if finance.combine(code, unit) == finance.CONFLICT:
+                    break
             if value:
                 cells.append((positions[name], value))
         else:
@@ -153,6 +164,10 @@ def _signatures(columns, rows, fields, snapshot):
                 continue
         # Empty and non-scalar rows still occupy an absolute row position.
         yield None
+    if extended:
+        # Only version the ordered decision snapshot. Adding this marker to
+        # the matching key would separate otherwise equal rows across files.
+        snapshot.update(b'currency-key-v2')
 
 
 def _pack(index, files, matches, snapshot):

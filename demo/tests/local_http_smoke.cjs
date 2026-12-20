@@ -365,7 +365,7 @@ async function checkCrossFile(api, apiFetch, task_id, preview, rows) {
     return reply;
   }
   const samples = [{task_id,result:preview},{task_id:id,result:await api('/task/'+id+'/result',{headers:{'X-A23-Preview':'1'}})}];
-  Object.assign(tab.evaluate('window'),{samples,apiFetch:request});
+  Object.assign(tab.evaluate('window'),{samples,apiFetch:request,setTimeout,clearTimeout});
   tab.evaluate('currentResults = samples');
   revisionPage(tab,tab.evaluate('apiJson'));
   tab.evaluate('renderResults()');

@@ -48,9 +48,10 @@ class WindowsPackConsistencyTests(unittest.TestCase):
                    for folder in ('tests', 'tools') for path in (verify.SOURCE / folder).rglob('*')
                    if path.suffix.casefold() in {'.py', '.js', '.cjs', '.mjs', '.json'} and path.is_file()}
         self.assertTrue({'tests/browser_smoke.py', 'tests/local_http_smoke.cjs', 'tests/test_pack_consistency.py',
-                         'tests/browser_finance.js', 'tests/test_business_scale.py', 'tests/finance_cases.json',
+                         'tests/browser_finance.js', 'tests/browser_finance_pages.js',
+                         'tests/test_business_scale.py', 'tests/finance_cases.json',
                          'tests/isolated_runtime.py', 'tools/benchmark_core.py'} <= scripts)
-        for script in sorted(scripts):
+        for script in sorted(scripts | {'tests/finance_cases.json.bak'}):
             leaf = Path(script).name
             with self.subTest(script=script):
                 archive = self.archive_metadata(script)
