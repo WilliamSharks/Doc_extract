@@ -116,6 +116,7 @@ from pathlib import Path
 from collections import Counter
 from contextlib import asynccontextmanager
 from copy import copy
+from itertools import groupby
 import os
 import ntpath
 import json
@@ -1936,6 +1937,53 @@ def _style_with_cleared_background_for_data(style: dict) -> dict:
     return out
 
 
+def _style_index(value) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _style_span(size, start, end):
+    """Intersect inclusive model coordinates with the table before iterating."""
+    start, end = _style_index(start), _style_index(end)
+    if start is None or end is None or size == 0 or max(start, end) < 0 or min(start, end) >= size:
+        return range(0)
+    if start > end:
+        return range(min(start, size - 1), max(0, end) - 1, -1)
+    return range(max(0, start), min(end, size - 1) + 1)
+
+
+def _style_range(update, row_count, col_count):
+    return (_style_span(row_count, update.get("row_start"), update.get("row_end")),
+            _style_span(col_count, update.get("col_start"), update.get("col_end")))
+
+
+def _style_regions(updates, row_count, col_count):
+    for update in updates:
+        if not isinstance(update, dict) or not isinstance(update.get("style"), dict) or not update["style"]:
+            continue
+        style = update["style"]
+        target = str(update.get("target") or "cell").lower()
+        numeric = target in {"number", "numeric", "number_cells", "numbers"}
+        rows, cols = range(row_count), range(col_count)
+        if target == "header":
+            rows = rows[:1]
+        elif numeric or target in {"data", "body"}:
+            rows = rows[1:]
+            if not numeric:
+                style = _style_with_cleared_background_for_data(style)
+        elif target == "range":
+            rows, cols = _style_range(update, row_count, col_count)
+        elif target != "all":
+            if target not in {"col", "column"}:
+                rows = _style_span(row_count, update.get("row"), update.get("row"))
+            if target != "row":
+                cols = _style_span(col_count, update.get("col"), update.get("col"))
+        if rows and cols:
+            yield (rows, cols, numeric), style
+
+
 def _build_style_grid(rows: list[list[str]], style_updates: list[dict] | None, base_styles: list[list[dict]] | None = None) -> list[list[dict]]:
     row_count = len(rows)
     col_count = max((len(row) for row in rows), default=0)
@@ -1953,66 +2001,17 @@ def _build_style_grid(rows: list[list[str]], style_updates: list[dict] | None, b
     if not isinstance(style_updates, list):
         return grid
 
-    def apply_to(row_idx: int, col_idx: int, style: dict):
-        if 0 <= row_idx < row_count and 0 <= col_idx < col_count:
-            grid[row_idx][col_idx].update(style)
-
-    for update in style_updates:
-        if not isinstance(update, dict):
-            continue
-        target = str(update.get("target") or "cell").lower()
-        style = update.get("style") if isinstance(update.get("style"), dict) else {}
-        if not style:
-            continue
-        if target == "all":
-            for r in range(row_count):
-                for c in range(col_count):
-                    apply_to(r, c, style)
-        elif target == "header":
-            for c in range(col_count):
-                apply_to(0, c, style)
-        elif target in {"data", "body"}:
-            data_style = _style_with_cleared_background_for_data(style)
-            for r in range(1, row_count):
-                for c in range(col_count):
-                    apply_to(r, c, data_style)
-        elif target == "row":
-            try:
-                r = int(update.get("row"))
-            except Exception:
-                continue
-            for c in range(col_count):
-                apply_to(r, c, style)
-        elif target in {"col", "column"}:
-            try:
-                c = int(update.get("col"))
-            except Exception:
-                continue
-            for r in range(row_count):
-                apply_to(r, c, style)
-        elif target in {"number", "numeric", "number_cells", "numbers"}:
-            for r in range(1, row_count):
-                for c in range(col_count):
-                    if c < len(rows[r]) and _is_number_like_text(rows[r][c]):
-                        apply_to(r, c, style)
-        elif target == "range":
-            try:
-                r1 = int(update.get("row_start"))
-                r2 = int(update.get("row_end"))
-                c1 = int(update.get("col_start"))
-                c2 = int(update.get("col_end"))
-            except Exception:
-                continue
-            for r in range(min(r1, r2), max(r1, r2) + 1):
-                for c in range(min(c1, c2), max(c1, c2) + 1):
-                    apply_to(r, c, style)
-        else:
-            try:
-                r = int(update.get("row"))
-                c = int(update.get("col"))
-            except Exception:
-                continue
-            apply_to(r, c, style)
+    # Merge only adjacent updates to the same region, preserving precedence
+    # across overlapping selections without rescanning for each style key.
+    regions = _style_regions(style_updates, row_count, col_count)
+    for (row_indices, col_indices, numeric), changes in groupby(regions, key=lambda pair: pair[0]):
+        style = {}
+        for _, additions in changes:
+            style.update(additions)
+        for r in row_indices:
+            for c in col_indices:
+                if not numeric or (c < len(rows[r]) and _is_number_like_text(rows[r][c])):
+                    grid[r][c].update(style)
     return grid
 
 
@@ -2188,12 +2187,8 @@ def _selection_style_updates_from_payload(selection, style: dict) -> list[dict]:
     for item in cells:
         if not isinstance(item, dict):
             continue
-        try:
-            r = int(item.get("row"))
-            c = int(item.get("col"))
-        except Exception:
-            continue
-        if r >= 0 and c >= 0:
+        r, c = _style_index(item.get("row")), _style_index(item.get("col"))
+        if r is not None and c is not None and r >= 0 and c >= 0:
             out.append({"target": "cell", "row": r, "col": c, "style": dict(style)})
     return out
 
@@ -2236,9 +2231,11 @@ def _local_style_updates_from_command(rows: list[list[str]], command: str, selec
     # 只有格式词但没有明确目标时，不再默认套到整张表，避免“标题...”误伤全文。
     return []
 
-def _sanitize_ai_style_updates(value) -> list[dict]:
+def _sanitize_ai_style_updates(value, *, rows=None) -> list[dict]:
     if not isinstance(value, list):
         return []
+    if rows is not None:
+        row_count, col_count = len(rows), max((len(row) for row in rows), default=0)
     allowed_targets = {"all", "header", "data", "body", "row", "col", "column", "cell", "number", "numeric", "number_cells", "numbers", "range"}
     allowed_styles = {"fontWeight", "fontStyle", "textDecoration", "textAlign", "backgroundColor", "color", "fontSize", "fontFamily"}
     sanitized: list[dict] = []
@@ -2257,27 +2254,22 @@ def _sanitize_ai_style_updates(value) -> list[dict]:
         if not safe_style:
             continue
         update = {"target": target, "style": safe_style}
-        if "row" in item:
-            try:
-                update["row"] = int(item.get("row"))
-            except Exception:
-                pass
-        if "col" in item:
-            try:
-                update["col"] = int(item.get("col"))
-            except Exception:
-                pass
-        for src_key, dst_key in [
+        for src_key, dst_key in (
+            ("row", "row"), ("col", "col"),
             ("row_start", "row_start"), ("row_end", "row_end"),
             ("col_start", "col_start"), ("col_end", "col_end"),
             ("startRow", "row_start"), ("endRow", "row_end"),
             ("startCol", "col_start"), ("endCol", "col_end"),
-        ]:
-            if src_key in item:
-                try:
-                    update[dst_key] = int(item.get(src_key))
-                except Exception:
-                    pass
+        ):
+            if src_key in item and (index := _style_index(item[src_key])) is not None:
+                update[dst_key] = index
+        if target == "range" and rows is not None:
+            # The browser replays these ranges after loading the rendered HTML.
+            row_indices, col_indices = _style_range(update, row_count, col_count)
+            if not row_indices or not col_indices:
+                continue
+            update.update(row_start=row_indices[0], row_end=row_indices[-1],
+                          col_start=col_indices[0], col_end=col_indices[-1])
         sanitized.append(update)
     return sanitized
 
@@ -2400,9 +2392,11 @@ def _call_ai_adjust_table(rows: list[list[str]], command: str, engine_name: str,
     if candidate_rows is None:
         candidate_rows = parsed.get("table") or parsed.get("data")
 
+    adjusted_rows = _coerce_ai_table_rows(candidate_rows, rows)
+    updates = _sanitize_ai_style_updates(parsed.get("style_updates") or parsed.get("styles"), rows=adjusted_rows)
     return {
-        "rows": _coerce_ai_table_rows(candidate_rows, rows),
-        "style_updates": _sanitize_ai_style_updates(parsed.get("style_updates") or parsed.get("styles")) + local_style_updates,
+        "rows": adjusted_rows,
+        "style_updates": updates + local_style_updates,
         "title_style": local_title_style,
         "message": str(parsed.get("message") or "AI edits complete.").strip() or "AI edits complete.",
     }

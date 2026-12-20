@@ -9,8 +9,12 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from docx import Document
+from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT, WD_ROW_HEIGHT_RULE
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
+from docx.shared import Inches, Pt
 
 from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app, offline_network
 from backend import word_template
@@ -28,6 +32,16 @@ def table_with_headers(doc, *headers, rows=2):
     for cell, label in zip(table.rows[0].cells, headers):
         cell.text = label
     return table
+
+
+def add_borders(cell):
+    edges = OxmlElement("w:tcBorders")
+    for side in ("top", "left", "bottom", "right"):
+        edge = OxmlElement(f"w:{side}")
+        for attr, value in (("val", "double"), ("sz", "8"), ("color", "2468A0")):
+            edge.set(qn(f"w:{attr}"), value)
+        edges.append(edge)
+    cell._tc.get_or_add_tcPr().append(edges)
 
 
 def add_formula(cell, formula):
@@ -156,6 +170,52 @@ class WordTemplateTests(unittest.TestCase):
         # rewritten independently without risking the field.
         self.save(fields={"姓名": "甲"})
         add_complex_field(header, " PAGE ")
+        self.assert_layout_rejected(doc, other, word_template.HEADER_CONFLICT)
+
+    def test_header_footer_parts_are_filled_once_and_preserve_separate_page_fields(self):
+        self.save(fields={"姓名": "甲{Qty}", "数量": 0, "地址": "北京\r\n西城"})
+        doc = Document()
+        doc.add_paragraph("固定正文")
+        section = doc.sections[0]
+        section.different_first_page_header_footer = True
+        doc.settings.odd_and_even_pages_header_footer = True
+        for prefix in ("", "first_page_", "even_page_"):
+            header = getattr(section, prefix + "header")
+            header.paragraphs[0].add_run("｛姓").bold = True
+            header.paragraphs[0].add_run("名｝ $" + "{Qty}").italic = True
+            footer = getattr(section, prefix + "footer")
+            add_complex_field(footer.paragraphs[0], " PA", "GE ")
+            footer.add_table(1, 1, Inches(4)).cell(0, 0).text = "地址 {{地址}}"
+        # A package can have two relationships pointing at one physical part.
+        doc.part.rels.add_relationship(RT.HEADER, section.header.part, "rId999")
+        self.assertEqual({t["target"] for t in self.preview(doc).json()["targets"]}, {"姓名", "Qty", "地址"})
+        result, info = self.result(doc)
+        self.assertEqual(info["written_rows"], 1)
+        self.assertEqual(result.paragraphs[0].text, "固定正文")
+        for prefix in ("", "first_page_", "even_page_"):
+            header = getattr(result.sections[0], prefix + "header").paragraphs[0]
+            self.assertEqual([r.text for r in header.runs], ["甲{Qty}", " 0"])
+            self.assertTrue(header.runs[0].bold)
+            self.assertTrue(header.runs[1].italic)
+            footer = getattr(result.sections[0], prefix + "footer")
+            self.assertEqual(footer.tables[0].cell(0, 0).text, "地址 北京\n西城")
+            self.assertEqual(footer.paragraphs[0]._p.xpath(".//w:instrText/text()"), [" PA", "GE "])
+
+    def test_header_token_crossing_a_break_or_hidden_in_a_field_cache_is_rejected(self):
+        self.save(fields={"姓名": "甲"})
+        other = self.another_task(fields={"姓名": "乙"})
+        doc = Document()
+        doc.add_paragraph("{Name}")
+        header = doc.sections[0].header
+        p = header.paragraphs[0]
+        p.add_run("{姓").add_break(WD_BREAK.PAGE)
+        p.add_run("名}")
+        self.assert_layout_rejected(doc, other, word_template.HEADER_CONFLICT)
+        p.clear()
+        add_complex_field(p, " PAGE ")
+        end = p.runs[-1]._r
+        header.add_paragraph("{Name}")
+        header.add_paragraph()._p.append(end)
         self.assert_layout_rejected(doc, other, word_template.HEADER_CONFLICT)
 
     def test_page_number_fields_and_static_headers_survive_repeated_forms(self):
@@ -570,6 +630,32 @@ class WordTemplateTests(unittest.TestCase):
         self.assertEqual(summary["written_rows"], 1)
         self.assertEqual(summary["missing_fields"], ["地址"])
 
+    def test_adjacent_tokens_in_multiple_text_nodes_preserve_breaks_symbols_and_literal_values(self):
+        self.save(fields={"姓名": "张{数量}", "数量": 0, "地址": "首行\r\n次行\r\n\r\n尾行\r末\t列", "开票": False})
+        doc = Document()
+        p = doc.add_paragraph()
+        p.add_run("【{{姓").bold = True
+        middle = p.add_run("名}}$" + "{数")
+        middle.italic = True
+        middle.add_text("量} / {姓名}{数量} ")
+        middle.add_break(WD_BREAK.PAGE)
+        symbol = OxmlElement("w:sym")
+        symbol.set(qn("w:font"), "Symbol")
+        symbol.set(qn("w:char"), "F0B7")
+        middle._r.append(symbol)
+        middle.add_text("｛地")
+        p.add_run("址｝】{开票}。").underline = True
+        result, summary = self.result(doc)
+        p = result.paragraphs[0]
+        self.assertEqual([r.text for r in p.runs], ["【张{数量}", "0 / 张{数量}0 首行\n次行\n\n尾行\n末\t列", "】False。"])
+        self.assertEqual(summary["missing_fields"], [])
+        self.assertTrue(p.runs[0].bold and p.runs[1].italic and p.runs[2].underline)
+        self.assertEqual(p._p.xpath(".//w:br/@w:type"), ["page"])
+        self.assertEqual(len(p._p.xpath(".//w:br[not(@w:type)]")), 4)
+        self.assertEqual(len(p._p.xpath(".//w:tab")), 1)
+        self.assertEqual(p._p.xpath(".//w:sym/@w:char"), ["F0B7"])
+        self.assertEqual(p.runs[1]._r.xpath("./w:t")[1].get(qn("xml:space")), "preserve")
+
     def test_single_record_can_use_a_form_or_matching_detail_headers(self):
         self.save(rows=[{"姓名": "Alice", "数量": 0}])
         doc = Document()
@@ -639,6 +725,116 @@ class WordTemplateTests(unittest.TestCase):
         self.assertEqual(info["written_rows"], 2)
         self.assertEqual(info["protected_cells"], 2)
         self.assertEqual(info["blocked_values"], 0)
+
+    def test_long_chinese_rows_keep_grid_styling_and_expand_only_where_needed(self):
+        long_text = "中文长文本，保留标点与原有空格。 " * 260
+        lines = "第一行\r\n 第二行\r\n\r\n第三行\r结尾\t附注"
+        self.save(rows=[{"姓名": "甲", "内容": "短文"}, {"姓名": "乙", "内容": long_text}])
+        other = self.another_task(fields={"姓名": "丙", "内容": lines})
+        doc = Document()
+        table = table_with_headers(doc, "Name", "内容", rows=3)
+        table.style = "Table Grid"
+        row = table.rows[1]
+        row.height = Pt(18)
+        row.height_rule = WD_ROW_HEIGHT_RULE.EXACTLY
+        cell = row.cells[1]
+        cell.width = Inches(3)
+        add_borders(cell)
+        props = cell._tc.get_or_add_tcPr()
+        shade = OxmlElement("w:shd")
+        shade.set(qn("w:fill"), "DDEEFF")
+        props.extend([shade, OxmlElement("w:noWrap"), OxmlElement("w:tcFitText")])
+        cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+        p = cell.paragraphs[0]
+        p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        p._p.set(qn("w14:paraId"), "0099AAEE")
+        p._p.set(qn("w14:textId"), "11335577")
+        p.add_run()
+        styled = p.add_run()
+        styled.bold = True
+        styled.font.size = Pt(12)
+        styled._r.get_or_add_rPr().get_or_add_rFonts().set(qn("w:eastAsia"), "宋体")
+        table.cell(2, 0).text = "合计"
+        add_formula(table.cell(2, 1), "=SUM(ABOVE)")
+        result, info = self.batch_result(doc, [self.task, other])
+        table = result.tables[0]
+        self.assertEqual(info["fill_summary"]["written_rows"], 3)
+        self.assertEqual(table.style.name, "Table Grid")
+        for i, expected in enumerate(("短文", long_text, "第一行\n 第二行\n\n第三行\n结尾\t附注"), 1):
+            row = table.rows[i]
+            cell = row.cells[1]
+            self.assertEqual(cell.text, expected)
+            self.assertEqual(cell.width, Inches(3))
+            self.assertEqual(cell.vertical_alignment, WD_CELL_VERTICAL_ALIGNMENT.CENTER)
+            self.assertEqual(cell._tc.xpath("./w:tcPr/w:tcBorders/*/@w:color"), ["2468A0"] * 4)
+            self.assertEqual(cell._tc.xpath("./w:tcPr/w:shd/@w:fill"), ["DDEEFF"])
+            self.assertEqual(row.height, Pt(18))
+            rule = WD_ROW_HEIGHT_RULE.EXACTLY if i == 1 else WD_ROW_HEIGHT_RULE.AT_LEAST
+            self.assertEqual(row.height_rule, rule)
+            for prop in ("noWrap", "tcFitText"):
+                self.assertEqual(cell._tc.xpath(f"./w:tcPr/w:{prop}/@w:val"), [] if i == 1 else ["0"])
+            paragraph = cell.paragraphs[0]
+            self.assertEqual(paragraph.alignment, WD_ALIGN_PARAGRAPH.RIGHT)
+            run = next(r for r in paragraph.runs if r.text)
+            self.assertTrue(run.bold)
+            self.assertEqual(run.font.size, Pt(12))
+            self.assertEqual(run._r.xpath("./w:rPr/w:rFonts/@w:eastAsia"), ["宋体"])
+        self.assertEqual(table._tbl.xpath(".//w:p/@w14:paraId"), ["0099AAEE"])
+        self.assertEqual(table._tbl.xpath(".//w:p/@w14:textId"), ["11335577"])
+        self.assertEqual(table.rows[4].cells[0].text, "合计")
+        self.assertIn("=SUM(ABOVE)", table.rows[4].cells[1]._tc.xml)
+
+    def test_spacer_after_placeholder_row_does_not_consume_partial_records(self):
+        self.save(rows=[{"姓名": name, "数量": qty} for qty, name in enumerate("甲乙丙")])
+        doc = Document()
+        table = table_with_headers(doc, "成员", "Qty", rows=4)
+        name = table.cell(1, 0)
+        add_borders(name)
+        name.paragraphs[0].add_run("客户：{Na").bold = True
+        name.paragraphs[0].add_run("me}")
+        table.rows[2].height = Pt(8)
+        table.cell(3, 0).text = "合计"
+        result, summary = self.result(doc)
+        rows = result.tables[0].rows
+        self.assertEqual(summary["written_rows"], 3)
+        self.assertEqual([[c.text for c in row.cells] for row in rows[1:]], [
+            ["客户：甲", "0"], ["客户：乙", "1"], ["客户：丙", "2"], ["", ""], ["合计", ""]])
+        for row in rows[1:4]:
+            self.assertTrue(row.cells[0].paragraphs[0].runs[0].bold)
+            self.assertEqual(row.cells[0]._tc.xpath("./w:tcPr/w:tcBorders/*/@w:sz"), ["8"] * 4)
+        self.assertEqual(rows[4].height, Pt(8))
+
+    def test_no_blank_prototype_inherits_unambiguous_borders_without_repeating_header(self):
+        self.save(rows=[{"姓名": "甲", "数量": 2}, {"姓名": "乙", "数量": 3}])
+        doc = Document()
+        table = table_with_headers(doc, "Name", "Qty")
+        table.rows[0]._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+        for cell in table.rows[0].cells:
+            add_borders(cell)
+            cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+        table.cell(1, 0).text = "总计"
+        add_formula(table.cell(1, 1), "=SUM(ABOVE)")
+        result, _ = self.result(doc)
+        table = result.tables[0]
+        self.assertEqual(len(table._tbl.xpath(".//w:tblHeader")), 1)
+        self.assertEqual([[c.text for c in r.cells] for r in table.rows[1:]], [["甲", "2"], ["乙", "3"], ["总计", ""]])
+        for row in table.rows[1:3]:
+            for cell in row.cells:
+                self.assertEqual(cell._tc.xpath("./w:tcPr/w:tcBorders/*/@w:val"), ["double"] * 4)
+                self.assertEqual(cell.paragraphs[0].alignment, WD_ALIGN_PARAGRAPH.CENTER)
+
+    def test_split_literal_formula_reference_cannot_be_repeated(self):
+        self.save(rows=[{"姓名": "甲"}, {"姓名": "乙"}])
+        doc = Document()
+        table = table_with_headers(doc, "姓名", "金额")
+        p = table.cell(1, 1).paragraphs[0]
+        p.add_run("=B")
+        p.add_run("2*10").bold = True
+        before = set(self.root.iterdir())
+        response = self.fill(doc)
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(response.json()["detail"], word_template.FORMULA_CONFLICT)
+        self.assertEqual(set(self.root.iterdir()), before)
 
     def test_different_layout_per_city_and_skipped_unmatched_groups(self):
         self.save(rows=[{"城市": "北京市", "姓名": "甲", "数量": 1}, {"城市": "上海市", "姓名": "乙", "数量": 2},

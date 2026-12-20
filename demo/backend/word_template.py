@@ -12,6 +12,7 @@ from tempfile import mkstemp
 from zipfile import ZipFile
 
 from docx import Document
+from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.table import _Cell, _Row
@@ -177,8 +178,10 @@ class FillStats:
             return None
         self.hits += 1
         self.filled.add(name)
-        text = str(value)
-        self.reserve(len(text.encode("utf-8")))
+        # Word stores manual breaks as individual XML nodes. A Windows CRLF
+        # is one logical break, including when the value contains blank lines.
+        text = str(value).replace("\r\n", "\n").replace("\r", "\n")
+        self.reserve(len(text.encode("utf-8")) + 20 * (text.count("\n") + text.count("\t")))
         return text
 
     def summary(self, count):
@@ -196,14 +199,80 @@ def _tokens(text):
     return _TOKEN.finditer(text.translate(_BRACES))
 
 
+def _text_map(p):
+    """Map token offsets to direct w:t children without flattening XML runs."""
+    pieces, nodes = [], []
+    offset = 0
+    for run in p:
+        if run.tag != qn("w:r"):
+            if run.tag != qn("w:pPr") and len(run):
+                # A hyperlink or other container owns its own runs.
+                pieces.append("\n")
+                offset += 1
+            continue
+        for node in run:
+            if node.tag in (qn("w:rPr"), qn("w:lastRenderedPageBreak")):
+                continue
+            if node.tag == qn("w:t"):
+                text = node.text or ""
+                if not text:
+                    continue
+                nodes.append((node, offset, offset + len(text)))
+            else:
+                # Do not join tokens across breaks, tabs, symbols or note markers.
+                text = "\n"
+            pieces.append(text)
+            offset += len(text)
+    return "".join(pieces), nodes
+
+
+def _split_token(visible, editable):
+    return [m[0] for m in _tokens(visible)] != [m[0] for m in _tokens(editable)]
+
+
+def _write_text(node, value):
+    """Change only the text slot, retaining the run's style and sibling elements."""
+    node.text = ""
+    current = node
+    for part in re.finditer(r"[^\n\t]+|[\n\t]", value):
+        text = part[0]
+        tag = "w:br" if text == "\n" else "w:tab" if text == "\t" else "w:t"
+        if part.start() or tag != "w:t":
+            child = OxmlElement(tag)
+            current.addnext(child)
+            current = child
+        if tag == "w:t":
+            current.text = text
+            if text[0].isspace() or text[-1].isspace():
+                current.set(qn("xml:space"), "preserve")
+
+
+def _allow_wrapping(p, length, multiline):
+    """Keep the designed minimum height, but allow long text to use more lines."""
+    if not multiline and length < 32:
+        return
+    cell = next(p.iterancestors(qn("w:tc")), None)
+    if cell is None:
+        return
+    for flag in cell.xpath("./w:tcPr/w:noWrap|./w:tcPr/w:tcFitText"):
+        flag.set(qn("w:val"), "0")
+    for height in cell.xpath("../w:trPr/w:trHeight"):
+        if height.get(qn("w:hRule")) == "exact":
+            height.set(qn("w:hRule"), "atLeast")
+
+
 def _shared_parts(doc):
     # Inspect existing relationships, including first/even pages, without
     # creating any new headers or footers through the section properties.
+    seen = set()
     for rel in doc.part.rels.values():
         if rel.reltype in (RT.HEADER, RT.FOOTER):
             if rel.is_external:
                 raise HTTPException(400, HEADER_CONFLICT)
-            yield rel.target_part
+            part = rel.target_part
+            if part.partname not in seen:
+                seen.add(part.partname)
+                yield part
 
 
 def _check_page_field(instruction):
@@ -221,8 +290,12 @@ def check_headers(doc, *, allow_placeholders):
         instruction = None
         # Complex field instructions can span several runs. Inspect the whole
         # instruction, never just its cached result or the first visible run.
-        for node in root.iter(qn("w:fldSimple"), qn("w:fldChar"), qn("w:instrText")):
-            if node.tag == qn("w:fldSimple"):
+        for node in root.iter(qn("w:fldSimple"), qn("w:fldChar"), qn("w:instrText"), qn("w:t")):
+            if node.tag == qn("w:t"):
+                # A complex field's cached result may span several paragraphs.
+                if instruction is not None and any(c in (node.text or "") for c in "{｛"):
+                    raise HTTPException(400, HEADER_CONFLICT)
+            elif node.tag == qn("w:fldSimple"):
                 _check_page_field(node.get(qn("w:instr"), ""))
             elif node.tag == qn("w:instrText"):
                 if instruction is None:
@@ -246,7 +319,8 @@ def check_headers(doc, *, allow_placeholders):
             if not any(_tokens(text)):
                 continue
             if (not allow_placeholders or _protected(p) or text.lstrip().startswith(("=", "＝"))
-                    or p.xpath("ancestor::w:sdt|.//w:sdt|.//w:hyperlink|.//w:ins|.//w:del")):
+                    or _split_token(text, _text_map(p)[0])
+                    or p.xpath("ancestor::w:sdt|ancestor::w:txbxContent|.//w:sdt|.//w:hyperlink|.//w:ins|.//w:del")):
                 raise HTTPException(400, HEADER_CONFLICT)
 
 
@@ -269,10 +343,11 @@ def field_targets(doc, *, exclude_rows=()):
         visible = "".join(node.text or "" for node in paragraph._p.iter(qn("w:t")))
         if ("{" not in visible and "｛" not in visible) or visible.lstrip().startswith(("=", "＝")):
             continue
-        text = "".join(run.text for run in paragraph.runs)
+        text, _ = _text_map(paragraph._p)
         # Hyperlinks, revisions and controls can conceal or split runs. Never
         # join a token across one of them or leave a bound field behind.
-        if paragraph._p.xpath("ancestor::w:sdt|ancestor::w:txbxContent|.//w:sdt|.//w:hyperlink|.//w:ins|.//w:del"):
+        if (_split_token(visible, text)
+                or paragraph._p.xpath("ancestor::w:sdt|ancestor::w:txbxContent|.//w:sdt|.//w:hyperlink|.//w:ins|.//w:del")):
             if any(_tokens(visible)) or any(_tokens(text)):
                 raise HTTPException(400, LAYOUT_CONFLICT)
         if not _protected_paragraph(paragraph, text):
@@ -285,8 +360,7 @@ def field_targets(doc, *, exclude_rows=()):
 def replace_text_in_paragraph(paragraph, flat_data, stats=None):
     """Replace original tokens once, retaining the runs on both sides of each token."""
     stats = stats or FillStats()
-    runs = paragraph.runs
-    text = "".join(run.text for run in runs)
+    text, nodes = _text_map(paragraph._p)
     if not text or not any(c in text for c in "{｛"):
         return 0
     if _protected_paragraph(paragraph, text):
@@ -305,22 +379,30 @@ def replace_text_in_paragraph(paragraph, flat_data, stats=None):
         value = stats.value(name, flat_data, key)
         if value is not None:
             edits.append((match.start(), match.end(), value))
-    index = len(runs) - 1
-    end = len(text)
-    # Right-to-left edits keep all earlier offsets valid, even inside one run.
-    for left, right, value in reversed(edits):
-        while index >= 0:
-            run = runs[index]
-            start = end - len(run.text)
-            if start < right:
-                prefix = run.text[:max(0, left - start)]
-                suffix = run.text[right - start:]
-                run.text = prefix + (value if left >= start else "") + suffix
-                if left >= start:
-                    end = start + len(run.text)
-                    break
-            end = start
-            index -= 1
+    if not edits:
+        return 0
+    # Use original offsets throughout. Each edited XML node is written once,
+    # and the first character of a placeholder determines its replacement style.
+    index = 0
+    for node, start, end in nodes:
+        if index == len(edits):
+            break
+        if edits[index][0] >= end:
+            continue
+        cursor = start
+        parts = []
+        while index < len(edits) and edits[index][0] < end:
+            left, right, value = edits[index]
+            if left >= start:
+                parts.extend((text[cursor:left], value))
+            cursor = right
+            if right > end:
+                break
+            index += 1
+        parts.append(text[cursor:end])
+        _write_text(node, "".join(parts))
+    _allow_wrapping(paragraph._p, len(text) + sum(len(v) - (b - a) for a, b, v in edits),
+                    "\n" in text or any("\n" in v for _, _, v in edits))
     return stats.hits - start_hits
 
 
@@ -341,6 +423,13 @@ def check_repeatable(doc, rows):
     if (len(body.xml.encode("utf-8")) * len(rows) > MAX_BYTES
             or len(body.xpath(".//w:tc")) * len(rows) > MAX_CELLS):
         raise HTTPException(413, LIMIT)
+
+
+def _clear_paragraph_ids(element):
+    # Optional edit IDs are unique within a document, including table cells.
+    for p in element.iter(qn("w:p")):
+        p.attrib.pop(qn("w14:paraId"), None)
+        p.attrib.pop(qn("w14:textId"), None)
 
 
 def fill_forms(doc, rows, stats):
@@ -365,10 +454,7 @@ def fill_forms(doc, rows, stats):
         stats.reserve(prototype_bytes)
         if written:
             doc.add_page_break()
-            for p in page.iter(qn("w:p")):
-                # These optional IDs must not collide with the previous page.
-                p.attrib.pop(qn("w14:paraId"), None)
-                p.attrib.pop(qn("w14:textId"), None)
+            _clear_paragraph_ids(page)
         for child in list(page):
             body.insert_element_before(child, "w:sectPr")
         written.append(index)
@@ -395,9 +481,10 @@ def _is_total(row):
 def _formula_texts(tr):
     yield from tr.xpath(".//w:fldSimple/@w:instr")
     yield "".join(tr.xpath(".//w:instrText/text()"))
-    for text in tr.xpath(".//w:t/text()"):
-        if text.lstrip().startswith(("=", "＝")):
-            yield text
+    for p in tr.iter(qn("w:p")):
+        texts = p.xpath(".//w:t/text()")
+        if any(text.lstrip().startswith(("=", "＝")) for text in texts):
+            yield "".join(texts)
 
 
 def _header_mapping(labels, fields, *, projected=False):
@@ -518,6 +605,15 @@ def table_targets(table, target):
     return [name for col in sorted(names) for name in names[col]]
 
 
+def _row_placeholders(row):
+    found = {}
+    for col, cell in _cells(row):
+        names = [m[2].strip() for m in _tokens(cell.text) if m[2].strip()]
+        if names:
+            found[col] = names
+    return found
+
+
 def check_detail_placeholders(doc, tables):
     """Every editable placeholder must belong to a selected detail row."""
     allowed = set()
@@ -528,12 +624,7 @@ def check_detail_placeholders(doc, tables):
         for row in table.rows[target["header_row_index"]:]:
             if _is_total(row):
                 break
-            found = {}
-            for col, cell in _cells(row):
-                names = [m[2].strip() for m in _tokens(cell.text) if m[2].strip()]
-                if names:
-                    found[col] = names
-            if found != tokens:
+            if _row_placeholders(row) != tokens:
                 break
             allowed.add(row._tr)
     if field_targets(doc, exclude_rows=allowed):
@@ -571,13 +662,35 @@ def _fill_row(row, target, record, stats):
         if value is None:
             continue
         paragraph = cell.paragraphs[0]
-        runs = paragraph.runs
-        (runs[0] if runs else paragraph.add_run()).text = value
+        runs = [r for r in paragraph.runs if all(n.tag in (qn("w:rPr"), qn("w:t")) for n in r._r)]
+        run = next((r for r in runs if r._r.rPr is not None), None)
+        if run is None:
+            run = runs[0] if runs else paragraph.add_run()
+        node = run._r.find(qn("w:t"))
+        _write_text(node if node is not None else run._r.add_t(""), value)
+        _allow_wrapping(paragraph._p, len(value), "\n" in value)
     if stats.hits == before:
         return False
     stats.rows += 1
     stats.incomplete += int(stats.misses > misses)
     return True
+
+
+def _add_first_detail_row(table, header):
+    """Without a detail prototype, inherit borders and alignment, never caption text or merges."""
+    blank = table.add_row()
+    header._tr.addnext(blank._tr)
+    sources = {col: c for col, c in _cells(header) if c._tc.grid_span == 1 and c._tc.vMerge is None}
+    for col, cell in _cells(blank):
+        source = sources.get(col)
+        if source is None:
+            continue
+        props = cell._tc.get_or_add_tcPr()
+        for item in source._tc.xpath("./w:tcPr/w:tcBorders|./w:tcPr/w:tcMar|./w:tcPr/w:vAlign"):
+            props.append(deepcopy(item))
+        if source.paragraphs and source.paragraphs[0].alignment is not None:
+            cell.paragraphs[0].alignment = source.paragraphs[0].alignment
+    return blank
 
 
 def write_rows(table, target, rows, stats):
@@ -589,9 +702,14 @@ def write_rows(table, target, rows, stats):
     original = list(table.rows)
     existing = []
     identity_rows = []
+    tokens = target.get("tokens_by_column")
     for row in original[first:]:
         if _is_total(row):
             stats.protected += sum(_locked(cell) for _, cell in _cells(row))
+            break
+        # A plain spacer after a placeholder prototype cannot receive the
+        # explicit fields. Insert full copies before it rather than losing values.
+        if tokens and _row_placeholders(row) != tokens:
             break
         labels = {}
         for col, cell in _cells(row):
@@ -617,13 +735,14 @@ def write_rows(table, target, rows, stats):
     if not existing:
         if first < len(original) and not _is_total(original[first]):
             return []
-        blank = table.add_row()
-        original[first - 1]._tr.addnext(blank._tr)
-        existing = [blank]
+        existing = [_add_first_detail_row(table, original[first - 1])]
 
     if len(table.columns) * len(rows) > MAX_CELLS:
         raise HTTPException(413, LIMIT)
     prototype = deepcopy(existing[0]._tr)
+    _clear_paragraph_ids(prototype)
+    for flag in prototype.xpath("./w:trPr/w:tblHeader"):
+        flag.getparent().remove(flag)
     fixed_references = any(_CELL_REFERENCE.search(s) for s in _formula_texts(prototype))
     unsafe_copy = bool(prototype.xpath(".//w:vMerge|" + _UNSAFE_COPY))
     next_index = 0

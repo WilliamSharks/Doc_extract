@@ -11,6 +11,7 @@ from openpyxl.formula.tokenizer import Tokenizer, TokenizerError
 from openpyxl.formula.translate import Translator
 from openpyxl.utils import column_index_from_string, range_boundaries
 
+from backend import finance
 from backend.template_matching import formula_value, is_blank, match_headers
 
 
@@ -515,7 +516,7 @@ def _extend_row(ws, first, row, prototype):
                 raise HTTPException(400, FORMULA_CONFLICT) from exc
 
 
-def fill_rows(ws, rows, headers, header_row, column_indices=None):
+def fill_rows(ws, rows, headers, header_row, column_indices=None, *, currencies=None):
     """Plan all writes before touching the sheet so rejected records do not leave holes."""
     rows = rows or []
     result = {"header_hits": 0, "row_matches": [], "template_header_map": {},
@@ -574,6 +575,8 @@ def fill_rows(ws, rows, headers, header_row, column_indices=None):
         _extend_totals_without_footer(ws, first, last)
     for index, target_row, mapping in plans:
         _extend_row(ws, first, target_row, prototype)
+        currency = (currencies[index] if currencies is not None else
+                    finance.row_currency(rows[index], finance.currency_columns(rows[index])))
         occupied = {label for label, col in columns.items()
                     if (cell := ws._cells.get((target_row, col))) and not is_blank(cell.value)}
         for label, key in mapping.items():
@@ -581,7 +584,9 @@ def fill_rows(ws, rows, headers, header_row, column_indices=None):
             value = rows[index][key]
             # Existing rows may have different currency or percent formats.
             # Resolve after copying only the missing styles, at the real destination.
-            write_value(cell, formula_value(label, value, cell.number_format) if uses_formulas else value)
+            if uses_formulas:
+                value = formula_value(label, value, cell.number_format, currency=currency)
+            write_value(cell, value)
         if len(result["row_matches"]) < 50:
             result["row_matches"].append({"target_row": target_row, "mapping": mapping, "hits": len(mapping)})
         result["header_hits"] += len(mapping)

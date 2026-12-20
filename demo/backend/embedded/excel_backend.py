@@ -8,7 +8,7 @@ from backend.llm_gateway import resolve_backend_engine as _a23_resolve_backend_e
 from fastapi import UploadFile as excel_UploadFile, File as excel_File, Form as excel_Form, Depends as excel_Depends, HTTPException as excel_HTTPException, BackgroundTasks as excel_BackgroundTasks
 from backend.api_security import checked_task_ids, create_app, validate_save
 from backend import file_storage as storage
-from backend import excel_layout
+from backend import excel_layout, finance
 from backend.template_matching import apply_mapping, align_rows, detail_rows, formula_value, is_blank, mapping_preview, match_headers
 from backend.parser import (
     DocumentReadError, TEXT_EXTENSIONS, WordLayout, office_source, read_docx_file, read_text_file, require_document_text,
@@ -1769,19 +1769,23 @@ def excel_collect_placeholders_from_workbook(wb, target_sheet_name=''):
     return list(names), cells
 
 
-def _fill_form(names, cells, rows):
+def _fill_form(names, cells, rows, currencies=None):
     from backend.excel_template import check_array_writes, sheet_uses_formulas, write_value
 
     values = {}
+    units = {}
     written = []
     incomplete = 0
     for i, row in enumerate(align_rows(rows, names)):
         if not row:
             continue
+        currency = (currencies[i] if currencies is not None else
+                    finance.row_currency(rows[i], finance.currency_columns(rows[i])))
         for key, value in row.items():
             if key in values and values[key] != value:
                 raise excel_HTTPException(400, 'Several records supply different values for the same placeholder. Use a detail table or export each file separately.')
             values[key] = value
+            units[key] = finance.combine(units.get(key), currency)
         incomplete += len(row) < len(names)
         written.append(i)
 
@@ -1799,7 +1803,8 @@ def _fill_form(names, cells, rows):
         text = _EXCEL_PLACEHOLDER.sub(replace, original)
         if text != original:
             if formulas and (placeholder := _EXCEL_PLACEHOLDER.fullmatch(original)):
-                text = formula_value(_placeholder_name(placeholder), text, cell.number_format)
+                key = _placeholder_name(placeholder)
+                text = formula_value(key, text, cell.number_format, currency=units.get(key))
             write_value(cell, text)
             hits += 1
     return {'placeholder_hits': hits, 'placeholder_names': names,
@@ -2252,7 +2257,7 @@ def excel_ai_map_labels_to_template(candidate_labels, template_fields, engine_na
     matched = match_headers(candidate_labels, template_fields)
     return {label: matched.get(label, '') for label in candidate_labels}
 
-def excel_normalize_rows_for_template(rows: excel_List[excel_Dict[str, excel_Any]], columns: excel_List[str], template_fields: excel_List[str], engine_name: str) -> excel_Dict[str, excel_Any]:
+def excel_normalize_rows_for_template(rows: excel_List[excel_Dict[str, excel_Any]], columns: excel_List[str], template_fields: excel_List[str], engine_name: str, *, currencies=None) -> excel_Dict[str, excel_Any]:
     diagnostics: excel_Dict[str, excel_Any] = {'table_type': 'unknown', 'structure': {}, 'source_to_template_map': {}, 'metric_to_template_map': {}, 'source_columns': [str(c).strip() for c in columns if str(c).strip()]}
     if not rows:
         return {'normalized_rows': [], 'diagnostics': diagnostics}
@@ -2281,6 +2286,7 @@ def excel_normalize_rows_for_template(rows: excel_List[excel_Dict[str, excel_Any
     metric_to_template_map = excel_ai_map_labels_to_template(metric_candidates, template_fields, engine_name)
     diagnostics['metric_to_template_map'] = metric_to_template_map
     grouped: excel_Dict[excel_Tuple[excel_Any, ...], excel_Dict[str, excel_Any]] = {}
+    grouped_units = {}
     row_counter = 0
     for row in rows:
         row_counter += 1
@@ -2294,12 +2300,17 @@ def excel_normalize_rows_for_template(rows: excel_List[excel_Dict[str, excel_Any
         if group_key not in grouped:
             grouped[group_key] = {dest: str(row[src]).strip() for src, dest in dim_to_template_map.items()
                                   if dest and not is_blank(row.get(src))}
+        if currencies is not None:
+            grouped_units[group_key] = finance.combine(grouped_units.get(group_key), currencies[row_counter - 1])
         metric_value = str(row[metric_value_field]).strip()
         previous = grouped[group_key].get(tpl_metric_field)
         if previous is not None and previous != metric_value:
             raise excel_HTTPException(400, 'Conflicting values for the same template field. Check duplicate records and try again.')
         grouped[group_key][tpl_metric_field] = metric_value
-    return {'normalized_rows': list(grouped.values()), 'diagnostics': diagnostics}
+    result = {'normalized_rows': list(grouped.values()), 'diagnostics': diagnostics}
+    if currencies is not None:
+        result['currencies'] = list(grouped_units.values())
+    return result
 
 def excel_prepare_rows_for_template(rows_data: excel_List[excel_Dict[str, excel_Any]], template_headers: excel_List[str], engine_name: str) -> excel_Tuple[excel_List[excel_Dict[str, excel_Any]], excel_Dict[str, excel_Any]]:
     normalized = excel_normalize_rows_for_template(rows=rows_data, columns=excel_union_row_columns(rows_data), template_fields=template_headers, engine_name=engine_name)
@@ -2309,10 +2320,10 @@ def excel_prepare_rows_for_template(rows_data: excel_List[excel_Dict[str, excel_
     diagnostics['pivoted_row_count'] = len(normalized.get('normalized_rows', []))
     return (normalized.get('normalized_rows', []), diagnostics)
 
-def excel_fill_rows_into_template_by_ai_mapping(ws, rows_data: excel_List[excel_Dict[str, excel_Any]], template_headers: excel_List[str], template_header_row_index: int, engine_name: str, column_indices=None) -> excel_Dict[str, excel_Any]:
+def excel_fill_rows_into_template_by_ai_mapping(ws, rows_data: excel_List[excel_Dict[str, excel_Any]], template_headers: excel_List[str], template_header_row_index: int, engine_name: str, column_indices=None, *, currencies=None) -> excel_Dict[str, excel_Any]:
     from backend.excel_template import fill_rows
 
-    return fill_rows(ws, rows_data, template_headers, template_header_row_index, column_indices)
+    return fill_rows(ws, rows_data, template_headers, template_header_row_index, column_indices, currencies=currencies)
 
 
 def excel_fill_fields_by_header_row(ws, flat_data: excel_Dict[str, excel_Any], engine_name: str) -> excel_Dict[str, excel_Any]:
@@ -2394,6 +2405,9 @@ def _write_template_records(ws, records, engine_name, mapping=None):
     from bisect import bisect_right
 
     groups, info, names, cells, form, sources, targets = _template_plan(ws, records)
+    # Keep source units outside the mapped business fields. A template may omit
+    # the currency column entirely, or a manual mapping may explicitly skip it.
+    originals = groups
     if mapping:
         revised = []
         for item, source, _ in groups:
@@ -2404,25 +2418,30 @@ def _write_template_records(ws, records, engine_name, mapping=None):
     names = [name for name in names if name not in excluded]
     headers = [header for header in info['headers'] if header not in excluded]
     columns_by_header = dict(zip(info['headers'], info['column_indices']))
-    rows, ends = [], []
+    rows, ends, currencies = [], [], []
     omitted = 0
-    for item, source, columns in groups:
+    for (item, source, columns), (_, original, labels) in zip(groups, originals, strict=True):
+        unit_fields = finance.currency_columns(labels)
+        units = [finance.row_currency(row, unit_fields) for row in original]
         skipped = item.get('template_skipped_rows', 0)
         if isinstance(skipped, int) and skipped > 0:
             omitted += skipped
         if form:
             rows.extend(source)
+            currencies.extend(units)
         else:
-            result = excel_normalize_rows_for_template(source, columns, headers, engine_name)
+            result = excel_normalize_rows_for_template(source, columns, headers, engine_name, currencies=units)
             rows.extend(result['normalized_rows'])
+            currencies.extend(result.get('currencies', units))
             omitted += result['diagnostics'].get('skipped_rows', 0)
         ends.append(len(rows))
 
     if form:
-        filled = _fill_form(names, cells, rows)
+        filled = _fill_form(names, cells, rows, currencies)
     else:
         filled = excel_fill_rows_into_template_by_ai_mapping(
-            ws, rows, headers, info['row_index'], engine_name, column_indices=[columns_by_header[h] for h in headers])
+            ws, rows, headers, info['row_index'], engine_name,
+            column_indices=[columns_by_header[h] for h in headers], currencies=currencies)
     if not filled.get('header_hits') and not filled.get('placeholder_hits'):
         raise excel_HTTPException(400, 'No placeholders or matching column headers found in the template.')
 
@@ -2430,7 +2449,9 @@ def _write_template_records(ws, records, engine_name, mapping=None):
     if names and not form:
         # Only contributing tasks can supply common fields above the detail
         # table. Conflicting customers or dates must not overwrite each other.
-        fixed = _fill_form(names, cells, [row for i in sorted(used) for row in groups[i][1]])
+        fixed = _fill_form(names, cells, [row for i in sorted(used) for row in groups[i][1]],
+                           [finance.row_currency(row, finance.currency_columns(row))
+                            for i in sorted(used) for row in originals[i][1]])
         filled['placeholder_hits'] = fixed['placeholder_hits']
         filled['missing_fields'].extend(fixed['missing_fields'])
     filled['skipped_tasks'] = [i for i in range(len(records)) if i not in used]
@@ -2476,7 +2497,10 @@ def excel_parse_excel_with_llm(excel_payload, filename, engine_name, user_requir
         aligned = excel_coerce_rows_to_template(rows, template_headers)
         # Keep the original schema for partial matches. The writer will then
         # report the records it actually skipped, even after a template retry.
-        if aligned and len(aligned) == len(rows):
+        # Preserve independent units when an amount-only template is supplied
+        # at upload time. The later write needs them to check currency masks.
+        lost_unit = set(finance.currency_columns(columns)) - set(mapping.values())
+        if aligned and len(aligned) == len(rows) and not lost_unit:
             result.update(columns=template_headers, rows=aligned)
     return excel__refresh_rows_metadata(result)
 

@@ -3235,6 +3235,36 @@ test('quality checks explain missing fields, malformed values, empty and repeate
   assert.deepEqual(p.calls.map(r => r.route), [sessionPath, statusPath]);
 });
 
+test('invoice checks distinguish tax amounts, currency conflicts and installment credits across edits',async()=>{
+  const p = await openPage('http://localhost/');
+  const business = p.evaluate('businessRules');
+  const codes = p.evaluate('fields => resultQuality.check([{task_id:"t",result:{fields}}]).map(x=>x.code).join(",")');
+  assert.equal(codes({'未税金额':'(CNY 100.00)','Tax Amount':'USD 13.00','Gross Amount':'113 EUR','退款金额':'(€1.20)'}),'');
+  assert.equal(codes({'Net Amount':'CNY 1,00','含税金额':'(12 USD','Tax Rate (%)':'12%0','分期金额':'--5'}),'amount,amount,number,amount');
+  const record = (Item,Currency,Amount) => ({taskId:'contract',data:{Item,Currency,Amount}});
+  const rows = [record('1','CNY','100.10'),record('2','RMB','(¥20.10)'),record('All','CNY','80')];
+  const totals = business.create(rows,[{type:'subtotal', column:'Amount',label:'Item',total:'All'}]);
+  assert.equal(totals.issues(2).length,0);
+  assert.deepEqual(Array.from(totals.update(0,record('1','EUR','100.10'))),[0,2]);
+  assert.match(totals.issues(2)[0].zh,/币种不一致/);
+  assert.match(totals.issues(2)[0].en,/Currencies differ/);
+  totals.update(0,rows[0]);
+  assert.equal(totals.issues(2).length,0);
+  const sum = [{type:'sum',column:'Gross Amount',parts:['Net Amount','Tax Amount']}];
+  const invoice = (currency, tax) => ({taskId:'t',data:{币种:currency,'Net Amount':'$100','Tax Amount':tax,'Gross Amount':'113'}});
+  const check = business.create([invoice('USD','€13'),invoice('EUR','USD 13'),invoice('USD','13')],sum);
+  assert.match(check.issues(0)[0].en,/Currencies differ/);
+  assert.match(check.issues(1)[0].zh,/币种不一致/);
+  assert.equal(check.issues(2).length,0);
+  const sparse = invoice('USD','13');
+  delete sparse.data.币种;
+  const updated = business.create([sparse],sum);
+  assert.equal(updated.issues(0).length,0);
+  updated.update(0,invoice('EUR','13'));
+  assert.match(updated.issues(0)[0].en,/Currencies differ/);
+  assert.ok(html.includes('选择金额字段时') && html.includes('detected currency columns must also match'));
+});
+
 test('accounting negatives and percentage rates agree between display checks and exact ranges', async () => {
   const p = await openPage('http://localhost/');
   const codes = p.evaluate('fields => resultQuality.check([{task_id:"t", result:{fields}}]).map(x => x.code).join(",")');
@@ -4864,6 +4894,7 @@ test('server messages and location labels switch between English and Chinese', a
   assert.match(page.evaluate('ui.text("The Word header or footer contains dynamic content. Move record fields into the body or use a static header and footer.")'), /动态内容/);
   assert.match(page.evaluate('ui.text("The selected worksheet was not found in the Excel template. Select a worksheet and try again.")'), /重新选择/);
   assert.match(page.evaluate('ui.text("A named range in the Excel template cannot be adjusted safely. Use a fixed cell range or add blank data rows before the totals.")'), /命名区域/);
+  assert.match(page.evaluate('ui.text("The amount currency conflicts with the Excel template. Use a matching currency or a plain number format.")'), /币种.*普通数字格式/);
   assert.equal(page.evaluate('ui.text("Formatting applied to 3 targets.")'), '已按命令完成格式调整，共应用到 3 个目标。');
   assert.match(page.evaluate('ui.span("No supporting source evidence found")'), /data-zh="未找到可用原文证据"/);
   page.select('languageSelect', 'en');

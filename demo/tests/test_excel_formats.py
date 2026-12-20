@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from fastapi import HTTPException
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles.numbers import BUILTIN_FORMATS, FORMAT_CURRENCY_EUR_SIMPLE
 from openpyxl.utils.datetime import CALENDAR_MAC_1904
@@ -225,6 +226,31 @@ class ExcelFormatTests(unittest.TestCase):
         self.assertEqual(formula_value("Amount", "$123,456,789,012,345.00", "$#,##0.00"), 123456789012345)
         self.assertEqual(formula_value("Amount", 12345678901234567, "$#,##0.00"), "12345678901234567")
         self.assertEqual(formula_value("Rate", "(0.000000000123456%)", "0.00%"), -0.00000000000123456)
+
+    def test_explicit_units_survive_early_mapping_and_protect_forms_and_pivots(self):
+        rows = [{"Currency": "CNY", "Amount": "23"}]
+        parsed = self.main.excel_parse_excel_with_llm(
+            {"rows": rows}, "中国.xlsx", "", "", ["金额"], {})
+        self.assertEqual(parsed["rows"], rows)
+        self.assertEqual(parsed["columns"], ["Currency", "Amount"])
+        for raw, mask, currency in (("USD 23", "$0.00", "USD"), ("¥23", '"CNY"0.00', "CNY"),
+                                    ("EUR 23", "€0.00", "EUR"), ("RMB 23", "¥0.00", "CNY")):
+            self.assertEqual(formula_value("Amount", raw, mask, currency=currency), 23)
+        for form, source in ((True, rows), (False, rows),
+                             (False, [{"Metric": "Amount", "Value": "23", "Currency": "CNY"}])):
+            with self.subTest(form=form, source=source):
+                book = Workbook()
+                book.active["A1"] = "{{金额}}" if form else "金额"
+                book.active["A1" if form else "A2"].number_format = '"USD"0.00'
+                book.active["B3"] = "=A1" if form else "=A2"
+                self.path.write_bytes(workbook_bytes(book))
+                output = self.path.with_name("错币种.xlsx")
+                with self.assertRaises(HTTPException) as caught:
+                    self.main.excel_autofill_excel_flex(str(self.path), str(output),
+                                                      {"mode": "rows", "rows": source}, "")
+                self.assertEqual(caught.exception.status_code, 400)
+                self.assertIn("amount currency conflicts", caught.exception.detail)
+                self.assertFalse(output.exists())
 
     def test_ratio_fields_and_signed_currency_inputs_use_target_units(self):
         for label in ("Rate", "Tax rate", "Rate (%)", "税率", "税率（%）", "费用 / 折扣率", "占比"):

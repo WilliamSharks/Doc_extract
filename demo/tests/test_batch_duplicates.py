@@ -89,6 +89,35 @@ class BatchDuplicateTests(unittest.TestCase):
             dict(task_id='right', row=1, match_task_id='left', match_row=2),
             dict(task_id='right', row=2, match_task_id='left', match_row=1)])
 
+    def test_amount_keys_separate_currency_and_sign_without_changing_id_only_queries(self):
+        def line(amount, name, value):
+            return {'ID': 'PO-1', 'Amount': amount, name: value}
+
+        self.put('order', [line('100', '币种', 'CNY')])
+        self.put('bill', [line(a, 'Currency Code', code) for a, code in (
+            (100, 'USD'), (100, 'EUR'), (-100, 'CNY'), ('(100)', 'RMB'),
+            (100, ''), (100, 'ｃｎｙ'), (100, {'value': '人民币'}))])
+        self.put('missing', [{'ID': 'PO-1', 'Amount': 100}])
+        self.put('conflict', [{'ID': 'PO-1', 'Amount': 100, '币种': 'CNY', 'Currency': 'EUR'}])
+        tasks = ('order', 'bill', 'missing', 'conflict')
+        self.assertEqual(self.check(*tasks, fields=['ID'])['total'], 9)
+        result = self.check(*tasks, fields=['ID', 'Amount'])
+        self.assertEqual(result['rows'], [dict(task_id='bill', row=i, match_task_id='order', match_row=0)
+                                         for i in (5, 6)])
+        self.assertEqual(self.index(*tasks, fields=['ID', 'Amount']).rows, 3)
+        # A pre-upgrade snapshot could assign different coordinates to group 0.
+        with patch.object(batch_duplicates.finance, 'currency_columns', return_value=()):
+            previous = self.index(*tasks, fields=['ID', 'Amount'], use_cache=False)
+        now = self.index(*tasks, fields=['ID', 'Amount'], use_cache=False)
+        self.assertGreater(previous.rows, now.rows)
+        self.assertNotEqual(previous.snapshot, now.snapshot)
+
+        # Explicit currency selection still validates other, contradictory evidence.
+        self.put('invoice', [{'Amount': '$100', '币种': 'CNY'}, {'Amount': 100, '币种': 'CNY'}])
+        self.put('credit', [{'Amount': '$100', '币种': 'CNY'}, {'Amount': 100, '币种': 'CNY', 'CCY': 'USD'}])
+        for key in (['Amount'], ['Amount', '币种']):
+            self.assertEqual(self.check('invoice', 'credit', fields=key)['total'], 0)
+
     def test_groups_include_all_occurrences_only_when_a_second_file_matches(self):
         self.put('z', [{'x': x} for x in [1, 2, 2, 7, 7, 1]])
         self.put('f', dict(fields={'x': 1}))

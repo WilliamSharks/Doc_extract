@@ -9,6 +9,7 @@ import unicodedata
 
 from fastapi import HTTPException
 
+from backend import finance
 from backend.excel_layout import number_styles
 
 
@@ -63,6 +64,9 @@ _GROUPS = (
     ("年份", "年度", "Year"),
     ("月份", "Month"),
     ("订单号", "订单编号", "Order ID", "Order No.", "Order number"),
+    ("合同号", "合同编号", "Contract No.", "Contract number"),
+    ("期次", "分期期次", "Installment", "Instalment", "Installment No.", "Installment number"),
+    ("币种", "货币代码", "Currency", "Currency code", "CCY"),
     ("订单日期", "Order date"),
     ("发票号", "发票号码", "Invoice No.", "Invoice number"),
     ("品名", "产品名称", "商品名称", "产品", "商品", "Product", "Product name", "Item name"),
@@ -73,6 +77,11 @@ _GROUPS = (
     ("数量", "Quantity", "Qty"),
     ("单价", "价格", "Unit price", "Price per unit", "Price"),
     ("金额", "Amount"),
+    ("未税金额", "不含税金额", "Net amount", "Tax exclusive amount", "Amount excluding tax"),
+    ("含税金额", "价税合计", "Gross amount", "Tax inclusive amount", "Amount including tax"),
+    ("税额", "Tax amount"),
+    ("退款金额", "Refund amount"),
+    ("分期金额", "Installment amount", "Instalment amount"),
     ("总金额", "总额", "合计金额", "Total amount"),
     ("合计", "总计", "Total"),
     ("小计", "Subtotal"),
@@ -262,15 +271,19 @@ def align_rows(rows, headers):
         yield aligned
 
 
-_MEASURES = {"数量", "单价", "金额", "总金额", "合计", "小计", "数值", "收入", "成本", "利润", "人口"}
+_MEASURES = {"数量", "单价", "金额", "总金额", "合计", "小计", "数值", "收入", "成本", "利润", "人口",
+             "未税金额", "含税金额", "税额", "退款金额", "分期金额"}
 _RATES = {"rate", "taxrate", "interestrate", "discountrate", "percentage", "percent", "ratio",
           "税率", "利率", "比例", "折扣率", "百分比", "比率", "占比", "增长率"}
-_NEGATIVE = re.compile(r"([¥￥$€£]|EUR)? *(?:\(([^()]+)\) *([¥￥$€£]|EUR)?|-([^()]+))")
+_UNIT = r"[¥￥$€£]|CNY|RMB|USD|EUR"
+_NEGATIVE = re.compile(rf"({_UNIT})? *(?:\(([^()]+)\) *({_UNIT})?|-([^()]+))")
 _MEASURE_VALUE = re.compile(
-    r"(?P<prefix>[¥￥$€£]|EUR)? *"
+    rf"(?P<prefix>{_UNIT})? *"
     r"(?P<number>(?:0|[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+)(?:\.[0-9]+)?)"
-    r" *(?P<suffix>[¥￥$€£%]|EUR)?"
+    rf" *(?P<suffix>{_UNIT}|%)?"
 )
+CURRENCY_MISMATCH = ("The amount currency conflicts with the Excel template. "
+                     "Use a matching currency or a plain number format.")
 
 
 @lru_cache(maxsize=256)
@@ -281,15 +294,18 @@ def _measure_name(header):
     return meaning[-1] if meaning else ""
 
 
-def formula_value(header, value, number_format):
+def formula_value(header, value, number_format, *, currency=""):
     """Recover a numeric formula input only when the actual target style agrees."""
+    styles = number_styles(number_format)
+    if currency and styles and styles[0].currency and _measure_name(header) in _MEASURES:
+        if currency != finance.currency_code(styles[0].currency):
+            raise HTTPException(400, CURRENCY_MISMATCH)
     if type(value) in (int, float, Decimal):
         # Direct table writes can bypass the usual conversion to strings.
         number = Decimal(str(value))
         return value if number.is_finite() and len(number.as_tuple().digits) <= 15 else str(value)
     if not isinstance(value, str) or not 0 < len(value) <= 64:
         return value
-    styles = number_styles(number_format)
     if not styles and number_format not in (None, "", "General"):
         return value
     text = value.strip(" ")
@@ -306,8 +322,10 @@ def formula_value(header, value, number_format):
             return value
     elif unit:
         # No conversion or inference across currency symbols or untyped targets.
-        if not styles or unit.replace("￥", "¥") != styles[0].currency:
+        if not styles or finance.currency_code(unit) != finance.currency_code(styles[0].currency):
             return value
+        if currency and currency != finance.currency_code(unit):
+            raise HTTPException(400, CURRENCY_MISMATCH)
     elif (label := _measure_name(header)) not in _MEASURES:
         # A bare ratio already uses Excel's numeric scale. Only text that
         # actually ends in '%' gets divided by 100 below.

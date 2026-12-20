@@ -13,7 +13,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from backend import quality_index, result_pages, result_quality, result_revisions, revision_diffs
+from backend import finance, quality_index, result_pages, result_quality, result_revisions, revision_diffs
 from backend.database import ParseTask, ResultRevision
 
 
@@ -113,10 +113,24 @@ def _signatures(columns, rows, fields, snapshot):
         raise HTTPException(400, _FIELDS)
     positions = {name: i for i, (_, name) in enumerate(labels)}
     layout = hashlib.sha256(_encoded([label for label, _ in labels]))
+    currency = ()
+    amounts = {name for name in positions if schema[name][1] == 'amount'} if fields else set()
+    if amounts:
+        # A numeric key alone must not join, for example, USD 100 and EUR 100.
+        # Keep explicit keys and whole-row comparisons literal. Mark the new
+        # grouping so old decisions cannot move to a different group number.
+        currency = finance.currency_columns(schema)
+        if currency:
+            snapshot.update(b'currency-key-v1')
+            layout.update(b'currency-key-v1')
     for row in rows:
         # Bind decisions to all saved values, even the ones outside the key.
         snapshot.update(_encoded(row))
         cells = []
+        code = finance.row_currency(row, currency) if currency else ''
+        if currency and (not code or code == finance.CONFLICT):
+            yield None
+            continue
         values = ((name, row.get(name)) for name in positions) if fields else row.items()
         for name, raw in values:
             if name not in positions:
@@ -125,11 +139,15 @@ def _signatures(columns, rows, fields, snapshot):
             if isinstance(value, (dict, list)):
                 break
             value = result_quality._text(value)
+            if currency and name in amounts and finance.combine(code, finance.amount_currency(value)) == finance.CONFLICT:
+                break
             if value:
                 cells.append((positions[name], value))
         else:
             if cells and (not fields or len(cells) == len(fields)):
                 digest = layout.copy()
+                if currency:
+                    digest.update(_encoded(code))
                 digest.update(_encoded(sorted(cells)))
                 yield digest.digest()
                 continue

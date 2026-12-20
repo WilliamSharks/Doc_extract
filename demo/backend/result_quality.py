@@ -12,7 +12,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from backend import quality_index, quality_rules, result_pages, result_revisions as revisions
+from backend import finance, quality_index, quality_rules, result_pages, result_revisions as revisions
 from backend.database import ParseTask, ResultRevision
 
 
@@ -67,14 +67,12 @@ _IDENTITY = re.compile(
     r'姓名|名称|客户名称|商品名称|产品名称|公司名称|编号|订单号|发票号(?:码)?|合同号|证件号码|身份证号|'
     r'name|fullname|customername|productname|companyname|id|orderid|orderno|invoice(?:no|number|id)|contractno')
 _TYPES = {
-    'amount': re.compile(
-        r'金额|价款|总额|价格|单价|总价|价税合计|合计金额|税额|(?:应收|应付|实付|支付|含税|不含税|订单|发票|合同|销售|总)金额|'
-        r'amount|totalamount|amountdue|invoiceamount|price|unitprice|totalprice|subtotal|taxamount|balance|cost'),
+    'amount': finance.AMOUNT,
     'date': re.compile(
         r'日期|时间日期|生日|(?:出生|开票|签订|交易|支付|到期|入职|开始|结束|订单|发票|生产|申请|报销|交付|采购|收款)日期|'
         r'(?:birth|invoice|order|payment|transaction|due|start|end|delivery)?date|dateofbirth|dob'),
     'number': re.compile(
-        r'数量|件数|人数|个数|总数|数值|数字|年龄|重量|单据数量|比例|税率|百分比|quantity|qty|count|number|age|weight|rate|percentage|units|numericvalue'),
+        r'数量|件数|人数|个数|总数|数值|数字|年龄|重量|单据数量|比例|(?:税率|taxrate|rate)%?|百分比|quantity|qty|count|number|age|weight|percentage|units|numericvalue'),
 }
 _ORIGIN = {'来源文件', '原文片段', '源文件', 'sourcefile', 'sourcefilename', 'sourceexcerpt'}
 _DATE = re.compile(r'(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?:[ T](?:[01]?\d|2[0-3]):[0-5]\d'
@@ -93,9 +91,7 @@ def _schema(columns):
     schema, required = {}, []
     for position, name in enumerate(columns):
         label = _text(name).lower()
-        key = re.sub(r'[\s_./:()*\[\]-]', '', label)
-        key = re.sub(r'(?:必填|required)$', '', key)
-        key = re.sub(r'(?:万元|元|cny|rmb|usd|eur|[¥$€£])$', '', key)
+        key = finance.field_key(label)
         if key in _ORIGIN:
             continue
         kind = next((kind for kind, pattern in _TYPES.items() if pattern.fullmatch(key)), '')

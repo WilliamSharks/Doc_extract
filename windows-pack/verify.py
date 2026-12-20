@@ -29,7 +29,7 @@ SITE = 'runtime/Lib/site-packages/'
 PTH = 'python312.zip\n.\n..\nLib/site-packages\nimport site\n'
 ROOT_FILES = ('.env.example', '.gitignore', 'main.py', 'demo.html', 'llm_gateway.py',
               'requirements.txt', 'README.md', 'ARCHITECTURE.md', 'OPTIMIZATION_NOTES.md')
-MODULES = '''__init__ api_security batch_history data_writer database database_maintenance excel_layout file_storage generic_date_normalizer layout
+MODULES = '''__init__ api_security batch_history data_writer database database_maintenance excel_layout file_storage finance generic_date_normalizer layout
 generic_regex_rule_library llm_controller llm_gateway local_config model_endpoint model_limits model_usage parser
 template_matching excel_template word_template storage_cleanup usage_reports result_revisions result_exports
 revision_history revision_diffs result_pages revision_merge editor_settings result_quality quality_rules revision_windows
@@ -37,16 +37,10 @@ batch_duplicates duplicate_review duplicate_retention quality_index editor_html 
 embedded/__init__ embedded/docx_backend embedded/excel_backend embedded/pdf_backend
 learning/__init__ learning/router learning/service unified/__init__ unified/application'''.split()
 PRODUCT_FILES = (*ROOT_FILES, *(f'backend/{m}.py' for m in MODULES), 'learning_data/README.txt')
-# Guard against flattening these local checks into the application manifest.
-# Dependencies and the embedded standard library have their own file checks.
-LOCAL_TEST_SCRIPTS = {'browser_smoke.py', 'browser_flow.js', 'browser_revisions.js', 'browser_batch.js',
-                      'browser_fixtures.py', 'browser_quality.js', 'browser_duplicates.js', 'browser_template.js',
-                      'browser_keys.py', 'browser_usability.js', 'browser_keyboard.js',
-                      'browser_ime.js', 'browser_dpi.js',
-                      'test_pdf_captions.py', 'test_pdf_headers.py', 'test_pdf_spans.py',
-                      'test_batch_soak.py', 'test_office_golden.py',
-                      'test_excel_formats.py', 'test_word_notes.py', 'test_business_benchmark.py',
-                      'test_pdf_golden.py', 'test_pdf_margins.py', 'test_pdf_columns.py'}
+# Prevent flattened tests and tools even if those source directories are absent.
+# Apply this only to the product manifest. Wheels may use the same basenames.
+LOCAL_TEST_SCRIPTS = {'isolated_runtime.py', 'local_autoconfig_ui.cjs', 'local_http_smoke.cjs',
+                      'review_fixture.cjs', 'benchmark_core.py'}
 # Public, blank deployment settings only. Compatibility aliases and parser tuning
 # knobs are not template entries. Some have different semantics when set to "".
 PUBLIC_SETTINGS = frozenset('''
@@ -64,9 +58,14 @@ REQUIREMENTS_LOCK = BASE / 'requirements-win312.lock'
 WINDOWS_DEPENDENCIES = {'httptools', 'watchfiles', 'websockets', 'pyyaml', 'colorama', 'tzdata'}
 IGNORE_SHA = '9a2c87657f6f430e92f63a2aefd4216cfd8ffd92e54d92ea46e6e3fe2e5a034d'
 FROZEN_ZIP_SHA = '4edfb0b8db151e6ddc3ca9679d36da600b9bdfc1fd9b25221f9f14df8eb2eaf1'
-REQUIRED_RUNTIME = ('python.exe', 'python3.dll', 'python312.dll', 'python312.zip', 'python312._pth',
-                    '_asyncio.pyd', '_overlapped.pyd', '_socket.pyd', 'select.pyd', '_queue.pyd',
-                    '_sqlite3.pyd', 'sqlite3.dll', '_ssl.pyd', 'unicodedata.pyd')
+# All unchanged files from the pinned CPython 3.12.10 amd64 embed archive.
+# The builder omits python.cat and generates its own stdlib and search path.
+ORIGINAL_RUNTIME = '''LICENSE.txt _asyncio.pyd _bz2.pyd _ctypes.pyd _decimal.pyd _elementtree.pyd
+_hashlib.pyd _lzma.pyd _msi.pyd _multiprocessing.pyd _overlapped.pyd _queue.pyd _socket.pyd
+_sqlite3.pyd _ssl.pyd _uuid.pyd _wmi.pyd _zoneinfo.pyd libcrypto-3.dll libffi-8.dll libssl-3.dll
+pyexpat.pyd python.exe python3.dll python312.dll pythonw.exe select.pyd sqlite3.dll unicodedata.pyd
+vcruntime140.dll vcruntime140_1.dll winsound.pyd'''.split()
+REQUIRED_RUNTIME = (*ORIGINAL_RUNTIME, 'python312.zip', 'python312._pth')
 TARGET_TAGS = set(cpython_tags((3, 12), ['cp312'], ['win_amd64'])) | set(compatible_tags((3, 12), 'cp312', ['win_amd64']))
 TARGET_ENV = dict(implementation_name='cpython', implementation_version=VERSION, os_name='nt',
                   platform_machine='AMD64', platform_python_implementation='CPython', platform_release='10',
@@ -190,7 +189,7 @@ def product_checks(files):
          '.env.example 必须包含且仅包含公开配置项，每项留空并只出现一次')
     need(source_text_digest(files['.gitignore']) == IGNORE_SHA, '.gitignore 与初始规则不同')
     need(re.findall(r'<title>(.*?)</title>', files['demo.html'].decode(), re.I | re.S) == [TITLE], '页面标题不符')
-    need(files['README.md'].decode().splitlines()[0] == '# ' + TITLE, 'README 主标题不符')
+    need(files['README.md'].decode().splitlines()[:1] == ['# ' + TITLE], 'README 主标题不符')
     for name in ('README.md', 'ARCHITECTURE.md', 'OPTIMIZATION_NOTES.md', 'learning_data/README.txt'):
         need(not re.search(r'[\u3400-\u9fff]', files[name].decode()), f'英文发行说明含中文 {name}')
     for name in PRODUCT_FILES:
@@ -200,12 +199,15 @@ def product_checks(files):
 def read_product():
     # Discover omissions, never use discovered files as the release allowlist.
     need(len({name.casefold() for name in PRODUCT_FILES}) == len(PRODUCT_FILES), '产品清单含重复路径')
-    need(not LOCAL_TEST_SCRIPTS.intersection(PurePosixPath(name).name.casefold() for name in PRODUCT_FILES),
-         '产品清单含本地测试脚本')
+    for name in PRODUCT_FILES:
+        leaf = PurePosixPath(name).name.casefold()
+        need(leaf not in LOCAL_TEST_SCRIPTS and not leaf.startswith(('test_', 'browser_')),
+             f'产品清单含本地测试脚本 {name}')
     modules = {path.relative_to(SOURCE).as_posix() for path in (SOURCE/'backend').rglob('*.py')}
     modules.update(path.name for path in SOURCE.glob('*.py'))
-    mismatch = modules ^ {name for name in PRODUCT_FILES if name.endswith('.py')}
-    need(not mismatch, '产品清单与 Python 源码不一致 ' + ', '.join(sorted(mismatch)))
+    expected = modules | {name for name in ROOT_FILES if not name.endswith('.py')} | {'learning_data/README.txt'}
+    mismatch = expected ^ set(PRODUCT_FILES)
+    need(not mismatch, '产品清单与源码不一致 ' + ', '.join(sorted(mismatch)))
     files = {}
     for name in PRODUCT_FILES:
         check_path(name)
@@ -216,16 +218,42 @@ def read_product():
     return files
 
 
+def _zip_member(info):
+    # zipfile can truncate at NUL or silently turn backslashes into slashes.
+    need(info.filename and info.orig_filename == info.filename, 'ZIP 含空白、截断或被改写的路径')
+    directory = info.is_dir()
+    kind = stat.S_IFMT(info.external_attr >> 16)
+    need(kind in (0, stat.S_IFDIR if directory else stat.S_IFREG)
+         and not info.external_attr & stat.FILE_ATTRIBUTE_REPARSE_POINT and not info.flag_bits & 1,
+         'ZIP 含链接、特殊文件、加密条目或类型冲突')
+    need(not directory or info.file_size == 0, 'ZIP 目录条目含数据')
+    need(directory or not info.external_attr & 0x10, 'ZIP 文件带有目录属性')
+
+
+def _register_path(seen, name, directory):
+    """Also check implicit parent directories, in either archive order."""
+    key = name.casefold()
+    # None marks an implied directory until its explicit entry, if any.
+    need(key not in seen or (directory and seen[key] == (name, None)),
+         f'重复路径或大小写冲突 {name}')
+    seen[key] = (name, directory)
+    parent = name
+    while '/' in parent:
+        parent = parent.rsplit('/', 1)[0]
+        original, kind = seen.setdefault(parent.casefold(), (parent, None))
+        need(original == parent and kind is not False, f'文件与目录重名或大小写冲突 {name}')
+
+
 def check_stdlib(data):
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        names, seen = set(), set()
+        names, seen = set(), {}
         for entry in archive.infolist():
-            need(entry.orig_filename == entry.filename, '标准库归档含截断或被改写的路径')
+            _zip_member(entry)
             name = entry.filename.removesuffix('/')
             check_path(name)
-            need(name.casefold() not in seen, '标准库归档含重复路径')
-            seen.add(name.casefold())
-            names.add(name)
+            _register_path(seen, name, entry.is_dir())
+            if not entry.is_dir():
+                names.add(name)
         need({'encodings/__init__.py','asyncio/__init__.py','sqlite3/__init__.py','json/__init__.py'} <= names,
              '标准库缺少启动模块')
         need(archive.testzip() is None, '标准库 CRC 错误')
@@ -240,27 +268,33 @@ def original_runtime():
         need(name.casefold() not in seen, 'CPython 文件摘要清单含重复文件')
         seen.add(name.casefold())
         pins['runtime/'+name] = checksum
-    required = set(REQUIRED_RUNTIME) - {'python312._pth', 'python312.zip'}
-    need(all('runtime/'+name in pins for name in required), 'CPython 文件摘要清单缺少必需文件')
+    need(pins.keys() == {'runtime/'+name for name in ORIGINAL_RUNTIME}, 'CPython 文件摘要清单与嵌入式运行时不符')
     return pins
 
 
 def verify_dependencies(metadata, wheels, requirements, *, lock=None):
     installed = {}
     for directory, msg in metadata.items():
-        name = canonicalize_name(msg['Name'] or '')
+        need(len(msg.get_all('Name', [])) == len(msg.get_all('Version', [])) == 1
+             and len(msg.get_all('Requires-Python', [])) <= 1, '依赖元数据缺失或重复')
+        name = canonicalize_name(msg['Name'])
         need(name and name not in installed and directory in wheels, '发行元数据重复或缺少 WHEEL')
-        tags = set().union(*(parse_tag(t) for t in wheels[directory].get_all('Tag', [])))
+        try:
+            tags = set().union(*(parse_tag(t) for t in wheels[directory].get_all('Tag', [])))
+            version = Version(msg['Version'])
+            python = SpecifierSet(msg['Requires-Python'] or '')
+            dependencies = [Requirement(s) for s in msg.get_all('Requires-Dist', [])]
+        except ValueError:
+            raise Invalid(f'依赖版本、标签或元数据无效 {name}') from None
         need(bool(tags & TARGET_TAGS), f'wheel 标签与 CPython Windows amd64 不符 {name}')
-        version = Version(msg['Version'])
-        if msg['Requires-Python']:
-            need(SpecifierSet(msg['Requires-Python']).contains(VERSION), f'依赖不支持 CPython {VERSION} {name}')
-        installed[name] = version, [Requirement(s) for s in msg.get_all('Requires-Dist', [])]
+        need(python.contains(VERSION), f'依赖不支持 CPython {VERSION} {name}')
+        installed[name] = version, dependencies
     need(metadata.keys() == wheels.keys(), 'WHEEL 和 METADATA 不配对')
     queue = deque(target_requirements(requirements))
     checked = set()
     while queue:
         req = queue.popleft()
+        need(not req.url, '依赖必须来自 PyPI')
         name = canonicalize_name(req.name)
         need(name in installed, f'缺少 Windows 依赖 {name}')
         version, deps = installed[name]
@@ -282,32 +316,46 @@ def verify_dependencies(metadata, wheels, requirements, *, lock=None):
     return len(installed)
 
 
-def check_records(records, hashes):
+def _record_rows(data):
+    try:
+        yield from csv.reader(io.StringIO(data.decode('utf-8')), strict=True)
+    except (csv.Error, UnicodeError):
+        raise Invalid('无效的 wheel RECORD') from None
+
+
+def check_records(records, hashes, *, sizes=None):
     listed = set()
     for directory, data in records.items():
-        for row in csv.reader(io.StringIO(data.decode('utf-8'))):
+        owned = set()
+        for row in _record_rows(data):
             need(len(row) == 3, '无效的 wheel RECORD')
-            name, checksum, _ = row
+            name, checksum, size = row
             safe_name(name)
             path = SITE + name
             need(path in hashes, f'wheel 缺少登记文件 {name}')
+            need(path not in owned, f'wheel 重复登记文件 {name}')
+            if size:
+                need(size.isascii() and size.isdecimal() and (sizes is None or size == str(sizes[path])),
+                     f'wheel 文件大小不符 {name}')
             if checksum:
                 actual = base64.urlsafe_b64encode(bytes.fromhex(hashes[path])).decode().rstrip('=')
                 need(checksum == 'sha256='+actual, f'wheel 文件摘要不符 {name}')
             else:
                 need(path == directory+'/RECORD', f'wheel 文件缺少摘要 {name}')
-            listed.add(path)
+            owned.add(path)
+        need(directory + '/RECORD' in owned, 'wheel RECORD 缺少自身登记')
+        listed.update(owned)
     extra = {n for n in hashes if n.startswith(SITE)} - listed
     need(not extra, 'site-packages 含未登记的文件 '+', '.join(sorted(extra)[:6]))
 
 
 def inspect(entries, source):
-    hashes, dirs, seen, meta, wheels, records = {}, set(), set(), {}, {}, {}
+    hashes, dirs, seen, meta, wheels, records = {}, set(), {}, {}, {}, {}
+    sizes = {}
     pins = original_runtime()
     for name, is_dir, read in entries:
         check_path(name)
-        need(name.casefold() not in seen, f'重复路径或大小写冲突 {name}')
-        seen.add(name.casefold())
+        _register_path(seen, name, is_dir)
         if is_dir:
             need(name == 'runtime' or name.startswith('runtime/') or any(f.startswith(name+'/') for f in PRODUCT_FILES), f'额外目录 {name}')
             if name.startswith('runtime/'):
@@ -319,6 +367,7 @@ def inspect(entries, source):
             need(name in pins or name in ('runtime/python312._pth','runtime/python312.zip'), f'嵌入式运行时含额外文件 {name}')
         data = read()
         hashes[name] = digest(data)
+        sizes[name] = len(data)
         need(not data.startswith(b'\x7fELF'), f'存在 Linux ELF {name}')
         if name in pins:
             need(hashes[name] == pins[name], f'CPython 文件与官方嵌入式归档不同 {name}')
@@ -346,32 +395,40 @@ def inspect(entries, source):
         parent = package.rsplit('/',1)[0]
         need(SITE+package+'.py' in hashes and SITE+parent+'/_tool_modules/__init__.py' in hashes,
              f'缺少依赖子包 {package}')
-    for path in hashes:
-        need(not any(str(p) in hashes for p in PurePosixPath(path).parents), '文件与目录重名')
     # A refreshed local resolution can be built without a shipped lock. In
     # that mode pip verifies the generated hashes and we still check closure.
     lock = REQUIREMENTS_LOCK.read_text(encoding='utf-8') if REQUIREMENTS_LOCK.exists() else None
     count = verify_dependencies(meta, wheels, source['requirements.txt'], lock=lock)
     need(meta.keys() == records.keys(), '依赖缺少 wheel RECORD')
-    check_records(records, hashes)
+    check_records(records, hashes, sizes=sizes)
     return hashes, dirs, count
 
 
 def directory_entries(root):
-    need(root.name == TITLE and root.is_dir() and not root.is_symlink(), '缺少发行目录或目录名不符')
-    for path in sorted(root.rglob('*')):
-        need(not path.is_symlink() and (path.is_dir() or path.is_file()), '目录中含链接或特殊文件')
-        yield path.relative_to(root).as_posix(), path.is_dir(), path.read_bytes
+    def is_directory(path):
+        info = path.lstat()
+        directory = stat.S_ISDIR(info.st_mode)
+        need((directory or stat.S_ISREG(info.st_mode))
+             and not getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+             '目录中含链接或特殊文件')
+        return directory
+
+    # Check every child before descending. Windows junctions are not symlinks.
+    need(root.name == TITLE and root.is_dir() and is_directory(root), '缺少发行目录或目录名不符')
+    pending = [root]
+    while pending:
+        for path in sorted(pending.pop().iterdir()):
+            directory = is_directory(path)
+            if directory:
+                pending.append(path)
+            yield path.relative_to(root).as_posix(), directory, path.read_bytes
 
 
 def archive_entries(archive):
     need(TITLE+'/' in archive.namelist(), 'ZIP 缺少顶层目录条目')
     root_count = 0
     for info in archive.infolist():
-        # zipfile can truncate at NUL or silently turn backslashes into slashes.
-        need(info.orig_filename == info.filename, 'ZIP 含截断或被改写的路径')
-        mode = info.external_attr >> 16
-        need(stat.S_IFMT(mode) in (0, stat.S_IFREG, stat.S_IFDIR) and not info.flag_bits & 1, 'ZIP 含链接、特殊文件或加密条目')
+        _zip_member(info)
         need(info.filename.startswith(TITLE+'/'), 'ZIP 顶层目录名不符')
         if info.filename == TITLE+'/':
             root_count += 1

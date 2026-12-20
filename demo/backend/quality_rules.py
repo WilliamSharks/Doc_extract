@@ -11,6 +11,8 @@ from typing import Callable, NoReturn
 
 from fastapi import HTTPException
 
+from backend import finance
+
 
 _EXTRA = {
     'required': set(), 'range': {'min', 'max'}, 'date': {'format'}, 'regex': {'pattern'},
@@ -318,11 +320,13 @@ class _Bucket:
     amount: Decimal = Decimal(0)
     seen: bool = False
     invalid: bool = False
+    currency: str = ''
 
-    def add(self, amount):
+    def add(self, amount, currency):
         if amount is None:
             self.invalid = True
         else:
+            self.currency = finance.combine(self.currency, currency)
             self.amount += amount
             self.seen = True
 
@@ -331,7 +335,7 @@ class _Totals:
     def __init__(self):
         self.subtotal, self.total = _Bucket(), _Bucket()
 
-    def update(self, rule, label, raw):
+    def update(self, rule, label, raw, currency):
         if label == rule.get('total'):
             bucket = self.total
             self.total = _Bucket()
@@ -340,8 +344,8 @@ class _Totals:
         else:
             if raw:
                 value = _amount(raw)
-                self.subtotal.add(value)
-                self.total.add(value)
+                self.subtotal.add(value, currency)
+                self.total.add(value, currency)
             return None
         self.subtotal = _Bucket()
         return bucket
@@ -367,6 +371,8 @@ def _messages(rule):
         yield f'请使用有效日期格式 {fmt}', f'Use a valid date in {fmt} format.'
     elif kind == 'regex':
         yield '格式与指定的正则规则不符。', 'The value does not match the specified pattern.'
+    if kind in ('sum', 'subtotal'):
+        yield '币种不一致，无法直接合计。请按币种分别核对。', 'Currencies differ. Check the totals for each currency separately.'
 
 
 class RuleSet:
@@ -378,6 +384,9 @@ class RuleSet:
                          for zh, en in _messages(r)] for r in rules]
         self.date_columns = {r['column'] for r in rules if r['type'] == 'date'}
         self._totals = {i: _Totals() for i, rule in enumerate(rules) if rule['type'] == 'subtotal'}
+        self._money = {i for i, rule in enumerate(rules)
+                       if rule['type'] in ('sum', 'subtotal') and finance.money_rule(rule)}
+        self._currency_names = None
         self._first = True
         self.work_left = _MAX_PATTERN_WORK
 
@@ -418,13 +427,30 @@ class RuleSet:
                 amounts[name] = _amount(read(name))
             return amounts[name]
 
+        unit = ''
+        if self._money:
+            # Paged rows share one schema. Standalone checks can have sparse or varying keys.
+            if columns is not None and self._currency_names is None:
+                self._currency_names = finance.currency_columns(columns)
+            names = self._currency_names if columns is not None else finance.currency_columns(data)
+            unit = finance.row_currency(data, names)
+
+        def currency(index, rule):
+            if index not in self._money:
+                return ''
+            result = unit
+            for part in (rule['column'], *rule.get('parts', ())):
+                if amount(part) is not None:
+                    result = finance.combine(result, finance.amount_currency(read(part)))
+            return result
+
         # First collect markers so row-wise sum rules can skip summary lines
         # with no component cells, independently of the order of the rules.
         markers, summaries = {}, set()
         if not vertical:
             for index, totals in self._totals.items():
                 rule = self.rules[index]
-                bucket = totals.update(rule, read(rule['label']), read(rule['column']))
+                bucket = totals.update(rule, read(rule['label']), read(rule['column']), currency(index, rule))
                 if bucket:
                     markers[index] = bucket
                     summaries.add(rule['column'])
@@ -439,7 +465,9 @@ class RuleSet:
                 if bucket is None:
                     continue
                 actual = amount(column)
-                if bucket.invalid or not bucket.seen or actual is None:
+                if finance.combine(bucket.currency, currency(index, rule)) == finance.CONFLICT:
+                    warn(2)
+                elif bucket.invalid or not bucket.seen or actual is None:
                     warn()
                 elif abs(bucket.amount - actual) > rule['tolerance']:
                     warn(1)
@@ -453,7 +481,9 @@ class RuleSet:
                 if (not raw or column in summaries) and not any(read(name) for name in rule['parts']):
                     continue
                 values, actual = [amount(name) for name in rule['parts']], amount(column)
-                if actual is None or None in values:
+                if currency(index, rule) == finance.CONFLICT:
+                    warn(2)
+                elif actual is None or None in values:
                     warn()
                 elif abs(sum(values) - actual) > rule['tolerance']:
                     warn(1)

@@ -20,12 +20,12 @@ _FORMULA, _VALUE, _CELL, _MERGE = (f'{{{SHEET_MAIN_NS}}}{tag}' for tag in ('f', 
 
 # Recognize complete masks only. In particular, never interpret a condition
 # such as [<100] as a colour, or a quoted percent as a multiplier.
-_CURRENCY = r'[¥￥$€£]|EUR'
-_SYMBOL = r'(?:"[¥￥$€£]"|[¥￥$€£])'
+_CURRENCY = r'[¥￥$€£]|EUR|USD|CNY|RMB'
+_SYMBOL = rf'(?:"(?:{_CURRENCY})"|[¥￥$€£])'
 _PARENS = re.compile(rf'({_SYMBOL})? *\(([^()]+)\) *({_SYMBOL})?')
 _COLOR = re.compile(r'^\[(?:black|blue|cyan|green|magenta|red|white|yellow|color[0-9]{1,2})\]', re.I)
 _DECORATION = re.compile(
-    r'"[^"]*"|[_*][ ()-]|\\[()¥￥$€£ -]|\[\$(?P<currency>[¥￥$€£]|EUR ?)(?:-[0-9A-Fa-f]{1,8})?\]'
+    r'"[^"]*"|[_*][ ()-]|\\[()¥￥$€£ -]|\[\$(?P<currency>[¥￥$€£]|(?:EUR|USD|CNY|RMB) ?)(?:-[0-9A-Fa-f]{1,8})?\]'
 )
 _NUMBER = re.compile(
     r'(?P<prefix>(?:"[\w .¥￥$€£-]{1,24}"|[¥￥$€£]) *)?'

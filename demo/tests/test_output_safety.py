@@ -166,6 +166,72 @@ class OutputSafetyTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(len(list(self.root.iterdir())), 1)
 
+    def test_ai_table_ranges_are_bounded_before_rendering_and_browser_replay(self):
+        from backend.unified import application
+
+        # Fail immediately if a regression tries to enumerate the model's
+        # supplied extent, without relying on a timing threshold.
+        def bounded_range(*args):
+            span = range(*args)
+            self.assertLessEqual(abs(span.stop - span.start), 100)
+            return span
+
+        huge = 10**40
+        styles = [
+            {"target": "range", "startRow": str(huge), "endRow": 1, "startCol": 1, "endCol": -huge,
+             "style": {"color": "#112233", "unknown": "ignored"}},
+            {"target": "range", "row_start": 0, "row_end": huge, "col_start": huge, "col_end": huge,
+             "style": {"color": "#dead00"}},
+            {"target": "range", "row_start": [], "row_end": 1, "col_start": 0, "col_end": 1,
+             "style": {"color": "#dead01"}},
+        ]
+        rows = [["Name", "Code", "Other"], ["A", "1", "X"], ["B", "2", "Y"]]
+        model = json.dumps({"rows": rows, "styles": styles})
+        payload = {"html": "<table><tr><td>Name</td></tr></table>", "command": "Add two rows",
+                   "llm_config": {"provider_type": "local", "provider": "ollama", "llm_model": "offline"}}
+        with patch.object(application, "_call_openai_compatible_chat", return_value=model), \
+                patch.object(application, "range", bounded_range, create=True):
+            data = self.client.post("/table/edit/ai-adjust", json=payload).raise_for_status().json()
+            # Direct grid callers must also be safe without the HTTP sanitizer.
+            raw = application._sanitize_ai_style_updates(styles)
+            grid = application._build_style_grid(rows, raw)
+        self.assertEqual(data["style_updates"], [{
+            "target": "range", "row_start": 2, "row_end": 1, "col_start": 1, "col_end": 0,
+            "style": {"color": "#112233"},
+        }])
+        self.assertEqual(data["table_html"].count("#112233"), 4)
+        self.assertNotIn("#dead", data["html"])
+        self.assertEqual([(r, c) for r, line in enumerate(grid) for c, cell in enumerate(line) if cell],
+                         [(1, 0), (1, 1), (2, 0), (2, 1)])
+
+    def test_table_style_targets_preserve_order_and_skip_bad_indices(self):
+        from backend.unified import application
+
+        rows = [["Name", "Code"], ["10", "North"], ["50%"]]
+        selection = {"cells": [{"row": "1", "col": "1"}, {"row": -1, "col": 0}, {"row": {}, "col": 0}]}
+        selected = application._selection_style_updates_from_payload(selection, {"color": "green"})
+        self.assertEqual(selected, [{"target": "cell", "row": 1, "col": 1, "style": {"color": "green"}}])
+        updates = [
+            {"target": "header", "style": {"color": "gray"}},
+            {"target": "body", "style": {"backgroundColor": "pink"}},
+            {"target": "data", "style": {"textAlign": "right"}},
+            {"target": "numeric", "style": {"fontWeight": "700"}},
+            {"target": "numbers", "style": {"color": "blue"}},
+            {"target": "column", "col": "1", "style": {"color": "orange"}},
+            {"target": "row", "row": "1", "style": {"color": "red"}},
+            {"target": "col", "col": float("inf"), "style": {"color": "invalid"}},
+            {"target": "row", "row": "invalid", "style": {"color": "invalid"}},
+            *selected,
+        ]
+        with patch.object(application, "_is_number_like_text", wraps=application._is_number_like_text) as numeric:
+            grid = application._build_style_grid(rows, updates)
+        self.assertEqual(numeric.call_count, 3)  # one scan for both consecutive numeric updates
+        self.assertEqual([[cell.get("color") for cell in row] for row in grid],
+                         [["gray", "orange"], ["red", "green"], ["blue", "orange"]])
+        self.assertEqual(grid[2][0], {"backgroundColor": "transparent", "textAlign": "right",
+                                     "fontWeight": "700", "color": "blue"})
+        self.assertNotIn("fontWeight", grid[2][1])
+
     def test_template_downloads_encode_filename_and_keep_formulas_only_in_template(self):
         key = self.task({"Name": "=1+1"})
         workbook = Workbook()

@@ -3391,6 +3391,7 @@
                 </div>
                 <div id="duplicateGroupFields" class="hidden">
                   <p data-zh="选择 1 至 8 个公共字段。仅比较所选字段均非空的明细行。不同匹配依据的标记分别保存。">Choose 1 to 8 shared fields. Rows must have a value in every selected field. Each matching rule has its own review markers.</p>
+                  <p data-zh="选择金额字段时，系统也会核对识别到的币种列，并跳过币种为空或冲突的行。分期付款请同时选择期次。">When you select an amount, detected currency columns must also match. Rows with missing or conflicting currencies are skipped. Include the installment number for scheduled payments.</p>
                   <div class="quality-line">
                     <label for="duplicateGroupChoice" data-zh="公共字段">Shared field</label>
                     <select id="duplicateGroupChoice"></select>
@@ -3895,20 +3896,40 @@
 
   
   <script id="result-quality">
+    // Mirror backend/finance.py for full-table and paged checks.
+    const financeLabel = value => String(value ?? "").normalize("NFKC").toLowerCase()
+      .replace(/[\s_./:()*\[\]-]/g, "").replace(/(?:必填|required)$/, "");
+    const fieldKey = value => financeLabel(value).replace(/(?:万元|元|cny|rmb|usd|eur|[¥$€£])$/, "");
+    const amountField = /^(?:金额|价款|总额|价格|单价|总价|价税合计|合计金额|税额|(?:应收|应付|实付|支付|含税|不含税|未税|税前|税后|订单|发票|合同|销售|总|退款|冲销|红冲|分期|付款)金额|(?:total|invoice|tax|gross|net|refund|instal{1,2}ment|payment|contract|taxinclusive|taxexclusive)?amount|amountdue|amount(?:including|excluding)tax|price|unitprice|totalprice|subtotal|balance|cost)$/;
+    const currencyField = name => /^(?:币种|币别|货币|货币代码|结算币种|currency|currencycode|ccy)$/.test(financeLabel(name));
+    const currencyAliases = new Map([["人民币","CNY"],["元","CNY"],["¥","CNY"],["RMB","CNY"],
+      ["美元","USD"],["$","USD"],["欧元","EUR"],["€","EUR"],["£","GBP"]]);
+    function currencyCode(value) {
+      if (value.length > 32) return "!";
+      const code = value.normalize("NFKC").trim().toUpperCase();
+      return currencyAliases.get(code) || code;
+    }
+    const combineUnits = (a, b) => a && b && a !== b ? "!" : a || b;
+
     // Match quality_rules.numeric_parts, including parentheses inside or outside a currency symbol.
     function numericParts(value, money = true, percent = true, display = false) {
       let raw = value.replace(/−/g, "-");
+      let unit = "";
       let negative = raw.startsWith("(") && raw.endsWith(")");
       if (negative) raw = raw.slice(1, -1).trim();
       const rate = percent && raw.endsWith("%");
       if (rate) raw = raw.slice(0, -1).trimEnd();
       else if (money) {
         const prefix = raw.match(/^([+-]?)\s*([¥$€£]|CNY|RMB|USD|EUR|人民币)\s*/i);
-        if (prefix) raw = prefix[1] + raw.slice(prefix[0].length);
+        if (prefix) {
+          unit = currencyCode(prefix[2]);
+          raw = prefix[1] + raw.slice(prefix[0].length);
+        }
         const suffix = raw.match(/(万元|元|[¥$€£]|CNY|RMB|USD|EUR)$/i);
         if (suffix) {
           if (suffix[1] === "万元" && !display) return null;
           if (prefix && !(/^(?:¥|CNY|RMB|人民币)$/i.test(prefix[2]) && suffix[1].endsWith("元"))) return null;
+          unit = unit || currencyCode(suffix[1]);
           raw = raw.slice(0, suffix.index).trimEnd();
         }
         if (!negative && raw.startsWith("(") && raw.endsWith(")")) {
@@ -3917,7 +3938,7 @@
         }
       }
       if (negative && /^[+-]/.test(raw)) return null;
-      return {raw: negative ? "-" + raw : raw, rate};
+      return {raw: negative ? "-" + raw : raw, rate, unit};
     }
 
     // Only declarative rules. No document values, storage or DOM dependencies.
@@ -4117,7 +4138,8 @@
         if (!number || (!number[2] && !number[3]) || Math.abs(Number(number[4] || 0)) > 324) return null;
         const fraction = number[3] || "";
         const digits = BigInt(number[2].replace(/,/g, "") + fraction);
-        return {n: number[1] === "-" ? -digits : digits, scale: fraction.length - Number(number[4] || 0) + (rate ? 2 : 0)};
+        return {n: number[1] === "-" ? -digits : digits, scale: fraction.length - Number(number[4] || 0) + (rate ? 2 : 0),
+          unit: parts.unit};
       }
       function add(a, b, sign = 1n) {
         const scale = Math.max(a.scale, b.scale);
@@ -4144,30 +4166,41 @@
         const label = cell(row, rule.label);
         return label === rule.total ? "total" : label === rule.subtotal ? "subtotal" : "";
       };
-      function accumulate(bucket, raw, sign) {
+      const rowUnit = (read, names) => names.reduce((unit, name) => combineUnits(unit, currencyCode(read(name))), "");
+      function accumulate(bucket, raw, sign, unit) {
         const amount = decimal(raw);
         if (amount) {
           bucket.sum = add(bucket.sum, amount, BigInt(sign));
           bucket.count += sign;
+          if (bucket.units) {
+            const code = combineUnits(unit, amount.unit);
+            if (code) {
+              const count = (bucket.units.get(code) || 0) + sign;
+              if (count) bucket.units.set(code, count);
+              else bucket.units.delete(code);
+            }
+          }
         } else if (raw) bucket.invalid += sign;
       }
 
       // Scan backwards once so every detail knows the next subtotal and total
       // that consume it. Summary rows are never counted as detail rows.
-      function buildTotals(rows, ids, rule) {
+      function buildTotals(rows, group, rule) {
+        const {ids, currencies} = group;
         const buckets = new Map(), links = new Map();
         let total = null, subtotal = null;
         for (let j = ids.length - 1; j >= 0; j--) {
           const i = ids[j], row = rows[i], marker = kind(row, rule);
           if (marker) {
-            const bucket = {index:i, marker, count:0, invalid:0, sum:zero};
+            const bucket = {index:i, marker, count:0, invalid:0, sum:zero, units:rule.money ? new Map() : null};
             buckets.set(i, bucket);
             if (marker === "total") { total = bucket; subtotal = null; }
             else subtotal = bucket;
           } else if (subtotal || total) {
             const targets = [subtotal, total].filter(Boolean);
             links.set(i, targets);
-            for (const bucket of targets) accumulate(bucket, cell(row, rule.column), 1);
+            const unit = rule.money ? rowUnit(name => cell(row, name), currencies) : "";
+            for (const bucket of targets) accumulate(bucket, cell(row, rule.column), 1, unit);
           }
         }
         return {buckets, links};
@@ -4177,6 +4210,10 @@
         if (!input.length) return {issues: () => [], update: i => [i]};
         const rules = validate({version:1, name:"_", rules:input}).rules;
         for (const rule of rules) {
+          if (rule.type === "sum" || rule.type === "subtotal") {
+            rule.money = [rule.column, ...(rule.parts || [])].map(fieldKey)
+              .some(name => amountField.test(name) || /^(?:paid|tax|应收|应付)$/.test(name));
+          }
           if (rule.type === "regex") rule.matches = compilePattern(rule.pattern);
           if (rule.type === "range") {
             rule.minimum = decimal(rule.min);
@@ -4186,6 +4223,7 @@
         }
         const rows = records.slice(), groups = new Map();
         const summaries = rules.filter(rule => rule.type === "subtotal");
+        const usesMoney = rules.some(rule => rule.money);
         rows.forEach((row, i) => {
           if (!groups.has(row.taskId)) groups.set(row.taskId, {ids:[], totals:new Map()});
           groups.get(row.taskId).ids.push(i);
@@ -4205,8 +4243,9 @@
               if (row.vertical) group.fields.set(name, i);
             }
           }
+          group.currencies = Array.from(group.names).filter(currencyField);
           if (!rows[group.ids[0]].vertical) {
-            for (const rule of summaries) group.totals.set(rule, buildTotals(rows, group.ids, rule));
+            for (const rule of summaries) group.totals.set(rule, buildTotals(rows, group, rule));
           }
         }
         for (const group of groups.values()) prepare(group);
@@ -4221,13 +4260,18 @@
           for (const rule of rules) {
             const {column, type} = rule;
             const warn = (zh, en) => found.push({column, code:"business", zh, en});
+            const mixed = () => warn("币种不一致，无法直接合计。请按币种分别核对。", "Currencies differ. Check the totals for each currency separately.");
             if (type === "subtotal") {
               if (row.vertical) continue;
               const bucket = group.totals.get(rule).buckets.get(i);
               if (!bucket) continue;
               const name = rule[bucket.marker];
               const actual = decimal(read(column));
-              if (bucket.invalid || !bucket.count || !actual) {
+              const unit = rule.money ? combineUnits(rowUnit(read, group.currencies), actual?.unit || "") : "";
+              const units = bucket.units;
+              if (units && (units.size > 1 || units.has("!") || unit === "!" || (unit && units.size && !units.has(unit)))) {
+                mixed();
+              } else if (bucket.invalid || !bucket.count || !actual) {
                 warn(name + "无法核对，请检查汇总数值与明细。", "Cannot verify " + name + ". Check the summary and detail values.");
               } else if (exceedsTolerance(actual, bucket.sum, rule.allowed)) {
                 const expected = showAmount(bucket.sum);
@@ -4249,7 +4293,11 @@
                 item.column === column && group.totals.get(item)?.buckets.has(i)))) continue;
               const amounts = parts.map(decimal), actual = decimal(value);
               const formula = rule.parts.join(" + ");
-              if (!actual || amounts.some(amount => !amount)) {
+              const unit = rule.money ? [...amounts, actual].reduce((u, v) => combineUnits(u, v?.unit || ""),
+                rowUnit(read, group.currencies)) : "";
+              if (unit === "!") {
+                mixed();
+              } else if (!actual || amounts.some(amount => !amount)) {
                 warn("请检查合计及各项数值（" + formula + "）。", "Check the total and each component (" + formula + ").");
               } else {
                 const expected = amounts.reduce((a, b) => add(a, b), zero);
@@ -4286,12 +4334,13 @@
               prepare(group);
               return group.ids;
             }
-            for (const rule of rules) if (rule.parts?.includes(nextName) && group.fields.has(rule.column)) {
+            for (const rule of rules) if ((rule.parts?.includes(nextName) || (rule.money && currencyField(nextName))) && group.fields.has(rule.column)) {
               affected.add(group.fields.get(rule.column));
             }
           } else {
             // A field from another document can become applicable after a structural edit.
-            if (rules.some(({column}) => (!group.names.has(column) && Object.hasOwn(next.data, column)) ||
+            if ((usesMoney && Object.keys(next.data).some(name => !group.names.has(name) && currencyField(name))) ||
+                rules.some(({column}) => (!group.names.has(column) && Object.hasOwn(next.data, column)) ||
                 (Object.hasOwn(old.data, column) && !Object.hasOwn(next.data, column) &&
                   !next.schema?.some(field => field.name === column)))) {
               prepare(group);
@@ -4300,14 +4349,15 @@
             for (const rule of summaries) {
               const {buckets, links} = group.totals.get(rule);
               if (kind(old, rule) !== kind(next, rule)) {
-                const rebuilt = buildTotals(rows, group.ids, rule);
+                const rebuilt = buildTotals(rows, group, rule);
                 for (const index of buckets.keys()) affected.add(index);
                 for (const index of rebuilt.buckets.keys()) affected.add(index);
                 group.totals.set(rule, rebuilt);
-              } else if (cell(old, rule.column) !== cell(next, rule.column)) {
+              } else if (cell(old, rule.column) !== cell(next, rule.column) ||
+                  (rule.money && group.currencies.some(name => cell(old, name) !== cell(next, name)))) {
                 for (const bucket of links.get(i) || []) {
-                  accumulate(bucket, cell(old, rule.column), -1);
-                  accumulate(bucket, cell(next, rule.column), 1);
+                  accumulate(bucket, cell(old, rule.column), -1, rowUnit(name => cell(old, name), group.currencies));
+                  accumulate(bucket, cell(next, rule.column), 1, rowUnit(name => cell(next, name), group.currencies));
                   affected.add(bucket.index);
                 }
               }
@@ -4335,17 +4385,14 @@
     // A local, deterministic check. No calls to a model, no writes to source values.
     const resultQuality = (() => {
       const text = value => String(value ?? "").normalize("NFKC").trim();
-      const label = value => text(value).toLowerCase().replace(/[\s_./:()*\[\]-]/g, "")
-        .replace(/(?:必填|required)$/, "").replace(/(?:万元|元|cny|rmb|usd|eur|[¥$€£])$/, "");
       const identity = /^(?:姓名|名称|客户名称|商品名称|产品名称|公司名称|编号|订单号|发票号(?:码)?|合同号|证件号码|身份证号|name|fullname|customername|productname|companyname|id|orderid|orderno|invoice(?:no|number|id)|contractno)$/;
-      const amount = /^(?:金额|价款|总额|价格|单价|总价|价税合计|合计金额|税额|(?:应收|应付|实付|支付|含税|不含税|订单|发票|合同|销售|总)金额|amount|totalamount|amountdue|invoiceamount|price|unitprice|totalprice|subtotal|taxamount|balance|cost)$/;
       const date = /^(?:日期|时间日期|生日|(?:出生|开票|签订|交易|支付|到期|入职|开始|结束|订单|发票|生产|申请|报销|交付|采购|收款)日期|(?:birth|invoice|order|payment|transaction|due|start|end|delivery)?date|dateofbirth|dob)$/;
-      const number = /^(?:数量|件数|人数|个数|总数|数值|数字|年龄|重量|单据数量|比例|税率|百分比|quantity|qty|count|number|age|weight|rate|percentage|units|numericvalue)$/;
+      const number = /^(?:数量|件数|人数|个数|总数|数值|数字|年龄|重量|单据数量|比例|(?:税率|taxrate|rate)%?|百分比|quantity|qty|count|number|age|weight|percentage|units|numericvalue)$/;
       const origin = /^(?:来源文件|原文片段|源文件|sourcefile|sourcefilename|sourceexcerpt)$/;
 
       function rule(name) {
-        const key = label(name);
-        const kind = amount.test(key) ? "amount" : date.test(key) ? "date" : number.test(key) ? "number" : "";
+        const key = fieldKey(name);
+        const kind = amountField.test(key) ? "amount" : date.test(key) ? "date" : number.test(key) ? "number" : "";
         // A rule may ignore units, but duplicate detection must distinguish them.
         return { name, key: text(name).toLowerCase(), kind, skip: origin.test(key),
           required: identity.test(key) || Boolean(kind) || /\*|必填|\brequired\b/i.test(text(name)) };
@@ -4744,6 +4791,7 @@
         "单元格内容超过 Excel 的 32,767 字符上限，请缩短后重试。": "An Excel cell exceeds the 32,767-character limit. Shorten the value and try again.",
         "数据含 Excel 无法保存的字符，请移除非法控制字符后重试。": "A value contains characters Excel cannot store. Remove invalid control characters and try again.",
         "模板中有无法安全延展的公式，请检查公式后重试。": "The template contains a formula that cannot be extended safely. Check the formulas and try again.",
+        "金额币种与 Excel 模板冲突，请改用匹配的币种或普通数字格式。": "The amount currency conflicts with the Excel template. Use a matching currency or a plain number format.",
         "无法安全扩展 Excel 模板，请在合计或备注行上方预留空白明细行。": "The Excel template cannot be expanded safely. Add blank data rows above the totals or notes and try again.",
         "同一占位符收到多个不同值，请改用明细表或逐个文件导出。": "Several records supply different values for the same placeholder. Use a detail table or export each file separately.",
         "同一模板字段有冲突值，请检查重复记录后重试。": "Conflicting values for the same template field. Check duplicate records and try again.",

@@ -1,9 +1,11 @@
 """Source-only Windows release checks. Never import the builder or open dist/."""
 import ast
+import base64
 from email.message import Message
 import importlib.util
 from pathlib import Path
 import re
+import stat
 import sys
 import tempfile
 import unittest
@@ -32,36 +34,52 @@ class WindowsPackConsistencyTests(unittest.TestCase):
         self.assertEqual(len(self.files), len(verify.PRODUCT_FILES))
         self.assertEqual(len(set(verify.LIBRARY_TOOLS)), len(verify.LIBRARY_TOOLS))
         self.assertIn('backend/duplicate_retention.py', self.files)
+        self.assertIn('backend/finance.py', self.files)
         self.assertIn('backend/pdf_tables.py', self.files)
         self.assertIn('backend/pdf_margins.py', self.files)
         self.assertIn('backend/pdf_layout.py', self.files)
         self.assertNotIn('CHANGELOG.md', self.files)
         self.assertEqual({p for p in self.files if '/' not in p}, set(verify.ROOT_FILES))
 
-    def test_browser_and_golden_scripts_stay_out_of_the_application_manifest(self):
-        for leaf in ('browser_smoke.py', 'browser_flow.js', 'browser_revisions.js', 'browser_batch.js',
-                     'browser_fixtures.py', 'browser_quality.js', 'browser_duplicates.js', 'browser_template.js',
-                     'browser_keys.py', 'browser_usability.js', 'browser_keyboard.js',
-                     'browser_ime.js', 'browser_dpi.js',
-                     'test_pdf_captions.py', 'test_pdf_headers.py', 'test_pdf_spans.py',
-                     'test_batch_soak.py', 'test_office_golden.py',
-                     'test_excel_formats.py', 'test_word_notes.py', 'test_business_benchmark.py',
-                     'test_pdf_golden.py', 'test_pdf_margins.py', 'test_pdf_columns.py'):
-            with self.subTest(script=leaf):
+    def test_local_scripts_stay_out_of_the_application_manifest(self):
+        # Source tests track the entire tree. The verifier itself also runs on
+        # a checkout containing only the product files and Windows build inputs.
+        scripts = {path.relative_to(verify.SOURCE).as_posix()
+                   for folder in ('tests', 'tools') for path in (verify.SOURCE / folder).rglob('*')
+                   if path.suffix.casefold() in {'.py', '.js', '.cjs', '.mjs'} and path.is_file()}
+        self.assertTrue({'tests/browser_smoke.py', 'tests/local_http_smoke.cjs', 'tests/test_pack_consistency.py',
+                         'tests/isolated_runtime.py', 'tools/benchmark_core.py'} <= scripts)
+        for script in sorted(scripts):
+            leaf = Path(script).name
+            with self.subTest(script=script):
+                archive = self.archive_metadata(script)
+                with self.assertRaisesRegex(verify.Invalid, '违禁目录'):
+                    verify.inspect(verify.archive_entries(archive), self.files)
+                archive.read.assert_not_called()
+                if leaf == '__init__.py':  # shared with real product packages
+                    continue
                 for path in (leaf, 'backend/' + leaf.upper()):
                     with patch.object(verify, 'PRODUCT_FILES', (*verify.PRODUCT_FILES, path)):
                         with self.assertRaisesRegex(verify.Invalid, '本地测试脚本'):
                             verify.read_product()
-                archive = self.archive_metadata('tests/' + leaf)
-                with self.assertRaisesRegex(verify.Invalid, '违禁目录'):
-                    verify.inspect(verify.archive_entries(archive), self.files)
-                archive.read.assert_not_called()
                 # A wheel may legitimately contain a module with the same basename.
                 verify.check_path(verify.SITE + 'example/' + leaf)
 
+    def test_read_product_needs_no_tests_or_tools_directories(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(verify, 'SOURCE', Path(tmp)):
+            for name, data in self.files.items():
+                path = verify.SOURCE / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            self.assertEqual(verify.read_product(), self.files)
+            extra = 'backend/missing_from_manifest.py'
+            (verify.SOURCE / extra).write_bytes(b'')
+            with self.assertRaisesRegex(verify.Invalid, re.escape(extra)):
+                verify.read_product()
+
     def test_manifest_rejects_omissions_and_duplicate_paths(self):
         files = verify.PRODUCT_FILES
-        for omitted in (name for name in files if name.endswith('.py')):
+        for omitted in files:
             bad = tuple(name for name in files if name != omitted)
             with self.subTest(omitted=omitted), patch.object(verify, 'PRODUCT_FILES', bad):
                 with self.assertRaisesRegex(verify.Invalid, re.escape(omitted)):
@@ -70,6 +88,8 @@ class WindowsPackConsistencyTests(unittest.TestCase):
             with self.subTest(path=duplicate), patch.object(verify, 'PRODUCT_FILES', files + (duplicate,)):
                 with self.assertRaises(verify.Invalid):
                     verify.read_product()
+        with self.assertRaisesRegex(verify.Invalid, 'README'):
+            verify.product_checks({**self.files, 'README.md': b''})
 
     def test_public_configuration_is_blank_unique_and_complete(self):
         raw = self.files['.env.example'].replace(b'\r\n', b'\n')
@@ -141,12 +161,29 @@ class WindowsPackConsistencyTests(unittest.TestCase):
         for name, source in self.files.items():
             if not name.endswith('.py'):
                 continue
+            package = '.'.join(Path(name).parts[:-1])
             for node in ast.walk(ast.parse(source, filename=name, feature_version=target)):
                 if isinstance(node, ast.Import):
-                    imported.update(alias.name.split('.')[0] for alias in node.names)
-                elif isinstance(node, ast.ImportFrom) and not node.level:
-                    imported.add(node.module.split('.')[0])
-        external = imported - local - sys.stdlib_module_names
+                    modules = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    module = importlib.util.resolve_name('.' * node.level + (node.module or ''), package)
+                    # backend/__init__.py declares no re-exports. Check the
+                    # individual submodules, including lazy and relative imports.
+                    if module == 'backend' or not node.module:
+                        modules = [module + '.' + alias.name for alias in node.names]
+                    else:
+                        modules = [module]
+                else:
+                    continue
+                for module in modules:
+                    first = module.partition('.')[0]
+                    if first in local:
+                        path = module.replace('.', '/')
+                        self.assertTrue(path + '.py' in self.files or path + '/__init__.py' in self.files,
+                                        f'{name}:{node.lineno} imports missing module {module}')
+                    else:
+                        imported.add(first)
+        external = imported - sys.stdlib_module_names
         packages = {verify.canonicalize_name(aliases.get(name, name)) for name in external}
         self.assertEqual(packages - pins.keys(), set())
 
@@ -184,6 +221,17 @@ class WindowsPackConsistencyTests(unittest.TestCase):
             metadata[name].replace_header('Version', original)
         with self.assertRaisesRegex(verify.Invalid, '锁定清单'):
             check(lock + '\nextra==1.0 --hash=sha256:' + '0' * 64)
+        for field, value in (('Name', 'alias'), ('Version', '1.0'), ('Requires-Python', '>=3.10'),
+                             ('Requires-Dist', 'uvicorn @ file:///local/uvicorn.whl')):
+            extra = Message()
+            for key, previous in metadata['httptools'].items():
+                extra[key] = previous
+            extra[field] = value
+            with self.subTest(field=field), patch.dict(metadata, httptools=extra), self.assertRaises(verify.Invalid):
+                check()
+        wheels['httptools'].replace_header('Tag', 'bad')
+        with self.assertRaisesRegex(verify.Invalid, '标签'):
+            check()
         wheels['httptools'].replace_header('Tag', 'cp312-cp312-manylinux_2_17_x86_64')
         with self.assertRaisesRegex(verify.Invalid, '标签'):
             check()
@@ -191,6 +239,25 @@ class WindowsPackConsistencyTests(unittest.TestCase):
         metadata['uvicorn'].replace_header('Requires-Python', '>=3.13')
         with self.assertRaisesRegex(verify.Invalid, '不支持 CPython'):
             check()
+
+    def test_wheel_record_checks_sizes_hashes_and_own_registration(self):
+        directory = verify.SITE + 'demo-1.dist-info'
+        content = '金额'.encode()
+        sha = base64.urlsafe_b64encode(bytes.fromhex(verify.digest(content))).decode().rstrip('=')
+        entry = f'demo.py,sha256={sha},{len(content)}\n'
+        own = 'demo-1.dist-info/RECORD,,\n'
+
+        def check(record):
+            payload = record.encode()
+            files = {verify.SITE + 'demo.py': content, directory + '/RECORD': payload}
+            verify.check_records({directory: payload}, {path: verify.digest(data) for path, data in files.items()},
+                                 sizes={path: len(data) for path, data in files.items()})
+
+        check(entry + own)
+        for invalid in ('"unfinished', entry + entry + own, entry, entry + own + own, entry.replace(sha, '') + own,
+                        entry.replace(',6', ',2') + own, entry.replace(',6', ',-6') + own):
+            with self.subTest(record=invalid), self.assertRaises(verify.Invalid):
+                check(invalid)
 
     def test_original_runtime_pins_and_private_data_exclusions(self):
         pins = verify.original_runtime()
@@ -225,6 +292,19 @@ class WindowsPackConsistencyTests(unittest.TestCase):
         with self.assertRaisesRegex(verify.Invalid, '额外文件'):
             verify.inspect([(relative, directory, read)], self.files)
         archive.read.assert_not_called()
+
+    def test_directory_rejects_a_junction_before_descending(self):
+        root, junction = Mock(), Mock()
+        root.name = verify.TITLE
+        root.is_dir.return_value = True
+        root.lstat.return_value = Mock(st_mode=stat.S_IFDIR, st_file_attributes=0)
+        root.iterdir.return_value = [junction]
+        junction.lstat.return_value = Mock(st_mode=stat.S_IFDIR,
+                                           st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        with self.assertRaisesRegex(verify.Invalid, '链接'):
+            list(verify.directory_entries(root))
+        junction.iterdir.assert_not_called()
+        junction.read_bytes.assert_not_called()
 
     @staticmethod
     def archive_metadata(*paths):
@@ -264,15 +344,45 @@ class WindowsPackConsistencyTests(unittest.TestCase):
         with self.assertRaisesRegex(verify.Invalid, '大小写冲突'):
             verify.inspect(entries, self.files)
 
+    def test_file_and_implicit_directory_collisions_in_both_orders(self):
+        for first, second in (('pkg', 'PKG/a.py'), ('pkg/a.py', 'pkg'), ('pkg/a.py', 'PKG/b.py')):
+            entries = [(verify.SITE + first, False, lambda: b'example'),
+                       (verify.SITE + second, False, lambda: self.fail('second entry read'))]
+            with self.subTest(first=first, second=second), self.assertRaisesRegex(verify.Invalid, '冲突'):
+                verify.inspect(entries, self.files)
+
+    def test_zip_and_nested_stdlib_reject_invalid_entry_attributes_before_read(self):
+        for suffix, attribute, value in (
+                ('file.py', 'flag_bits', 1), ('file.py', 'external_attr', stat.S_IFLNK << 16),
+                ('file.py', 'external_attr', stat.S_IFDIR << 16), ('file.py', 'external_attr', 0x10),
+                ('folder/', 'external_attr', stat.FILE_ATTRIBUTE_REPARSE_POINT),
+                ('folder/', 'external_attr', stat.S_IFREG << 16), ('folder/', 'file_size', 1)):
+            with self.subTest(suffix=suffix, attribute=attribute, value=value):
+                archive = self.archive_metadata(verify.SITE + suffix)
+                setattr(archive.infolist.return_value[-1], attribute, value)
+                with self.assertRaises(verify.Invalid):
+                    list(verify.archive_entries(archive))
+                archive.read.assert_not_called()
+                with patch.object(verify.zipfile, 'ZipFile') as opened:
+                    inner = opened.return_value.__enter__.return_value
+                    entry = ZipInfo(suffix)
+                    setattr(entry, attribute, value)
+                    inner.infolist.return_value = [entry]
+                    with self.assertRaisesRegex(verify.Invalid, 'ZIP'):
+                        verify.check_stdlib(b'')
+                    inner.testzip.assert_not_called()
+
     def test_standard_library_checks_original_names_and_exact_import_paths(self):
         required = ['encodings/__init__.py', 'asyncio/__init__.py', 'sqlite3/__init__.py', 'json/__init__.py']
         with patch.object(verify.zipfile, 'ZipFile') as opened:
             archive = opened.return_value.__enter__.return_value
             archive.testzip.return_value = None
-            archive.infolist.return_value = [ZipInfo(name) for name in required]
+            # Explicit directories may appear after their contents.
+            archive.infolist.return_value = [ZipInfo(name) for name in required + ['encodings/']]
             verify.check_stdlib(b'')
             for names in (required + ['JSON/__init__.py'], required + ['中文\x00.py'],
-                          required + ['nested//'], required[1:] + ['ENCODINGS/__init__.py']):
+                          required + [''], required + ['nested//'], required[1:] + ['ENCODINGS/__init__.py'],
+                          required[1:] + ['encodings/__init__.py/'], required + ['JSON']):
                 with self.subTest(last=names[-1]), self.assertRaises(verify.Invalid):
                     archive.infolist.return_value = [ZipInfo(name) for name in names]
                     verify.check_stdlib(b'')
@@ -280,13 +390,18 @@ class WindowsPackConsistencyTests(unittest.TestCase):
 
     def test_runtime_pins_reject_duplicates_missing_names_and_bad_hashes(self):
         pins = (PACK / 'runtime-win312.sha256').read_text(encoding='ascii')
-        for name in ('python.exe', '_asyncio.pyd', '_overlapped.pyd', '_queue.pyd'):
+        self.assertEqual(set(verify.REQUIRED_RUNTIME), set(verify.ORIGINAL_RUNTIME) | {'python312.zip', 'python312._pth'})
+        for name in verify.ORIGINAL_RUNTIME:
             line = next(line for line in pins.splitlines() if line.endswith('  ' + name))
             for bad in ('', line[1:], line + '\n' + line.replace(name, name.upper())):
                 changed = pins.replace(line + '\n', bad + '\n' if bad else '')
                 with self.subTest(name=name, line=bad), patch.object(Path, 'read_text', return_value=changed):
                     with self.assertRaises(verify.Invalid):
                         verify.original_runtime()
+        for extra in ('python312.zip', 'python312._pth', 'other.dll'):
+            with self.subTest(extra=extra), patch.object(Path, 'read_text', return_value=pins + '0' * 64 + '  ' + extra):
+                with self.assertRaises(verify.Invalid):
+                    verify.original_runtime()
 
     def test_docs_agree_with_source_and_windows_entry_points(self):
         readme = self.files['README.md']

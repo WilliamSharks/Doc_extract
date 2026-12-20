@@ -114,6 +114,23 @@ class QualityRuleTests(unittest.TestCase):
         self.assertIn('Cannot verify', flagged[5][0]['en'])
         self.assertNotIn('secret', str(flagged))
 
+    def test_explicit_currency_conflicts_do_not_validate_as_equal_sums(self):
+        check = compile_rules([dict(type='sum', column='Gross Amount', parts=['Net Amount', 'Tax Amount'])])
+        row = {'Net Amount': '$100', 'Tax Amount': '13 USD', 'Gross Amount': '113', '币种': 'USD'}
+        self.assertEqual(check.row(row), [])
+        for edit in ({'Tax Amount': '13 EUR'}, {'币种': 'CNY'}, {'Gross Amount': '€113'}):
+            issue, = check.row({**row, **edit})
+            self.assertIn('币种不一致', issue['zh'])
+            self.assertIn('Currencies differ', issue['en'])
+        check = compile_rules([dict(type='subtotal', label='Line', column='分期金额', total='All')])
+        for label, currency, amount, mixed in [('1', 'CNY', '100.10', False), ('2', 'EUR', '(20.10)', False),
+                                               ('All', 'CNY', '80', True), ('3', 'USD', '-20', False),
+                                               ('All', 'USD', '($20)', False)]:
+            issues = check.row({'Line':label, 'Currency':currency, '分期金额':amount})
+            self.assertEqual(bool(issues), mixed)
+            if mixed:
+                self.assertIn('币种不一致', issues[0]['zh'])
+
     def test_exact_money_and_inclusive_bounds(self):
         check = compile_rules([dict(type='sum', column='z', parts=['x', 'y'])])
         with localcontext() as context:
