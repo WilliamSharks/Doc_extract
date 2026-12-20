@@ -37,6 +37,9 @@ batch_duplicates duplicate_review duplicate_retention quality_index editor_html
 embedded/__init__ embedded/docx_backend embedded/excel_backend embedded/pdf_backend
 learning/__init__ learning/router learning/service unified/__init__ unified/application'''.split()
 PRODUCT_FILES = (*ROOT_FILES, *(f'backend/{m}.py' for m in MODULES), 'learning_data/README.txt')
+# Guard against flattening these local checks into the application manifest.
+# Dependencies and the embedded standard library have their own file checks.
+LOCAL_TEST_SCRIPTS = {'browser_smoke.py', 'browser_flow.js', 'test_office_golden.py', 'test_pdf_golden.py'}
 # Public, blank deployment settings only. Compatibility aliases and parser tuning
 # knobs are not template entries. Some have different semantics when set to "".
 PUBLIC_SETTINGS = frozenset('''
@@ -190,6 +193,8 @@ def product_checks(files):
 def read_product():
     # Discover omissions, never use discovered files as the release allowlist.
     need(len({name.casefold() for name in PRODUCT_FILES}) == len(PRODUCT_FILES), '产品清单含重复路径')
+    need(not LOCAL_TEST_SCRIPTS.intersection(PurePosixPath(name).name.casefold() for name in PRODUCT_FILES),
+         '产品清单含本地测试脚本')
     modules = {path.relative_to(SOURCE).as_posix() for path in (SOURCE/'backend').rglob('*.py')}
     modules.update(path.name for path in SOURCE.glob('*.py'))
     mismatch = modules ^ {name for name in PRODUCT_FILES if name.endswith('.py')}

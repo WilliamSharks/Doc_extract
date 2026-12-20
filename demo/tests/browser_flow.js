@@ -1,0 +1,126 @@
+// Installed in the isolated copy before the application registers any listeners.
+(() => {
+  const root = document.documentElement;
+  const key = "smoke.reload";
+  const $ = selector => document.querySelector(selector);
+  const visible = node => node && node.getClientRects().length && getComputedStyle(node).visibility === "visible";
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  function fail(reason) {
+    if (!root.dataset.failure) root.dataset.failure = reason;
+    root.dataset.smoke = "failed";
+    sessionStorage.setItem(key, "failed");
+  }
+  addEventListener("error", () => fail("pageerror"), true);
+  addEventListener("unhandledrejection", () => fail("rejection"));
+  addEventListener("securitypolicyviolation", () => fail("policy"));
+  for (const method of ["error", "warn", "log", "info", "debug"]) {
+    const original = console[method];
+    console[method] = (...args) => { fail(method); original.apply(console, args); };
+  }
+  window.alert = () => fail("alert");
+  window.confirm = () => { fail("confirm"); return false; };
+
+  function check(ok, reason) {
+    if (!ok || root.dataset.failure) throw new Error(reason);
+  }
+  async function until(label, predicate) {
+    root.dataset.step = label;
+    const start = performance.now();
+    while (!predicate()) {
+      check(performance.now() - start < 9000, label);
+      await sleep(50);
+    }
+  }
+  function click(selector) {
+    const node = $(selector);
+    check(visible(node) && !node.disabled, "click-" + node?.id);
+    node.scrollIntoView({block:"center", behavior:"instant"});
+    const rect = node.getBoundingClientRect();
+    check(node.contains(document.elementFromPoint(rect.x + rect.width/2, rect.y + rect.height/2)), "covered-" + node.id);
+    node.focus();
+    node.click();
+  }
+  function select(selector, value) {
+    const node = $(selector);
+    check(visible(node) && !node.disabled, "select");
+    node.focus();
+    node.value = value;
+    check(node.value === value, "option");
+    node.dispatchEvent(new Event("input", {bubbles:true}));
+    node.dispatchEvent(new Event("change", {bubbles:true}));
+  }
+  function language(value, title, start) {
+    select("#languageSelect", value);
+    check(root.lang === (value === "zh" ? "zh-CN" : "en") && document.title === title &&
+      $("#startBtn").textContent.trim() === start && $("#llmGatewayLanguageSelect").value === value, "language");
+  }
+  function firstRow() {
+    return [...document.querySelectorAll("#resultPageGrid [role=row]:nth-child(2) [role=cell]")].map(e => e.textContent);
+  }
+  async function firstPage(version) {
+    await until("preview-" + version, () => visible($("#resultPageGrid")) && firstRow()[0] === "R000");
+    check($("#resultPageVersion").textContent === "Saved version " + version &&
+      $("#resultPageRange").textContent === "Rows 1–10 / 305 · 31 pages" &&
+      $("#resultPageGrid").querySelectorAll("[role=row]").length === 11, "page-info");
+  }
+  async function secondPage(value) {
+    click("#resultPageNext");
+    await until("page-two", () => firstRow()[0] === "R010" && !$("#resultPagePrev").disabled);
+    check(firstRow()[1] === value && $("#resultPageJump").value === "2", "second-row");
+  }
+  async function run() {
+    await until("session", () => $("#a23AccessToken:disabled") && $("#llmGatewayStatus.ok") &&
+      visible($("#languageSelect")) && !document.body.classList.contains("llm-gateway-active"));
+    if (sessionStorage.getItem(key)) {
+      check(sessionStorage.getItem(key) === "1" && performance.getEntriesByType("navigation")[0].type === "reload", "reload");
+      await firstPage(1);
+      await secondPage("=1+2");
+      document.addEventListener("click", e => {
+        const a = e.target.closest("a[download]");
+        if (a && a.href.startsWith("blob:" + location.origin + "/") && a.download.endsWith(".xlsx"))
+          root.dataset.download = "yes";
+      }, true);
+      click("#resultPageExport");
+      await until("download", () => root.dataset.download === "yes");
+      // Hold virtual time until Chromium has committed the file on disk.
+      check((await fetch("/_smoke/download", {cache:"no-store"})).ok, "download");
+      await sleep(100);
+      check(!root.dataset.failure, "download");
+      root.dataset.smoke = "ready";
+      return;
+    }
+    language("zh", "文档智能提取", "开始提取");
+    const bytes = Uint8Array.from(atob("__FIXTURE__"), ch => ch.charCodeAt(0));
+    const files = new DataTransfer();
+    files.items.add(new File([bytes], "核对表 #1.xlsx", {type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}));
+    const input = $("#sourceInputPro");
+    input.files = files.files;
+    input.dispatchEvent(new Event("change", {bubbles:true}));
+    click("#sourceFileListPro [data-load-sheets]");
+    const selector = "#sourceFileListPro [data-source-sheet]";
+    await until("sheets", () => visible($(selector)));
+    check($(selector).value === "" && $(selector).options[1].text === "Ledger (极隐藏)", "hidden-zh");
+    select(selector, "0");
+    language("en", "Smart Document Extraction", "Start extraction");
+    check($(selector).value === "0" && $(selector).selectedOptions[0].text === "Ledger (very hidden)", "hidden-en");
+    click("#startBtn");
+    await firstPage(0);
+    await secondPage("10");
+    click("#resultPageEdit");
+    const cell = $('[data-page-cell="10:Amount"]');
+    check(visible(cell) && cell.isContentEditable, "editable");
+    cell.focus();
+    getSelection().selectAllChildren(cell);
+    check(document.execCommand("insertText", false, "=1+2") && document.activeElement === cell &&
+      cell.textContent === "=1+2" && cell.dataset.edited === "1", "input-focus");
+    click("#resultPagePrev");
+    await firstPage(0);
+    await secondPage("=1+2");
+    click("#resultPageSave");
+    await until("save", () => $("#resultPageVersion").textContent === "Saved version 1" && $("#resultPageSave").disabled);
+    check(sessionStorage.getItem("a23.batch.resume.v1") && !root.dataset.failure, "resume-record");
+    sessionStorage.setItem(key, "1");
+    location.reload();
+  }
+  addEventListener("load", () => run().catch(error => fail(error.message)));
+})();

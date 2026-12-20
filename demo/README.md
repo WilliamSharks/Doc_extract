@@ -312,6 +312,8 @@ With Node.js installed, the suite also starts a temporary HTTP server on a rando
 
 The second command reruns just the generated-document acceptance test included in discovery. It starts a real loopback server, replaces the model transport with fixed responses and generates its own XLSX, DOCX and PDF files. It checks mixed uploads and retry, budget enforcement, paged review, conflict resolution, rollback, duplicate decisions and downloads, both template formats, cleanup and SQLite maintenance in a disposable workspace.
 
-On Windows with an existing Edge or Chrome installation, run `python -B -W default tests/browser_smoke.py` from `demo/` for an optional headless page-load check. It uses a temporary browser profile and a local test server. It checks page initialization, the local session and model settings without making a model request. It runs separately from test discovery.
+Discovery also includes five golden tests. Generated documents have explicit expected values for nested Word tables with merges and revisions, Excel sheets with hidden tabs, grouped headers and missing formula caches, and PDF tables with reordered columns across pages. They also check source locations and the page numbers in OCR and blank-page notices.
+
+On Windows, run `python -B -W default tests/browser_smoke.py` from `demo/` separately. It uses an installed Edge or Chrome, a disposable profile and a loopback server. The test switches languages, uploads a generated workbook through the page, selects a very hidden sheet, edits across pages, saves and reloads. It opens the downloaded XLSX to verify all 305 row IDs and confirm that a formula-like edit remains plain text. No browser automation package or live model is needed. The test supplies the file through the DOM and skips the native file picker.
 
 See `ARCHITECTURE.md` and `OPTIMIZATION_NOTES.md` beside `main.py` for implementation details, performance measurements, and compatibility information.

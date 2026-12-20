@@ -35,6 +35,20 @@ class WindowsPackConsistencyTests(unittest.TestCase):
         self.assertNotIn('CHANGELOG.md', self.files)
         self.assertEqual({p for p in self.files if '/' not in p}, set(verify.ROOT_FILES))
 
+    def test_browser_and_golden_scripts_stay_out_of_the_application_manifest(self):
+        for leaf in ('browser_smoke.py', 'browser_flow.js', 'test_office_golden.py', 'test_pdf_golden.py'):
+            with self.subTest(script=leaf):
+                for path in (leaf, 'backend/' + leaf.upper()):
+                    with patch.object(verify, 'PRODUCT_FILES', (*verify.PRODUCT_FILES, path)):
+                        with self.assertRaisesRegex(verify.Invalid, '本地测试脚本'):
+                            verify.read_product()
+                archive = self.archive_metadata('tests/' + leaf)
+                with self.assertRaisesRegex(verify.Invalid, '违禁目录'):
+                    verify.inspect(verify.archive_entries(archive), self.files)
+                archive.read.assert_not_called()
+                # A wheel may legitimately contain a module with the same basename.
+                verify.check_path(verify.SITE + 'example/' + leaf)
+
     def test_manifest_rejects_omissions_and_duplicate_paths(self):
         files = verify.PRODUCT_FILES
         for omitted in (name for name in files if name.endswith('.py')):

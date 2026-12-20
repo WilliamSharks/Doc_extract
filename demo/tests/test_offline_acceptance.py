@@ -40,7 +40,7 @@ def office_bytes(document):
             document.close()
 
 
-def source_xlsx():
+def source_xlsx(*, hide_details=False):
     book = Workbook()
     sheet = book.active
     sheet.append(["ID", "Amount", "Checks"])
@@ -50,7 +50,12 @@ def source_xlsx():
     for index in range(305):
         sheet.append([f"R{index:03}", "invalid" if index in (9, 239, 304) else index, index, bool(index)])
     private = book.create_sheet("Internal")
-    private.sheet_state = "veryHidden"
+    if hide_details:
+        sheet.title = "Ledger"
+        sheet.sheet_state = "veryHidden"
+        book.active = private
+    else:
+        private.sheet_state = "veryHidden"
     private.append(["ID", "Amount"])
     private.append(["PrivateRow", 333])
     return office_bytes(book)
