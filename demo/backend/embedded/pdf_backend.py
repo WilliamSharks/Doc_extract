@@ -29,6 +29,7 @@ del _shared_name
 from fastapi import UploadFile as pdf_UploadFile, File as pdf_File, Form as pdf_Form, Depends as pdf_Depends, HTTPException as pdf_HTTPException, BackgroundTasks as pdf_BackgroundTasks
 from backend.api_security import create_app, validate_save
 from backend import file_storage as storage
+from backend.layout import notice
 from backend.parser import DocumentReadError
 from backend.llm_gateway import build_openai_client, public_task_result, redact_model_text, task_result_json, task_status_response
 from backend.model_endpoint import ModelRequestError, model_request_errors
@@ -73,27 +74,33 @@ def pdf_test_file_path(filename: str) -> str:
 pdf_READ_ERROR = 'Could not read the PDF. Check that it is valid and not password-protected, then upload it again.'
 
 
-def pdf__page_text(page) -> str:
+def pdf__page_text(page, *, failures=None) -> str:
     """Retry without the layout heuristic when it fails or returns only spacing."""
+    errors = 0
     for options in ({'layout': True}, {}):
         try:
             text = page.extract_text(**options) or ''
         except Exception:
+            errors += 1
             continue
         if text.strip():
             return text
+    if failures is not None and errors == 2:
+        failures.append('text')
     return ''
 
 
-def pdf__page_content(page, page_idx: int, total_pages: int) -> str:
+def pdf__page_content(page, page_idx: int, total_pages: int, *, failures=None) -> str:
     """Share readable content and original page numbers across both model passes."""
     parts = []
-    text = pdf__page_text(page).strip()
+    text = pdf__page_text(page, failures=failures).strip()
     if text:
         parts.extend(['【文本】', text])
     try:
         tables = page.extract_tables() or []
     except Exception:
+        if failures is not None:
+            failures.append('tables')
         pdf_logger.debug('PDF table extraction failed on page %s.', page_idx)
         tables = []
     for table_idx, table in enumerate(tables, start=1):
@@ -111,6 +118,16 @@ def pdf__page_content(page, page_idx: int, total_pages: int) -> str:
     return '\n'.join([f'[--- 第 {page_idx} 页 / 共 {total_pages} 页 ---]', *parts])
 
 
+def _missing_page_reason(page, failures):
+    # An image is evidence for possible scans, never proof of a missing OCR layer.
+    try:
+        if page.images:
+            return 'pdf_ocr'
+    except Exception:
+        return 'pdf_unreadable'
+    return 'pdf_unreadable' if failures else 'pdf_empty'
+
+
 def pdf__read_file_for_langchain(file_path: str) -> str:
     """Read document content without sending empty pages or extraction errors."""
     if pdf_os.path.splitext(str(file_path))[1].lower() != '.pdf':
@@ -118,19 +135,35 @@ def pdf__read_file_for_langchain(file_path: str) -> str:
     import pdfplumber
     chunks = []
     total_chars = 0
+    missing = {}
+    truncated = False
     try:
         with pdfplumber.open(file_path) as pdf:
             total_pages = len(pdf.pages)
             for page_idx, page in enumerate(pdf.pages, start=1):
-                if total_chars >= 100000:
+                failures = []
+                try:
+                    content = pdf__page_content(page, page_idx, total_pages, failures=failures)
+                    if not content:
+                        code = _missing_page_reason(page, failures)
+                        group = missing.setdefault(code, dict(count=0, pages=[]))
+                        group['count'] += 1
+                        if len(group['pages']) < 60:
+                            group['pages'].append(page_idx)
+                finally:
+                    # pdfplumber retains objects for every page until close.
+                    page.close()
+                if total_chars >= 100000 and not truncated:
                     chunks.append(f'[... 内容已截断，共 {total_pages} 页，已读取 {page_idx - 1} 页 ...]')
-                    break
-                content = pdf__page_content(page, page_idx, total_pages)
-                if content:
+                    notice('pdf_limit', first=page_idx, total=total_pages)
+                    truncated = True
+                if content and not truncated:
                     chunks.append(content)
                     total_chars += len(content)
     except Exception as exc:
         raise DocumentReadError(pdf_READ_ERROR) from exc
+    for code, group in missing.items():
+        notice(code, total=total_pages, **group)
     if not chunks:
         raise DocumentReadError('No readable text or tables found in the PDF. Run OCR on scanned pages and upload it again.')
     instruction = '【PDF解析说明】以下内容来自 pdfplumber 提取，[结构化表格]区域为精确行列数据，请以表格区域为准，忽略普通文本因排版错乱产生的重复数据。'
@@ -919,7 +952,7 @@ pdf_collect_placeholders_from_workbook = excel_collect_placeholders_from_workboo
 def pdf_replace_placeholders_in_workbook(wb, flat_data: dict, engine_name: str, target_sheet_name: str='') -> pdf_Dict[str, pdf_Any]:
     replaced = 0
     pattern = pdf_re.compile('\\{([^{}]+)\\}')
-    sheet_names = [target_sheet_name] if target_sheet_name and target_sheet_name in wb.sheetnames else wb.sheetnames[:1]
+    sheet_names = [_excel_shared._template_worksheet(wb, target_sheet_name).title]
     placeholder_names: pdf_List[str] = []
     cell_hits: pdf_List[pdf_Tuple[pdf_Any, str]] = []
     for sheet_name in sheet_names:
@@ -1035,7 +1068,7 @@ def pdf_autofill_excel_flex(template_path: str, output_path: str, payload: dict,
     wb = pdf_openpyxl.load_workbook(template_path)
     try:
         diagnostics: pdf_Dict[str, pdf_Any] = {'mode': payload.get('mode'), 'placeholder_hits': 0, 'header_hits': 0, 'template_headers': [], 'template_header_row_index': None, 'placeholder_names': [], 'placeholder_map': {}, 'header_mapping': {}, 'row_matches': [], 'preprocess': {}}
-        target_sheet_name = wb.sheetnames[0] if wb.sheetnames else ''
+        target_sheet_name = _excel_shared._template_worksheet(wb, '').title
         diagnostics['target_sheet_name'] = target_sheet_name
         if payload.get('mode') == 'rows':
             template_info = pdf_extract_template_headers_from_workbook(template_path)

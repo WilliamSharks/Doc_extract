@@ -7,9 +7,10 @@ from backend.llm_gateway import resolve_backend_engine as _a23_resolve_backend_e
 from fastapi import UploadFile as excel_UploadFile, File as excel_File, Form as excel_Form, Depends as excel_Depends, HTTPException as excel_HTTPException, BackgroundTasks as excel_BackgroundTasks
 from backend.api_security import checked_task_ids, create_app, validate_save
 from backend import file_storage as storage
+from backend import excel_layout
 from backend.template_matching import apply_mapping, align_rows, detail_rows, is_blank, mapping_preview, match_headers, restore_measures
 from backend.parser import (
-    DocumentReadError, TEXT_EXTENSIONS, office_source, read_docx_file, read_text_file, require_document_text, word_row_values,
+    DocumentReadError, TEXT_EXTENSIONS, WordLayout, office_source, read_docx_file, read_text_file, require_document_text,
 )
 from backend.llm_gateway import public_task_result, redact_model_text, task_result_json, task_status_response
 from backend.model_endpoint import MODEL_MAX_RETRIES, model_http_client, ModelRequestError, model_request_errors, model_request_timeout, validate_base_url
@@ -51,10 +52,10 @@ def excel__read_file_for_langchain(file_path: str) -> str:
     try:
         if ext == '.xlsx':
             with office_source(file_path) as stream, closing(excel_openpyxl.load_workbook(
-                    stream, data_only=True, read_only=True)) as wb:
+                    stream, data_only=True, read_only=True, keep_links=False)) as wb:
                 chunks = []
-                for sheet_name in wb.sheetnames[:3]:
-                    ws = wb[sheet_name]
+                for ws in excel_layout.selected_sheets(wb)[:3]:
+                    excel_layout.inspect_sheet(ws, include_merges=False)
                     rows = []
                     for idx, row in enumerate(ws.iter_rows(values_only=True)):
                         if idx >= 80:
@@ -63,7 +64,7 @@ def excel__read_file_for_langchain(file_path: str) -> str:
                         if vals:
                             rows.append(' | '.join(vals))
                     if rows:
-                        chunks.append(f'[Sheet] {sheet_name}')
+                        chunks.append(f'[Sheet] {ws.title}')
                         chunks.extend(rows)
                 return require_document_text('\n'.join(chunks))
     except DocumentReadError:
@@ -213,15 +214,17 @@ def excel__build_xlsx_trace_source(file_path: str, source_filename: str) -> exce
     This version stores every candidate cell with its row context, so selector
     resolution can score value + row context instead of returning the first match.
     """
-    wb = excel_openpyxl.load_workbook(file_path, data_only=True, read_only=False)
     cell_index: excel_Dict[str, excel_Any] = {'__cells__': []}
     parts: excel_List[str] = [f'<div class="trace-source-document trace-source-xlsx" data-source-file="{excel__trace_escape(source_filename)}">', f'<div class="trace-source-title">{excel__trace_escape(source_filename)}</div>']
-    try:
-        for ws_idx, ws in enumerate(wb.worksheets[:excel__trace_effective_limit(len(wb.worksheets), excel_TRACE_XLSX_MAX_SHEETS)]):
+    # Avoid materializing merged cells on sheets that were excluded from extraction.
+    with office_source(file_path) as stream, closing(excel_openpyxl.load_workbook(
+            stream, data_only=True, read_only=True, keep_links=False)) as wb:
+        sheets = excel_layout.selected_sheets(wb, diagnose=False)
+        for ws in sheets[:excel__trace_effective_limit(len(sheets), excel_TRACE_XLSX_MAX_SHEETS)]:
             if not excel__trace_append_limited(parts, f'<section class="trace-source-sheet" data-source-sheet="{excel__trace_escape(ws.title)}"><h3>{excel__trace_escape(ws.title)}</h3><table class="trace-source-table"><tbody>'):
                 break
-            max_rows = excel__trace_effective_limit(ws.max_row or 0, excel_TRACE_XLSX_MAX_ROWS)
-            max_cols = excel__trace_effective_limit(ws.max_column or 0, excel_TRACE_XLSX_MAX_COLS)
+            max_rows = excel__trace_effective_limit(ws.max_row or 1048576, excel_TRACE_XLSX_MAX_ROWS)
+            max_cols = excel__trace_effective_limit(ws.max_column or 16384, excel_TRACE_XLSX_MAX_COLS)
             header_by_col: excel_Dict[int, str] = {}
             for probe in ws.iter_rows(min_row=1, max_row=min(max_rows, 12), max_col=max_cols):
                 values = ['' if c.value is None else str(c.value).strip() for c in probe]
@@ -229,7 +232,7 @@ def excel__build_xlsx_trace_source(file_path: str, source_filename: str) -> exce
                 if len(non_empty) >= 2:
                     header_by_col = {idx + 1: value for idx, value in enumerate(values) if value}
                     break
-            for row in ws.iter_rows(min_row=1, max_row=max_rows, max_col=max_cols):
+            for row_index, row in enumerate(ws.iter_rows(min_row=1, max_row=max_rows, max_col=max_cols), 1):
                 row_values = ['' if cell.value is None else str(cell.value) for cell in row]
                 row_non_empty = [excel_text.strip() for excel_text in row_values if str(excel_text).strip()]
                 row_has_value = bool(row_non_empty)
@@ -238,22 +241,22 @@ def excel__build_xlsx_trace_source(file_path: str, source_filename: str) -> exce
                 row_text = ' '.join(row_non_empty)
                 row_norm = excel__trace_norm(row_text)
                 row_cells = []
-                for cell, excel_text in zip(row, row_values):
-                    selector = f'{ws.title}!{cell.coordinate}'
+                # EmptyCell has no address. Enumerate the physical positions so
+                # blank leading cells keep the following selectors aligned.
+                for column, excel_text in enumerate(row_values, 1):
+                    selector = f'{ws.title}!{excel_openpyxl.utils.get_column_letter(column)}{row_index}'
                     norm = excel__trace_norm(excel_text)
-                    header_text = header_by_col.get(cell.column, '')
+                    header_text = header_by_col.get(column, '')
                     if norm:
                         if norm not in cell_index:
                             cell_index[norm] = selector
-                        cell_index['__cells__'].append({'selector': selector, 'value': str(excel_text), 'norm': norm, 'row_text': row_text, 'row_norm': row_norm, 'sheet': ws.title, 'row': cell.row, 'col': cell.column, 'header': header_text, 'header_norm': excel__trace_norm(header_text)})
-                    tag = 'th' if cell.row == 1 else 'td'
-                    row_cells.append(f'<{tag} data-source-cell="{excel__trace_escape(selector)}" data-source-sheet="{excel__trace_escape(ws.title)}" data-source-row="{cell.row}" data-source-col="{cell.column}" data-source-norm="{excel__trace_escape(norm)}">{excel__trace_escape(excel_text)}</{tag}>')
-                if not excel__trace_append_limited(parts, f'''<tr data-source-row="{excel__trace_escape(ws.title)}!{row[0].row}" data-source-row-norm="{excel__trace_escape(row_norm)}">{''.join(row_cells)}</tr>'''):
+                        cell_index['__cells__'].append({'selector': selector, 'value': str(excel_text), 'norm': norm, 'row_text': row_text, 'row_norm': row_norm, 'sheet': ws.title, 'row': row_index, 'col': column, 'header': header_text, 'header_norm': excel__trace_norm(header_text)})
+                    tag = 'th' if row_index == 1 else 'td'
+                    row_cells.append(f'<{tag} data-source-cell="{excel__trace_escape(selector)}" data-source-sheet="{excel__trace_escape(ws.title)}" data-source-row="{row_index}" data-source-col="{column}" data-source-norm="{excel__trace_escape(norm)}">{excel__trace_escape(excel_text)}</{tag}>')
+                if not excel__trace_append_limited(parts, f'''<tr data-source-row="{excel__trace_escape(ws.title)}!{row_index}" data-source-row-norm="{excel__trace_escape(row_norm)}">{''.join(row_cells)}</tr>'''):
                     break
             if not excel__trace_append_limited(parts, '</tbody></table></section>'):
                 break
-    finally:
-        wb.close()
     parts.append('</div>')
     return {'html': ''.join(parts), 'cell_index': cell_index, 'type': 'xlsx'}
 
@@ -264,7 +267,9 @@ def excel__build_docx_trace_source(file_path: str, source_filename: str) -> exce
     locating deterministic instead of forcing the browser to rescan the whole preview.
     Existing table-cell indexing is preserved unchanged.
     """
-    document = excel_docx.Document(file_path)
+    with office_source(file_path) as stream:
+        document = excel_docx.Document(stream)
+    layout = WordLayout(document)
     cell_index: excel_Dict[str, excel_Any] = {'__cells__': [], '__blocks__': []}
     parts: excel_List[str] = [f'<div class="trace-source-document trace-source-docx" data-source-file="{excel__trace_escape(source_filename)}">', f'<div class="trace-source-title">{excel__trace_escape(source_filename)}</div>']
     for idx, para in enumerate(document.paragraphs):
@@ -280,13 +285,9 @@ def excel__build_docx_trace_source(file_path: str, source_filename: str) -> exce
         if not excel__trace_append_limited(parts, f'<section class="trace-source-sheet" data-source-table="{table_idx}"><h3>Table {table_idx + 1}</h3><table class="trace-source-table"><tbody>'):
             break
         header_by_col: excel_Dict[int, str] = {}
-        try:
-            if table.rows:
-                header_by_col = {idx: str(cell.text or '').strip() for idx, cell in enumerate(table.rows[0].cells)}
-        except Exception:
-            header_by_col = {}
-        for row_idx, row in enumerate(table.rows):
-            row_texts = word_row_values(row)
+        for row_idx, row_texts in enumerate(layout.table_rows(table)):
+            if row_idx == 0:
+                header_by_col = dict(enumerate(row_texts))
             row_non_empty = [excel_text for excel_text in row_texts if excel_text]
             if not row_non_empty:
                 continue
@@ -1165,11 +1166,7 @@ def excel_apply_table_format_instructions_to_workbook(wb, user_requirement: str=
     config = format_config if excel__is_effective_table_format_config(format_config) else excel_parse_table_format_instructions(user_requirement)
     if not excel__is_effective_table_format_config(config):
         return {'applied': False, 'reason': 'no table format instructions'}
-    sheet_names = []
-    if sheet_name and sheet_name in wb.sheetnames:
-        sheet_names = [sheet_name]
-    elif wb.sheetnames:
-        sheet_names = [wb.sheetnames[0]]
+    sheet_names = [_template_worksheet(wb, sheet_name).title] if wb.worksheets else []
     applied_cells = 0
     auto_fit_result = {}
     for current_sheet in sheet_names:
@@ -1442,26 +1439,8 @@ def excel__source_text(value):
 
 
 def excel__source_merges(ws):
-    """Return zero-based, half-open spans without allocating cells for merged rectangles."""
-    from xml.etree.ElementTree import iterparse
-
-    spans = []
-    merged_cells = 0
-    # ReadOnlyWorksheet (openpyxl 3.1) exposes values but not merged_cells.
-    # Read the same sheet stream so reordered or renamed sheets stay aligned.
-    with ws._get_source() as source:
-        for _, element in iterparse(source):
-            if element.tag.endswith('}mergeCell'):
-                left, top, right, bottom = excel_openpyxl.utils.range_boundaries(element.attrib['ref'])
-                if not (1 <= left <= right <= 16384 and 1 <= top <= bottom <= 1048576):
-                    raise ValueError('Invalid merged cell range.')
-                merged_cells += (right - left + 1) * (bottom - top + 1)
-                # A later preview opens a standard workbook, which materializes each merged cell.
-                if merged_cells > 100_000:
-                    raise DocumentReadError('The Excel workbook contains too many merged cells. Unmerge large ranges and upload it again.')
-                spans.append((left - 1, top - 1, right, bottom))
-            element.clear()
-    return spans
+    """Keep the merge-only helper available for templates and legacy callers."""
+    return excel_layout.inspect_sheet(ws, diagnose=False)[0]
 
 
 def excel__unique_source_headers(headers):
@@ -1551,12 +1530,13 @@ def excel__source_sheets(file_path):
     """Keep format errors at the workbook boundary, separate from row processing."""
     try:
         with office_source(file_path) as stream, closing(excel_openpyxl.load_workbook(
-                stream, data_only=True, read_only=True)) as workbook:
-            sheets = workbook.worksheets
+                stream, data_only=True, read_only=True, keep_links=False)) as workbook:
+            sheets = excel_layout.selected_sheets(workbook)
+            skipped_hidden = not excel_layout.source_sheet() and len(sheets) < len(workbook.worksheets)
             for ws in sheets:
-                spans = excel__source_merges(ws)
+                spans, uncached = excel_layout.inspect_sheet(ws)
                 ws.reset_dimensions()  # Ignore inflated bounds and avoid padding sparse rows.
-                yield ws.title, len(sheets), spans, excel__sheet_row_values(ws)
+                yield ws.title, len(sheets), spans, excel__sheet_row_values(ws), uncached, skipped_hidden
     except DocumentReadError:
         raise
     except Exception as exc:
@@ -1568,7 +1548,10 @@ def excel__extract_source_rows(file_path, max_rows, *, include_sheet, preview_ro
     all_rows, columns, sheets = [], {}, []
     total_source_rows = 0
     first_header = None
-    for title, sheet_count, spans, rows in excel__source_sheets(file_path):
+    uncached_count = 0
+    skipped_hidden = False
+    for title, sheet_count, spans, rows, uncached, skipped_hidden in excel__source_sheets(file_path):
+        uncached_count += uncached
         index, headers = excel__source_headers(rows, spans)
         summary = {'sheet_name': title, 'header_row_index': None, 'row_count': 0,
                    'source_row_count': 0, 'truncated': False}
@@ -1598,6 +1581,10 @@ def excel__extract_source_rows(file_path, max_rows, *, include_sheet, preview_ro
 
     truncated = any(sheet['truncated'] for sheet in sheets)
     if not all_rows and not truncated:
+        if uncached_count:
+            raise DocumentReadError(excel_layout.NO_CACHED_ROWS)
+        if skipped_hidden:
+            raise DocumentReadError('No readable data rows found on visible worksheets. Hidden worksheets were skipped. Select a worksheet explicitly.')
         raise DocumentReadError('No readable data rows found in the Excel workbook. Check the headers and data, then upload it again.')
     result = {'mode': 'rows', 'columns': list(columns), 'rows': all_rows, 'preview_rows': all_rows[:preview_rows],
               'row_count': len(all_rows), 'source_row_count': total_source_rows, 'truncated': truncated,
@@ -1673,28 +1660,36 @@ def excel_open_template_workbook(template_path):
         raise excel_HTTPException(400, 'Could not read the Excel template. Check the file and upload it again.') from exc
 
 
-def excel_template_sheet_names(upload):
-    """Read sheet titles without writing a temporary parse template or loading cell data."""
-    from contextlib import closing
-
+def _upload_sheet_info(upload, error):
     storage.validate_upload(upload, {'.xlsx'})
     try:
-        with closing(excel_openpyxl.load_workbook(upload.file, read_only=True, keep_links=False)) as book:
-            names = [ws.title for ws in book.worksheets]
-            if not names:
-                raise ValueError('Template has no worksheets')
-            return names
+        return excel_layout.sheet_info(upload.file)
     except Exception as exc:
-        raise excel_HTTPException(400, 'Could not read the Excel template. Check the file and upload it again.') from exc
+        raise excel_HTTPException(400, error) from exc
     finally:
         upload.file.seek(0)
 
 
+def excel_template_sheet_info(upload):
+    return _upload_sheet_info(upload, 'Could not read the Excel template. Check the file and upload it again.')
+
+
+def excel_source_sheet_info(upload):
+    return _upload_sheet_info(upload, 'Could not read the Excel workbook. Check the file and upload it again.')
+
+
+def excel_template_sheet_names(upload):
+    return [item['name'] for item in excel_template_sheet_info(upload)]
+
+
 def _template_worksheet(workbook, sheet_name):
-    """Use the first data sheet by default, regardless of the active Excel tab."""
+    """Use the first visible data sheet by default, regardless of the active Excel tab."""
     sheets = workbook.worksheets
     if not sheet_name:
-        return sheets[0]
+        for sheet in sheets:
+            if sheet.sheet_state == 'visible':
+                return sheet
+        raise excel_HTTPException(400, 'The Excel template has no visible worksheets. Select a worksheet explicitly.')
     for sheet in sheets:
         if sheet.title == sheet_name:
             return sheet
@@ -1723,7 +1718,8 @@ def _placeholder_name(match):
 
 def excel_collect_placeholders_from_workbook(wb, target_sheet_name=''):
     names, cells = {}, []
-    sheets = [wb[target_sheet_name]] if target_sheet_name else wb.worksheets
+    sheets = ([_template_worksheet(wb, target_sheet_name)] if target_sheet_name
+              else [sheet for sheet in wb.worksheets if sheet.sheet_state == 'visible'])
     for sheet in sheets:
         # iter_rows() creates a dense rectangle even for a sparse template.
         for cell in sheet._cells.values():
@@ -1769,7 +1765,7 @@ def _fill_form(names, cells, rows):
 
 
 def excel_replace_placeholders_in_workbook(wb, flat_data, engine_name, target_sheet_name=''):
-    sheet = target_sheet_name or wb.worksheets[0].title
+    sheet = _template_worksheet(wb, target_sheet_name).title
     names, cells = excel_collect_placeholders_from_workbook(wb, sheet)
     return {**_fill_form(names, cells, [flat_data]), 'placeholder_map': match_headers(names, flat_data),
             'target_sheet_name': sheet}
@@ -2341,7 +2337,10 @@ def excel_preview_template(records, template_file, *, sheet_name=''):
         if not targets and len(sheets) == 1:
             raise excel_HTTPException(400, 'No placeholders or matching column headers found in the template.')
         rows = (row for _, group, _ in groups for row in group)
-        return {**mapping_preview(sources, targets, rows=rows), 'sheets': sheets, 'sheet_name': ws.title}
+        result = {**mapping_preview(sources, targets, rows=rows), 'sheets': sheets, 'sheet_name': ws.title}
+        if any(sheet.sheet_state != 'visible' for sheet in wb.worksheets):
+            result['sheet_info'] = [{'name': sheet.title, 'state': sheet.sheet_state} for sheet in wb.worksheets]
+        return result
     finally:
         wb.close()
 

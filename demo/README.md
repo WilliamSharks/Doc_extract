@@ -136,6 +136,15 @@ Recent operations include successful, blocked and failed compactions. The report
 - Source lookup pages large result tables. Searching can locate a row on a different page. Exports use the full selected results.
 - Check partial export notices for skipped files and their reasons. Template fills also report omitted records, missing fields, and protected values. If an export fails, correct the mapping or template and retry the export from the completed results.
 
+### Check what was read
+
+**Document reading notices** groups issues by filename after extraction. The notices stay with the saved task, including paged previews. They do not add columns to exports or supply values for template fields.
+
+- **Word** reads nested tables up to eight levels including the outer table. It skips deeper tables with a warning. Merged cells contribute their nested content once. The reader keeps inserted and moved-in text and excludes deleted and moved-out text, comments and comment authors. Check the final text when revision marks are present. The original file stays unchanged.
+- **Excel** reads visible worksheets by default. Click **Choose source worksheet** under an Excel file in either mode to list the sheets and select just one, including a hidden or very hidden sheet. You can return to **All visible worksheets**. The choice applies to that file and is preserved on batch retry. Template selection is separate.
+- **Excel formulas** use the last value saved by the spreadsheet application. Missing cached values stay empty. The notice includes a count and up to five cell addresses per affected sheet. Recalculate in Excel, save and upload again. The service cannot check whether a saved value is current.
+- **PDF** keeps pages with readable text or tables. A page containing images without readable text or tables may need OCR. Check the listed pages against the original. Blank pages and page reading errors are reported separately. Each group lists up to 60 page numbers and its full count. The service does not run OCR. If the whole file is unreadable, add a text layer before retrying.
+
 ### Preview and edit large results
 
 For results over 300 rows or fields, 6,000 cells or 1 MiB of saved JSON, the browser requests a read-only first page. Select a file, jump to a page or move across wide tables in groups of 20 columns. **Compare saved versions** loads differences on demand. **Export full results**, template mapping and template downloads use complete saved results even when only one page is visible.
@@ -235,7 +244,7 @@ You can require fields, set inclusive numeric bounds, check sums across fields, 
 
 Choose an Excel or Word template before starting a single file or a batch. Review the source and target labels before filling. The app distinguishes exact matches, normalized spelling, bilingual synonyms, sources that vary by row, ambiguous choices, and unmatched fields. Pick a source, skip a field, or restore automatic matching. Confirm with **Fill and download**. Professional mode also offers **Fill and preview**.
 
-- **Excel** lists worksheets as soon as you select the template in either mode. Choose the sheet with your headers or placeholders before starting extraction. The first worksheet is selected by default. The same sheet opens in mapping preview. Changing it there affects only the fill and discards unsaved mappings. Start a new extraction if you need different field hints.
+- **Excel** lists worksheets as soon as you select the template in either mode. The first visible worksheet is selected by default. You can explicitly choose a hidden or very hidden sheet. The same sheet opens in mapping preview. Changing it there affects only the fill and discards unsaved mappings. Start a new extraction if you need different field hints.
 - When Excel totals move down, the app adjusts supported cross-sheet A1 references, fixed named ranges and print areas. Use absolute addresses and include the sheet name for workbook-wide names. For a named range that should grow with a one-row detail area, use a range such as `Data!$B$2:$B$2`. A name pointing to a single cell can also be used as a scalar, so the app blocks unsafe expansion. You can also reserve blank detail rows above the totals.
 - **Word** fills a detail table in source order or repeats a simple body form on a new page per usable batch record. Use a single section with static headers and footers. Standard page numbers are supported. Move record fields into the body for repeated forms. Multiple sections, unsafe dynamic fields, ambiguous layouts or rows that cannot be copied safely block the fill. For rows containing objects or bookmarks, try reserving enough blank rows in the template.
 - **Save local rule** stores your manual choices under a name for the same template type and target labels. A blank name selects the default rule. Use **Export rule** to transfer the selected rule as JSON. In the other browser, preview a compatible template, choose **Import rule**, then **Apply local rule** and review the result. The file includes field names and your rule name, so check them before sharing. It contains no record values or credentials.
@@ -266,6 +275,7 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `backend/llm_controller.py` | Document chunking, rule-based extraction, concurrent model requests, and result merging |
 | `backend/llm_gateway.py` | Shared model configuration and client creation |
 | `backend/parser.py` | Text conversion for TXT, DOCX, and XLSX files |
+| `backend/layout.py`, `backend/excel_layout.py` | Per-file reading notices, source worksheet selection and formula cache checks |
 | `backend/generic_regex_rule_library.py` | Local pattern matching rules |
 | `backend/learning/` | Reference examples, evidence alignment, and few-shot learning |
 | `backend/database.py`, `backend/database_maintenance.py` | SQLAlchemy data layer, SQLite health counters and guarded manual compaction |
@@ -301,5 +311,7 @@ python tools/benchmark_core.py
 With Node.js installed, the suite also starts a temporary HTTP server on a random loopback port and runs the served page's scripts to check uploads, queueing, cancellation, result checks, cleanup records and database compaction. This test uses an isolated database and temporary files. It does not render a browser or call a live model. The suite also checks the Windows file list, pinned dependencies and runtime checksum list offline without creating a package. To exercise the full model workflow, install the dependencies in `requirements.txt` and configure a cloud API or a local model service.
 
 The second command reruns just the generated-document acceptance test included in discovery. It starts a real loopback server, replaces the model transport with fixed responses and generates its own XLSX, DOCX and PDF files. It checks mixed uploads and retry, budget enforcement, paged review, conflict resolution, rollback, duplicate decisions and downloads, both template formats, cleanup and SQLite maintenance in a disposable workspace.
+
+On Windows with an existing Edge or Chrome installation, run `python -B -W default tests/browser_smoke.py` from `demo/` for an optional headless page-load check. It uses a temporary browser profile and a local test server. It checks page initialization, the local session and model settings without making a model request. It runs separately from test discovery.
 
 See `ARCHITECTURE.md` and `OPTIMIZATION_NOTES.md` beside `main.py` for implementation details, performance measurements, and compatibility information.

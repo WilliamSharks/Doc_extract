@@ -703,6 +703,106 @@ async function chooseFile(p, input, name) {
   await tick();
 }
 
+const sourceSheetFixture = [
+  {name:'Hidden', state:'hidden'}, {name:' <Private & "data"> ', state:'veryHidden'}, {name:'Open', state:'visible'}
+];
+
+async function pickSourceSheet(p, index, choice) {
+  const list = p.field('sourceFileListPro');
+  list.closest = selector => selector === '[data-load-sheets]' ? {dataset:{loadSheets:index}} : null;
+  await p.click('sourceFileListPro');
+  assert.equal(p.field('startBtn').disabled, true);
+  assert.deepEqual([...p.requests[0].body.keys()], ['file']);
+  await p.reply('/source/sheets', {sheet_info:sourceSheetFixture});
+  assert.match(list.innerHTML, /very hidden/);
+  assert.match(list.innerHTML, /极隐藏/);
+  assert.doesNotMatch(list.innerHTML, /<Private/);
+  list.dataset.sourceSheet = String(index);
+  p.select('sourceFileListPro', String(choice));
+}
+
+test('source and template worksheets are independent and only the explicit source goes to parsing', async () => {
+  const p = await extractionPage();
+  p.evaluate('state.pro.sourceFiles = []');
+  await chooseFile(p, 'sourceInputPro', 'sheet.xlsx');
+  assert.match(p.field('sourceFileListPro').innerHTML, /Visible worksheets only by default/);
+  assert.equal(p.requests.length, 0);
+  await pickSourceSheet(p, 0, 1);
+  await chooseFile(p, 'styleInputPro', 'guide.xlsx');
+  await p.reply('/autofill/sheets', {sheets:sourceSheetFixture.map(s => s.name),
+    sheet_info:sourceSheetFixture, sheet_name:'Open'});
+  assert.equal(p.field('parseSheetPro').value, '2');
+  assert.match(p.field('parseSheetStatusPro').textContent, /skipped by default/);
+  p.select('languageSelect', 'zh');
+  assert.match(p.field('parseSheetStatusPro').textContent, /跳过隐藏和极隐藏/);
+  await p.click('startBtn');
+  p.select('sourceFileListPro', '0');
+  await p.reply('/upload', {task_id:'a'});
+  assert.equal(p.requests[0].body.get('source_sheet_name'), sourceSheetFixture[1].name);
+  assert.equal(p.requests[0].body.get('sheet_name'), 'Open');
+  await p.reply('/llm/parse', {status:'queued'});
+});
+
+test('mixed source choices track file identity and batch retry sends only the failed worksheet', async () => {
+  const p = await extractionPage();
+  await chooseFile(p, 'sourceInputPro', 'sheet.xlsx');
+  await chooseFile(p, 'sourceInputPro', 'other.xlsx');
+  await pickSourceSheet(p, 1, 0);
+  p.evaluate('removeSourceFile("pro", proRefs, 0)');
+  await p.click('startBtn');
+  assert.deepEqual(JSON.parse(p.requests[0].body.get('source_sheets')), ['Hidden','']);
+  await p.reply('/llm/parse/batch', {tasks:[{task_id:'a'},{task_id:'b'}]});
+  p.poll();
+  await p.reply('/task/a/result', {status:'error'});
+  await p.reply('/task/b/result', {status:'parsed',reading_notices:[{code:'excel_hidden',hidden:1,very_hidden:2}]});
+  assert.match(p.field('readingNotice').textContent, /other.xlsx.*very hidden sheets \(2\)/s);
+  await p.click('retryFailedBtn');
+  assert.deepEqual(JSON.parse(p.requests[0].body.get('source_sheets')), ['Hidden']);
+  assert.equal(p.requests[0].body.get('files').name, 'sheet.xlsx');
+  assert.equal(p.field('readingNotice').textContent, '');
+});
+
+test('stale sheet responses do not affect replacements and missing choices never start a parse', async () => {
+  const p = await extractionPage();
+  await chooseFile(p, 'sourceInputPro', 'old.xlsx');
+  p.evaluate('void loadSourceSheets("pro", proRefs, 1); removeSourceFile("pro", proRefs, 1)');
+  await chooseFile(p, 'sourceInputPro', 'new.xlsx');
+  await p.reply('/source/sheets', {sheet_info:sourceSheetFixture});
+  assert.doesNotMatch(p.field('sourceFileListPro').innerHTML, /very hidden/);
+  p.evaluate('void loadSourceSheets("pro", proRefs, 1)');
+  await p.reply('/source/sheets', {sheet_info:[sourceSheetFixture[0]]});
+  assert.ok(p.field('startBtn').disabled);
+  p.field('sourceFileListPro').dataset.sourceSheet = '1';
+  p.select('sourceFileListPro', '0');
+  assert.ok(!p.field('startBtn').disabled);
+});
+
+test('reading notices are bilingual, per-file and outside business rows and markup', async () => {
+  const p = await extractionPage('simple');
+  await p.start('a');
+  p.poll();
+  await p.reply('/task/a/result', {status:'parsed',mode:'rows',columns:['ID'],rows:[{ID:0}],reading_notices:[
+    {code:'word_comments'}, {code:'word_revisions'}, {code:'word_depth'},
+    {code:'excel_hidden',hidden:2,very_hidden:1}, {code:'excel_uncached',sheet:'<b>X</b>',count:1,cells:['B3']},
+    {code:'pdf_ocr',count:2,total:6,pages:[2,4]}, {code:'pdf_empty',count:1,total:6,pages:[5]},
+    {code:'pdf_unreadable',count:1,total:6,pages:[6]}, {code:'pdf_limit',first:5,total:6},
+    {code:'layout_limit'}, {code:'not-a-diagnostic',message:'do not show'}
+  ]});
+  const box = p.field('readingNotice');
+  const english = box.textContent;
+  for (const label of ['Word comments','Inserted text','8 levels','very hidden sheets (1)','B3','<b>X</b>',
+    'Pages 2, 4 (2/6)','OCR','blank pages','Could not read','text limit','first 32']) assert.ok(english.includes(label),label);
+  assert.doesNotMatch(english, /do not show/);
+  assert.equal(box.innerHTML, undefined);
+  p.select('languageSelect', 'zh');
+  for (const label of ['批注','插入内容','8 层','极隐藏','缓存值','第 2, 4 页','疑似扫描','空白页','读取异常','首次提取','前 32 条'])
+    assert.ok(box.textContent.includes(label), label);
+  assert.match(p.evaluate('ui.text("The Excel workbook has no visible worksheets. Select a worksheet explicitly.")'), /手动选择/);
+  p.select('languageSelect', 'en');
+  assert.equal(box.textContent, english);
+  assert.deepEqual([...p.evaluate('currentResults[0].result.columns')], ['ID']);
+});
+
 test('the upload worksheet is frozen for parsing, preview and download in simple mode', async () => {
   const p = await extractionPage('simple');
   const sheets = ['Cover', " Order's & <Rows> "];

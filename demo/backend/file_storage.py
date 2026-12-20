@@ -20,6 +20,7 @@ from fastapi import BackgroundTasks, HTTPException
 from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 
+from backend import layout
 from backend.local_config import PROJECT_ROOT
 
 SOURCE_TYPES = {'.xlsx', '.docx', '.pdf', '.txt', '.md', '.csv', '.json', '.html', '.htm'}
@@ -452,7 +453,7 @@ def ensure_parse_active():
             raise TimeoutError('Parsing has stopped.')
 
 
-async def _watch_parse(worker, args, options, late_cleanup):
+async def _watch_parse(worker, args, options, late_cleanup, source_sheet=''):
     from backend.database import SessionLocal, start_queued_task, task_processing, update_task
     from backend.database_maintenance import worker_guard
     task_id = args[0]
@@ -476,7 +477,7 @@ async def _watch_parse(worker, args, options, late_cleanup):
         def execute():
             current_parse.set(run)
             try:
-                with worker_guard():
+                with worker_guard(), layout.capture(source_sheet):
                     if not run.stopped() and task_processing(task_id):
                         worker(*args, **options)
             except Exception:
@@ -521,7 +522,8 @@ def queue_parse(readers, worker, task_id, source, engine, requirement, template_
     """Bind the sheet to this request, retaining the original worker call for other inputs."""
     options = {"sheet_name": sheet_name} if sheet_name else {}
     args = (task_id, source, engine, requirement, template_path)
-    readers.add_task(_watch_parse, worker, args, options, getattr(readers, 'late_cleanup', None))
+    readers.add_task(_watch_parse, worker, args, options, getattr(readers, 'late_cleanup', None),
+                     layout.source_sheet())
 
 
 def parse_background_tasks(background_tasks, template_path, release_template):

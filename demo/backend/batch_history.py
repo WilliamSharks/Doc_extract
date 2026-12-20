@@ -32,9 +32,12 @@ _SUBMITTED = (*_ACTIVE, *_FINISHED, *_RETRYABLE)
 _REMOVED = 'removed'
 
 
-def register(db, sources, mode, template_name, requirement, sheet_name=''):
+def register(db, sources, mode, template_name, requirement, sheet_name='', source_sheets=None):
     batch_id = uuid.uuid4().hex[:12]
     jobs = [dict(task_id=task_id, source_id=task_id, filename=name) for task_id, name, _ in sources]
+    for job in jobs:
+        if source_sheets and job['task_id'] in source_sheets:
+            job['source_sheet_name'] = source_sheets[job['task_id']]
     if sheet_name:
         jobs[0]['sheet_name'] = sheet_name
     stmt = insert(ParseBatch).values(batch_id=batch_id, jobs_json=json.dumps(jobs, ensure_ascii=False),
@@ -99,6 +102,9 @@ def _jobs(record):
             if not isinstance(job, dict) or not _ID.fullmatch(job.get('task_id', '')):
                 return []
             if record.mode is not None:
+                choice = job.get('source_sheet_name', '')
+                if not isinstance(choice, str) or len(choice) > 255:
+                    return []
                 if not _ID.fullmatch(job.get('source_id', '')) or safe_filename(job.get('filename')) != job['filename']:
                     return []
         if len({job['task_id'] for job in jobs}) == len(jobs):
@@ -397,6 +403,8 @@ def _summaries(db, records):
             status = task.status if task else 'missing'
             retryable = _retryable(row, job, task)
             extra = _observations(task, positions, index if row.mode is not None else None) if task else {}
+            if job.get('source_sheet_name'):
+                extra['source_sheet_name'] = job['source_sheet_name']
             tasks.append(dict(task_id=job['task_id'], filename=name, status=status, retryable=retryable, **extra))
         else:
             yield dict(batch_id=row.batch_id, created_at=row.created_at.replace(tzinfo=timezone.utc),

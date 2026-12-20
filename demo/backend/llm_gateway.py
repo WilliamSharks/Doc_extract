@@ -62,6 +62,14 @@ _TASK_MESSAGES = frozenset({
     "Could not read the Office document. Check the file and upload it again.",
     "Could not read the Word document. Check the file and upload it again.",
     "The Word document has no readable content.",
+    "Word tables exceed 8 levels. Flatten the tables and upload the document again.",
+    "No readable Word content remains after excluding deleted text and comments. Check the revisions and upload the document again.",
+    "The selected worksheet was not found in the source workbook. Select a worksheet and try again.",
+    "The Excel workbook has no visible worksheets. Select a worksheet explicitly.",
+    "No readable data rows found on visible worksheets. Hidden worksheets were skipped. Select a worksheet explicitly.",
+    "No readable data rows found in the Excel workbook. Some formulas have no cached values. Recalculate and save the workbook in Excel, then upload it again.",
+    "The expanded Office document exceeds the safety limit.",
+    "The Excel template has no visible worksheets. Select a worksheet explicitly.",
     "Could not read the PDF. Check that it is valid and not password-protected, then upload it again.",
     "No readable text or tables found in the PDF. Run OCR on scanned pages and upload it again.",
     "Could not read the source file. Check the file and upload it again.",
@@ -145,6 +153,9 @@ def task_status_response(status, raw):
 
 
 def task_result_json(result, engine):
+    from backend.layout import with_notices
+
+    result = with_notices(result)
     config = model_kwargs_from_engine(engine)
     key = _private_api_key(config)
     raw = json.dumps(result, ensure_ascii=False)

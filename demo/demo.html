@@ -743,7 +743,12 @@
     #mappingMessage { font-size: 14px; overflow-wrap: anywhere; }
     #mappingPanel .mapping-meta, #mappingMessage:not(:empty) { margin-block: 9px; }
     #mappingPanel .mapping-actions { border-top: 1px solid var(--line); padding-top: 14px; margin-top: 14px; }
-    #exportNotice {
+    .source-sheet-controls { margin-top: 7px; font-size: 12px; color: var(--sub); }
+    .source-sheet-controls select, .source-sheet-controls button {
+      max-width: 100%; padding: 5px 8px; background: #fff; border: 1px solid var(--line);
+      border-radius: 7px; font: inherit; color: var(--text); cursor: pointer;
+    }
+    #exportNotice, #readingNotice {
       margin-block: 12px;
       padding: 12px 16px;
       border: 1px solid #eab56b;
@@ -2883,6 +2888,7 @@
 
       <div class="center">
         <div id="exportNotice" role="alert" class="hidden"></div>
+        <div id="readingNotice" role="status" class="hidden"></div>
         <div id="revisionDraftBox" class="quality-box hidden">
           <div class="quality-line">
             <label for="revisionDraftPick" data-zh="此浏览器有未保存的草稿">Unsaved drafts in this browser</label>
@@ -4517,6 +4523,14 @@
         "无法识别文本编码，请另存为 UTF-8 后重新上传。": "Could not decode the text file. Save it as UTF-8 and upload it again.",
         "没有可读取的文字，请上传可以选中文字的文档。": "No readable text found. Upload a document with selectable text.",
         "Word 文档中没有可读取的内容。": "The Word document has no readable content.",
+        "Word 表格超过 8 层，请减少嵌套层级后重新上传。": "Word tables exceed 8 levels. Flatten the tables and upload the document again.",
+        "排除删除内容和批注后，Word 中没有可读取的正文。请检查修订后重新上传。": "No readable Word content remains after excluding deleted text and comments. Check the revisions and upload the document again.",
+        "源工作簿中找不到所选工作表，请重新选择。": "The selected worksheet was not found in the source workbook. Select a worksheet and try again.",
+        "源工作表选择无效，请检查所选文件后重试。": "Invalid source worksheet selection. Check the selected files and try again.",
+        "Excel 工作簿中没有可见工作表，请手动选择。": "The Excel workbook has no visible worksheets. Select a worksheet explicitly.",
+        "可见工作表中没有可读取的数据行，已跳过隐藏工作表。请手动选择源工作表。": "No readable data rows found on visible worksheets. Hidden worksheets were skipped. Select a worksheet explicitly.",
+        "Excel 模板中没有可见工作表，请手动选择。": "The Excel template has no visible worksheets. Select a worksheet explicitly.",
+        "Excel 没有可读取的数据行，部分公式缺少缓存值。请在 Excel 中重新计算、保存后上传。": "No readable data rows found in the Excel workbook. Some formulas have no cached values. Recalculate and save the workbook in Excel, then upload it again.",
         "无法读取 Word 文档，请检查文件后重新上传。": "Could not read the Word document. Check the file and upload it again.",
         "无法读取 Excel 工作簿，请检查文件后重新上传。": "Could not read the Excel workbook. Check the file and upload it again.",
         "Excel 工作簿中没有可读取的数据行，请检查表头和数据后重新上传。": "No readable data rows found in the Excel workbook. Check the headers and data, then upload it again.",
@@ -5498,8 +5512,69 @@
       fileInput.files = dt.files;
     }
 
+    // Keys follow File identity when a preceding item is removed or a filename is reused.
+    const sourceSheetPicks = new WeakMap();
+
+    function sheetOptions(names, info, selected) {
+      const states = new Map((info || []).map(item => [item.name, item.state]));
+      return names.map((name, i) => {
+        const state = states.get(name);
+        const safe = escapeHtml(name);
+        const suffix = state === "veryHidden" ? ["极隐藏", "very hidden"] :
+          state === "hidden" ? ["隐藏", "hidden"] : null;
+        const zh = suffix ? ' data-zh="' + safe + ' (' + suffix[0] + ')"' : "";
+        return '<option value="' + i + '"' + (name === selected ? ' selected' : '') + zh + '>' +
+          safe + (suffix ? ' (' + suffix[1] + ')' : '') + '</option>';
+      }).join("");
+    }
+
+    function sourceSheetControls(file, index) {
+      if (!isXlsxTemplateFile(file)) return "";
+      const pick = sourceSheetPicks.get(file);
+      let control;
+      if (pick?.info) {
+        const visible = pick.info.some(item => item.state === "visible");
+        const label = visible ? ["全部可见工作表", "All visible worksheets"] : ["请选择工作表", "Choose a worksheet"];
+        control = '<select data-source-sheet="' + index + '" ' + ui.attr("aria-label",
+          "源工作表 · " + file.name, "Source worksheet · " + file.name) + '>' +
+          '<option value="" data-zh="' + label[0] + '">' + label[1] + '</option>' +
+          sheetOptions(pick.info.map(s => s.name), pick.info, pick.name) + '</select>';
+      } else {
+        control = '<button type="button" data-load-sheets="' + index + '"' + (pick?.loading ? " disabled" : "") + '>' +
+          (pick?.loading ? ui.span("正在读取工作表…", "Reading worksheets…") :
+            ui.span("选择源工作表", "Choose source worksheet")) + '</button> ' +
+          ui.span("默认仅读取可见工作表", "Visible worksheets only by default");
+      }
+      return '<div class="source-sheet-controls">' + control + '</div>';
+    }
+
+    async function loadSourceSheets(mode, refs, index) {
+      const file = state[mode].sourceFiles[index];
+      if (!isXlsxTemplateFile(file) || sourceSheetPicks.get(file)?.loading) return;
+      const pick = {loading:true, name:""};
+      sourceSheetPicks.set(file, pick);
+      const current = () => state[mode].sourceFiles.includes(file) && sourceSheetPicks.get(file) === pick;
+      renderSourceFiles(mode, refs);
+      try {
+        const form = new FormData();
+        form.append("file", file);
+        const {sheet_info:info} = await apiJson(API_BASE + "/source/sheets", {method:"POST",body:form});
+        if (!Array.isArray(info) || !info.length || info.some(s => !s || typeof s.name !== "string" ||
+            !s.name || !["visible","hidden","veryHidden"].includes(s.state))) {
+          throw ui.error("源工作表列表无效，请重试。", "Invalid source worksheet list. Try again.");
+        }
+        pick.info = info;
+      } catch (error) {
+        if (current()) alert(ui.text(ui.failure("读取源工作表失败", "Could not read source worksheets", error)));
+      } finally {
+        pick.loading = false;
+        if (current()) renderSourceFiles(mode, refs);
+      }
+    }
+
     function renderSourceFiles(mode, refs) {
       const files = state[mode].sourceFiles;
+      updateStartAvailability();
       if (files.length === 0) {
         ui.set(refs.sourceMeta, "未选择文件");
         refs.sourceList.innerHTML = "";
@@ -5513,6 +5588,7 @@
           <div class="file-chip-left">
             <div class="file-chip-name" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</div>
             <div class="file-chip-size">${formatSize(file.size)}</div>
+            ${sourceSheetControls(file, index)}
           </div>
           <button class="file-chip-remove" type="button" data-index="${index}" aria-label="Remove file" data-zh-aria-label="删除文件">×</button>
         </div>
@@ -5575,14 +5651,19 @@
     }
 
     function removeSourceFile(mode, refs, index) {
+      sourceSheetPicks.delete(state[mode].sourceFiles[index]);
       state[mode].sourceFiles.splice(index, 1);
       renderSourceFiles(mode, refs);
     }
 
 
     function updateStartAvailability() {
-      const pending = state[currentMode()].worksheet;
-      startBtn.disabled = ["running", "paused"].includes(runState) || Boolean(pending && !pending.name);
+      const slot = state[currentMode()];
+      const waiting = slot.sourceFiles.some(file => {
+        const pick = sourceSheetPicks.get(file);
+        return pick?.loading || (pick?.info && !pick.name && !pick.info.some(s => s.state === "visible"));
+      });
+      startBtn.disabled = ["running", "paused"].includes(runState) || waiting || Boolean(slot.worksheet && !slot.worksheet.name);
     }
 
     async function readTemplateSheets(file) {
@@ -5593,7 +5674,7 @@
           !result.sheets.every(name => typeof name === "string" && name.length)) {
         throw ui.error("工作表列表无效，请重新读取模板。", "Invalid worksheet list. Reload the template.");
       }
-      return result.sheets;
+      return result;
     }
 
     async function loadParseSheets(mode, refs) {
@@ -5609,15 +5690,18 @@
       if (!choice) return;
       ui.set(refs.sheetStatus, ui.msg("正在读取工作表…", "Reading worksheets…"));
       try {
-        const sheets = await readTemplateSheets(file);
+        const {sheets, sheet_name, sheet_info} = await readTemplateSheets(file);
         if (slot.worksheet !== choice) return;
         choice.names = sheets;
-        choice.name = sheets[0];
-        refs.sheet.innerHTML = sheets.map((name, i) =>
-          '<option value="' + i + '">' + escapeHtml(name) + '</option>').join("");
-        refs.sheet.value = "0";
-        refs.sheet.disabled = sheets.length === 1;
-        ui.set(refs.sheetStatus, ui.msg("所选工作表的表头和占位符将用于提示提取字段。",
+        choice.name = sheet_name === undefined ? sheets[0] : sheet_name;
+        refs.sheet.innerHTML = (choice.name ? "" : '<option value="" data-zh="请选择工作表">Choose a worksheet</option>') +
+          sheetOptions(sheets, sheet_info, choice.name);
+        ui.bind(refs.sheet);
+        refs.sheet.value = choice.name ? String(sheets.indexOf(choice.name)) : "";
+        refs.sheet.disabled = sheets.length === 1 && !!choice.name;
+        ui.set(refs.sheetStatus, sheet_info ? ui.msg("默认跳过隐藏和极隐藏工作表，可手动选择。所选工作表将用于字段提示。",
+          "Hidden and very hidden sheets are skipped by default. Choose any sheet to guide field extraction.") :
+          ui.msg("所选工作表的表头和占位符将用于提示提取字段。",
           "Headers and placeholders on this sheet guide field extraction."));
       } catch (error) {
         if (slot.worksheet !== choice) return;
@@ -5641,7 +5725,7 @@
       });
 
       refs.sourceDrop.addEventListener("click", (e) => {
-        if (e.target.tagName.toLowerCase() !== "button" && !e.target.classList.contains("file-chip-remove")) {
+        if (!e.target.closest("button, select, option")) {
           refs.sourceInput.click();
         }
       });
@@ -5666,10 +5750,18 @@
       });
 
       refs.sourceList.addEventListener("click", (e) => {
+        const picker = e.target.closest("[data-load-sheets]");
+        if (picker) return loadSourceSheets(mode, refs, Number(picker.dataset.loadSheets));
         const btn = e.target.closest(".file-chip-remove");
         if (!btn) return;
         const index = Number(btn.dataset.index);
         removeSourceFile(mode, refs, index);
+      });
+      refs.sourceList.addEventListener("change", (e) => {
+        const file = state[mode].sourceFiles[Number(e.target.dataset.sourceSheet)];
+        const pick = sourceSheetPicks.get(file);
+        if (pick?.info) pick.name = pick.info[e.target.value]?.name || "";
+        updateStartAvailability();
       });
     }
 
@@ -5688,7 +5780,8 @@
 
       refs.sheet.addEventListener("change", () => {
         const choice = state[mode].worksheet;
-        if (choice && choice.names[Number(refs.sheet.value)]) choice.name = choice.names[Number(refs.sheet.value)];
+        if (choice) choice.name = choice.names[refs.sheet.value] || "";
+        updateStartAvailability();
       });
       refs.sheetRetry.addEventListener("click", () => loadParseSheets(mode, refs));
       refs.chooseStyle.addEventListener("click", (e) => {
@@ -8050,7 +8143,7 @@
       if (run.sheetName) {
         resumeTemplateBtn.disabled = true;
         try {
-          const sheets = await readTemplateSheets(file);
+          const {sheets} = await readTemplateSheets(file);
           if (run !== activeRun) return;
           if (!sheets.includes(run.sheetName)) {
             alert(ui.choose("请重新选择包含原工作表“" + run.sheetName + "”的模板。",
@@ -8241,6 +8334,7 @@
     async function submitBatch(run, jobs) {
       const form = new FormData();
       for (const job of jobs) form.append("files", job.file);
+      if (jobs.some(job => job.sourceSheet)) form.append("source_sheets", JSON.stringify(jobs.map(job => job.sourceSheet || "")));
       for (const [key, value] of run.batchOptions) form.append(key, value);
       const response = await apiJson(`${API_BASE}/llm/parse/batch`, { method: "POST", body: form });
       if (run !== activeRun) return;
@@ -8320,6 +8414,7 @@
 
       const form = new FormData();
       form.append("task_id", uploaded.task_id);
+      if (job.sourceSheet) form.append("source_sheet_name", job.sourceSheet);
       for (const [key, value] of run.batchOptions) form.append(key, value);
       const submitted = await apiJson(API_BASE + "/llm/parse", { method: "POST", body: form });
       if (run === activeRun) {
@@ -15574,8 +15669,8 @@
       mappingReview = view;
       function showSheetPicker() {
         if (!view.sheets || view.sheets.length < 2) return;
-        mappingUI("Sheet").innerHTML = view.sheets.map((name, i) =>
-          '<option value="' + i + '">' + escapeHtml(name) + '</option>').join("");
+        mappingUI("Sheet").innerHTML = sheetOptions(view.sheets, view.sheetInfo, view.sheetName);
+        ui.bind(mappingUI("Sheet"));
         mappingUI("Sheet").value = String(view.sheets.indexOf(view.sheetName));
         mappingUI("Sheet").disabled = Boolean(view.run.exporting);
         mappingUI("SheetRow").classList.remove("hidden");
@@ -15594,6 +15689,7 @@
         if (mappingReview !== view || !mappingIsCurrent(view)) return false;
         if (Array.isArray(data?.sheets) && data.sheets.includes(data.sheet_name)) {
           view.sheets = data.sheets;
+          view.sheetInfo = data.sheet_info;
           view.sheetName = data.sheet_name;
           showSheetPicker();
         }
@@ -16129,8 +16225,64 @@
     batchFileSearch.addEventListener("input", filterBatchFiles);
     batchStatusFilter.addEventListener("change", filterBatchFiles);
 
+    function readingMessage(item) {
+      if (!item || typeof item !== "object") return "";
+      const n = item.count;
+      switch (item.code) {
+        case "excel_hidden":
+          return ui.choose(`已跳过 ${item.hidden} 张隐藏工作表和 ${item.very_hidden} 张极隐藏工作表。如需读取，请在源文件下选择工作表。`,
+            `Skipped hidden sheets (${item.hidden}) and very hidden sheets (${item.very_hidden}). Choose a source worksheet to include it.`);
+        case "excel_uncached": {
+          const cells = Array.isArray(item.cells) ? item.cells.slice(0, 5).join(", ") : "";
+          const sheet = String(item.sheet || "").slice(0, 255);
+          return ui.choose(`工作表“${sheet}”中有 ${n} 个公式缺少缓存值${cells ? "（" + cells + "）" : ""}，未读取这些值。请在 Excel 中重新计算、保存后上传。`,
+            `Missing cached formula values on “${sheet}” (${n})${cells ? " · " + cells : ""}. These values were omitted. Recalculate and save in Excel, then upload again.`);
+        }
+        case "word_revisions":
+          return ui.choose("检测到 Word 修订。读取时保留插入内容，排除已删除内容，请核对修订后的正文。",
+            "Word revisions detected. Inserted text was included and deleted text excluded. Review the resulting text.");
+        case "word_comments":
+          return ui.choose("已排除 Word 批注及其作者信息。", "Word comments and their authors were excluded.");
+        case "word_depth":
+          return ui.choose("已跳过超过 8 层的嵌套表格，请减少嵌套层级后重新上传。",
+            "Tables nested beyond 8 levels were skipped. Flatten the tables and upload again.");
+        case "pdf_limit":
+          return ui.choose(`PDF 首次提取达到文本长度上限，第 ${item.first} 页起未包含在首次模型请求中。`,
+            `The initial PDF request reached the text limit. Pages from ${item.first} onward were omitted from that request.`);
+        case "pdf_ocr":
+        case "pdf_empty":
+        case "pdf_unreadable": {
+          if (!Array.isArray(item.pages) || !item.pages.length) return "";
+          const pages = item.pages.slice(0, 60).join(", ") + (n > item.pages.length ? "…" : "");
+          const hint = item.code === "pdf_ocr" ? ui.choose("有图像但未读到文字或表格，疑似扫描页。请先进行文字识别（OCR）再上传。",
+            "Images without readable text or tables. These may be scanned pages. Run OCR and upload again.") :
+            item.code === "pdf_empty" ? ui.choose("未读到文字或表格，可能为空白页，请核对原文，必要时进行 OCR。",
+              "No readable text or tables. Check for blank pages and run OCR if needed.") :
+              ui.choose("读取异常，请检查原文，必要时进行 OCR。", "Could not read these pages. Check the original and run OCR if needed.");
+          return ui.choose(`第 ${pages} 页（${n}/${item.total} 页）`, `Pages ${pages} (${n}/${item.total}) `) + hint;
+        }
+        case "layout_limit":
+          return ui.choose("只列出前 32 条读取提醒，请核对源文件。", "Only the first 32 reading notices are shown. Check the source file.");
+        default: return "";
+      }
+    }
+
+    function showReadingNotices(jobs) {
+      const box = document.getElementById("readingNotice");
+      const messages = [];
+      for (const job of jobs) {
+        const notices = job.result?.reading_notices;
+        if (!Array.isArray(notices)) continue;
+        const lines = notices.slice(0, 33).map(readingMessage).filter(Boolean);
+        if (lines.length) messages.push([jobFilename(job) || job.task_id, ...lines].join("\n"));
+      }
+      box.textContent = messages.length ? ui.choose("文档读取提醒", "Document reading notices") + "\n" + messages.join("\n\n") : "";
+      box.classList.toggle("hidden", !messages.length);
+    }
+
     function refreshBatchFeedback() {
       const jobs = activeRun?.jobs || [];
+      showReadingNotices(["done", "error"].includes(runState) ? jobs : []);
       const retrySingle = jobs.length === 1 && runState === "error" && taskFailed(jobs[0]) && jobs[0].file;
       const show = (jobs.length > 1 || retrySingle) && runState !== "idle" && runState !== "stopped"
         && (runState !== "error" || jobs.some(job => job.task_id));
@@ -16582,7 +16734,9 @@
       }
 
       if (!resultRevisions.mayLeave()) return;
-      const run = { pauseVersion: 0, mode, jobs: files.map(file => ({ file, task_id: "", result: null })) };
+      const run = { pauseVersion: 0, mode, jobs: files.map(file => ({
+        file, sourceSheet:sourceSheetPicks.get(file)?.name || "", task_id:"", result:null
+      })) };
       invalidateTaskCenter();
       forgetBatchRecord();
       activeRun = run;

@@ -29,7 +29,8 @@ import threading
 import time
 import uuid
 
-from backend.parser import DocumentReadError, read_text_file
+from backend.parser import DocumentReadError, read_docx_file, read_text_file
+from backend.excel_layout import selected_sheets
 from backend.file_storage import directory_ok
 
 try:
@@ -167,27 +168,21 @@ def extract_source_text(path: Path) -> str:
     if ext == ".docx":
         if docx is None:
             raise LearningError("Reading a reference DOCX document requires python-docx.")
-        with path.open("rb") as stream:
-            d = docx.Document(stream)
-        parts: list[str] = []
-        for p in d.paragraphs:
-            t = str(p.text or "").strip()
-            if t:
-                parts.append(t)
-        for ti, table in enumerate(d.tables):
-            parts.append(f"[Table {ti + 1}]")
-            for row in table.rows:
-                values = [_cell_text(c.text) for c in row.cells]
-                if any(values):
-                    parts.append(" | ".join(values))
-        return "\n".join(parts)
+        try:
+            return read_docx_file(path)
+        except DocumentReadError as exc:
+            raise LearningError(str(exc)) from exc
     if ext == ".xlsx":
         if openpyxl is None:
             raise LearningError("Reading a reference XLSX document requires openpyxl.")
         parts: list[str] = []
         with path.open("rb") as stream, closing(openpyxl.load_workbook(stream, data_only=True, read_only=True)) as wb:
             remaining = [_MAX_CELLS]
-            for ws in wb.worksheets:
+            try:
+                sheets = selected_sheets(wb, diagnose=False)
+            except DocumentReadError as exc:
+                raise LearningError(str(exc)) from exc
+            for ws in sheets:
                 parts.append(f"[Sheet] {ws.title}")
                 for row in _bounded_rows(ws, remaining):
                     values = [_cell_text(v) for v in row]
@@ -305,6 +300,8 @@ def extract_target_table(path: Path) -> dict[str, Any]:
             best: tuple[int, str, list[list[str]]] | None = None
             remaining = [_MAX_CELLS]
             for ws in wb.worksheets:
+                if ws.sheet_state != "visible":
+                    continue
                 matrix = [[_cell_text(v) for v in row] for row in _bounded_rows(ws, remaining)]
                 non_empty = sum(1 for row in matrix for v in row if str(v).strip())
                 if best is None or non_empty > best[0]:

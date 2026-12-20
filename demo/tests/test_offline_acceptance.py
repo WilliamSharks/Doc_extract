@@ -49,19 +49,30 @@ def source_xlsx():
         sheet.merge_cells(span)
     for index in range(305):
         sheet.append([f"R{index:03}", "invalid" if index in (9, 239, 304) else index, index, bool(index)])
+    private = book.create_sheet("Internal")
+    private.sheet_state = "veryHidden"
+    private.append(["ID", "Amount"])
+    private.append(["PrivateRow", 333])
     return office_bytes(book)
 
 
 def source_pdf():
-    """Minimal searchable one-page PDF with real offsets and a built-in font."""
+    """Text, an image-only page and a blank page, all generated offline."""
     text = b"BT /F1 12 Tf 20 200 Td (Paper: A001 12 and P002 0) Tj ET"
+    image = b"q 300 0 0 300 0 0 cm /Im1 Do Q"
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
-        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+        b"<< /Type /Pages /Count 3 /Kids [3 0 R 6 0 R 9 0 R] >>",
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] "
         b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
         b"<< /Length %d >>\nstream\n%s\nendstream" % (len(text), text),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] "
+        b"/Resources << /XObject << /Im1 7 0 R >> >> /Contents 8 0 R >>",
+        b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray "
+        b"/BitsPerComponent 8 /Length 1 >>\nstream\n\x80\nendstream",
+        b"<< /Length %d >>\nstream\n%s\nendstream" % (len(image), image),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << >> >>",
     ]
     data = bytearray(b"%PDF-1.4\n")
     offsets = []
@@ -69,10 +80,11 @@ def source_pdf():
         offsets.append(len(data))
         data.extend(b"%d 0 obj\n%s\nendobj\n" % (number, obj))
     xref = len(data)
-    data.extend(b"xref\n0 6\n0000000000 65535 f \n")
+    size = len(objects) + 1
+    data.extend(b"xref\n0 %d\n0000000000 65535 f \n" % size)
     for pos in offsets:
         data.extend(b"%010d 00000 n \n" % pos)
-    data.extend(b"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n" % xref + b"%%EOF\n")
+    data.extend(b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n" % (size, xref) + b"%%EOF\n")
     return bytes(data)
 
 
@@ -155,6 +167,8 @@ class OfflineAcceptanceTests(unittest.TestCase):
         self.assertEqual(request.url.path, "/v1/chat/completions")
         prompt = json.loads(request.content)["messages"][-1]["content"]
         if "Paper: A001 12 and P002 0" in prompt:
+            self.assertNotIn("pdf_ocr", prompt)
+            self.assertNotIn("第 2 页", prompt)
             self.calls.append("pdf")
             self.started.set()
             if not self.resume.wait(12):
@@ -194,7 +208,9 @@ class OfflineAcceptanceTests(unittest.TestCase):
         self.api("/llm/config/save", json={"provider": "lmstudio", "model": "fixture",
                                            "base_url": "http://127.0.0.1:1234/v1"})
         word = Document()
-        word.add_paragraph("Ledger: A001 10 and W002 8")
+        cell = word.add_table(1, 1).cell(0, 0).add_table(1, 1).cell(0, 0)
+        cell.text = "Ledger: A001 10 and W002 8"
+        word.add_comment(cell.paragraphs[0].runs[0], text="Internal note", author="Reviewer")
         files = [("files", pair) for pair in zip(SOURCE_NAMES, (source_pdf(), office_bytes(word), source_xlsx()))]
         result = self.api("/llm/parse/batch", files=files)
         self.assertEqual([item["filename"] for item in result["tasks"]], list(SOURCE_NAMES))
@@ -213,12 +229,18 @@ class OfflineAcceptanceTests(unittest.TestCase):
         pdf, failed, excel = (job["task_id"] for job in first["tasks"])
         self.assertEqual(first["tasks"][1]["error_category"], "network")
         self.assertEqual(first["usage"]["requests"], 2)
+        notices = [dict(code="pdf_ocr", total=3, count=1, pages=[2]),
+                   dict(code="pdf_empty", total=3, count=1, pages=[3])]
+        for suffix in ("", "/page?limit=1"):
+            self.assertEqual(self.api(f"/task/{pdf}/result" + suffix)["reading_notices"], notices)
         valid = self.api("/export/json", params={"task_ids": f"{pdf},{failed}"})
+        self.assertNotIn("reading_notices", str(valid))
         self.assertEqual([row["ID"] for row in valid["rows"]], ["A001", "P002"])
         self.api(url + "/retry", data={"task_ids": failed})
         retried = self.settle(url)
         self.assertEqual([task["status"] for task in retried["tasks"]], ["parsed"] * 3, retried)
         word = retried["tasks"][1]["task_id"]
+        self.assertEqual(self.api(f"/task/{word}/result")["reading_notices"], [{"code": "word_comments"}])
         self.assertNotEqual(word, failed)
         self.assertEqual([task["task_id"] for task in retried["tasks"]], [pdf, word, excel])
         self.assertEqual([task["filename"] for task in retried["tasks"]], list(SOURCE_NAMES))
@@ -243,6 +265,7 @@ class OfflineAcceptanceTests(unittest.TestCase):
         self.assertEqual(preview["columns"], ["ID", "Amount", "Checks / Units", "Checks / Active"])
         self.assertEqual(preview["rows"][0]["Checks / Active"], "False")
         self.assertEqual(preview["result_page"], dict(offset=0, limit=10, total=305, version=0))
+        self.assertEqual(preview["reading_notices"], [dict(code="excel_hidden", hidden=0, very_hidden=1)])
         quality = dict(version=0, code="amount", offset=1, limit=2)
         issues = self.api(result + "/quality", json=quality)
         self.assertEqual(issues["total"], 3)

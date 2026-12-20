@@ -34,7 +34,7 @@ from fastapi import UploadFile as docx_UploadFile, File as docx_File, Form as do
 from backend.api_security import checked_task_ids, create_app, validate_save
 from backend import file_storage as storage, template_matching, word_template
 from backend.template_matching import match_headers, normalize_header
-from backend.parser import DocumentReadError, word_row_values
+from backend.parser import DocumentReadError
 from backend.llm_gateway import public_task_result, redact_model_text, task_result_json, task_status_response
 from backend.model_endpoint import MODEL_MAX_RETRIES, model_http_client, ModelRequestError, model_request_errors, model_request_timeout, validate_base_url
 from fastapi.responses import FileResponse as docx_FileResponse, Response as docx_Response
@@ -218,110 +218,9 @@ docx__trace_item_limit_reached = excel__trace_item_limit_reached  # shared ident
 
 docx__trace_append_limited = excel__trace_append_limited  # shared identical helper
 
-def docx__build_xlsx_trace_source(file_path: str, source_filename: str) -> docx_Dict[str, docx_Any]:
-    """Build an HTML preview plus a rich cell index for accurate provenance locating.
-
-    The previous index kept only the first selector for a normalized value. That is
-    unsafe for tables where values such as 0, 5, 7, city names, or dates repeat.
-    This version stores every candidate cell with its row context, so selector
-    resolution can score value + row context instead of returning the first match.
-    """
-    wb = docx_openpyxl.load_workbook(file_path, data_only=True, read_only=False)
-    cell_index: docx_Dict[str, docx_Any] = {'__cells__': []}
-    parts: docx_List[str] = [f'<div class="trace-source-document trace-source-xlsx" data-source-file="{docx__trace_escape(source_filename)}">', f'<div class="trace-source-title">{docx__trace_escape(source_filename)}</div>']
-    try:
-        for ws_idx, ws in enumerate(wb.worksheets[:docx__trace_effective_limit(len(wb.worksheets), docx_TRACE_XLSX_MAX_SHEETS)]):
-            if not docx__trace_append_limited(parts, f'<section class="trace-source-sheet" data-source-sheet="{docx__trace_escape(ws.title)}"><h3>{docx__trace_escape(ws.title)}</h3><table class="trace-source-table"><tbody>'):
-                break
-            max_rows = docx__trace_effective_limit(ws.max_row or 0, docx_TRACE_XLSX_MAX_ROWS)
-            max_cols = docx__trace_effective_limit(ws.max_column or 0, docx_TRACE_XLSX_MAX_COLS)
-            header_by_col: docx_Dict[int, str] = {}
-            for probe in ws.iter_rows(min_row=1, max_row=min(max_rows, 12), max_col=max_cols):
-                values = ['' if c.value is None else str(c.value).strip() for c in probe]
-                non_empty = [v for v in values if v]
-                if len(non_empty) >= 2:
-                    header_by_col = {idx + 1: value for idx, value in enumerate(values) if value}
-                    break
-            for row in ws.iter_rows(min_row=1, max_row=max_rows, max_col=max_cols):
-                row_values = ['' if cell.value is None else str(cell.value) for cell in row]
-                row_non_empty = [text.strip() for text in row_values if str(text).strip()]
-                row_has_value = bool(row_non_empty)
-                if not row_has_value:
-                    continue
-                row_text = ' '.join(row_non_empty)
-                row_norm = docx__trace_norm(row_text)
-                row_cells = []
-                for cell, text in zip(row, row_values):
-                    selector = f'{ws.title}!{cell.coordinate}'
-                    norm = docx__trace_norm(text)
-                    header_text = header_by_col.get(cell.column, '')
-                    if norm:
-                        if norm not in cell_index:
-                            cell_index[norm] = selector
-                        cell_index['__cells__'].append({'selector': selector, 'value': str(text), 'norm': norm, 'row_text': row_text, 'row_norm': row_norm, 'sheet': ws.title, 'row': cell.row, 'col': cell.column, 'header': header_text, 'header_norm': docx__trace_norm(header_text)})
-                    tag = 'th' if cell.row == 1 else 'td'
-                    row_cells.append(f'<{tag} data-source-cell="{docx__trace_escape(selector)}" data-source-sheet="{docx__trace_escape(ws.title)}" data-source-row="{cell.row}" data-source-col="{cell.column}" data-source-norm="{docx__trace_escape(norm)}">{docx__trace_escape(text)}</{tag}>')
-                if not docx__trace_append_limited(parts, f'''<tr data-source-row="{docx__trace_escape(ws.title)}!{row[0].row}" data-source-row-norm="{docx__trace_escape(row_norm)}">{''.join(row_cells)}</tr>'''):
-                    break
-            if not docx__trace_append_limited(parts, '</tbody></table></section>'):
-                break
-    finally:
-        wb.close()
-    parts.append('</div>')
-    return {'html': ''.join(parts), 'cell_index': cell_index, 'type': 'xlsx'}
-
-def docx__build_docx_trace_source(file_path: str, source_filename: str) -> docx_Dict[str, docx_Any]:
-    """Build DOCX preview with stable paragraph/block anchors plus table-cell indexes.
-
-    Paragraphs are first-class provenance targets. This keeps natural-language DOCX
-    locating deterministic instead of forcing the browser to rescan the whole preview.
-    Existing table-cell indexing is preserved unchanged.
-    """
-    document = docx_docx.Document(file_path)
-    cell_index: docx_Dict[str, docx_Any] = {'__cells__': [], '__blocks__': []}
-    parts: docx_List[str] = [f'<div class="trace-source-document trace-source-docx" data-source-file="{docx__trace_escape(source_filename)}">', f'<div class="trace-source-title">{docx__trace_escape(source_filename)}</div>']
-    for idx, para in enumerate(document.paragraphs):
-        docx_text = str(para.text or '').strip()
-        if not docx_text:
-            continue
-        selector = f'p{idx}'
-        norm = docx__trace_norm(docx_text)
-        cell_index['__blocks__'].append({'selector': selector, 'value': docx_text, 'text': docx_text, 'norm': norm, 'type': 'paragraph', 'index': idx})
-        if not docx__trace_append_limited(parts, f'<p data-source-block="{docx__trace_escape(selector)}" data-source-norm="{docx__trace_escape(norm)}">{docx__trace_escape(docx_text)}</p>'):
-            break
-    for table_idx, table in enumerate(document.tables):
-        if not docx__trace_append_limited(parts, f'<section class="trace-source-sheet" data-source-table="{table_idx}"><h3>Table {table_idx + 1}</h3><table class="trace-source-table"><tbody>'):
-            break
-        header_by_col: docx_Dict[int, str] = {}
-        try:
-            if table.rows:
-                header_by_col = {idx: str(cell.text or '').strip() for idx, cell in enumerate(table.rows[0].cells)}
-        except Exception:
-            header_by_col = {}
-        for row_idx, row in enumerate(table.rows):
-            row_texts = word_row_values(row)
-            row_non_empty = [docx_text for docx_text in row_texts if docx_text]
-            if not row_non_empty:
-                continue
-            row_text = ' '.join(row_non_empty)
-            row_norm = docx__trace_norm(row_text)
-            cells = []
-            for col_idx, docx_text in enumerate(row_texts):
-                selector = f't{table_idx}-r{row_idx}-c{col_idx}'
-                norm = docx__trace_norm(docx_text)
-                header_text = header_by_col.get(col_idx, '')
-                if norm:
-                    if norm not in cell_index:
-                        cell_index[norm] = selector
-                    cell_index['__cells__'].append({'selector': selector, 'value': docx_text, 'norm': norm, 'row_text': row_text, 'row_norm': row_norm, 'sheet': f'Table {table_idx + 1}', 'row': row_idx + 1, 'col': col_idx + 1, 'header': header_text, 'header_norm': docx__trace_norm(header_text)})
-                tag = 'th' if row_idx == 0 else 'td'
-                cells.append(f'<{tag} data-source-block="{docx__trace_escape(selector)}" data-source-cell="{docx__trace_escape(selector)}" data-source-row="{row_idx + 1}" data-source-col="{col_idx + 1}" data-source-norm="{docx__trace_escape(norm)}">{docx__trace_escape(docx_text)}</{tag}>')
-            if not docx__trace_append_limited(parts, f'<tr data-source-row="t{table_idx}-r{row_idx}" data-source-row-norm="{docx__trace_escape(row_norm)}">{"".join(cells)}</tr>'):
-                break
-        if not docx__trace_append_limited(parts, '</tbody></table></section>'):
-            break
-    parts.append('</div>')
-    return {'html': ''.join(parts), 'cell_index': cell_index, 'type': 'docx'}
+# Keep the source preview in sync with the selected spreadsheet and Word final view.
+docx__build_xlsx_trace_source = _excel_shared.excel__build_xlsx_trace_source
+docx__build_docx_trace_source = _excel_shared.excel__build_docx_trace_source
 
 def docx__build_text_trace_source(file_path: str, source_filename: str) -> docx_Dict[str, docx_Any]:
     raw_text = docx__read_file_for_langchain(file_path)
@@ -1149,31 +1048,25 @@ def docx_apply_table_format_instructions_to_workbook(wb, user_requirement: str='
     config = format_config if docx__is_effective_table_format_config(format_config) else docx_parse_table_format_instructions(user_requirement)
     if not docx__is_effective_table_format_config(config):
         return {'applied': False, 'reason': 'no table format instructions'}
-    sheet_names = []
-    if sheet_name and sheet_name in wb.sheetnames:
-        sheet_names = [sheet_name]
-    elif wb.sheetnames:
-        sheet_names = [wb.sheetnames[0]]
+    ws = _excel_shared._template_worksheet(wb, sheet_name)
     applied_cells = 0
     auto_fit_result = {}
-    for current_sheet in sheet_names:
-        ws = wb[current_sheet]
-        header_row = header_row_index if isinstance(header_row_index, int) and header_row_index > 0 else 1
-        for rule in config.get('rules', []):
-            target = rule.get('target') or 'data'
-            style = rule.get('style') or {}
-            for cell in docx__iter_target_cells_for_table_format(ws, target, header_row):
-                if docx__apply_openpyxl_style_to_cell(cell, style):
-                    applied_cells += 1
-        if config.get('auto_fit'):
-            auto_fit_result[current_sheet] = docx__auto_fit_worksheet_columns(ws)
+    header_row = header_row_index if isinstance(header_row_index, int) and header_row_index > 0 else 1
+    for rule in config.get('rules', []):
+        target = rule.get('target') or 'data'
+        style = rule.get('style') or {}
+        for cell in docx__iter_target_cells_for_table_format(ws, target, header_row):
+            if docx__apply_openpyxl_style_to_cell(cell, style):
+                applied_cells += 1
+    if config.get('auto_fit'):
+        auto_fit_result[ws.title] = docx__auto_fit_worksheet_columns(ws)
     return {'applied': True, 'applied_cells': applied_cells, 'auto_fit': bool(config.get('auto_fit')), 'auto_fit_result': auto_fit_result, 'rules': config.get('rules', [])}
 
 def docx_save_dataframe_to_excel_with_format(df: docx_pd.DataFrame, output_path: str, user_requirement: str='', format_config: docx_Dict[str, docx_Any]=None) -> docx_Dict[str, docx_Any]:
     df.to_excel(output_path, index=False)
     wb = docx_openpyxl.load_workbook(output_path)
     try:
-        result = docx_apply_table_format_instructions_to_workbook(wb, user_requirement=user_requirement, format_config=format_config, header_row_index=1, sheet_name=wb.sheetnames[0] if wb.sheetnames else '')
+        result = docx_apply_table_format_instructions_to_workbook(wb, user_requirement=user_requirement, format_config=format_config, header_row_index=1)
         wb.save(output_path)
         return result
     finally:
@@ -1502,18 +1395,15 @@ docx_collect_placeholders_from_workbook = excel_collect_placeholders_from_workbo
 def docx_replace_placeholders_in_workbook(wb, flat_data: dict, engine_name: str, target_sheet_name: str='') -> docx_Dict[str, docx_Any]:
     replaced = 0
     pattern = docx_re.compile('\\{([^{}]+)\\}')
-    sheet_names = [target_sheet_name] if target_sheet_name and target_sheet_name in wb.sheetnames else wb.sheetnames[:]
+    ws = _excel_shared._template_worksheet(wb, target_sheet_name)
     placeholder_names: docx_List[str] = []
     cell_hits: docx_List[docx_Tuple[docx_Any, str]] = []
-    for sheet_name in sheet_names:
-        ws = wb[sheet_name]
-        for row in ws.iter_rows():
-            for cell in row:
-                if cell.value and isinstance(cell.value, str):
-                    hits = pattern.findall(cell.value)
-                    if hits:
-                        cell_hits.append((cell, cell.value))
-                        placeholder_names.extend([str(x).strip() for x in hits if str(x).strip()])
+    for cell in ws._cells.values():
+        if cell.data_type == 's' and isinstance(cell.value, str):
+            hits = pattern.findall(cell.value)
+            if hits:
+                cell_hits.append((cell, cell.value))
+                placeholder_names.extend([str(x).strip() for x in hits if str(x).strip()])
     placeholder_names = list(dict.fromkeys(placeholder_names))
     field_keys = [str(k).strip() for k in flat_data.keys() if str(k).strip()]
     ai_map = docx_classify_labels_by_ai(placeholder_names, field_keys, engine_name)
@@ -1529,7 +1419,7 @@ def docx_replace_placeholders_in_workbook(wb, flat_data: dict, engine_name: str,
         if new_text != original:
             cell.value = new_text
             replaced += 1
-    return {'placeholder_hits': replaced, 'placeholder_names': placeholder_names, 'placeholder_map': ai_map, 'target_sheet_name': sheet_names[0] if sheet_names else ''}
+    return {'placeholder_hits': replaced, 'placeholder_names': placeholder_names, 'placeholder_map': ai_map, 'target_sheet_name': ws.title}
 
 docx_union_row_columns = excel_union_row_columns  # shared identical helper
 
@@ -1898,16 +1788,14 @@ def docx_fill_fields_by_header_row(ws, flat_data: docx_Dict[str, docx_Any], engi
         write_count += 1
     return {'header_hits': write_count, 'header_row_index': best_row_idx, 'header_mapping': best_mapping}
 
-def docx_autofill_excel_flex(template_path: str, output_path: str, payload: dict, engine_name: str) -> dict:
-    wb = docx_openpyxl.load_workbook(template_path)
+def docx_autofill_excel_flex(template_path: str, output_path: str, payload: dict, engine_name: str, *, sheet_name='') -> dict:
+    wb = _excel_shared.excel_open_template_workbook(template_path)
     try:
         diagnostics: docx_Dict[str, docx_Any] = {'mode': payload.get('mode'), 'placeholder_hits': 0, 'header_hits': 0, 'template_headers': [], 'template_header_row_index': None, 'placeholder_names': [], 'placeholder_map': {}, 'header_mapping': {}, 'row_matches': [], 'preprocess': {}}
-        target_sheet_name = wb.sheetnames[0] if wb.sheetnames else ''
+        target_sheet_name = _excel_shared._template_worksheet(wb, sheet_name).title
         diagnostics['target_sheet_name'] = target_sheet_name
         if payload.get('mode') == 'rows':
-            template_info = docx_extract_template_headers_from_workbook(template_path)
-            target_sheet_name = str(template_info.get('sheet_name', '')).strip() or target_sheet_name
-            diagnostics['target_sheet_name'] = target_sheet_name
+            template_info = docx_extract_template_headers_from_workbook(template_path, sheet_name=target_sheet_name)
             template_headers = template_info.get('headers', [])
             diagnostics['template_headers'] = template_headers
             diagnostics['template_header_row_index'] = template_info.get('row_index')
@@ -1924,16 +1812,18 @@ def docx_autofill_excel_flex(template_path: str, output_path: str, payload: dict
             diagnostics['placeholder_names'] = placeholder_result.get('placeholder_names', [])
             diagnostics['placeholder_map'] = placeholder_result.get('placeholder_map', {})
             if diagnostics['placeholder_hits'] == 0:
-                candidate_sheets = [target_sheet_name] if target_sheet_name else []
-                candidate_sheets.extend([name for name in wb.sheetnames if name not in candidate_sheets])
+                candidate_sheets = [target_sheet_name]
+                if not sheet_name:
+                    candidate_sheets.extend(ws.title for ws in wb.worksheets
+                                            if ws.sheet_state == 'visible' and ws.title != target_sheet_name)
                 best_fill_result = {'header_hits': 0, 'header_row_index': None, 'header_mapping': {}}
                 best_fill_sheet = ''
-                for sheet_name in candidate_sheets:
-                    ws = wb[sheet_name]
+                for candidate in candidate_sheets:
+                    ws = wb[candidate]
                     fill_result = docx_fill_fields_by_header_row(ws, flat_data, engine_name)
                     if fill_result.get('header_hits', 0) > best_fill_result.get('header_hits', 0):
                         best_fill_result = fill_result
-                        best_fill_sheet = sheet_name
+                        best_fill_sheet = candidate
                 diagnostics['header_hits'] += best_fill_result.get('header_hits', 0)
                 diagnostics['template_header_row_index'] = best_fill_result.get('header_row_index')
                 diagnostics['header_mapping'].update(best_fill_result.get('header_mapping', {}))

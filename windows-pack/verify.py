@@ -29,7 +29,7 @@ SITE = 'runtime/Lib/site-packages/'
 PTH = 'python312.zip\n.\n..\nLib/site-packages\nimport site\n'
 ROOT_FILES = ('.env.example', '.gitignore', 'main.py', 'demo.html', 'llm_gateway.py',
               'requirements.txt', 'README.md', 'ARCHITECTURE.md', 'OPTIMIZATION_NOTES.md')
-MODULES = '''__init__ api_security batch_history data_writer database database_maintenance file_storage generic_date_normalizer
+MODULES = '''__init__ api_security batch_history data_writer database database_maintenance excel_layout file_storage generic_date_normalizer layout
 generic_regex_rule_library llm_controller llm_gateway local_config model_endpoint model_limits model_usage parser
 template_matching excel_template word_template storage_cleanup usage_reports result_revisions result_exports
 revision_history revision_diffs result_pages revision_merge editor_settings result_quality quality_rules revision_windows

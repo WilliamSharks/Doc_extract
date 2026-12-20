@@ -47,7 +47,9 @@ _SHAPE = _DOC + """
            CASE WHEN json_type(payload, '$.columns')='array'
                 THEN json_extract(payload, '$.columns') END AS columns_json,
            CASE WHEN json_type(payload, '$.template_headers')='array'
-                THEN json_extract(payload, '$.template_headers') END AS template_json
+                THEN json_extract(payload, '$.template_headers') END AS template_json,
+           CASE WHEN json_type(payload, '$.reading_notices')='array'
+                THEN json_extract(payload, '$.reading_notices') END AS notices_json
     FROM doc
 """
 _ROWS = _DOC + """
@@ -192,13 +194,18 @@ def _row_result(names, declared_count, rows, total):
 
 def _sqlite_window(db, params, automatic, raw):
     info = db.execute(text(_SHAPE), params).one()
+    def projected(result, total):
+        if info.notices_json and not raw:
+            result['reading_notices'] = _loads(info.notices_json)
+        return result, total
+
     mode = info.mode or ('fields' if info.fields_kind == 'object' else 'rows')
     if mode == 'fields' and info.fields_kind == 'object':
         total = db.scalar(text(_DOC + "SELECT count(*) FROM doc, json_each(payload, '$.fields')"), params)
         if automatic and total <= 300 and info.bytes <= _LARGE_BYTES:
             return None
         fields = dict(_field_values(db, params, raw))
-        return dict(mode=mode, fields=fields, columns=list(fields)), total
+        return projected(dict(mode=mode, fields=fields, columns=list(fields)), total)
     if mode != 'rows' or info.rows_kind != 'array' or (not info.row_count and info.previews):
         raise HTTPException(409, _INCOMPLETE)
     decode = json.loads if raw else _loads
@@ -214,7 +221,7 @@ def _sqlite_window(db, params, automatic, raw):
     if automatic and total <= 300 and total * len(names) <= 6000 and info.bytes <= _LARGE_BYTES:
         return None
     rows = list(_sqlite_rows(db, params, raw=raw))
-    return _row_result(names, declared_count, rows, total), total
+    return projected(_row_result(names, declared_count, rows, total), total)
 
 
 def _legacy_window(data, record, params, automatic):
@@ -282,6 +289,8 @@ def read_page(db, task_id, *, offset=0, limit=100, version=None, original=False,
         if not use_sqlite:
             data, legacy = _legacy(db, task_id, original, raw=raw)
             page = _legacy_window(data, legacy, params, automatic)
+            if page is not None and not raw and data.get('reading_notices'):
+                page[0]['reading_notices'] = data['reading_notices']
         if page is None:
             return None
         result, total = page

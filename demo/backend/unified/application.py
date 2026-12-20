@@ -98,12 +98,12 @@ def __dir__():
 # ==================== UNIFIED PUBLIC ROUTER ====================
 from fastapi import UploadFile, File, Form, Depends, BackgroundTasks, HTTPException, Body, Request, Response, Query
 import anyio
-from backend import batch_history, duplicate_retention, model_usage, result_exports, storage_cleanup, usage_reports
-from backend.api_security import EXPORT_SUMMARY_HEADER, LOCAL_SESSION_COOKIE, LOCAL_SESSION_PATH, create_app
+from backend import batch_history, duplicate_retention, layout, model_usage, result_exports, storage_cleanup, usage_reports
+from backend.api_security import EXPORT_SUMMARY_HEADER, LOCAL_SESSION_COOKIE, LOCAL_SESSION_PATH, JsonDepth, create_app
 from backend.database import BatchResult
 from backend.file_storage import (
     download_history_file, history_dir as _history_base_dir, history_files, history_path,
-    safe_filename, store_sources, stored_history_path, validate_upload, queue_parse, TEMPLATE_TYPES,
+    safe_filename, store_sources, stored_history_path, validate_upload, queue_parse, TEMPLATE_TYPES, max_batch_files,
 )
 from backend.local_config import PROJECT_ROOT, delete_model_settings, save_provider
 from backend.model_endpoint import ModelRequestError, model_http_client, validate_base_url
@@ -359,12 +359,14 @@ def _backend_for_source(source_name: str, template_file: UploadFile | None):
     return main_excel
 
 
-def _queue_batch(background_tasks, sources, template_file, template_path, engine, requirement, sheet_name=""):
+def _queue_batch(background_tasks, sources, template_file, template_path, engine, requirement, sheet_name="",
+                 source_sheets=None):
     # Mixed batches and retries must always use the same source-specific worker.
     readers = main_docx.parse_background_tasks(background_tasks, template_path, sheet_name)
     for task_id, name, path in sources:
         worker = _backend_for_source(name, template_file).background_parse_task
-        queue_parse(readers, worker, task_id, path, engine, requirement, template_path, sheet_name)
+        with layout.capture((source_sheets or {}).get(task_id, "")):
+            queue_parse(readers, worker, task_id, path, engine, requirement, template_path, sheet_name)
 
 
 def _batch_requirement(requirement, names):
@@ -913,8 +915,58 @@ async def upload_file(file: UploadFile = File(...), db: Session = Depends(main_e
 @app.post("/autofill/sheets")
 def list_template_sheets(template_file: UploadFile = File(...)):
     """Offer a worksheet choice before any source upload or model request."""
-    sheets = main_excel.template_sheet_names(template_file)
-    return {"sheets": sheets, "sheet_name": sheets[0]}
+    info = main_excel.template_sheet_info(template_file)
+    result = {"sheets": [s["name"] for s in info],
+              "sheet_name": next((s["name"] for s in info if s["state"] == "visible"), "")}
+    if any(s["state"] != "visible" for s in info):
+        result["sheet_info"] = info
+    return result
+
+
+@app.post("/source/sheets")
+def list_source_sheets(file: UploadFile = File(...)):
+    """Read only worksheet names and visibility. Do not create a task or save the upload."""
+    return {"sheet_info": main_excel.source_sheet_info(file)}
+
+
+_INVALID_SHEETS = "Invalid source worksheet selection. Check the selected files and try again."
+_UNKNOWN_SHEET = "The selected worksheet was not found in the source workbook. Select a worksheet and try again."
+
+
+def _check_source_sheet(upload, name):
+    if not isinstance(name, str) or len(name) > 255:
+        raise HTTPException(400, _INVALID_SHEETS)
+    if name:
+        if Path(upload.filename or "").suffix.lower() != ".xlsx":
+            raise HTTPException(400, _INVALID_SHEETS)
+        if not any(s["name"] == name for s in main_excel.source_sheet_info(upload)):
+            raise HTTPException(400, _UNKNOWN_SHEET)
+
+
+def _source_choices(files, raw):
+    if not raw:
+        return [""] * len(files)
+    try:
+        encoded = raw.encode("utf-8")
+        if len(encoded) > 262144:
+            raise ValueError
+        JsonDepth().feed(encoded)
+        choices = json.loads(raw)
+    except (ValueError, RecursionError):
+        choices = None
+    if not isinstance(choices, list) or len(choices) != len(files) or len(files) > max_batch_files():
+        raise HTTPException(400, _INVALID_SHEETS)
+    for upload, name in zip(files, choices):
+        _check_source_sheet(upload, name)
+    return choices
+
+
+def _check_uploaded_sheet(path, filename, name):
+    try:
+        with stored_history_path(path).open("rb") as stream:
+            _check_source_sheet(UploadFile(stream, filename=filename), name)
+    except OSError:
+        raise HTTPException(400, "Could not read the source file. Check the file and upload it again.") from None
 
 
 async def _validate_parse_sheet(template_file, sheet_name):
@@ -935,6 +987,7 @@ async def parse_document(
     user_requirement: str = Form(...),
     template_file: UploadFile = File(None),
     sheet_name: str = Form(""),
+    source_sheet_name: str = Form(""),
     provider_type: str = Form(""),
     provider: str = Form(""),
     llm_model: str = Form(""),
@@ -943,16 +996,22 @@ async def parse_document(
     db: Session = Depends(main_excel.get_db),
 ):
     await _validate_parse_sheet(template_file, sheet_name)
+    if source_sheet_name:
+        task = db.get(main_excel.ParseTask, task_id)
+        if not task:
+            raise HTTPException(404, "Task not found.")
+        await run_in_threadpool(_check_uploaded_sheet, task.file_path, task.file_name, source_sheet_name)
     # A23 系统学习：仅在学习中心开启后增强提示词；关闭或异常时完全沿用原 user_requirement。
     if a23_learning_service is not None:
         try:
             _a23_learning_task = db.query(main_excel.ParseTask).filter(main_excel.ParseTask.task_id == task_id).first()
             if _a23_learning_task and getattr(_a23_learning_task, "file_path", None):
-                user_requirement = a23_learning_service.enhance_requirement(
-                    user_requirement,
-                    source_path=str(stored_history_path(_a23_learning_task.file_path)),
-                    source_name=getattr(_a23_learning_task, "file_name", ""),
-                )
+                with layout.capture(source_sheet_name):
+                    user_requirement = a23_learning_service.enhance_requirement(
+                        user_requirement,
+                        source_path=str(stored_history_path(_a23_learning_task.file_path)),
+                        source_name=getattr(_a23_learning_task, "file_name", ""),
+                    )
         except Exception:
             pass
     effective_model = _route_effective_model(
@@ -964,15 +1023,11 @@ async def parse_document(
         api_key=api_key,
     )
     backend = _backend_for_single_parse(task_id, template_file, db)
-    return await backend.parse_document(
-        background_tasks=background_tasks,
-        task_id=task_id,
-        model=effective_model,
-        user_requirement=user_requirement,
-        template_file=template_file,
-        sheet_name=sheet_name,
-        db=db,
-    )
+    with layout.capture(source_sheet_name):
+        return await backend.parse_document(
+            background_tasks=background_tasks, task_id=task_id, model=effective_model,
+            user_requirement=user_requirement, template_file=template_file, sheet_name=sheet_name, db=db,
+        )
 
 
 @app.post("/llm/parse/batch")
@@ -983,6 +1038,7 @@ async def batch_parse_documents(
     user_requirement: str = Form("请智能提取文档中的核心实体要素"),
     template_file: UploadFile = File(None),
     sheet_name: str = Form(""),
+    source_sheets: str = Form(""),
     provider_type: str = Form(""),
     provider: str = Form(""),
     llm_model: str = Form(""),
@@ -992,6 +1048,7 @@ async def batch_parse_documents(
     db: Session = Depends(main_excel.get_db),
 ):
     await _validate_parse_sheet(template_file, sheet_name)
+    choices = await run_in_threadpool(_source_choices, files, source_sheets)
     requirement = _batch_requirement(user_requirement, [file.filename or "" for file in files])
     effective_model = _route_effective_model(
         legacy_model=model,
@@ -1003,18 +1060,22 @@ async def batch_parse_documents(
     )
     if len(files) == 1:
         backend = _backend_for_source(files[0].filename, template_file)
-        return await backend.batch_parse_documents(
-            background_tasks=background_tasks, files=files, model=effective_model,
-            user_requirement=requirement, template_file=template_file, db=db, sheet_name=sheet_name,
-        )
+        with layout.capture(choices[0]):
+            return await backend.batch_parse_documents(
+                background_tasks=background_tasks, files=files, model=effective_model,
+                user_requirement=requirement, template_file=template_file, db=db, sheet_name=sheet_name,
+            )
     engine = _a23_resolve_backend_engine(effective_model)
     with store_sources(files, template_file) as (sources, shared_template_path):
-        _queue_batch(background_tasks, sources, template_file, shared_template_path, engine, requirement, sheet_name)
+        selected = {source[0]: choice for source, choice in zip(sources, choices) if choice}
+        _queue_batch(background_tasks, sources, template_file, shared_template_path, engine, requirement,
+                     sheet_name, selected)
         # Save the original instructions only, never model configuration or extra learned context.
         original = redact_model_text(user_requirement, model_kwargs_from_engine(engine))
         batch_id = batch_history.register(
             db, sources, "simple" if mode == "simple" else "pro",
             safe_filename(template_file.filename) if template_file else "", original, sheet_name=sheet_name,
+            source_sheets=selected,
         )
     tasks = [{"task_id": task_id, "filename": name, "status": "queued"} for task_id, name, _ in sources]
     background_tasks.add_task(batch_history.release_requirement, batch_id, [job["task_id"] for job in tasks])
@@ -1090,7 +1151,9 @@ async def retry_parse_batch(batch_id: str, background_tasks: BackgroundTasks, ta
             raise HTTPException(409, "Retry must use the original worksheet. Start a new extraction to change it.")
         await _validate_parse_sheet(template_file, original_sheet)
         requirement = _batch_requirement(original, [job["filename"] for job in jobs])
-        _queue_batch(background_tasks, sources, template_file, template_path, engine, requirement, original_sheet)
+        selected = {job["task_id"]: job["source_sheet_name"] for job in jobs if job.get("source_sheet_name")}
+        _queue_batch(background_tasks, sources, template_file, template_path, engine, requirement,
+                     original_sheet, selected)
     background_tasks.add_task(batch_history.release_requirement, batch_id, [job["task_id"] for job in jobs])
     result = batch_history.detail(db, batch_id)
     db.rollback()  # Release the read connection before the background queue can wait.

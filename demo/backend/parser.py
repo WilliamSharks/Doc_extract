@@ -9,6 +9,12 @@ from typing import List
 
 import pandas as pd
 from docx import Document
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.oxml.ns import qn
+from docx.table import Table, _Cell
+from docx.text.paragraph import Paragraph
+
+from backend.layout import notice
 
 
 TEXT_EXTENSIONS = frozenset({".txt", ".md", ".csv", ".json", ".html", ".htm"})
@@ -70,34 +76,6 @@ def _build_country_first_view(title: str, body_text: str) -> str:
     return "\n\n".join(sections).strip()
 
 
-def word_row_values(row) -> List[str]:
-    """Keep grid positions and repeated records without copying horizontal spans."""
-    values = []
-    previous = None
-    has_own_text = False
-    for cell in row.cells:
-        # python-docx repeats the same XML cell for each position in a merge.
-        if cell._tc is previous:
-            values.append("")
-            continue
-        previous = cell._tc
-        text = cell.text.strip()
-        values.append(text)
-        if text and cell._tc.getparent() is row._tr:
-            has_own_text = True
-    # A vertical merge alone should not manufacture a new record.
-    return values if has_own_text else []
-
-
-def _table_to_lines(table) -> List[str]:
-    lines = []
-    for row in table.rows:
-        cells = word_row_values(row)
-        if cells:
-            lines.append(" | ".join(cells))
-    return lines
-
-
 class DocumentReadError(RuntimeError):
     """A document cannot supply usable input to the model."""
 
@@ -136,12 +114,119 @@ def parse_text_file(file_path: str) -> str:
         return f"{READ_ERROR} {exc}"
 
 
-def _word_paragraphs(part) -> List[str]:
-    lines = [_clean_text(para.text) for para in part.paragraphs]
-    # Text boxes are not exposed through the normal paragraph collection.
-    for para in part._element.xpath(".//w:txbxContent//w:p"):
-        lines.append(_clean_text("".join(para.xpath(".//w:t/text()"))))
-    return [line for line in lines if line]
+MAX_WORD_TABLE_DEPTH = 8
+_WORD_LIMIT = "The expanded Office document exceeds the safety limit."
+_COMMENT_MARKS = tuple(qn("w:" + tag) for tag in ("commentReference", "commentRangeStart", "commentRangeEnd"))
+_WORD_WRAPPERS = tuple(qn("w:" + tag) for tag in ("ins", "moveTo", "del", "moveFrom", "cellDel", "sdt"))
+
+
+class WordLayout:
+    """Read one private, unsaved document. Never modify a template or the source file."""
+
+    def __init__(self, document):
+        self.truncated = self.revisions = self.comments = False
+        self.remaining_cells = 1_000_000
+        self.remaining_repeats = 16 * 1024 * 1024
+        self._final_view(document.element)
+        for rel in document.part.rels.values():
+            if rel.reltype == RT.COMMENTS:
+                self.comments = True  # Never include annotations or author names in the model input.
+            elif rel.reltype in (RT.HEADER, RT.FOOTER) and not rel.is_external:
+                self._final_view(rel.target_part.element)
+        if self.comments:
+            notice("word_comments")
+        if self.revisions:
+            notice("word_revisions")
+
+    def _final_view(self, root):
+        # python-docx omits entire revision wrappers, including accepted text.
+        # Work inside out to retain the order of nested insertions and moves.
+        if next(root.iter(*_COMMENT_MARKS), None) is not None:
+            self.comments = True
+        for change in reversed(list(root.iter(*_WORD_WRAPPERS))):
+            parent = change.getparent()
+            content = None
+            if change.tag == qn("w:sdt"):
+                # Only the displayed part of a content control can supply
+                # paragraphs or nested tables. Ignore properties and bindings.
+                content = change.find(qn("w:sdtContent"))
+            else:
+                self.revisions = True
+            if change.tag in (qn("w:ins"), qn("w:moveTo")):
+                content = change
+            elif ((change.tag == qn("w:del") and parent.tag == qn("w:trPr"))
+                  or (change.tag == qn("w:cellDel") and parent.tag == qn("w:tcPr"))):
+                # Structural deletions are property markers, not wrappers.
+                unit = parent.getparent()
+                if unit.tag in (qn("w:tr"), qn("w:tc")) and unit.getparent() is not None:
+                    unit.getparent().remove(unit)
+            if content is not None:
+                for child in list(content):
+                    change.addprevious(child)
+            parent.remove(change)
+
+    def paragraphs(self, part):
+        lines = [_clean_text(para.text) for para in part.paragraphs]
+        # Text boxes are separate stories. Do not flatten descendant paragraphs
+        # through nested tables, which would bypass the same depth limit.
+        for box in part._element.xpath(".//w:txbxContent"):
+            depth = sum(1 for _ in box.iterancestors(qn("w:tbl")))
+            if depth > MAX_WORD_TABLE_DEPTH:
+                continue
+            for child in box:
+                if child.tag == qn("w:p"):
+                    lines.append(_clean_text(Paragraph(child, part).text))
+                elif child.tag == qn("w:tbl"):
+                    lines.extend(self.table_lines(Table(child, part), depth + 1))
+        return [line for line in lines if line]
+
+    def table_lines(self, table, depth=1):
+        return [" | ".join(row) for row in self.table_rows(table, depth) if row]
+
+    def table_rows(self, table, depth=1):
+        """Visit each physical XML cell once and carry only plain vertical labels."""
+        if depth > MAX_WORD_TABLE_DEPTH:
+            self.truncated = True
+            notice("word_depth")
+            return
+        previous = {}
+        for row in table.rows:
+            values, continued = [], {}
+            first = row.grid_cols_before
+            has_own_text = False
+            # row.cells expands gridSpan and recursively follows vMerge before
+            # callers can validate either. Keep a bounded map for the prior row.
+            for tc in row._tr.tc_lst:
+                span, merge = tc.grid_span, tc.vMerge
+                column = first + len(values)
+                self.remaining_cells -= span
+                if span < 1 or column < 0 or column + span > 1024 or self.remaining_cells < 0:
+                    raise DocumentReadError(_WORD_LIMIT)
+                lines, labels = [], []
+                for block in _Cell(tc, table).iter_inner_content():
+                    if isinstance(block, Table):
+                        lines.extend(self.table_lines(block, depth + 1))
+                    else:
+                        text = block.text
+                        lines.append(text)
+                        if merge:
+                            labels.append(text)
+                text = "\n".join(lines).strip()
+                if text:
+                    has_own_text = True
+                if merge == "continue" and not text:
+                    text = previous.get(column, "")
+                    self.remaining_repeats -= len(text)
+                    if self.remaining_repeats < 0:
+                        raise DocumentReadError(_WORD_LIMIT)
+                    continued[column] = text
+                elif merge:
+                    continued[column] = "\n".join(labels).strip()
+                values.append(text)
+                values.extend([""] * (span - 1))
+            previous = continued
+            # Preserve row numbers in trace previews without inventing records.
+            yield values if has_own_text else []
 
 
 @contextmanager
@@ -159,33 +244,43 @@ def read_docx_file(file_path: str, *, formatted: bool = False) -> str:
     try:
         with office_source(file_path) as stream:
             doc = Document(stream)
-        paragraphs = _word_paragraphs(doc)
+        layout = WordLayout(doc)
+        paragraphs = layout.paragraphs(doc)
 
         tables = []
         for idx, table in enumerate(doc.tables, start=1):
-            lines = _table_to_lines(table)
+            lines = layout.table_lines(table)
             if lines:
                 tables.append((f"【表格 {idx}】\n" if formatted else "") + "\n".join(lines))
 
         headers = []
         footers = []
+        seen_parts = set()
         for sec_idx, section in enumerate(doc.sections, start=1):
             for label, target, parts in (
                 ("页眉", headers, (section.header, section.first_page_header, section.even_page_header)),
                 ("页脚", footers, (section.footer, section.first_page_footer, section.even_page_footer)),
             ):
                 for part in parts:
-                    if part.is_linked_to_previous:
+                    if part.is_linked_to_previous or part.part in seen_parts:
                         continue
-                    lines = _word_paragraphs(part)
+                    seen_parts.add(part.part)
+                    lines = layout.paragraphs(part)
                     for table in part.tables:
-                        lines.extend(_table_to_lines(table))
+                        lines.extend(layout.table_lines(table))
                     if lines:
                         target.append((f"【{label} {sec_idx}】\n" if formatted else "") + "\n".join(lines))
+    except DocumentReadError:
+        raise
     except Exception as exc:
         raise DocumentReadError("Could not read the Word document. Check the file and upload it again.") from exc
 
     if not (paragraphs or tables or headers or footers):
+        if layout.truncated:
+            raise DocumentReadError("Word tables exceed 8 levels. Flatten the tables and upload the document again.")
+        if layout.comments or layout.revisions:
+            raise DocumentReadError("No readable Word content remains after excluding deleted text and comments. "
+                                    "Check the revisions and upload the document again.")
         raise DocumentReadError("The Word document has no readable content.")
     if not formatted:
         return "\n".join([*paragraphs, *tables, *headers, *footers])
@@ -212,6 +307,8 @@ def _normalize_dataframe(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def parse_xlsx_file(file_path: str) -> str:
+    from backend.excel_layout import inspect_sheet, selected_sheets
+
     try:
         # ExcelFile 按工作表逐个解析，避免 ``sheet_name=None`` 一次性把所有
         # DataFrame 常驻内存；输出格式和原实现保持一致。
@@ -219,7 +316,9 @@ def parse_xlsx_file(file_path: str) -> str:
         with pd.ExcelFile(file_path) as workbook:
             if not workbook.sheet_names:
                 return f"{READ_ERROR} The Excel workbook is empty."
-            for sheet_name in workbook.sheet_names:
+            for sheet in selected_sheets(workbook.book):
+                inspect_sheet(sheet, include_merges=False)
+                sheet_name = sheet.title
                 df = workbook.parse(sheet_name=sheet_name)
                 if df is None:
                     continue
@@ -240,6 +339,8 @@ def parse_xlsx_file(file_path: str) -> str:
 
         return "\n\n".join(parts) if parts else f"{READ_ERROR} The Excel workbook has no readable sheets."
 
+    except DocumentReadError as exc:
+        return f"{READ_ERROR} {exc}"
     except Exception:
         return f"{READ_ERROR} Could not read the Office document. Check the file and upload it again."
 
