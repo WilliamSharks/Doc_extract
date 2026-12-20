@@ -2766,7 +2766,7 @@
 </head>
 <body class="pro-mode llm-gateway-active">
 
-  <section id="llmGatewayPage" aria-label="Model configuration" data-zh-aria-label="大模型配置页面">
+  <section id="llmGatewayPage" role="dialog" aria-modal="true" aria-labelledby="llmGatewayTitle" aria-label="Model configuration" data-zh-aria-label="大模型配置页面">
     <main class="llm-simple-card">
       <div class="llm-simple-head">
         <div>
@@ -2830,9 +2830,10 @@
         <button class="llm-gateway-btn" id="llmGatewaySaveBtn" type="button" data-zh="保存">Save</button>
         <button class="llm-gateway-btn primary" id="llmGatewayEnterBtn" type="button" data-zh="保存并进入网站">Save and continue</button>
         <button class="llm-gateway-btn" id="llmGatewayResetBtn" type="button" data-zh="恢复默认">Reset to defaults</button>
+        <button class="llm-gateway-btn" id="llmGatewayCancelBtn" type="button" hidden data-zh="返回工作区">Back to workspace</button>
       </div>
 
-      <div class="llm-gateway-status" id="llmGatewayStatus" data-zh="正在检查服务连接…">Checking service connection…</div>
+      <div class="llm-gateway-status" id="llmGatewayStatus" role="status" aria-live="polite" data-zh="正在检查服务连接…">Checking service connection…</div>
     </main>
   </section>
 
@@ -2889,7 +2890,7 @@
           </select>
         </div>
 
-        <button class="llm-reconfigure-btn" id="llmReconfigureBtn" type="button" data-zh="重新配置大模型">Reconfigure model</button>
+        <button class="llm-reconfigure-btn" id="llmReconfigureBtn" aria-haspopup="dialog" aria-controls="llmGatewayPage" aria-expanded="false" type="button" data-zh="重新配置大模型">Reconfigure model</button>
 
         <div class="mode-switch">
           <button class="mode-btn active" id="proModeBtn" type="button" data-zh="专业版">Professional</button>
@@ -2899,7 +2900,7 @@
 
       <div class="center">
         <div id="exportNotice" role="alert" class="hidden"></div>
-        <div id="readingNotice" role="status" class="hidden"></div>
+        <div id="readingNotice" aria-live="polite" role="status" class="hidden"></div>
         <div id="revisionDraftBox" class="quality-box hidden">
           <div class="quality-line">
             <label for="revisionDraftPick" data-zh="此浏览器有未保存的草稿">Unsaved drafts in this browser</label>
@@ -2925,11 +2926,11 @@
             <select id="mappingSheet"></select>
             <span class="mapping-meta" data-zh="切换工作表将重新匹配，未保存的选择会清除。">Changing sheets resets unsaved mappings.</span>
           </div>
-          <div id="mappingMessage" role="status"></div>
+          <div id="mappingMessage" aria-live="polite" role="status"></div>
           <div id="mappingEditor" class="hidden">
             <div class="mapping-meta" id="mappingSummary" role="status"></div>
             <div class="mapping-line">
-              <input type="search" id="mappingSearch" placeholder="Search field names" data-zh-placeholder="搜索字段名">
+              <input type="search" id="mappingSearch" aria-label="Search field names" data-zh-aria-label="搜索字段名" placeholder="Search field names" data-zh-placeholder="搜索字段名">
               <label><input type="checkbox" id="mappingReviewOnly"> <span data-zh="只看待确认项">Needs review only</span></label>
               <button type="button" class="btn mapping-end" id="mappingReset" data-zh="恢复自动匹配">Reset to automatic</button>
             </div>
@@ -2977,8 +2978,8 @@
         <section id="batchHistory">
           <button class="btn primary" type="button" id="taskCenterToggle" aria-expanded="false" aria-controls="taskCenterPanel" data-zh="任务中心与用量">Task center &amp; usage</button>
           <button class="btn" type="button" id="batchHistoryToggle" aria-expanded="false" aria-controls="batchHistoryDetails" data-zh="历史批次">Batch history</button>
-          <button class="btn" type="button" id="revisionDraftManagerToggle" aria-expanded="false" aria-controls="revisionDraftManagerPanel" data-zh="本地草稿管理">Manage local drafts</button>
-          <section class="quality-box hidden" id="revisionDraftManagerPanel" aria-labelledby="revisionDraftManagerTitle">
+          <button class="btn" type="button" id="revisionDraftManagerToggle" aria-haspopup="dialog" aria-expanded="false" aria-controls="revisionDraftManagerPanel" data-zh="本地草稿管理">Manage local drafts</button>
+          <section class="quality-box hidden" id="revisionDraftManagerPanel" role="dialog" aria-modal="false" aria-labelledby="revisionDraftManagerTitle">
             <div class="quality-line">
               <span id="revisionDraftManagerTitle" data-zh="本浏览器中当前服务的修订草稿">Revision drafts for this service in this browser</span>
               <button class="btn" type="button" id="revisionDraftManagerRefresh" data-zh="刷新列表">Refresh list</button>
@@ -3001,10 +3002,10 @@
               <button class="btn danger" type="button" id="revisionDraftManagerExpired" data-zh="清理过期草稿">Delete expired drafts</button>
               <button class="btn danger" type="button" id="revisionDraftManagerAll" data-zh="清空本服务全部草稿">Delete all drafts for this service</button>
             </div>
-            <div id="revisionDraftManagerStatus" role="status"></div>
+            <div id="revisionDraftManagerStatus" aria-live="polite" role="status"></div>
             <p data-zh="清理仅删除本机草稿副本，保留页面上的编辑、服务端结果和模板映射。继续编辑可能会重新生成草稿。">Deletion keeps your edits on this page, server results and template mappings. Further edits may create new local drafts.</p>
           </section>
-          <div id="taskCenterPanel" class="hidden">
+          <div id="taskCenterPanel" role="region" aria-labelledby="taskCenterToggle" class="hidden">
             <div class="panel-title" data-zh="任务中心">Task center</div>
             <div id="taskCenterDaily" role="status" class="hidden"></div>
             <div class="history-actions">
@@ -3062,9 +3063,9 @@
               <button class="btn" type="button" id="taskCenterClear" data-zh="清空选择">Clear selection</button>
               <button class="btn primary" type="button" id="taskCenterReview" disabled data-zh="恢复并核对所选任务">Restore and review</button>
             </div>
-            <div id="taskCenterStatus" role="status" class="usage-line"></div>
+            <div id="taskCenterStatus" aria-live="polite" role="status" class="usage-line"></div>
           </div>
-          <div id="batchHistoryDetails" class="hidden">
+          <div id="batchHistoryDetails" role="region" aria-labelledby="batchHistoryToggle" class="hidden">
             <div class="history-actions">
               <label for="batchHistorySelect" data-zh="本机服务保留的批次">Batches on this server</label>
               <select id="batchHistorySelect"></select>
@@ -3142,7 +3143,7 @@
           <div class="panel-title" data-zh="工作进度">Progress</div>
           <div class="progress-top">
             <div data-zh="当前任务进度">Task progress</div>
-            <div class="progress-status" id="simpleProgressStatus">0%</div>
+            <div class="progress-status" id="simpleProgressStatus" role="status" aria-live="polite">0%</div>
           </div>
           <div id="simpleProgressUsage" class="usage-line"></div>
           <div class="bar">
@@ -3217,7 +3218,7 @@
             <div class="panel-title" data-zh="提取进度">Extraction progress</div>
             <div class="progress-top">
               <div data-zh="当前任务状态">Task status</div>
-              <div class="progress-status" id="progressStatus" data-zh="未开始">Not started</div>
+              <div class="progress-status" id="progressStatus" role="status" aria-live="polite" data-zh="未开始">Not started</div>
             </div>
             <div id="progressUsage" class="usage-line"></div>
 
@@ -3244,7 +3245,7 @@
               <div>
                 <div class="panel-title" style="margin-bottom: 4px;" data-zh="文档定位">Source lookup</div>
                 <div class="history-status" id="traceElapsed"></div>
-                <div class="history-status" id="traceStatus" data-zh="提取完成后，可搜索左侧提取数据表中的字段、城市或数值，并自动跳转到原文定位处；双击左侧表格单元格可修改内容。">After extraction, search for a field, city, or value on the left to locate it in the source. Double-click a cell to edit it.</div>
+                <div class="history-status" id="traceStatus" role="status" aria-live="polite" data-zh="提取完成后，可搜索左侧提取数据表中的字段、城市或数值，并自动跳转到原文定位处；双击左侧表格单元格可修改内容。">After extraction, search for a field, city, or value on the left to locate it in the source. Double-click a cell to edit it.</div>
                 <div class="trace-confidence-legend" aria-label="Source match confidence" data-zh-aria-label="定位可信度说明">
                   <span class="trace-confidence-legend-item"><span class="trace-confidence-dot trace-confidence-high" aria-hidden="true"></span><span data-zh="高可信">High confidence</span></span>
                   <span class="trace-confidence-legend-item"><span class="trace-confidence-dot trace-confidence-medium" aria-hidden="true"></span><span data-zh="建议核对">Check suggested</span></span>
@@ -3308,7 +3309,7 @@
             <div class="history-toolbar">
               <div>
                 <div class="panel-title" style="margin-bottom: 4px;" data-zh="表格预览 / 编辑">Table preview &amp; editing</div>
-                <div class="history-status" id="docFlowStatus" data-zh="提取完成后，结果表格会直接显示在这里；预览区即编辑区。单击可选择单元格，双击任意格子（包括表头和首列）可直接编辑；Ctrl/⌘ 点击可追加矩形区域/整列/整行。">Results appear here after extraction. Click a cell to select it or double-click to edit, including headers and the first column. Ctrl/⌘-click to add a range, column, or row.</div>
+                <div class="history-status" id="docFlowStatus" role="status" aria-live="polite" data-zh="提取完成后，结果表格会直接显示在这里；预览区即编辑区。单击可选择单元格，双击任意格子（包括表头和首列）可直接编辑；Ctrl/⌘ 点击可追加矩形区域/整列/整行。">Results appear here after extraction. Click a cell to select it or double-click to edit, including headers and the first column. Ctrl/⌘-click to add a range, column, or row.</div>
               </div>
             </div>
 
@@ -3373,7 +3374,7 @@
                 <button class="btn hidden" type="button" id="resultPageDuplicates" aria-expanded="false" aria-controls="duplicatePanel" data-zh="跨文件查重">Check across files</button>
                 <button class="btn primary hidden" type="button" id="resultPageSave" data-zh="保存所有页的修改">Save changes across pages</button>
                 <button class="btn" type="button" id="resultPageExport" data-zh="导出完整结果">Export full results</button>
-                <button class="btn" type="button" id="resultPageCompare" aria-expanded="false" aria-controls="revisionDiffPanel" data-zh="对比已保存版本">Compare saved versions</button>
+                <button class="btn" type="button" id="resultPageCompare" aria-haspopup="dialog" aria-expanded="false" aria-controls="revisionDiffPanel" data-zh="对比已保存版本">Compare saved versions</button>
                 <button class="btn" type="button" id="resultPageFull" data-zh="加载完整结果">Load full results</button>
               </div>
               <div class="quality-line">
@@ -3395,7 +3396,7 @@
                 <button class="btn" type="button" id="resultPageRight" data-zh="下一组列">Next columns</button>
               </div>
               <div class="quality-line">
-                <span id="resultPageStatus" role="status"></span>
+                <span id="resultPageStatus" aria-live="polite" role="status"></span>
                 <button class="btn hidden" type="button" id="resultPageRetry" data-zh="重试">Retry</button>
               </div>
               <p id="resultPageDraft" class="hidden" data-zh="当前结果有本机草稿。点击“按页编辑”可恢复或丢弃分页草稿。包含完整复核清单的草稿需加载完整结果。">Choose Edit by page to restore or discard page drafts. Load full results for drafts with complete review lists.</p>
@@ -3445,7 +3446,7 @@
               <p id="resultPageExtra" class="hidden" data-zh="带 * 的附加列不属于原定导出列。保存修订不会增加导出列。">Extra columns marked * are outside the declared export schema. Saving changes keeps the original export columns.</p>
               <p id="resultPageChanges" role="status"></p>
               <div id="resultPageScroll" tabindex="0">
-                <div id="resultPageGrid" role="table" aria-label="Current page" data-zh-aria-label="当前页数据"></div>
+                <div id="resultPageGrid" aria-describedby="resultPageChanges" role="table" aria-label="Current page" data-zh-aria-label="当前页数据"></div>
               </div>
               <p data-zh="橙色标记未保存的单元格。导出和模板填充使用全部已保存结果。增删行列、AI 编辑和原文定位需加载完整结果。">Orange marks unsaved cells. Exports and templates use all saved results. Load full results for structural or AI edits and source lookup.</p>
             </section>
@@ -3535,15 +3536,15 @@
 
             <section id="revisionPanel" class="quality-box hidden" aria-label="Saved revisions" data-zh-aria-label="已保存的修订">
               <div class="quality-line" id="revisionSaveLine">
-                <span id="revisionStatus" role="status"></span>
+                <span id="revisionStatus" aria-live="polite" role="status"></span>
                 <button type="button" class="btn primary" id="revisionSave" data-zh="保存修订与复核状态">Save revisions and reviews</button>
                 <small data-zh="本机草稿未加密，请使用可信的浏览器配置。">Local drafts are unencrypted. Use a trusted browser profile.</small>
               </div>
               <div id="revisionDraftStatus" role="status"></div>
-              <button type="button" class="btn hidden" id="revisionDraftManage" data-zh="打开草稿管理">Manage drafts</button>
-              <section id="revisionMergePanel" class="quality-box hidden" aria-labelledby="revisionMergeTitle">
+              <button type="button" class="btn hidden" id="revisionDraftManage" aria-haspopup="dialog" aria-controls="revisionDraftManagerPanel" aria-expanded="false" data-zh="打开草稿管理">Manage drafts</button>
+              <section id="revisionMergePanel" role="dialog" aria-modal="false" tabindex="-1" class="quality-box hidden" aria-labelledby="revisionMergeTitle">
                 <strong id="revisionMergeTitle" data-zh="合并最新修订">Merge with latest revisions</strong>
-                <p id="revisionMergeSummary" role="status"></p>
+                <p id="revisionMergeSummary" aria-live="polite" role="status"></p>
                 <div class="quality-line" id="revisionMergeActions">
                   <button type="button" class="btn" id="revisionMergeLocal" data-zh="全部保留本地">Keep all local</button>
                   <button type="button" class="btn" id="revisionMergeServer" data-zh="全部采用服务端">Use all server values</button>
@@ -3561,12 +3562,12 @@
               <div class="quality-line">
                 <label for="revisionFile" data-zh="原始结果与修改记录">Original results and history</label>
                 <select id="revisionFile"></select>
-                <button type="button" class="btn" id="revisionView" data-zh="查看原始结果">View original</button>
-                <button type="button" class="btn" id="revisionDiffToggle" aria-expanded="false" aria-controls="revisionDiffPanel" data-zh="版本对比与回滚">Compare and roll back</button>
+                <button type="button" class="btn" id="revisionView" aria-haspopup="dialog" aria-controls="revisionOriginal" aria-expanded="false" data-zh="查看原始结果">View original</button>
+                <button type="button" class="btn" id="revisionDiffToggle" aria-haspopup="dialog" aria-expanded="false" aria-controls="revisionDiffPanel" data-zh="版本对比与回滚">Compare and roll back</button>
                 <button type="button" class="btn danger" id="revisionRestore" data-zh="还原原始结果">Restore original</button>
               </div>
               <div id="revisionHistory"></div>
-              <div id="revisionDiffPanel" class="hidden">
+              <div id="revisionDiffPanel" role="dialog" aria-modal="false" aria-labelledby="revisionDiffToggle" class="hidden">
                 <div class="quality-line">
                   <span data-zh="仅对比已保存的版本，未保存的编辑不计入差异。">Compares saved versions only. Unsaved edits are excluded.</span>
                   <button type="button" class="btn" id="revisionDiffRefresh" data-zh="刷新版本">Refresh versions</button>
@@ -3605,7 +3606,7 @@
                 </div>
                 <p data-zh="差异文件仅含变更的单元格。导出的 row 从 0 开始，对应页面第 1 行。批量下载的 task 按上方文件列表顺序从 1 开始。">Downloads include changed cells only. Row 0 in the export is row 1 here. Batch task numbers start at 1 in the order of the file list above.</p>
               </div>
-              <div id="revisionOriginal" class="hidden">
+              <div id="revisionOriginal" role="dialog" aria-modal="false" aria-labelledby="revisionView" class="hidden">
                 <div id="revisionOriginalTable"></div>
                 <div class="quality-line">
                   <span id="revisionPage"></span>
@@ -3701,7 +3702,7 @@
               <div class="doc-editor-page-wrap">
                 <article
                   class="doc-editor-page is-disabled"
-                  id="docEditor"
+                  id="docEditor" aria-describedby="docEditorStatus"
                   tabindex="-1"
                   contenteditable="false"
                   spellcheck="false"
@@ -3729,7 +3730,7 @@
               </div>
 
               <div class="doc-editor-footer">
-                <div class="doc-editor-status" id="docEditorStatus" data-zh="等待主程序生成结果表格。">Waiting for the results table.</div>
+                <div class="doc-editor-status" id="docEditorStatus" role="status" aria-live="polite" data-zh="等待主程序生成结果表格。">Waiting for the results table.</div>
                 <div class="doc-editor-actions">
                   <label class="doc-output-select-wrap" for="outputFormatSelect">
                     <span data-zh="文件输出">Output format</span>
@@ -3770,15 +3771,15 @@
                   <div><dt data-zh="预计可回收空间">Estimated reclaimable space</dt><dd id="storageReclaimable"></dd></div>
                 </dl>
                 <div id="storageDatabaseStatus" role="status" class="history-status"></div>
-                <button class="btn" type="button" id="storageReviewVacuumBtn" aria-expanded="false" aria-controls="storageVacuumReview" disabled data-zh="查看数据库压缩方案">Review database compaction</button>
-                <div id="storageVacuumReview" class="hidden">
+                <button class="btn" type="button" id="storageReviewVacuumBtn" aria-haspopup="dialog" aria-expanded="false" aria-controls="storageVacuumReview" disabled data-zh="查看数据库压缩方案">Review database compaction</button>
+                <div id="storageVacuumReview" role="dialog" aria-modal="false" aria-labelledby="storageReviewVacuumBtn" class="hidden">
                   <p data-zh="此操作会重建 SQLite 数据库以回收空闲空间，保留任务、结果和用户文件。维护期间可能暂停读写并需要额外磁盘空间，请先备份数据库并确认当前服务空闲。">Compaction rebuilds the SQLite database to recover free space. Tasks, results and user files are kept. Reads and writes may pause and extra disk space may be needed. Back up the database and make sure the service is idle.</p>
                   <div class="history-actions">
                     <button class="btn primary" type="button" id="storageVacuumBtn" disabled data-zh="压缩数据库">Compact database</button>
                     <button class="btn" type="button" id="storageVacuumCancelBtn" data-zh="取消维护">Cancel maintenance</button>
                   </div>
                 </div>
-                <div id="storageVacuumResult" role="status"></div>
+                <div id="storageVacuumResult" aria-live="polite" role="status"></div>
               </div>
               <strong data-zh="最近清理和维护记录">Recent cleanup and maintenance</strong>
               <pre id="storageAudit" tabindex="0"></pre>
@@ -5048,6 +5049,13 @@
     // Discard the old tab token. Some browsers disable storage on file: pages.
     try { sessionStorage.removeItem("a23.access.token"); } catch (_) {}
     let localSessionActive = false;
+    let gatewayCanReturn = false;
+
+    function requireGateway() {
+      gatewayCanReturn = false;
+      document.getElementById("llmGatewayCancelBtn").hidden = true;
+      document.body.classList.add("llm-gateway-active");
+    }
 
     function setLocalSession(active) {
       localSessionActive = active;
@@ -5080,7 +5088,7 @@
       const response = await window.fetch(endpoint, { ...options, headers, credentials: "include", redirect: "error" });
       if (response.status === 401) {
         setLocalSession(false);
-        document.body.classList.add("llm-gateway-active");
+        requireGateway();
         tokenField.focus();
         throw new Error(ui.text("访问令牌无效，请重新输入"));
       }
@@ -5089,6 +5097,62 @@
   </script>
 
   <script>
+    // IMEs can omit isComposing on individual key events. Track the actual
+    // input host, including dynamically created table cells and trace inputs.
+    const ime = (() => {
+      const active = new WeakMap();
+      const composing = event => event.isComposing || event.keyCode === 229 || active.has(event.target);
+      const value = node => node.isContentEditable ? node.textContent : node.value;
+      window.addEventListener("compositionstart", ({target}) => {
+        active.set(target, {before:value(target)});
+      }, true);
+      for (const name of ["compositionend", "focusout"]) {
+        window.addEventListener(name, event => {
+          const session = active.get(event.target);
+          active.delete(event.target);
+          if (session?.commit && session.before !== value(event.target)) session.commit(event);
+        }, true);
+      }
+      // Skip application shortcuts on 229, leaving native candidate selection
+      // to the IME. Suppress browser Tab navigation and stray editor defaults.
+      window.addEventListener("keydown", event => {
+        if (!composing(event)) return;
+        if (event.key === "Tab" || (active.has(event.target) && event.keyCode !== 229 &&
+            (event.key === "Enter" || event.key === "Escape"))) event.preventDefault();
+      }, true);
+      // Preedit text must not reopen reviews, replace drafts or filter lists.
+      // Chromium delivers the final input before compositionend.
+      function onInput(host, commit) {
+        host.addEventListener("input", event => {
+          const session = active.get(event.target);
+          if (session) session.commit = commit;
+          else commit(event);
+        });
+      }
+      return {composing, onInput};
+    })();
+
+    function onKey(element, handler) {
+      element.addEventListener("keydown", event => {
+        if (!event.defaultPrevented && !ime.composing(event)) handler(event);
+      });
+    }
+
+    function onEscape(panel, close) {
+      onKey(panel, event => {
+        if (event.key !== "Escape" || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+        event.preventDefault();
+        close();
+      });
+    }
+
+    function returnFocus(opener, fallback) {
+      const available = node => node && !node.disabled && !node.classList.contains("hidden") &&
+        (!node.getClientRects || node.getClientRects().length);
+      if (available(opener)) opener.focus();
+      else if (available(fallback)) fallback.focus();
+    }
+
     function documentErrorText(message) {
       return ui.text(ui.reason(message || "Unknown error"));
     }
@@ -7811,6 +7875,11 @@
     }
 
     centerControl("Toggle").addEventListener("click", () => toggleTaskCenter(!taskCenter.open));
+    onEscape(centerControl("Panel"), () => {
+      if (!taskCenter.open) return;
+      toggleTaskCenter(false);
+      centerControl("Toggle").focus();
+    });
     centerControl("Refresh").addEventListener("click", () => loadTaskCenter(taskCenter.offset, "refresh"));
     centerControl("Prev").addEventListener("click", () => loadTaskCenter(Math.max(0, taskCenter.offset - taskCenter.limit)));
     centerControl("Next").addEventListener("click", () => loadTaskCenter(taskCenter.offset + taskCenter.limit));
@@ -7828,8 +7897,8 @@
     }
 
     centerControl("Find").addEventListener("click", searchTasks);
-    centerControl("Search").addEventListener("keydown", event => {
-      if (event.key === "Enter" && !event.isComposing) {
+    onKey(centerControl("Search"), event => {
+      if (event.key === "Enter") {
         event.preventDefault();
         searchTasks();
       }
@@ -8000,6 +8069,11 @@
     }
 
     historyControl("Toggle").addEventListener("click", () => toggleBatchHistory(!batchList.open));
+    onEscape(historyControl("Details"), () => {
+      if (!batchList.open) return;
+      toggleBatchHistory(false);
+      historyControl("Toggle").focus();
+    });
     historyControl("Restore").addEventListener("click", () => loadBatchHistory(0, true));
     historyControl("Refresh").addEventListener("click", () => loadBatchHistory());
     historyControl("Remove").addEventListener("click", async () => {
@@ -8700,7 +8774,7 @@
       if (!confirm(ui.choose(
         "现在压缩 SQLite 数据库？预计可回收 " + estimate + "，实际回收量可能为零。读写可能短暂暂停，建议先备份。",
         "Compact the SQLite database now? Estimated savings are " + estimate + " and may be zero. Reads and writes may pause. A backup is recommended."))) {
-        updateDatabaseReview();
+        dismissCompaction();
         return;
       }
       cleanupPlan = null;
@@ -8725,6 +8799,7 @@
         await previewStorage();
       } finally {
         setStorageBusy(false);
+        if (document.activeElement === document.body) returnFocus(storageField("ReviewVacuumBtn"), refreshHistoryBtn);
       }
     }
 
@@ -10370,15 +10445,17 @@
       ui.set(input, ui.msg("修改提取值", "Edit extracted value"), "aria-label");
 
       let done = false;
-      const restoreButton = () => {
+      const restoreButton = focus => {
         const nextButton = createTraceValueButtonElement(traceIndex, currentTraceItems[traceIndex], extraClass);
-        if (input.parentElement) input.parentElement.replaceChild(nextButton, input);
+        if (!input.parentElement) return;
+        input.parentElement.replaceChild(nextButton, input);
+        if (focus) nextButton.focus();
       };
-      const commit = () => {
+      const commit = focus => {
         if (done) return;
         done = true;
         const changed = updateTraceItemValue(traceIndex, input.value.trim());
-        restoreButton();
+        restoreButton(focus);
         if (traceSearchInput && traceSearchInput.value.trim()) {
           runTraceLocatorSearch({ locateFirst: false, silent: true });
         }
@@ -10387,23 +10464,23 @@
       const cancel = () => {
         if (done) return;
         done = true;
-        restoreButton();
+        restoreButton(true);
         if (traceStatus) ui.set(traceStatus, "已取消修改。");
       };
 
       parent.replaceChild(input, button);
       input.focus();
       input.select();
-      input.addEventListener("keydown", event => {
+      onKey(input, event => {
         if (event.key === "Enter") {
           event.preventDefault();
-          commit();
+          commit(true);
         } else if (event.key === "Escape") {
           event.preventDefault();
           cancel();
         }
       });
-      input.addEventListener("blur", commit);
+      input.addEventListener("blur", () => commit(false));
     }
 
 
@@ -12224,7 +12301,7 @@
         drawPage(n);
       }
       el("TableGo").addEventListener("click", () => goTo(Number(el("TablePage").value) - 1));
-      el("TablePage").addEventListener("keydown", e => {
+      onKey(el("TablePage"), e => {
         if (e.key === "Enter") { e.preventDefault(); goTo(Number(el("TablePage").value) - 1); }
       });
       el("TablePrev").addEventListener("click", () => goTo(segment - 1));
@@ -12622,7 +12699,7 @@
         }
       }
 
-      return { begin, clear, attach, recheck, onEdit, allowBulkEdit, badge, traceChanged, rulesChanged, payload, saved, recover, reason,
+      return { begin, clear, attach, recheck, flush, onEdit, allowBulkEdit, badge, traceChanged, rulesChanged, payload, saved, recover, reason,
         mountPages, paged:() => !!segmentSize, lockedCell, allRowsHtml, trackedRow, undoReview, undoCell, headerReviews,
         snapshot: () => new Map(Array.from(touched, ([i, stamp]) => [i, {stamp, data:rows[i].data}])),
         showingTemplate: () => template };
@@ -12868,7 +12945,7 @@
       el("Pick").addEventListener("change", draw);
       const manager = (() => {
         const field = suffix => el("Manager" + suffix);
-        let open = false, list = null;
+        let open = false, list = null, opener = null;
         const picked = () => list?.[Number(field("Pick").value)];
         const total = entries => entries.reduce((sum, entry) => sum + entry.bytes, 0);
         const unavailable = ui.msg("无法访问本机草稿。请检查浏览器存储权限并刷新列表。页面编辑仍保留。",
@@ -12931,18 +13008,23 @@
           render(key);
           ui.set(field("Status"), message);
         }
-        function show(value) {
+        function show(value, trigger = field("Toggle")) {
           if (value) flush();
           open = value;
           field("Toggle").setAttribute("aria-expanded", String(open));
+          el("Manage").setAttribute("aria-expanded", String(open));
           field("Panel").classList.toggle("hidden", !open);
           if (open) {
+            opener = trigger;
             refreshIfOpen();
             field("Panel").scrollIntoView?.({block:"nearest"});
+            field("Refresh").focus();
           } else {
             list = null;
             field("Pick").innerHTML = "";
             field("Info").textContent = "";
+            returnFocus(opener, field("Toggle"));
+            opener = null;
           }
         }
         function clean(scope) {
@@ -12979,9 +13061,10 @@
         }
         field("Toggle").addEventListener("click", () => show(!open));
         field("Close").addEventListener("click", () => show(false));
+        onEscape(field("Panel"), () => { if (open) show(false); });
         field("Refresh").addEventListener("click", () => { scan(); refreshIfOpen(); });
         field("Pick").addEventListener("change", selection);
-        el("Manage").addEventListener("click", () => show(true));
+        el("Manage").addEventListener("click", () => show(true, el("Manage")));
         for (const scope of ["Delete","Expired","All"]) field(scope).addEventListener("click", () => clean(scope));
         window.addEventListener?.("storage", event => {
           if (event.key != null && !parseKey(event.key)) return;
@@ -13070,6 +13153,7 @@
         el("Panel").classList.remove("hidden");
         draw();
         el("Panel").scrollIntoView?.({block:"nearest"});
+        el("Panel").focus();
       }
       function resolution() {
         let index = 0;
@@ -13103,7 +13187,14 @@
         draw();
         el("Cells").scrollTop = 0;
       });
-      el("Cancel").addEventListener("click", () => { if (!state?.applying) clear(); });
+      function cancel() {
+        if (!state || state.applying) return;
+        const opener = state.entry ? "revisionDraftRestore" : resultPager.editing() ? "resultPageSave" : "revisionSave";
+        clear();
+        returnFocus(document.getElementById(opener), document.getElementById("revisionSave"));
+      }
+      el("Cancel").addEventListener("click", cancel);
+      onEscape(el("Panel"), cancel);
       el("Apply").addEventListener("click", async () => {
         if (!state || el("Apply").disabled || resultRevisions.busy()) return;
         const current = state;
@@ -13507,8 +13598,7 @@
         duplicateGroups.close(true);
         dirty = enabled = false;
         editNumber = 0;
-        el("Original").classList.add("hidden");
-        el("OriginalTable").innerHTML = "";
+        closeOriginal();
         el("History").textContent = "";
         el("File").innerHTML = "";
         controls();
@@ -13822,6 +13912,8 @@
             original = {task_id, result, records:resultQuality.records([{task_id,result}])};
             page = 0;
             drawOriginal();
+            el("View").setAttribute("aria-expanded", "true");
+            el("Close").focus();
             return;
           }
           if (generation !== editNumber) return;
@@ -13945,14 +14037,20 @@
 
       function closeOriginal() {
         original = null;
+        el("View").setAttribute("aria-expanded", "false");
         el("Original").classList.add("hidden");
         el("OriginalTable").innerHTML = "";
+      }
+      function dismissOriginal() {
+        closeOriginal();
+        el("View").focus();
       }
       el("File").addEventListener("change", () => { closeOriginal(); history(); });
       el("Save").addEventListener("click", save);
       el("View").addEventListener("click", () => view(false));
       el("Restore").addEventListener("click", () => view(true));
-      el("Close").addEventListener("click", closeOriginal);
+      el("Close").addEventListener("click", dismissOriginal);
+      onEscape(el("Original"), dismissOriginal);
       el("Prev").addEventListener("click", () => { page--; drawOriginal(); });
       el("Next").addEventListener("click", () => { page++; drawOriginal(); });
       for (const [id, format] of [["Excel","xlsx"],["Csv","csv"],["Json","json"]]) {
@@ -14119,6 +14217,7 @@
           el("Panel").scrollIntoView?.({block:"nearest"});
         }
         el("Toggle").setAttribute("aria-expanded", "true");
+        el("Close").focus();
         drawVersions(v);
         drawPage(v);
         ui.set(el("Status"), ui.msg("正在读取可用版本…", "Loading available versions…"));
@@ -14193,9 +14292,15 @@
         }
       }
 
-      previewToggle.addEventListener("click", () => view ? reset(true) : open());
-      el("Toggle").addEventListener("click", () => view ? reset(true) : open());
-      el("Close").addEventListener("click", () => reset(true));
+      function dismissComparison() {
+        const trigger = view?.readonly ? previewToggle : el("Toggle");
+        reset(true);
+        trigger.focus();
+      }
+      previewToggle.addEventListener("click", () => view ? dismissComparison() : open());
+      el("Toggle").addEventListener("click", () => view ? dismissComparison() : open());
+      el("Close").addEventListener("click", dismissComparison);
+      onEscape(el("Panel"), dismissComparison);
       el("Refresh").addEventListener("click", open);
       el("Pair").addEventListener("change", () => {
         const pair = view?.pairs?.find(pair => pair.join(":") === el("Pair").value);
@@ -15303,7 +15408,7 @@
         const index = Number(el("File").value);
         if (current(view) && !view.loadingAll && !resultRevisions.busy() && Number.isInteger(index) && view.items[index]) select(view, index);
       });
-      el("Jump").addEventListener("keydown", event => { if (event.key === "Enter") { event.preventDefault(); jump(); } });
+      onKey(el("Jump"), event => { if (event.key === "Enter") { event.preventDefault(); jump(); } });
       el("Go").addEventListener("click", jump);
       for (const [key, sign] of [["Prev",-1],["Next",1],["Left",-1],["Right",1]]) {
         el(key).addEventListener("click", () => {
@@ -15330,13 +15435,13 @@
         return true;
       }
       el("Grid").addEventListener("focusin", event => rememberCell(event.target));
-      el("Grid").addEventListener("input", event => {
+      ime.onInput(el("Grid"), event => {
         const cell = event.target, before = beforeEdit.get(cell);
         if (recordCell(cell, cell.textContent) && before) before.changed = true;
       });
-      el("Grid").addEventListener("keydown", event => {
+      onKey(el("Grid"), event => {
         const cell = event.target, before = beforeEdit.get(cell);
-        if (!before || el("Grid").inert || event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+        if (!before || el("Grid").inert ||
             event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
         if (event.key === "Escape") {
           event.preventDefault();
@@ -15817,13 +15922,13 @@
       const name = mappingReview?.sheets?.[Number(mappingUI("Sheet").value)];
       if (name && mappingIsCurrent() && !activeRun.exporting) return previewTemplateMapping(name);
     });
-    for (const [name, event] of [["Search", "input"], ["ReviewOnly", "change"]]) {
-      mappingUI(name).addEventListener(event, () => {
-        if (!mappingReview) return;
-        mappingReview.page = 0;
-        renderTemplateMapping();
-      });
+    function filterMappings() {
+      if (!mappingReview) return;
+      mappingReview.page = 0;
+      renderTemplateMapping();
     }
+    ime.onInput(mappingUI("Search"), filterMappings);
+    mappingUI("ReviewOnly").addEventListener("change", filterMappings);
     for (const [name, step] of [["Prev", -1], ["Next", 1]]) {
       mappingUI(name).addEventListener("click", () => {
         if (!mappingReview) return;
@@ -16294,7 +16399,7 @@
       return matches;
     }
 
-    batchFileSearch.addEventListener("input", filterBatchFiles);
+    ime.onInput(batchFileSearch, filterBatchFiles);
     batchStatusFilter.addEventListener("change", filterBatchFiles);
 
     function readingMessage(item) {
@@ -16331,10 +16436,25 @@
         case "pdf_columns_uncertain":
         case "pdf_rotation":
         case "pdf_dense_table":
+        case "pdf_spanning_title":
+        case "pdf_figure_caption":
+        case "pdf_table_caption":
+        case "pdf_multilevel_header":
+        case "pdf_header_uncertain":
         case "pdf_unreadable": {
           if (!Array.isArray(item.pages) || !item.pages.length) return "";
           const pages = item.pages.slice(0, 60).join(", ") + (n > item.pages.length ? "…" : "");
           const hints = {
+            pdf_spanning_title: ["已保留跨栏大标题及其上下段落的顺序。",
+              "Spanning headings and the order of surrounding sections were preserved."],
+            pdf_figure_caption: ["已保留疑似图注，请核对图注与图片的对应关系。",
+              "Possible figure captions were retained. Check them against the figures."],
+            pdf_table_caption: ["已保留疑似表题或表注，请核对对应表格及数据单位。",
+              "Possible table captions or notes were retained. Check the associated tables and units."],
+            pdf_multilevel_header: ["已按层级组合多级表头，请核对父级与子级字段。",
+              "Multi-level headers were combined. Check the parent and child labels."],
+            pdf_header_uncertain: ["多级表头的合并范围或列名不明确，已保留原网格。请对照原表核对字段与首行数据。",
+              "The merged header boundaries or column names are unclear. The original grid was kept. Check the fields and first data row."],
             pdf_columns: ["识别到双栏正文，已按先左栏、后右栏的顺序读取。",
               "Two text columns detected. The left column was read before the right column."],
             pdf_columns_uncertain: ["疑似双栏排版，分栏边界不明确。已保留原顺序，请核对段落顺序。",
@@ -16693,7 +16813,7 @@
     }
 
     if (docAiCommandInput) {
-      docAiCommandInput.addEventListener("keydown", event => {
+      onKey(docAiCommandInput, event => {
         if (event.key !== "Enter") return;
         event.preventDefault();
         runAiTableCommand();
@@ -16842,19 +16962,21 @@
         showCellKeys();
       });
       docEditor.addEventListener("focusout", () => { docCellEdit = null; });
+      // Finish any pending row check before the IME changes the visible text.
+      docEditor.addEventListener("compositionstart", qualityReview.flush);
       docEditor.addEventListener("beforeinput", event => {
         const cell = editingCell(event);
         if (qualityReview.lockedCell(cell)) { event.preventDefault(); return; }
-        if (cell) prepareCellInput(cell);
+        if (cell && !ime.composing(event)) prepareCellInput(cell);
       });
-      docEditor.addEventListener("input", event => {
+      ime.onInput(docEditor, event => {
         const cell = editingCell(event);
         if (cell && docCellEdit?.cell === cell) prepareCellInput(cell);
         qualityReview.onEdit(event);
       });
 
-      docEditor.addEventListener("keydown", event => {
-        if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.altKey) return;
+      onKey(docEditor, event => {
+        if (event.altKey) return;
         if ((event.ctrlKey || event.metaKey) && String(event.key || "").toLowerCase() === "z") {
           event.preventDefault();
           restoreDocUndoState();
@@ -17016,7 +17138,13 @@
     refreshHistoryBtn.addEventListener("click", refreshStorage);
     storageConfirmBtn.addEventListener("click", applyStorageCleanup);
     storageField("ReviewVacuumBtn").addEventListener("click", () => updateDatabaseReview(true));
-    storageField("VacuumCancelBtn").addEventListener("click", () => updateDatabaseReview());
+    function dismissCompaction() {
+      if (!reviewedDatabase) return;
+      updateDatabaseReview();
+      storageField("ReviewVacuumBtn").focus();
+    }
+    storageField("VacuumCancelBtn").addEventListener("click", dismissCompaction);
+    onEscape(storageField("VacuumReview"), dismissCompaction);
     storageField("VacuumBtn").addEventListener("click", compactDatabase);
 
     if (historyFileList) {
@@ -17038,12 +17166,12 @@
     }
 
     if (traceSearchInput) {
-      traceSearchInput.addEventListener("keydown", event => {
+      onKey(traceSearchInput, event => {
         if (event.key !== "Enter") return;
         event.preventDefault();
         runTraceLocatorSearch({ locateFirst: true });
       });
-      traceSearchInput.addEventListener("input", () => {
+      ime.onInput(traceSearchInput, () => {
         if (!traceSearchInput.value.trim()) {
           clearTraceSearchMatches();
           return;
@@ -17302,12 +17430,48 @@
     return saved;
   }
 
+  const gateway = $("llmGatewayPage");
+  const back = $("llmGatewayCancelBtn");
+  const opener = $("llmReconfigureBtn");
+
+  function leaveGateway() {
+    const returnFocus = gatewayCanReturn || gateway.contains?.(document.activeElement);
+    gatewayCanReturn = false;
+    back.hidden = true;
+    opener.setAttribute("aria-expanded", "false");
+    document.body.classList.remove("llm-gateway-active");
+    if (returnFocus) opener.focus();
+  }
+
+  function cancelGateway() {
+    if (!gatewayCanReturn || back.disabled) return;
+    state.revision++;
+    loadSavedConfigToForm(); // Clear unsaved credentials and restore the public settings.
+    state.savedRevision = state.revision;
+    state.testedRevision = null;
+    leaveGateway();
+  }
+
+  // Only voluntary reconfiguration is dismissible. First setup, a reset and
+  // an expired session must still pass the normal connection checks.
+  onEscape(gateway, cancelGateway);
+  onKey(gateway, event => {
+    if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey) return;
+    const stops = Array.from(gateway.querySelectorAll("button, input, select"))
+      .filter(node => !node.disabled && node.tabIndex >= 0 && node.getClientRects().length);
+    if (stops.length && event.target === (event.shiftKey ? stops[0] : stops.at(-1))) {
+      event.preventDefault();
+      (event.shiftKey ? stops.at(-1) : stops[0]).focus();
+    }
+  });
+  back.addEventListener("click", cancelGateway);
+
   async function enterSite() {
     if (state.savedRevision === state.revision && await loadServerSavedConfigAndMaybeEnter()) return;
     if (state.testedRevision !== state.revision && !await testConnection()) return;
     const cfg = await saveConfig();
     if (!cfg) return;
-    document.body.classList.remove("llm-gateway-active");
+    leaveGateway();
     restoreBatchAfterLogin();
     updateCurrentModelChip();
     const model = modelLabel(cfg);
@@ -17315,9 +17479,14 @@
   }
 
   function showGateway() {
+    if (document.body.classList.contains("llm-gateway-active")) return;
     loadSavedConfigToForm();
+    gatewayCanReturn = true;
+    back.hidden = false;
+    opener.setAttribute("aria-expanded", "true");
     document.body.classList.add("llm-gateway-active");
     setStatus("修改模型配置后，请测试并保存。", "");
+    $("llmGatewayLanguageSelect").focus();
   }
 
   function updateCurrentModelChip() {
@@ -17373,7 +17542,10 @@
       ui.set(description, item.desc);
       btn.appendChild(name);
       btn.appendChild(description);
-      btn.addEventListener("click", () => selectPreset(item));
+      btn.addEventListener("click", () => {
+        selectPreset(item);
+        e.providerGrid.querySelector(".active")?.focus();
+      });
       e.providerGrid.appendChild(btn);
     });
   }
@@ -17474,7 +17646,7 @@
     if (!data.model_ready) return false;
     state.testedRevision = state.revision;
     state.savedRevision = state.revision;
-    document.body.classList.remove("llm-gateway-active");
+    leaveGateway();
     restoreBatchAfterLogin();
     const model = modelLabel(cfg);
     setStatus(ui.msg(`已读取本地模型配置，跳过配置：${model.zh}`, `Using saved model settings: ${model.en}`), "ok");
@@ -17496,7 +17668,7 @@
     renderProviderGrid();
     selectPreset(presets.cloud[0]);
     updateCurrentModelChip();
-    document.body.classList.add("llm-gateway-active");
+    requireGateway();
     setStatus("已恢复默认配置，并已清除本地保存的模型配置。请保存后进入网站。", "");
   }
 
@@ -17513,13 +17685,16 @@
       });
     });
     e.testBtn.addEventListener("click", () => testConnection());
-    e.saveBtn.addEventListener("click", async () => {
-      try { await saveConfig(); } catch (err) { setStatus(ui.reason(err), "err"); }
-    });
-    e.enterBtn.addEventListener("click", async () => {
-      try { await enterSite(); } catch (err) { setStatus(ui.reason(err), "err"); }
-    });
-    e.resetBtn.addEventListener("click", () => resetDefault());
+    async function updateSettings(action) {
+      if (back.disabled) return;
+      back.disabled = true;
+      try { await action(); }
+      catch (err) { setStatus(ui.reason(err), "err"); }
+      finally { back.disabled = false; }
+    }
+    e.saveBtn.addEventListener("click", () => updateSettings(saveConfig));
+    e.enterBtn.addEventListener("click", () => updateSettings(enterSite));
+    e.resetBtn.addEventListener("click", () => updateSettings(resetDefault));
     if (e.reconfigureBtn) e.reconfigureBtn.addEventListener("click", showGateway);
 
     async function connect() {
@@ -17534,12 +17709,15 @@
     try { localStorage.removeItem(STORAGE_KEY); } catch (_) {}
     loadSavedConfigToForm();
     updateCurrentModelChip();
-    $("a23Connect").addEventListener("click", connect);
-    tokenField.addEventListener("keydown", event => { if (event.key === "Enter") connect(); });
+    $("a23Connect").addEventListener("click", () => updateSettings(connect));
+    onKey(tokenField, event => { if (event.key === "Enter") updateSettings(connect); });
     await localSessionSetup;
     if (localSessionActive || tokenField.value.trim()) await connect();
     else if (location.protocol === "file:") setStatus("请通过 http://127.0.0.1:8000/ 打开本机首页。", "");
     else setStatus("请输入服务访问令牌。", "");
+    if (document.body.classList.contains("llm-gateway-active") && document.activeElement === document.body) {
+      (tokenField.disabled ? $("llmGatewayLanguageSelect") : tokenField).focus();
+    }
   }
 
   bindGateway();
@@ -17785,7 +17963,7 @@
           </div>
           <div class="a23-review-list" id="a23ReviewList"></div>
           <div class="a23-review-complete"><button class="btn primary" id="a23ReviewComplete" type="button" disabled data-zh="完成审核并设为已确认">Finish review and verify</button></div>
-          <div class="a23-learning-status" id="a23ReviewStatus"></div>
+          <div class="a23-learning-status" id="a23ReviewStatus" role="status" aria-live="polite"></div>
         </div>
 
         <div class="a23-learning-card">

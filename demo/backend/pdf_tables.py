@@ -103,6 +103,8 @@ class Fragment:
     header_page: int
     continued: bool = False
     rotated: bool = False
+    multilevel: bool = False
+    uncertain_header: bool = False
 
     def header_labels(self):
         """Do not suppress equal data rows mistaken for an independent header."""
@@ -125,8 +127,12 @@ class Fragment:
         lines = []
         if self.continued:
             lines.append(f"[续表，列名承自第 {self.header_page} 页：" + "、".join(self.header) + "]")
+        elif self.multilevel:
+            lines.append(" | ".join(self.header))
         labels = self.header_labels()
         for index, cells in enumerate(self.rows):
+            if self.multilevel and index <= self.header_index:
+                continue
             if not any(cells):
                 continue
             if _labels(cells) == labels and (self.continued or index > self.header_index):
@@ -135,19 +141,86 @@ class Fragment:
         return lines
 
 
-def _grid(table):
+def _grid(physical, start=0):
     """Only rectangular, unmerged grids provide reliable physical column boundaries."""
-    if table is None:
-        return ()
     edges = ()
-    for row in table.rows:
+    for index, row in enumerate(physical):
+        if index < start:
+            continue
         if not row.cells or any(cell is None for cell in row.cells):
             return ()
         current = tuple(cell[0] for cell in row.cells) + (row.cells[-1][2],)
+        if start and any(cell[2] != current[i + 1] or cell[3] != row.bbox[3]
+                         for i, cell in enumerate(row.cells)):
+            return ()
         if edges and edges != current:
             return ()
         edges = current
     return edges
+
+
+def _merged_header(physical, rows):
+    """Return None for ordinary tables, () for an unsafe hierarchy, or a verified header.
+
+    A missing physical cell is only a span if an actual bounding box covers it.
+    Blank text alone never supplies evidence for a parent or child column.
+    """
+    if len(physical) < 2 or None not in physical[0].cells:
+        return None
+    top = physical[0].cells
+    if sum(cell is not None for cell in top) < 2:
+        # A standalone title above ordinary labels isn't a parent field.
+        # Nested spans below a spanning title need manual inspection.
+        return () if None in physical[1].cells else None
+    if len(rows) != len(physical):
+        return ()
+    vertical = any(cell and cell[3] > physical[1].bbox[1] for cell in top)
+    if not vertical and any(_kind(v) != "text" for v in rows[1] if v):
+        return None  # A single damaged ruling directly above data is not a tier.
+    width = len(top)
+    leaves = physical[-1].cells
+    if width > 128 or len(leaves) != width or None in leaves:
+        return ()
+    edges = tuple(c[0] for c in leaves) + (leaves[-1][2],)
+    boundaries = {x: col for col, x in enumerate(edges)}
+    paths = [[] for _ in top]
+    active = [None] * width
+    for depth in range(1, min(4, len(physical))):
+        band = physical[depth - 1]
+        y, next_y = band.bbox[1], physical[depth].bbox[1]
+        if len(band.cells) != width or len(rows[depth - 1]) != width:
+            return ()
+        for start, box in enumerate(band.cells):
+            parent = active[start]
+            if box is None:
+                if not parent or parent[2] < next_y:
+                    return ()
+                continue
+            left, upper, right, lower = box
+            end = boundaries.get(right, -1)
+            if left != edges[start] or end <= start or upper != y or lower < next_y:
+                return ()
+            if parent and (parent[2] != upper or end > parent[1]):
+                return ()  # The child would cut across an earlier group boundary.
+            label = " ".join(rows[depth - 1][start].split())
+            if not label or len(label) > 80 or _kind(label) != "text":
+                return ()
+            for col in range(start, end):
+                if active[col] != parent:
+                    return ()
+                paths[col].append(label)
+                active[col] = (start, end, lower)
+        if any(end - start > 1 for start, end, _ in active):
+            continue
+        if depth < 2 or any(bottom != next_y for _, _, bottom in active):
+            return ()
+        fields = [" / ".join(path) for path in paths]
+        if len(set(_labels(fields))) != width or _grid(physical, depth) != edges:
+            return ()
+        if not vertical and not any(_kind(v) != "text" for row in rows[depth:depth + 2] for v in row if v):
+            return ()  # Without a vertical span, all-text data can resemble a second tier.
+        return fields, depth - 1, edges
+    return ()
 
 
 @dataclass
@@ -160,6 +233,7 @@ class _Tail:
     near_bottom: bool
     clear: bool
     dense: bool
+    multilevel: bool
 
 
 def _aligned(tail, edges, page, table, suppressed):
@@ -222,6 +296,7 @@ class TableReader:
         self.margins = Margins(pages)
         self.layout = PageLayout()
         self.warnings = {}
+        self._page_warnings = set()
         self.repeated_headers = repeated_headers
 
     def report(self, total):
@@ -230,11 +305,15 @@ class TableReader:
 
     def _warn(self, code, page_number):
         group = self.warnings.setdefault(code, dict(count=0, pages=[]))
+        if code in self._page_warnings:
+            return
+        self._page_warnings.add(code)
         group["count"] += 1
         if len(group["pages"]) < 60:
             group["pages"].append(page_number)
 
     def read(self, page, number, failures=None):
+        self._page_warnings.clear()
         previous, self.tail = self.tail, None
         previous_line, self.layout = self.layout.last, PageLayout()
         try:
@@ -271,13 +350,27 @@ class TableReader:
             fragments.append(fragment)
             if not leading:
                 continue
-            edges = _grid(table)
+            physical = table.rows if table is not None else []
+            merged = _merged_header(physical, rows)
+            if merged is None:
+                edges = _grid(physical)
+            elif not merged:
+                fragment.header, fragment.header_index = [], -1
+                fragment.uncertain_header = True
+                self._warn("pdf_header_uncertain", number)
+                continue
+            else:
+                fragment.header, fragment.header_index, edges = merged
+                fragment.multilevel = True
+                self._warn("pdf_multilevel_header", number)
             if index == 0 and previous:
                 labels, prior = _labels(fragment.header), _labels(previous.header)
                 aligned = _aligned(previous, edges, page, table, self.layout.suppressed)
-                repeated = bool(prior and labels == prior and leading is fragment.header)
+                starts_with_header = fragment.multilevel or leading is fragment.header
+                repeated = bool(prior and labels == prior and starts_with_header)
                 candidate = next((row for _, row in fragment.records()), []) if repeated else leading
-                split = aligned and previous.near_bottom and _split_row(previous.last, candidate)
+                split = (aligned and previous.near_bottom and (repeated or not fragment.multilevel)
+                         and _split_row(previous.last, candidate))
                 if split:
                     self._warn("pdf_split_row", number)
                 if len(leading) != previous.width:
@@ -288,7 +381,7 @@ class TableReader:
                     first_header = next((i for i, row in enumerate(rows) if prior and _labels(row) == prior), -1)
                     fragment.header = previous.header if first_header >= 0 else []
                     fragment.header_index = first_header
-                elif not prior or not labels or leading is not fragment.header:
+                elif not prior or not labels or not starts_with_header:
                     self._warn("pdf_table_uncertain", number)
                 elif labels == prior:
                     # Avoid splitting the business columns on case or whitespace.
@@ -298,11 +391,12 @@ class TableReader:
                     if aligned:
                         fragment.continued = True
                         fragment.header_page = previous.header_page
+                        fragment.multilevel |= previous.multilevel
                 elif sorted(labels) == sorted(prior):
                     # Explicitly reordered labels supersede the old column order.
                     canonical = dict(zip(prior, previous.header))
                     fragment.header = [canonical[label] for label in labels]
-                elif aligned and _can_continue(previous, fragment):
+                elif aligned and not fragment.multilevel and _can_continue(previous, fragment):
                     if ((previous.dense or self.layout.dense)
                             and not _consecutive(previous.last[0], fragment.header[0])):
                         # A shared position alone is weak evidence in a crowded
@@ -313,10 +407,11 @@ class TableReader:
                         fragment.header, fragment.header_index = previous.header, -1
                         fragment.continued = True
                         fragment.header_page = previous.header_page
+                        fragment.multilevel = previous.multilevel
                 else:
                     self._warn("pdf_table_uncertain", number)
                 if (self.repeated_headers is not None and fragment.continued
-                        and any(_labels(row) == prior for row in rows)):
+                        and (merged or any(_labels(row) == prior for row in rows))):
                     self.repeated_headers.add(frozenset(prior))
             if index == len(tables) - 1:
                 header = fragment.header
@@ -330,5 +425,6 @@ class TableReader:
                 clear = bool(edges) and not any(c["text"].strip() and c["top"] > bottom
                                                 for c in page.chars if id(c) not in self.layout.suppressed)
                 self.tail = _Tail(len(leading), header, fragment.header_page, edges, last,
-                                   bool(edges) and bottom >= page.height * 0.70, clear, self.layout.dense)
+                                   bool(edges) and bottom >= page.height * 0.70, clear, self.layout.dense,
+                                   fragment.multilevel)
         return fragments

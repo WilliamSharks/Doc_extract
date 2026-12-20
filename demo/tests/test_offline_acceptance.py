@@ -534,6 +534,45 @@ class OfflineAcceptanceTests(unittest.TestCase):
         self.assertEqual(self.api(f"/export/json?task_id={task}"),
                          {"columns": list(LEDGER[0]), "rows": rows})
 
+    def test_pdf_spanning_heading_and_merged_labels_survive_preview_and_export(self):
+        from tests.test_pdf_captions import title
+        from tests.test_pdf_columns import LEFT, RIGHT, columns
+        from tests.test_pdf_golden import pdf_bytes, grid
+        from tests.test_pdf_headers import FIELDS, DATA, MORE, merged
+        from tests.test_pdf_margins import label
+
+        heading = "Freight and Passenger Reports"
+        document = pdf_bytes(title(heading, 280) + columns(), merged(), merged(MORE[:1]),
+                             grid(MORE[1:]) + b"\n" + label("Note: Local amounts", 26, 260),
+                             label("Figure 3: Dispatch", 30, 110))
+        rows = [dict(zip(FIELDS, values, strict=True)) for values in DATA + MORE]
+        self.api("/llm/config/save", json={"provider": "lmstudio", "model": "fixture",
+                                           "base_url": "http://127.0.0.1:1234/v1"})
+        with patch.object(self, "model", return_value=self.model_response(rows)) as model:
+            batch = self.api("/llm/parse/batch", files={"files": ("标题与表注.pdf", document)})
+            task = batch["tasks"][0]["task_id"]
+            url = f"/task/{task}/result"
+            result = self.settle(url)
+        self.assertEqual(result["status"], "parsed")
+        model.assert_called_once()
+        prompt = json.loads(model.call_args.args[0].content)["messages"][-1]["content"]
+        positions = [prompt.index(line) for line in [heading, *LEFT, *RIGHT, " | ".join(FIELDS),
+                                                     "Note: Local amounts", "Figure 3: Dispatch"]]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(prompt.count(" | ".join(FIELDS)), 1)
+        notices = {"pdf_spanning_title": [1], "pdf_columns": [1], "pdf_multilevel_header": [2, 3],
+                   "pdf_table_caption": [4], "pdf_figure_caption": [5]}
+        for code in notices:
+            self.assertNotIn(code, prompt)
+        page = self.api(url + "/page?offset=2&limit=2&version=0")
+        for response in (result, page):
+            self.assertCountEqual(response["reading_notices"], [
+                dict(code=code, pages=pages, count=len(pages), total=5) for code, pages in notices.items()])
+        self.assertEqual(page["rows"], rows[2:])
+        tax = [t["source_selector"] for t in result["trace_items"] if t["field"] == "Sales / Tax"]
+        self.assertEqual(tax, [f"pdf:p{p}:t1:r{r}:c3" for p, r in [(2, 3), (2, 4), (3, 3), (4, 1)]])
+        self.assertEqual(self.api(f"/export/json?task_id={task}"), {"columns": FIELDS, "rows": rows})
+
     def test_generated_files_end_to_end(self):
         pdf, word, excel = self.mixed_batch()
         self.check_budget()

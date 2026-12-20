@@ -1,6 +1,9 @@
 """Physical PDF page checks. Only verified two-column prose changes reading order."""
+from bisect import bisect_right
 from dataclasses import dataclass, field
+from itertools import groupby
 import re
+from statistics import median
 
 from backend.pdf_margins import cell_text, inside, inspectable, lines_by_baseline, tilted
 
@@ -56,6 +59,43 @@ def _unruled(lines, layout):
             break
 
 
+_CAPTION = re.compile(
+    r"(?P<label>图|表|fig(?:ure)?\.?|table)\s*"
+    r"(?:(?:注|notes?)\s*[:：]|(?:\d{1,4}(?:[.-]\d{1,3}){0,2}|[一二三四五六七八九十]{1,4})"
+    r"(?:\s*[:：、—–]|\s*[.-](?!\d)|\s+))\s*(?P<description>\S.*)", re.I)
+_NOTE = re.compile(r"(?:注|notes?)\s*[:：]\s*\S", re.I)
+
+
+def _captions(lines, boxes):
+    """Report standalone labels once per page. Never remove text or change a grid."""
+    if len(boxes) * len(lines) > 40_000:
+        return []
+    found = set()
+    for cells in lines:
+        if len(cells) != 1 or len(cells[0]) > 200:
+            continue
+        cell = cells[0]
+        text = cell_text(cell)
+        match = _CAPTION.fullmatch(text)
+        if not match and not (boxes and _NOTE.match(text)):
+            continue
+        left, right = cell[0]["x0"], cell[-1]["x1"]
+        top, bottom = min(c["top"] for c in cell), max(c["bottom"] for c in cell)
+        if any(left < x1 and right > x0 and top < y1 and bottom > y0 for x0, y0, x1, y1 in boxes):
+            continue
+        if match:
+            # A sentence referring to a figure is not itself a caption.
+            if re.match(r"(?:shows?|lists?|gives?|contains?|illustrates?|describes?|is|was)\b|所示|显示|列出",
+                        match["description"], re.I):
+                continue
+            figure = match["label"].casefold().startswith(("图", "fig"))
+            found.add("pdf_figure_caption" if figure else "pdf_table_caption")
+        elif any(0 <= top - y1 <= 2 * (bottom - top) and x0 <= left < x1 for x0, _, x1, y1 in boxes):
+            # A generic "Note:" needs a nearby table directly above it.
+            found.add("pdf_table_caption")
+    return sorted(found)
+
+
 def _prose(column, width):
     # A two-column invoice, dictionary or list of values must stay row-wise.
     texts = [cell_text(cell) for cell in column]
@@ -68,23 +108,21 @@ def _prose(column, width):
             and sum(cell[-1]["x1"] - cell[0]["x0"] >= width * .18 for cell in column) >= 3)
 
 
-def _ordered_text(chars, left, right):
-    """Only accept a lossless, line-for-line extraction from each column."""
+def _verified_text(chars, cells):
+    """Only accept a lossless, line-for-line extraction from each block."""
     from pdfplumber.utils import extract_text
 
-    seam = (max(cell[-1]["x1"] for cell in left) + min(cell[0]["x0"] for cell in right)) / 2
-    parts = []
-    for column, is_left in ((left, True), (right, False)):
-        part = extract_text([c for c in chars if (c["x0"] < seam) == is_left]).strip()
-        expected = ["".join(cell_text(cell).split()) for cell in column]
-        if ["".join(s.split()) for s in part.splitlines() if s.strip()] != expected:
-            return ""
-        parts.append(part)
-    return "\n\n".join(parts)
+    try:
+        text = extract_text(chars).strip()
+    except Exception:
+        return ""
+    expected = ["".join(cell_text(cell).split()) for cell in cells]
+    actual = ["".join(s.split()) for s in text.splitlines() if s.strip()]
+    return text if actual == expected else ""
 
 
-def _columns(page, lines, chars, layout):
-    """Require two vertically overlapping blocks and an empty central gutter."""
+def _column_text(page, lines, chars):
+    """Return None for ordinary layouts, an empty string for an uncertain split."""
     width = page.width
     left, right = [], []
     obstacle = False
@@ -118,12 +156,62 @@ def _columns(page, lines, chars, layout):
            for col in (left, right)):
         return
     if not obstacle and _prose(left, width) and _prose(right, width):
-        try:
-            layout.ordered_text = _ordered_text(chars, left, right)
-        except Exception:
-            # Uncertain character mapping keeps the ordinary page extraction.
-            pass
-    layout.notices.append("pdf_columns" if layout.ordered_text else "pdf_columns_uncertain")
+        seam = (max(cell[-1]["x1"] for cell in left) + min(cell[0]["x0"] for cell in right)) / 2
+        parts = [_verified_text([c for c in chars if (c["x0"] < seam) == is_left], column)
+                 for column, is_left in ((left, True), (right, False))]
+        if all(parts):
+            return "\n\n".join(parts)
+    return ""
+
+
+def _section_text(page, sections, chars, size):
+    """Separate titles before splitting columns. Reject the whole rewrite on ambiguity."""
+    if sections[-1][0]:
+        return ""
+    cuts = []
+    for (_, before), (_, after) in zip(sections, sections[1:]):
+        bottom = max(c["bottom"] for cell in before[-1] for c in cell)
+        top = min(c["top"] for cell in after[0] for c in cell)
+        if top - bottom < size / 2:
+            return ""
+        cuts.append((top + bottom) / 2)
+    # Keep explicit spaces and the original glyph order within each block.
+    blocks = [[] for _ in sections]
+    for c in chars:
+        blocks[bisect_right(cuts, c["bottom"])].append(c)
+    parts = []
+    for (title, lines), block in zip(sections, blocks):
+        part = (_verified_text(block, [line[0] for line in lines]) if title
+                else _column_text(page, lines, block))
+        if not part:
+            return ""
+        parts.append(part)
+    return "\n\n".join(parts)
+
+
+def _columns(page, lines, chars, layout):
+    if len(lines) < 3:
+        return
+    size = median(cell[0]["size"] for row in lines for cell in row)
+
+    def heading(cells):
+        cell = cells[0]
+        return (len(cells) == 1 and cell[0]["x0"] <= page.width * .46
+                and cell[-1]["x1"] >= page.width * .54
+                and min(c["size"] for c in cell) >= size * 1.25
+                and any(c["text"].isalpha() for c in cell)
+                and not _CAPTION.fullmatch(cell_text(cell)))
+
+    sections = [(title, list(rows)) for title, rows in groupby(lines, heading)]
+    if len(sections) > 1:
+        layout.ordered_text = _section_text(page, sections, chars, size)
+        if layout.ordered_text:
+            layout.notices.extend(("pdf_spanning_title", "pdf_columns"))
+            return
+    text = _column_text(page, lines, chars)
+    if text is not None:
+        layout.ordered_text = text if len(sections) == 1 else ""
+        layout.notices.append("pdf_columns" if layout.ordered_text else "pdf_columns_uncertain")
 
 
 def body_layout(page, number, tables, margins):
@@ -147,16 +235,17 @@ def body_layout(page, number, tables, margins):
     else:
         boxes = [table.bbox for table, _ in tables if table is not None]
         layout.suppressed = margins.suppress(page, number, boxes)
+        chars = [c for c in page.chars if id(c) not in layout.suppressed]
+        lines = list(lines_by_baseline(chars))
+        layout.notices.extend(_captions(lines, boxes))
     if tables or turned:
         if any(i not in layout.rotated_tables and table is not None
                and _dense_table(rows, table.bbox[3] - table.bbox[1])
                for i, (table, rows) in enumerate(tables)):
             layout.notices.append("pdf_dense_table")
         return layout
-    chars = [c for c in page.chars if id(c) not in layout.suppressed]
-    lines = list(lines_by_baseline(chars))
     _unruled(lines, layout)
-    if not layout.notices:
+    if "pdf_borderless" not in layout.notices:
         _columns(page, lines, chars, layout)
     # A standalone line at either edge can still break across pages when
     # an unruled table occupies the middle of the page.

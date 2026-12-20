@@ -35,6 +35,8 @@ uvicorn main:app --host 127.0.0.1 --port 8000
 
 Open `http://127.0.0.1:8000/` or `http://localhost:8000/` on the same computer. The home page establishes a session using an HttpOnly cookie. After the initial setup, select **Reconfigure model** on the main screen to reopen the settings page.
 
+When you reopen settings, **Tab** and **Shift+Tab** cycle through the dialog. Choose **Back to workspace** or press **Esc** to discard unsaved settings and return to the button that opened it. First setup, a reset and an expired session still require a valid connection and model configuration.
+
 ### Access and model settings
 
 Browsers connecting over a local network require a service access token. A token entered manually applies only to the current page. The service reads `A23_API_TOKEN` at startup. If it is unset, the service generates and reuses `.a23_token` in the application root (the directory containing `main.py`). API clients can use the `Bearer` scheme in the `Authorization` header or send the token in `X-A23-Token`. Interactive API documentation is disabled by default.
@@ -147,7 +149,9 @@ Recent operations include successful, blocked and failed compactions. The report
 - **Tables spanning PDF pages** can reuse the previous page's headers when adjacent ruled tables have matching column positions, compatible data types and evidence of continuity. A repeated heading is excluded from structured data. The source preview retains the original page and row positions. If column counts differ or continuity is unclear, the tables stay separate. Check the indicated pages against the original, especially the first data row. Blank and image-only pages interrupt continuation.
 - **PDF margins** are checked on documents with at least three pages. The reader omits recurring, isolated headers, footers and matching page counters from extraction text. It checks physical position and preserves matching body text and table cells. The original page preview remains available for comparison. Unusual margins, rotated pages and uncertain counters may still appear.
 - **PDF layout warnings** identify possible borderless columns or a record split across a page break. Check column alignment in the source. For a split, compare the indicated page's first row with the previous page's last row. The reader keeps the fragments separate and leaves unruled text available for review.
-- **Two-column PDF text** is read down the left column and then down the right when the two blocks are distinct and every line can be verified. If a heading crosses the gap or the evidence is ambiguous, check the indicated pages for reading order. The source preview keeps the physical layout.
+- **Two-column PDF text** is read down the left column and then down the right when the two blocks are distinct and every line can be verified. Large headings spanning both columns stay in place above or between sections. If the boundaries are unclear, the reader keeps the original order. The source preview keeps the physical layout.
+- **Figure captions and table notes** stay in the text. The reader flags likely captions and notes by page. Check which figure or table each belongs to, especially when units are given in a note.
+- **Merged PDF headers** can form two or three levels in ruled tables with a regular body. A grouped field such as `Sales / Tax` keeps its parent label. Use the full name when multiple groups contain the same field. Ambiguous hierarchies retain the original grid for review.
 - **Rotation and dense tables** have separate page notices. A rotated grid is available for comparison but cannot supply inferred headers to the next page. Check text orientation and the rows at page breaks, especially in compact tables containing Chinese and English.
 
 ### Preview and edit large results
@@ -164,6 +168,8 @@ Set `A23_RESULT_PAGE_SIZE` to 10–200 rows or fields before starting the servic
 6. Choose **Load full results** to replace an existing review rule set, change the layout or use AI editing. The browser asks to save outstanding edits first. Source lookup and opening a filled template for editing also load complete results for all files. Allow extra time and memory for this step.
 
 In the full editor, **Tab** and **Shift+Tab** move forward and back through visible editable cells. **Enter** moves down in the same column, skipping filtered rows and stopping at the last visible row of the current section. **Shift+Enter** inserts a line break. **Esc** cancels this visit to the cell and restores its previous value and review state. Earlier edits remain available to **Ctrl+Z** or **⌘+Z**. These keys work both before and after expanding a large table.
+
+While a Chinese input method is composing text, **Enter**, **Tab** and **Esc** leave the current editor and dialog open. Table drafts and review decisions update when the text is committed. After composition ends, **Esc** can close the draft manager, comparison or original view and return focus to its opener. Inline panels also let you tab back to the rest of the workspace.
 
 Cross-file summaries accept 2–100 results with at most 1,000,000 detail rows in total. They skip field-only files, empty rows, source metadata and rows with complex cell values. Columns may be reordered. Names are compared without case distinctions. Values retain case after trimming and Unicode normalization. Each matching row in a later file counts once, even if several earlier rows match. The full editor also counts cross-file matches during local checks.
 
@@ -283,9 +289,9 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `backend/llm_gateway.py` | Shared model configuration and client creation |
 | `backend/parser.py` | Text conversion for TXT, DOCX, and XLSX files |
 | `backend/layout.py`, `backend/excel_layout.py` | Per-file reading notices, source worksheet selection and formula cache checks |
-| `backend/pdf_tables.py` | PDF table continuity, repeated header checks and exact source row matching |
-| `backend/pdf_margins.py` | Repeated PDF margins, page counters and possible unruled columns |
-| `backend/pdf_layout.py` | Verified two-column reading order, rotation checks and dense Chinese and English tables |
+| `backend/pdf_tables.py` | PDF table continuity, repeated and merged headers and exact source row matching |
+| `backend/pdf_margins.py` | Repeated PDF margins and page counters |
+| `backend/pdf_layout.py` | Two-column reading order, spanning headings, captions, rotation, unruled columns and dense bilingual tables |
 | `backend/generic_regex_rule_library.py` | Local pattern matching rules |
 | `backend/learning/` | Reference examples, evidence alignment, and few-shot learning |
 | `backend/database.py`, `backend/database_maintenance.py` | SQLAlchemy data layer, SQLite health counters and guarded manual compaction |
@@ -335,5 +341,6 @@ On Windows, run `python -B -W default tests/browser_smoke.py` from `demo/` separ
 - `template` selects the target sheet, corrects a mapping, saves and reapplies a named rule, then verifies the downloaded workbook's values and cross-sheet formula.
 - `usability` checks uploads and result controls at 1024 × 768 and 390 × 844 CSS pixels, including long filenames and horizontal scrolling inside the table. It uses real browser key events to navigate, edit and cancel changes, then verifies the saved values in the test database. It requires an installed browser that supports the Chromium debugging pipe. No debugging port is opened.
 - `keyboard` uses the same private pipe to check focus, forward and reverse navigation, multiline edits and cancellation in the full editor. It checks the review filter and reads saved values back from SQLite.
+- `ime` drives Chromium's text composition and keyboard events in the editors, task search and model settings. It checks committed Chinese text, focus return, Tab order and accessibility attributes. The test does not interact with the operating system's candidate window or a screen reader.
 
 See `ARCHITECTURE.md` and `OPTIMIZATION_NOTES.md` beside `main.py` for implementation details, performance measurements, and compatibility information.

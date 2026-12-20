@@ -42,6 +42,7 @@ PRODUCT_FILES = (*ROOT_FILES, *(f'backend/{m}.py' for m in MODULES), 'learning_d
 LOCAL_TEST_SCRIPTS = {'browser_smoke.py', 'browser_flow.js', 'browser_revisions.js', 'browser_batch.js',
                       'browser_fixtures.py', 'browser_quality.js', 'browser_duplicates.js', 'browser_template.js',
                       'browser_keys.py', 'browser_usability.js', 'browser_keyboard.js',
+                      'browser_ime.js', 'test_pdf_captions.py', 'test_pdf_headers.py',
                       'test_batch_soak.py', 'test_office_golden.py',
                       'test_pdf_golden.py', 'test_pdf_margins.py', 'test_pdf_columns.py'}
 # Public, blank deployment settings only. Compatibility aliases and parser tuning

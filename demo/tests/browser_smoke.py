@@ -50,7 +50,7 @@ def run_browser(binary, root, origin, downloads, case):
                    '--disable-crashpad-for-testing',
                    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
                    f'--proxy-server=http://127.0.0.1:{sink.getsockname()[1]}', '--proxy-bypass-list=<-loopback>;' + origin]
-        if case in ('usability', 'keyboard'):
+        if case in ('usability', 'keyboard', 'ime'):
             from tests.browser_keys import run_with_keys
             html = run_with_keys(command + ['--window-size=1024,768'], root, env, origin)
         else:
@@ -74,7 +74,7 @@ def run_browser(binary, root, origin, downloads, case):
 SCRIPTS = {'export': '', 'draft': 'browser_revisions.js', 'conflict': 'browser_revisions.js',
            'batch': 'browser_batch.js', 'quality': 'browser_quality.js',
            'duplicates': 'browser_duplicates.js', 'template': 'browser_template.js',
-           'usability': 'browser_usability.js', 'keyboard': 'browser_keyboard.js'}
+           'usability': 'browser_usability.js', 'keyboard': 'browser_keyboard.js', 'ime': 'browser_ime.js'}
 
 
 def batch_reader(cancelled, reads):
@@ -123,7 +123,8 @@ def check_requests(case, responses, tasks, reads, protected):
     exact = {'/': loads, '/auth/local-session': loads, '/llm/config/status': loads,
              '/source/sheets': int(single), '/upload': int(single), '/llm/parse': int(single),
              '/llm/parse/batch': int(not single), '/export/excel': int(case == 'export'),
-             '/results/revisions': {'export': 1, 'conflict': 2, 'quality': 1, 'usability': 1, 'keyboard': 2}.get(case, 0),
+             '/results/revisions': {'export': 1, 'conflict': 2, 'quality': 1, 'usability': 1,
+                                    'keyboard': 2, 'ime': 2}.get(case, 0),
              '/results/revisions/plan': int(case == 'conflict'), '/task/*/cancel': int(case == 'batch'),
              '/batches/*/retry': 2 if case == 'batch' else 0}
     if case == 'duplicates':
@@ -131,6 +132,8 @@ def check_requests(case, responses, tasks, reads, protected):
                       '/results/duplicates/decide': 2, '/results/duplicates/export': 2})
     if case == 'template':
         exact.update({'/autofill/sheets': 1, '/autofill/preview': 3, '/autofill': 1, '/download/*': 1})
+    if case == 'ime':
+        exact.update({'/tasks': 2, '/llm/test': 0, '/llm/config/save': 0, '/llm/config': 0})
     for path, expected in exact.items():
         if responses[path, 200] != expected:
             raise RuntimeError(f'{case}: expected {expected} successful requests for {path}, got {responses[path, 200]}')
@@ -140,23 +143,25 @@ def check_requests(case, responses, tasks, reads, protected):
     if case == 'batch':
         check_batch(reads)
         return
-    pages = {'conflict': 2, 'quality': 2, 'template': 0, 'duplicates': 0, 'usability': 1, 'keyboard': 0}.get(case, 3)
+    pages = {'conflict': 2, 'quality': 2, 'template': 0, 'duplicates': 0,
+             'usability': 1, 'keyboard': 0, 'ime': 0}.get(case, 3)
     count = 1 if single else 2
     if (len(tasks) != count or responses['/task/*/result', 200] < loads * count
             or responses['/task/*/result/page', 200] < pages):
         raise RuntimeError(f'{case}: expected repeated reads of the same tasks')
-    if case in ('usability', 'keyboard'):
+    if case in ('usability', 'keyboard', 'ime'):
         from backend.database import ParseTask, ResultRevision, SessionLocal
         with SessionLocal() as db:
             task = next(iter(tasks))
             rows = json.loads(db.get(ParseTask, task).result_json)['rows']
-            if case == 'keyboard':
+            if case in ('keyboard', 'ime'):
                 revision = db.get(ResultRevision, task)
-                ids = {9: 'segment\nentry', 239: 'expanded\nentry'}
+                ids = ({9: 'segment\nentry', 239: 'expanded\nentry'} if case == 'keyboard'
+                       else dict.fromkeys((0, 2, 4), '中文'))
                 expected = [(ids.get(i, f'R{i:03}'), 'invalid' if i in (9, 239, 304) else str(i)) for i in range(305)]
                 if (responses['/task/*/result', 200] < 2 or not revision or revision.version != 2 or
                         [(row['ID'], str(row['Amount'])) for row in rows] != expected):
-                    raise RuntimeError('Unexpected keyboard revision, multiline value or neighbouring record')
+                    raise RuntimeError(f'{case}: unexpected revision, edited value or neighbouring record')
             elif len(rows) != 305 or [str(row['Amount']) for row in rows[:2]] != ['128.75', '1']:
                 raise RuntimeError('Keyboard edit or cancellation was not preserved in the saved result')
     if case == 'quality':

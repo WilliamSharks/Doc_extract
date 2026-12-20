@@ -39,12 +39,12 @@
         node.contains(document.elementFromPoint(rect.left + rect.width * fraction, rect.top + rect.height / 2))),
       "obscured-" + label);
   }
-  async function press(chord, label) {
+  async function press(chord, label, composing = false) {
     const shifted = chord.startsWith("Shift+"), key = shifted ? chord.slice(6) : chord;
     let down = false, up = false, released = !shifted;
     const observe = event => {
       if (!event.isTrusted) return;
-      if (event.key === key && event.shiftKey === shifted) {
+      if (event.key === key && event.shiftKey === shifted && event.isComposing === composing) {
         if (event.type === "keydown") down = true;
         if (event.type === "keyup" && down) up = true;
       }
@@ -152,6 +152,7 @@
       visible($("#languageSelect")) && !document.body.classList.contains("llm-gateway-active"));
     check(sessionStorage.getItem(key) !== "failed", "previous-page");
     switch ("__CASE__") {
+      case "ime": return imeFlow();
       case "keyboard": return keyboardFlow();
       case "usability": return usabilityFlow(bytes);
       case "quality": return qualityFlow();

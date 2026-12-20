@@ -18,6 +18,173 @@ test('all inline scripts compile independently and the page has no remote script
   assert.doesNotMatch(html, /data-cf-beacon|static\.cloudflareinsights\.com/i);
 });
 
+// Control is an EventTarget without DOM propagation. Deliver the capture phase
+// to the page, then the same event to its editor and optional enclosing panel.
+function inputEvent(p, target, type, props = {}, ...hosts) {
+  const event = Object.assign(new Event(type, {cancelable:true}), props);
+  Object.defineProperty(event, 'target', {value:target});
+  p.evaluate('window').dispatchEvent(event);
+  for (const host of hosts.length ? hosts : [target]) host.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+function focusTracker(p, ...ids) {
+  let current;
+  for (const id of ids) p.field(id).focus = () => { current = id; };
+  return () => current;
+}
+
+test('model dialog wraps Tab, cancels only voluntary setup and restores focus without saving credentials', async () => {
+  const p = await openPage('http://localhost/');
+  const panel = p.field('llmGatewayPage'), opener = p.field('llmReconfigureBtn');
+  const first = p.field('llmGatewayLanguageSelect'), last = p.field('llmGatewayCancelBtn');
+  const model = p.field('llmGatewayModel');
+  const focus = focusTracker(p,'llmGatewayLanguageSelect','llmGatewayCancelBtn','llmReconfigureBtn');
+  panel.querySelectorAll = () => [first,model,last];
+  for (const node of panel.querySelectorAll()) {
+    node.tabIndex = 0;
+    node.getClientRects = () => node.hidden ? [] : [{}];
+  }
+  await p.click('llmReconfigureBtn');
+  assert.equal(focus(),'llmGatewayLanguageSelect');
+  assert.equal(opener.getAttribute('aria-expanded'),'true');
+  assert.equal(inputEvent(p,first,'keydown',{key:'Tab',shiftKey:true},panel),true);
+  assert.equal(focus(),'llmGatewayCancelBtn');
+  assert.equal(inputEvent(p,last,'keydown',{key:'Tab'},panel),true);
+  assert.equal(focus(),'llmGatewayLanguageSelect');
+  p.type('llmGatewayApiKey',p.modelKey);
+  p.select('llmGatewayLanguageSelect','zh');
+  assert.equal(last.textContent,'返回工作区');
+  for (const flags of [{isComposing:true},{keyCode:229}]) {
+    inputEvent(p,model,'keydown',{key:'Escape',...flags},panel);
+    assert.ok(p.inGateway());
+  }
+  inputEvent(p,model,'compositionstart');
+  for (const key of ['Enter','Escape','Tab']) {
+    assert.ok(inputEvent(p,model,'keydown',{key},panel));
+    assert.ok(p.inGateway());
+  }
+  inputEvent(p,model,'compositionend');
+  assert.ok(inputEvent(p,model,'keydown',{key:'Escape'},panel));
+  assert.equal(p.inGateway(),false);
+  assert.equal(focus(),'llmReconfigureBtn');
+  assert.equal(opener.getAttribute('aria-expanded'),'false');
+  assert.equal(p.field('llmGatewayApiKey').value,'');
+  assert.deepEqual(p.calls.map(c=>c.route),[sessionPath,statusPath]);
+  p.checkStorage();
+  await p.click('llmReconfigureBtn');
+  await p.click('llmGatewayResetBtn');
+  inputEvent(p,model,'keydown',{key:'Escape'},panel);
+  assert.ok(last.hidden && p.inGateway());
+});
+
+test('mandatory gateway blocks IME submissions and cannot be dismissed after a 401', async () => {
+  const p = await openPage('http://localhost/',{bootstrap:false});
+  const token = p.field('a23AccessToken'), panel = p.field('llmGatewayPage');
+  const enter = flags => inputEvent(p,token,'keydown',{key:'Enter',...flags},token,panel);
+  p.type('a23AccessToken',p.manualToken);
+  enter({isComposing:true});
+  enter({keyCode:229});
+  inputEvent(p,token,'compositionstart');
+  enter();
+  inputEvent(p,token,'keydown',{key:'Escape'},panel);
+  await tick();
+  assert.deepEqual(p.calls.map(c=>c.route),[sessionPath]);
+  assert.ok(p.inGateway());
+  inputEvent(p,token,'focusout');
+  enter();
+  await tick();
+  assert.equal(p.inGateway(),false);
+  await p.click('llmReconfigureBtn');
+  p.type('a23AccessToken','expired');
+  await assert.rejects(p.apiFetch(statusPath));
+  inputEvent(p,token,'keydown',{key:'Escape'},panel);
+  await p.click('llmGatewayCancelBtn');
+  assert.ok(p.inGateway() && p.field('llmGatewayCancelBtn').hidden);
+});
+
+test('draft manager returns to either opener and inactive composition on another input cannot trap focus', async () => {
+  const p = await openPage('http://localhost/');
+  const toggle = 'revisionDraftManagerToggle', other = 'revisionDraftManage', refresh = 'revisionDraftManagerRefresh';
+  const focus = focusTracker(p,toggle,other,refresh,'llmReconfigureBtn');
+  const panel = p.field('revisionDraftManagerPanel');
+  inputEvent(p,p.field('promptInputPro'),'compositionstart');
+  for (const id of [toggle,other]) {
+    p.field(id).classList.remove('hidden');
+    await p.click(id);
+    assert.equal(focus(),refresh);
+    assert.equal(p.field(id).getAttribute('aria-expanded'),'true');
+    if (id === toggle) inputEvent(p,p.field(refresh),'keydown',{key:'Escape'},panel);
+    else await p.click('revisionDraftManagerClose');
+    assert.equal(focus(),id);
+    assert.equal(p.field(id).getAttribute('aria-expanded'),'false');
+  }
+  await p.click(other);
+  p.field(other).classList.add('hidden');
+  await p.click('revisionDraftManagerClose');
+  assert.equal(focus(),toggle);
+});
+
+test('composition guards page jumps, trace searches, command execution and live status descriptions', async () => {
+  const p = await openPage('http://localhost/');
+  for (const id of ['docEditorStatus','progressStatus','simpleProgressStatus','llmGatewayStatus','resultPageStatus',
+    'traceStatus','storageVacuumResult']) {
+    const tag = html.match(new RegExp('<[^>]+id="'+id+'"[^>]*>'))[0];
+    assert.match(tag,/role="status"/);
+    assert.match(tag,/aria-live="polite"/);
+  }
+  const calls = [];
+  Object.assign(p.evaluate('window'),{
+    runAiTableCommand:()=>calls.push('command'),
+    runTraceLocatorSearch:({locateFirst})=>calls.push(locateFirst ? 'locate' : 'filter')
+  });
+  for (const id of ['docAiCommandInput','traceSearchInput','resultPageJump','qualityTablePage']) {
+    const node = p.field(id);
+    inputEvent(p,node,'compositionstart');
+    if (id === 'traceSearchInput') p.type(id,'zhong');
+    for (const key of ['Tab','Enter','Escape']) assert.ok(inputEvent(p,node,'keydown',{key}));
+    assert.deepEqual(calls,[]);
+    inputEvent(p,node,'compositionend');
+    inputEvent(p,node,'keydown',{key:'Enter',keyCode:229});
+    inputEvent(p,node,'keydown',{key:'Enter',isComposing:true});
+    if (id === 'traceSearchInput') assert.deepEqual(calls.splice(0),['filter']);
+  }
+  inputEvent(p,p.field('docAiCommandInput'),'keydown',{key:'Enter'});
+  inputEvent(p,p.field('traceSearchInput'),'keydown',{key:'Enter'});
+  assert.deepEqual(calls,['command','locate']);
+});
+
+test('a dynamic trace input ignores IME keys and returns focus on keyboard exit without capturing a blur', async () => {
+  const p = await openPage('http://localhost/');
+  const win = p.evaluate('window'), create = p.document.createElement;
+  const saved = [], focused = [];
+  let child;
+  const parent = {querySelector:()=>null,replaceChild(node) { child = node; node.parentElement = this; }};
+  p.document.createElement = name => Object.assign(create(name),{select() {}});
+  Object.assign(win,{
+    shouldAllowTraceCellLocate:()=>true,
+    createTraceValueButtonElement:()=>({focus:()=>focused.push('button')}),
+    updateTraceItemValue:(i,text)=>{ saved.push(text); return false; }
+  });
+  win.traceButton = Object.assign(create('button'),{parentElement:parent,
+    dataset:{traceEditable:'value',traceIndex:'0',tracePreviewValue:'初值'}});
+  for (const key of ['Escape','Enter','blur']) {
+    p.evaluate('currentTraceItems=[{value:"初值"}]; beginTraceCellEdit(traceButton)');
+    const input = child;
+    inputEvent(p,input,'compositionstart');
+    input.value = 'zhong';
+    for (const key of ['Enter','Escape','Tab']) inputEvent(p,input,'keydown',{key});
+    assert.equal(child,input);
+    input.value = '中文';
+    inputEvent(p,input,'compositionend');
+    if (key === 'blur') inputEvent(p,input,'blur');
+    else inputEvent(p,input,'keydown',{key});
+    assert.notEqual(child,input);
+  }
+  assert.deepEqual(saved,['中文','中文']);
+  assert.deepEqual(focused,['button','button']);
+});
+
 test('model setup defaults to English and remembers both language choices across reloads', async () => {
   assert.match(html, /<html lang="en">/);
   assert.match(html, /<title>Smart Document Extraction<\/title>/);
@@ -797,6 +964,31 @@ test('PDF column order, uncertain columns, rotation and bilingual table notices 
   assert.deepEqual([...p.evaluate('currentResults[0].result.columns')],['城市']);
 });
 
+test('PDF headings, captions, merged labels and ambiguous grids keep page ranges through language changes', async () => {
+  const p = await extractionPage('simple');
+  await p.start('headings');
+  p.poll();
+  const messages = [
+    ['pdf_spanning_title','Spanning headings','已保留跨栏大标题'],
+    ['pdf_figure_caption','Possible figure captions','已保留疑似图注'],
+    ['pdf_table_caption','Possible table captions or notes','已保留疑似表题或表注'],
+    ['pdf_multilevel_header','Multi-level headers were combined','已按层级组合多级表头'],
+    ['pdf_header_uncertain','The merged header boundaries','多级表头的合并范围或列名不明确']
+  ];
+  const rows = [{'销售 / Tax':2}];
+  await p.reply('/task/headings/result',{status:'parsed',mode:'rows',columns:Object.keys(rows[0]),rows,
+    reading_notices:messages.map(([code],i)=>({code,total:8,count:2,pages:[i+1,8]}))});
+  const notice = p.field('readingNotice'), en = notice.textContent;
+  p.select('languageSelect','zh');
+  messages.forEach(([,english,chinese],i)=>{
+    assert.ok(en.includes('Pages '+(i+1)+', 8 (2/8) '+english));
+    assert.ok(notice.textContent.includes('第 '+(i+1)+', 8 页（2/8 页）'+chinese));
+  });
+  p.select('languageSelect','en');
+  assert.equal(notice.textContent,en);
+  assert.equal(p.evaluate('JSON.stringify(currentResults[0].result.rows)'),JSON.stringify(rows));
+});
+
 test('reading notices are bilingual, per-file and outside business rows and markup', async () => {
   const p = await extractionPage('simple');
   await p.start('a');
@@ -1003,6 +1195,7 @@ function vacuumAudit(skipped, failed, bytes = 0) {
 
 test('database maintenance needs a reviewed preview and a separate confirmation, then replaces the file cleanup preview', async () => {
   const p = await extractionPage();
+  const focus = focusTracker(p,'storageReviewVacuumBtn','storageVacuumBtn');
   await showCleanup(p,databaseFixture());
   assert.equal(p.field('storagePageCount').textContent,'16');
   assert.equal(p.field('storagePageSize').textContent,'4.0 KB');
@@ -1017,6 +1210,11 @@ test('database maintenance needs a reviewed preview and a separate confirmation,
   assert.equal(p.requests.length,0);
   await p.click('storageVacuumCancelBtn');
   assert.ok(p.field('storageVacuumBtn').disabled);
+  assert.equal(focus(),'storageReviewVacuumBtn');
+  await p.click('storageReviewVacuumBtn');
+  assert.equal(focus(),'storageVacuumBtn');
+  inputEvent(p,p.field('storageVacuumBtn'),'keydown',{key:'Escape'},p.field('storageVacuumReview'));
+  assert.equal(focus(),'storageReviewVacuumBtn');
   await p.click('storageReviewVacuumBtn');
   await p.click('storageVacuumBtn');
   assert.match(p.dialogs.pop(), /Compact the SQLite database.*16\.0 KB.*backup/);
@@ -4294,6 +4492,51 @@ test('server checks page pending issues independently, switch languages and loca
   assert.ok(p.field('pageReviewNext').disabled);
 });
 
+test('page and full editors keep temporary composition out of drafts and only commit the selected text', async () => {
+  for (const paged of [true,false]) {
+    const p = paged ? await serverPreview() : await reviewEditor([draftDocument()]);
+    if (paged) {
+      await p.reply('/task/one/result',pagedRows());
+      await p.click('resultPageEdit');
+    }
+    const host = p.field(paged ? 'resultPageGrid' : 'docEditor');
+    const cell = paged ? host : fullKeyboard(p).focus(0,0);
+    if (paged) {
+      cell.isContentEditable = true;
+      cell.dataset.pageCell = '0:Name';
+      cell.textContent = '<City 0>';
+      inputEvent(p,cell,'focusin');
+    }
+    const original = cell.textContent;
+    const send = (type,props) => inputEvent(p,cell,type,props,host);
+    function type(text) {
+      send('beforeinput',{isComposing:true});
+      cell.textContent = text;
+      send('input',{isComposing:true});
+    }
+    for (const final of [original,'中文']) {
+      send('compositionstart');
+      type('zhong');
+      for (const key of ['Enter','Escape','Tab']) assert.ok(send('keydown',{key}));
+      assert.equal(cell.textContent,'zhong');
+      assert.equal(p.selected.length,0);
+      assert.equal(p.evaluate('resultRevisions.dirty()'),false);
+      assert.deepEqual(draftItems(p.local),[]);
+      type(final);
+      send('compositionend');
+      if (final === original) {
+        assert.equal(p.evaluate('docUndoStack.length'),0);
+        assert.equal(p.evaluate('resultRevisions.dirty()'),false);
+      }
+    }
+    assert.deepEqual(draftItems(p.local)[0].changes,[{row:0,field:'Name',value:'中文'}]);
+    assert.ok(send('keydown',{key:'Escape'}));
+    assert.equal(cell.textContent,original);
+    assert.equal(p.evaluate('resultRevisions.dirty()'),false);
+    assert.deepEqual(draftItems(p.local),[]);
+  }
+});
+
 test('Escape restores an earlier unsaved amount and its review decision without interrupting IME or Shift+Enter', async () => {
   const p = await serverPreview();
   await p.reply('/task/one/result', pagedRows());
@@ -4837,6 +5080,7 @@ test('version comparison loads on demand, escapes cells, pages all values and ex
 
 test('switching files, changing version pair, saving, and closing discard delayed comparison responses', async () => {
   const p = await reviewEditor([comparisonDocument('one'),comparisonDocument('two')]);
+  const focus = focusTracker(p,'revisionDiffClose','revisionDiffToggle');
   const delayed = [];
   revisionPage(p, (url, options) => {
     if (url.endsWith('/results/revisions')) return {items:JSON.parse(options.body).items.map(savedRevision)};
@@ -4868,7 +5112,9 @@ test('switching files, changing version pair, saving, and closing discard delaye
   assert.ok(p.field('revisionDiffPanel').classes.has('hidden'));
   assert.equal(grid.innerHTML,'');
   await p.click('revisionDiffToggle');
+  assert.equal(focus(),'revisionDiffClose');
   await p.click('revisionDiffClose');
+  assert.equal(focus(),'revisionDiffToggle');
   delayed[5].resolve(availableVersions(4,3,2,0));
   await tick();
   assert.equal(delayed.length,6);

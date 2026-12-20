@@ -108,7 +108,12 @@ def pdf__page_content(page, page_idx: int, total_pages: int, *, failures=None, r
     for table_idx, table in enumerate(tables, start=1):
         lines = table.model_lines()
         if lines:
-            kind = '旋转页原始网格，行列方向待核对，请勿猜测表头' if table.rotated else '结构化表格'
+            if table.rotated:
+                kind = '旋转页原始网格，行列方向待核对，请勿猜测表头'
+            elif table.uncertain_header:
+                kind = '多级表头边界待核对的原始网格，请勿猜测表头'
+            else:
+                kind = '结构化表格'
             parts.append(f'--- [第 {page_idx} 页 {kind}] [表格 {table_idx}] ---')
             parts.extend(lines)
             parts.append('---')
@@ -698,7 +703,8 @@ def pdf_build_pdf_source_trace(file_path: str, filename: str) -> pdf_Dict[str, p
                         cell_selector = f'{row_selector}:c{col_idx}'
                         cell_norm = pdf__trace_norm(cell_text)
                         cell_objs.append({'page': page_idx, 'table_index': table_idx, 'row_index': row_idx, 'col_index': col_idx, 'selector': cell_selector, 'row_selector': row_selector, 'text': cell_text, 'norm': cell_norm, 'row_text': row_text, 'row_norm': row_norm})
-                        tag = 'th' if row_idx == table.header_index + 1 else 'td'
+                        is_heading = row_idx == table.header_index + 1 or (table.multilevel and row_idx <= table.header_index)
+                        tag = 'th' if is_heading else 'td'
                         section_parts.append(f'<{tag} data-source-cell="{pdf_html.escape(cell_selector, quote=True)}" data-source-row="{pdf_html.escape(row_selector, quote=True)}" data-source-page="{page_idx}" data-source-col="{col_idx}" data-source-norm="{pdf_html.escape(cell_norm, quote=True)}">{pdf_html.escape(cell_text)}</{tag}>')
                     section_parts.append('</tr>')
                     table_obj['rows'].append({'page': page_idx, 'table_index': table_idx, 'row_index': row_idx, 'selector': row_selector, 'cells': cells, 'row_text': row_text, 'row_norm': row_norm, 'cell_meta': cell_objs})
@@ -1683,9 +1689,29 @@ def pdf__header_similarity_score(left: str, right: str) -> int:
     overlap = len(set(nl) & set(nr))
     return overlap * 10
 
-def pdf__map_pdf_table_headers_to_template(table_headers: pdf_List[str], template_headers: pdf_List[str]) -> pdf_Dict[int, str]:
+def pdf__map_pdf_table_headers_to_template(table_headers: pdf_List[str], template_headers: pdf_List[str],
+                                           *, multilevel=False) -> pdf_Dict[int, str]:
     mapping: pdf_Dict[int, str] = {}
     used = set()
+    threshold = int(pdf_os.getenv('PDF_TABLE_HEADER_MATCH_SCORE', '60'))
+    if multilevel:
+        # Resolve a full path before a unique leaf. A bare "Tax" is ambiguous
+        # when both "East / Tax" and "West / Tax" are present.
+        from collections import Counter
+        targets = {}
+        for target in template_headers:
+            key = pdf_normalize_label(target)
+            targets[key] = target if key not in targets else ''
+        for paths in (table_headers, [field.rsplit(' / ', 1)[-1] for field in table_headers]):
+            names = [pdf_normalize_label(path) for path in paths]
+            counts = Counter(names)
+            for idx, name in enumerate(names):
+                target = targets.get(name)
+                if (threshold <= 100 and name and target and target not in used
+                        and idx not in mapping and counts[name] == 1):
+                    mapping[idx] = target
+                    used.add(target)
+        return mapping
     for idx, header in enumerate(table_headers or []):
         best = ''
         best_score = 0
@@ -1696,7 +1722,7 @@ def pdf__map_pdf_table_headers_to_template(table_headers: pdf_List[str], templat
             if score > best_score:
                 best_score = score
                 best = tpl
-        if best and best_score >= int(pdf_os.getenv('PDF_TABLE_HEADER_MATCH_SCORE', '60')):
+        if best and best_score >= threshold:
             mapping[idx] = best
             used.add(best)
     return mapping
@@ -1726,9 +1752,11 @@ def pdf__extract_aligned_pdf_table_rows(file_path: str, template_headers: pdf_Li
                     continue
                 best_header_idx = -1
                 best_mapping: pdf_Dict[int, str] = {}
-                candidates = [(table.header_index, table.header)] if table.continued else enumerate(table.rows[:5])
+                candidates = ([(table.header_index, table.header)] if table.continued or table.multilevel
+                              else enumerate(table.rows[:5]))
                 for row_idx, headers in candidates:
-                    mapping = pdf__map_pdf_table_headers_to_template(headers, template_headers)
+                    mapping = pdf__map_pdf_table_headers_to_template(headers, template_headers,
+                                                                     multilevel=table.multilevel)
                     if len(mapping) > len(best_mapping):
                         best_mapping = mapping
                         best_header_idx = row_idx

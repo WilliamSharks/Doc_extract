@@ -9,10 +9,11 @@ from contextlib import ExitStack, suppress
 
 _POLL = """(() => {
   const d = document.documentElement.dataset;
-  const key = d.press, viewport = d.viewport;
+  const key = d.press, viewport = d.viewport, ime = d.ime;
   if (key) delete d.press;
   if (viewport) delete d.viewport;
-  return {key, viewport, step:d.step, status:d.smoke};
+  if (ime) delete d.ime;
+  return {key, viewport, ime, step:d.step, status:d.smoke};
 })()"""
 
 
@@ -144,6 +145,10 @@ def run_with_keys(command, root, env, origin):
                     break
                 if viewport := state.get('viewport'):
                     resize(viewport)
+                elif state.get('ime') == 'begin':
+                    call('Input.imeSetComposition', text='zhong', selectionStart=5, selectionEnd=5)
+                elif state.get('ime') == 'commit':
+                    call('Input.insertText', text='中文')
                 elif key := state.get('key'):
                     _press(call, key)
                 else:
