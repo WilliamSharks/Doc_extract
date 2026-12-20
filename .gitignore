@@ -14,6 +14,9 @@
 test_files/
 debug_logs/
 batch_summaries/
+.a23-snapshots/
+.a23-snapshot-*/
+.a23-restore-*/
 **/learning_data/*
 !**/learning_data/README.txt
 

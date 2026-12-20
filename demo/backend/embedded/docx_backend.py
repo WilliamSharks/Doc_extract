@@ -916,6 +916,8 @@ def docx_attach_trace_bundle_to_result(final_result: docx_Dict[str, docx_Any], f
         cell_index = source_doc.get('cell_index', {}) or {}
         final_result = docx__repair_rounded_numeric_values_from_source(final_result, cell_index)
         final_result['source_document'] = {'file_name': source_filename, 'file_type': source_doc.get('type', ''), 'html': source_doc.get('html', '')}
+        if source_doc.get('segmented'):
+            final_result['source_document'].update(segmented=True, source_sheet_name=_excel_shared.excel_layout.source_sheet())
         final_result['trace_items'] = docx_build_trace_items_for_result(final_result, source_filename, cell_index)
     except Exception:
         final_result['source_document'] = {'file_name': source_filename, 'file_type': docx_os.path.splitext(str(file_path).lower())[1].lstrip('.'), 'html': '<div class="trace-source-document"><p>Could not locate the source.</p></div>'}
@@ -1973,7 +1975,8 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
                 if docx_is_task_cancelled(db, task_id):
                     return
                 docx_attach_trace_bundle_to_result(final_result, file_path, filename)
-                if update_task(db, task_id, 'parsed', task_result_json(final_result, engine_name), unless_cancelled=True):
+                if (update_task(db, task_id, 'parsed', task_result_json(final_result, engine_name), unless_cancelled=True)
+                        and not _excel_shared._needs_source(final_result)):
                     docx_cleanup_uploaded_files_for_task(task_id, file_path=file_path)
                 return
             if docx_is_task_cancelled(db, task_id):
@@ -2062,7 +2065,8 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
         saved = update_task(db, task_id, 'parsed', task_result_json(final_result, engine_name), unless_cancelled=True)
         if saved:
             storage.write_debug_raw(task_id, final_result, engine_name)
-            docx_cleanup_uploaded_files_for_task(task_id, file_path=file_path)
+            if not _excel_shared._needs_source(final_result):
+                docx_cleanup_uploaded_files_for_task(task_id, file_path=file_path)
     except Exception as exc:
         db.rollback()
         try:
@@ -2106,8 +2110,9 @@ async def docx_get_task_result(task_id: str, db: docx_Session=docx_Depends(docx_
     response = task_status_response(task.status, task.result_json)
     if response is not None:
         return response
-    docx_cleanup_uploaded_files_by_task_id(task_id, db=db)
     result_data = docx_json.loads(public_task_result(task.result_json))
+    if not _excel_shared._needs_source(result_data):
+        docx_cleanup_uploaded_files_by_task_id(task_id, db=db)
     result_data['status'] = task.status
     return result_data
 

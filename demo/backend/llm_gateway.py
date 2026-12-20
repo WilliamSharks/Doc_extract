@@ -54,6 +54,7 @@ _PARSE_FAILED = "Parsing failed. Check the document and model settings."
 # Only fixed, user-facing diagnostics may cross the task boundary. In particular,
 # saved errors predate the current parser and may contain paths or provider bodies.
 _TASK_MESSAGES = frozenset({
+    "The Excel workbook exceeds the safe processing limit. Split it into smaller files and try again.",
     storage_errors.FULL, storage_errors.READ_ONLY, storage_errors.BUSY, storage_errors.UNAVAILABLE,
     "Could not decode the text file. Save it as UTF-8 and upload it again.",
     "Could not read the Excel workbook. Check the file and upload it again.",

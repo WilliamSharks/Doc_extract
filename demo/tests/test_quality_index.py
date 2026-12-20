@@ -139,6 +139,35 @@ class QualityIndexTests(unittest.TestCase):
             self.assertEqual(warnings(allocation='fifo', grace_mode='calendar', grace_days=0), [1])
             self.assertEqual(scan.call_count, 8)
 
+    def test_makeup_days_and_ledger_bindings_invalidate_the_index_but_calendar_order_does_not(self):
+        self.put(dict(rows=[dict(CCY='CNY', ID='A', Total=100, Paid=100, Planned=100, Due='2026-07-03',
+                                 Posted='2026-07-02', Refund=0),
+                            dict(CCY='CNY', ID='A', Posted='2026-07-08', Refund=30)]))
+        plan = dict(type='installments', contract='ID', payment='Paid', column='Total',
+                    due='Due', planned='Planned', as_of='2026-07-07', grace_days=2, grace_mode='business',
+                    allocation='fifo', holidays=['2026-07-06'], refund='Refund')
+        opened = ['2026-07-04', '2026-07-11']
+
+        def findings(**changes):
+            result = self.check(rules=[dict(plan, **changes)], code='business', rules_key='fixed')
+            return [(row['row'], issue['zh']) for row in result['rows'] for issue in row['issues']
+                    if issue['code'] == 'business']
+
+        with patch.object(result_pages, 'iter_rows', wraps=result_pages.iter_rows) as scan:
+            self.assertEqual(findings(), [])
+            self.assertEqual(findings(workdays=[]), [])
+            self.assertEqual(scan.call_count, 2)
+            marked, = findings(workdays=opened)
+            self.assertEqual(marked[0], 0)
+            self.assertIn('宽限', marked[1])
+            self.assertEqual(findings(workdays=opened[::-1]), [marked])
+            self.assertEqual(scan.call_count, 4)
+            self.assertEqual(findings(workdays=opened, payment_date='Posted'), [])
+            self.assertEqual(findings(workdays=opened, payment_date='Posted', as_of='2026-07-08'), [marked])
+            self.assertEqual(scan.call_count, 8)
+            self.rejected(400, rules=[dict(plan, workdays=plan['holidays'])], rules_key='fixed')
+            self.assertEqual(scan.call_count, 8)
+
     def test_rule_definitions_drafts_and_decisions_never_share_different_candidates(self):
         self.put(dict(rows=[{'A': 3}, {'A': 6}]))
 

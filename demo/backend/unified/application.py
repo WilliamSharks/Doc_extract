@@ -1258,6 +1258,28 @@ async def get_task_result(task_id: str, request: Request, response: Response, or
     return _a23_trace_confidence_metadata_prior(result)
 
 
+@app.get("/task/{task_id}/source/segment")
+def get_source_segment(
+    task_id: str, response: Response,
+    sheet: int = Query(0, ge=0, le=65535),
+    offset: int = Query(0, ge=0, le=1048575),
+    limit: int = Query(200, ge=1, le=500),
+    db: Session = Depends(main_excel.get_db),
+):
+    from backend import result_pages
+    response.headers["Cache-Control"] = "private, no-store"
+    path, filename, selection = result_pages.source_selection(db, task_id)
+    db.rollback()  # Never hold a SQLite read lock during a workbook scan.
+    source = stored_history_path(path)
+    with storage_cleanup.active_temps(source), layout.capture(selection):
+        try:
+            return main_excel.source_segment(str(source), filename, offset=offset, limit=limit, sheet=sheet)
+        except FileNotFoundError:
+            raise HTTPException(404, "The source file is no longer available. Upload it again.") from None
+        except OSError:
+            raise HTTPException(422, "Could not read the Excel workbook. Check the file and upload it again.") from None
+
+
 @app.get("/task/{task_id}/result/page")
 def get_result_page(
     task_id: str, response: Response,

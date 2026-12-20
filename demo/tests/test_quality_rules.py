@@ -98,7 +98,7 @@ class QualityRuleTests(unittest.TestCase):
 
     def test_calendar_and_allocation_defaults_and_strict_import_validation(self):
         plan = dict(type='installments', column='Total', contract='ID', payment='Paid')
-        default = dict(plan, grace_mode='calendar', holidays=[], allocation='direct')
+        default = dict(plan, grace_mode='calendar', holidays=[], workdays=[], allocation='direct')
         self.assertEqual(compile_rules([plan]).rules, compile_rules([default]).rules)
         self.assertInvalid([plan, default])
         business = dict(plan, grace_mode='business')
@@ -106,11 +106,17 @@ class QualityRuleTests(unittest.TestCase):
         long = dict(business, holidays=dates[:366][::-1])
         self.assertEqual(compile_rules([long]).rules[0]['holidays'], dates[:366])
         self.assertInvalid([long, dict(business, holidays=dates[:366])])
+        long = dict(business, workdays=dates[:366][::-1])
+        self.assertEqual(compile_rules([long]).rules[0]['workdays'], dates[:366])
+        self.assertInvalid([long, dict(business, workdays=dates[:366])])
+        self.assertInvalid([dict(business, holidays=dates[:2], workdays=dates[1:3])])
+        self.assertInvalid([dict(plan, workdays=dates[:1])])
         self.assertInvalid([dict(plan, holidays=['2028-02-29'])])
         for bad in (None, {}, False, '2028-02-29', dates, ['2028-01-01', '2028-01-01'], ['2027-02-29'],
                     ['2028-2-1'], ['2028-02-01 '], [None], [[]], [1], ['2028-03-01T00:00:00Z']):
             with self.subTest(holidays=str(bad)[:50]):
                 self.assertInvalid([dict(business, holidays=bad)])
+                self.assertInvalid([dict(business, workdays=bad)])
         for bad in ('week', '', None, [], 1):
             self.assertInvalid([dict(plan, grace_mode=bad)])
             self.assertInvalid([dict(plan, allocation=bad)])
@@ -118,12 +124,32 @@ class QualityRuleTests(unittest.TestCase):
         for binding in ({}, {'planned': 'Plan'}, {'due': 'Due'}, {'planned': 'Due', 'due': 'Due'}):
             self.assertInvalid([{**fifo, **binding}])
         self.assertEqual(compile_rules([dict(fifo, planned='Plan', due='Due')]).rules[0]['allocation'], 'fifo')
-        for prop in (dict(grace_mode='business'), dict(holidays=[]), dict(allocation='direct')):
+        for prop in (dict(grace_mode='business'), dict(holidays=[]), dict(workdays=[]), dict(allocation='direct'),
+                     dict(payment_date='Date'), dict(refund='Credit')):
             self.assertInvalid([dict(type='required', column='Ref', **prop)])
+
+    def test_fifo_transaction_columns_require_distinct_explicit_bindings(self):
+        base = dict(type='installments', column='Total', contract='ID', payment='Paid', due='Due', planned='Plan')
+        fifo = dict(base, allocation='fifo')
+        for key in ('payment_date', 'refund'):
+            self.assertInvalid([dict(base, **{key: 'Extra'})])
+            for field in ('', ' ', False, [], 'Due', 'Plan', 'Paid', 'Total', 'ID'):
+                self.assertInvalid([dict(fifo, **{key: field})])
+        self.assertInvalid([dict(fifo, payment_date='Date', refund=' Date ')])
+        columns = {'ID', 'Total', 'Paid', 'Due', 'Plan', 'Payment Date', 'Refund', 'Status'}
+        self.assertEqual(finance.schedule_fields(fifo, columns), dict(due='Due', planned='Plan', status='Status'))
+        self.assertIsNone(finance.schedule_fields(dict(fifo, refund='Credit'), columns))
+        # Bindings can use arbitrary column names, even if an alias also
+        # happens to look like an optional status field.
+        bound = dict(fifo, payment_date='Payment Date', refund='Status')
+        self.assertEqual(finance.schedule_fields(bound, columns),
+                         dict(due='Due', planned='Plan', payment_date='Payment Date', refund='Status'))
 
     def test_business_cutoff_counts_distinct_open_days_after_due_including_check_day(self):
         closed = {date(2028, 2, 29), date(2028, 3, 4), date(2028, 3, 6)}
-        rule = dict(grace_mode='business', holidays=sorted(d.isoformat() for d in closed))
+        opened = {date(2028, 2, 26), date(2028, 3, 1), date(2028, 3, 5)}
+        rule = dict(grace_mode='business', holidays=sorted(d.isoformat() for d in closed),
+                    workdays=sorted(d.isoformat() for d in opened))
         # Independent forward counting across leap day, a weekend closure,
         # and a Monday holiday. Saturday/Sunday due dates remain unshifted.
         for days in (0, 1, 2, 5, 10):
@@ -132,7 +158,7 @@ class QualityRuleTests(unittest.TestCase):
                 through = finance.warning_cutoff(as_of, dict(rule, grace_days=days))
                 for span in range(21):
                     due = as_of - timedelta(days=span)
-                    elapsed = sum(d.weekday() < 5 and d not in closed
+                    elapsed = sum(d in opened or (d.weekday() < 5 and d not in closed)
                                   for d in (as_of - timedelta(days=n) for n in range(span)))
                     self.assertEqual(due.toordinal() <= through, elapsed >= days, (due, as_of, days))
         self.assertLess(finance.warning_cutoff(date.min, dict(rule, grace_days=365)), 1)

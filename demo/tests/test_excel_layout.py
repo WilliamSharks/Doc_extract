@@ -71,6 +71,131 @@ class ExcelLayoutTests(unittest.TestCase):
     def client(self):
         return self.enterContext(api_client(self.main.app))
 
+    def _source_task(self, client, selected="", preview_rows=1):
+        from backend.embedded import excel_backend
+
+        with patch.object(excel_backend, "excel_TRACE_XLSX_MAX_ROWS", preview_rows):
+            response = client.post("/llm/parse/batch", files=[("files", ("book.xlsx", workbook_bytes()))],
+                                   data={"source_sheets": json.dumps([selected])})
+        response.raise_for_status()
+        return response.json()["tasks"][0]["task_id"]
+
+    def test_source_segments_preserve_selected_physical_rows_after_result_reads_and_edits(self):
+        client = self.client()
+        task = self._source_task(client, VERY_HIDDEN)
+        base = f"/task/{task}"
+        url = base + "/source/segment"
+        result = client.get(base + "/result").json()
+        self.assertEqual(result["status"], "parsed")
+        source = result["source_document"]
+        self.assertIs(source["segmented"], True)
+        self.assertEqual(source["source_sheet_name"], VERY_HIDDEN)
+        self.assertNotIn("secret-b", source["html"])
+        page = client.get(base + "/result/page").json()
+        self.assertIs(page["source_segmented"], True)
+        self.assertNotIn("source_document", page)
+        first = client.get(url, params={"limit": 1})
+        first.raise_for_status()
+        self.assertIn("no-store", first.headers["cache-control"])
+        segment = first.json()
+        html = segment.pop("html")
+        self.assertEqual(segment, dict(sheet=0, sheets=[VERY_HIDDEN], offset=0, limit=1,
+                                       next_offset=1, truncated=False))
+        self.assertIn("City", html)
+        self.assertNotIn("secret-b", html)
+        edit = {"task_id": task, "version": 0, "changes": [{"row": 0, "field": "City", "value": "revised"}]}
+        client.post("/results/revisions", json={"items": [edit]}).raise_for_status()
+        current = client.get(base + "/result").json()
+        self.assertEqual(current["status"], "completed")
+        self.assertEqual(current["rows"][0]["City"], "revised")
+        following = client.get(url, params={"offset": segment["next_offset"], "limit": 2,
+                                            "source_sheet_name": HIDDEN}).json()
+        self.assertEqual(following["next_offset"], 3)
+        self.assertIn("secret-b", following["html"])
+        for other in ("secret-a", "public-value", "revised", "sparse"):
+            self.assertNotIn(other, following["html"])
+        last = client.get(url, params={"offset": following["next_offset"]}).json()
+        self.assertIn(f'data-source-cell="{VERY_HIDDEN}!C4"', last["html"])
+        self.assertIsNone(last["next_offset"])
+        self.assertEqual(last["limit"], 200)
+        self.assertEqual(client.get(url, params={"sheet": 1}).status_code, 400)
+        with patch("backend.result_pages.sqlite3.sqlite_version_info", (3, 37, 0)):
+            self.assertIs(client.get(base + "/result/page").json()["source_segmented"], True)
+            self.assertEqual(client.get(url, params={"offset": 3}).json(), last)
+
+    def test_source_segment_auth_bounds_and_missing_or_unsafe_history_file(self):
+        from backend import database
+
+        with api_client(self.main.app, authenticated=False) as guest:
+            self.assertIn(guest.get("/task/unknown/source/segment").status_code, (401, 403))
+        client = self.client()
+        self.assertEqual(client.get("/task/unknown/source/segment").status_code, 404)
+        normal = self._source_task(client, preview_rows=20)
+        self.assertEqual(client.get(f"/task/{normal}/source/segment").status_code, 400)
+        task = self._source_task(client)
+        url = f"/task/{task}/source/segment"
+        content = client.get(url, params={"limit": 500}).json()
+        self.assertEqual(content["sheets"], [VISIBLE])
+        self.assertIn("public-value", content["html"])
+        self.assertNotIn("secret-", content["html"])
+        for query in ("sheet=-1", "offset=-1", "offset=1048576", "limit=0", "limit=501"):
+            with self.subTest(query=query):
+                self.assertEqual(client.get(url + "?" + query).status_code, 422)
+        for query in ("sheet=1", "offset=2"):
+            with self.subTest(query=query):
+                self.assertEqual(client.get(url + "?" + query).status_code, 400)
+        with database.SessionLocal() as db:
+            record = db.get(database.ParseTask, task)
+            record.file_path = str(self.root.parent / "outside.xlsx")
+            db.commit()
+            invalid = client.get(url)
+            self.assertEqual(invalid.status_code, 400)
+            self.assertNotIn("outside.xlsx", invalid.text)
+            record.file_path = str(self.root / "missing.xlsx")
+            db.commit()
+            missing = client.get(url)
+            self.assertEqual(missing.status_code, 404)
+            self.assertNotIn("missing.xlsx", missing.text)
+            (self.root / "missing.xlsx").write_bytes(b"not a workbook")
+            damaged = client.get(url)
+            self.assertEqual(damaged.status_code, 422)
+            self.assertNotIn("missing.xlsx", damaged.text)
+            record.result_json = "{broken"
+            db.commit()
+            self.assertEqual(client.get(url).status_code, 409)
+            with patch("backend.result_pages.sqlite3.sqlite_version_info", (3, 37, 0)):
+                self.assertEqual(client.get(url).status_code, 409)
+            record.status = "error"
+            db.commit()
+            self.assertEqual(client.get(url).status_code, 409)
+
+    def test_standalone_source_survives_worker_automatic_preview_and_full_result(self):
+        from backend.embedded import excel_backend
+
+        # No batch membership to protect this upload from eager cleanup.
+        client = self.client()
+        uploaded = client.post("/upload", files={"file": ("standalone.xlsx", workbook_bytes())})
+        task = uploaded.json()["task_id"]
+        base = f"/task/{task}"
+        with patch.object(excel_backend, "excel_TRACE_XLSX_MAX_ROWS", 1):
+            client.post("/llm/parse", data={"task_id": task, "user_requirement": "test"}).raise_for_status()
+        with patch("backend.result_pages._LARGE_BYTES", 1):
+            page = client.get(base + "/result", headers={"X-A23-Preview": "1"}).json()
+            self.assertIs(page["source_segmented"], True)
+        self.assertIs(client.get(base + "/result").json()["source_document"]["segmented"], True)
+        fragment = client.get(base + "/source/segment", params={"offset": 1}).raise_for_status().json()
+        self.assertIn("public-value", fragment["html"])
+
+    def test_word_template_adapter_keeps_the_same_excel_selection(self):
+        from backend.embedded import excel_backend
+
+        path = self.root / "source.xlsx"
+        path.write_bytes(workbook_bytes())
+        with layout.capture(VERY_HIDDEN), patch.object(excel_backend, "excel_TRACE_XLSX_MAX_ROWS", 1):
+            data = self.main.docx_attach_trace_bundle_to_result({"rows": []}, str(path), path.name)
+        self.assertTrue(excel_backend._needs_source(data))
+        self.assertEqual(data["source_document"]["source_sheet_name"], VERY_HIDDEN)
+
     def test_all_readers_and_traces_share_the_selection_and_do_not_leak_hidden_cells(self):
         from backend.learning.service import extract_source_text
 

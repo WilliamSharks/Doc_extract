@@ -3364,6 +3364,72 @@ test('business-day cutoffs and due-order allocations match the shared bilingual 
   }
 });
 
+test('dated FIFO matches every bilingual ledger case and recalculates affected contracts on cash-flow edits', async () => {
+  const {dated_schedule:input,messages} = require('./finance_cases.json');
+  const p = await openPage('http://localhost/');
+  const rules = p.evaluate('businessRules');
+  const rule = {type:'installments',column:'Total',contract:'ID',payment:'Paid',as_of:'2026-07-07',
+    grace_days:2,grace_mode:'business',holidays:['2026-07-06'],workdays:['2026-07-04'],
+    allocation:'fifo',planned:'Planned',due:'Due',payment_date:'Date',refund:'Refund'};
+  const rows = input.map(([ID,CCY,Paid,Total,Planned,Due,Status,Date,Refund]) =>
+    ({taskId:'ledger',data:{ID,CCY,Paid,Total,Planned,Due,Status,Date,Refund}}));
+  const engine = rules.create(rows,[rule]);
+  const issues = (i,source = engine) => Array.from(source.issues(i), ({zh,en}) => [zh,en]);
+  const check = (i,reason) => assert.deepEqual(issues(i),reason ? [messages[reason]] : [],'ledger row '+i);
+  input.forEach((row,i) => check(i,row[9]));
+  assert.deepEqual(issues(0,rules.create(rows,[{...rule,workdays:[]}])),[]);
+  assert.deepEqual(issues(0,rules.create(rows,[{...rule,as_of:'2026-07-06'}])),[]);
+  function edit(i,patch) {
+    rows[i] = {...rows[i],data:{...rows[i].data,...patch}};
+    const affected = new Set(engine.update(i,rows[i]));
+    const rebuilt = rules.create(rows,[rule]);
+    rows.forEach((_,j) => assert.deepEqual(issues(j),issues(j,rebuilt),'rebuild row '+j));
+    return affected;
+  }
+  const moved = edit(3,{Date:'2026-07-08'});
+  assert.ok(moved.has(0) && !moved.has(4));
+  check(0,null);
+  edit(3,{Date:'2026-07-07',Refund:'-75'});
+  check(0,'grace');
+  check(1,'grace');
+  edit(3,{Refund:125});
+  check(0,null);
+  check(1,null);
+  check(3,'over_refund');
+  edit(3,{Refund:5,CCY:'USD'});
+  check(3,null);
+  check(4,'schedule');
+  edit(3,{Paid:-5});
+  check(3,'double_refund');
+  check(4,null);
+  edit(3,{Refund:'',Date:''});
+  check(3,'payment_date');
+  edit(3,{Date:'2026-07-08'});
+  check(3,null);
+  check(4,null);
+  edit(5,{Date:'2026-07-07'});
+  check(4,'schedule');
+  edit(5,{Paid:0,Status:''});
+  check(5,'allocation');
+  check(4,null);
+});
+
+test('FIFO only uses explicitly configured payment dates and refunds in existing workbooks', async () => {
+  const {messages} = require('./finance_cases.json');
+  const p = await openPage('http://localhost/');
+  const rules = p.evaluate('businessRules');
+  const rule = {type:'installments',column:'Total',contract:'ID',payment:'Paid',as_of:'2026-07-07',
+    planned:'Planned',due:'Due',allocation:'fifo'};
+  const rows = [{taskId:'ledger',data:{ID:'old',CCY:'USD',Paid:100,Total:100,Planned:100,Due:'2026-07-03',
+    'Payment Date':'2026-07-08',Refund:'-20'}}];
+  const issues = extra => Array.from(rules.create(rows,[{...rule,...extra}]).issues(0), issue => issue.en);
+  assert.deepEqual(issues({}),[]);
+  assert.deepEqual(issues({payment_date:'Payment Date'}),[messages.overdue[1]]);
+  assert.deepEqual(issues({payment_date:'Payment Date',as_of:'2026-07-08'}),[]);
+  assert.deepEqual(issues({refund:'Refund'}),[messages.overdue[1]]);
+  assert.deepEqual(issues({refund:'Missing'}),[messages.schedule[1]]);
+});
+
 test('installments isolate documents and currencies and move terminal warnings on incremental edits', async () => {
   const fixture = require('./finance_cases.json');
   const p = await openPage('http://localhost/');
@@ -6782,6 +6848,59 @@ test('the schedule editor validates dates, stores ordered holidays and preserves
   assert.deepEqual(JSON.parse(await exportFinancialSet(other)),legacyFinancialSet);
 });
 
+test('the installment form preserves make-up workdays and dated credits through local save and JSON transfer', async () => {
+  const p = await openPage('http://localhost/');
+  await importBusiness(p,legacyFinancialSet);
+  editBusinessList(p,{edit:'3'});
+  assert.ok(p.field('businessWorkdayFields').classes.has('hidden'));
+  assert.ok(p.field('businessLedgerFields').classes.has('hidden'));
+  p.select('businessGraceMode','business');
+  p.select('businessAllocation','fifo');
+  assert.ok(!p.field('businessWorkdayFields').classes.has('hidden'));
+  assert.ok(!p.field('businessLedgerFields').classes.has('hidden'));
+  assert.match(p.field('businessLedgerHint').textContent,/payments and refunds through the review date.*absolute value/);
+  p.type('businessPaymentDate',' Date <posted> ');
+  p.type('businessRefund','Credit');
+  p.type('businessHolidays','2026-07-06');
+  p.type('businessWorkdays','2026-07-06');
+  await p.click('businessAdd');
+  assert.match(p.field('businessStatus').textContent,/cannot overlap holidays/);
+  p.select('languageSelect','zh');
+  assert.match(p.field('businessStatus').textContent,/不能与节假日重叠/);
+  assert.match(p.field('businessLedgerHint').textContent,/核对日及之前.*负数付款.*绝对值/);
+  assert.match(p.field('businessWorkdaysLabel').textContent,/调休补班/);
+  p.type('businessWorkdays','2026-07-04，2026-07-04');
+  await p.click('businessAdd');
+  assert.match(p.field('businessStatus').textContent,/366.*不重复/);
+  p.type('businessWorkdays','2026-09-27，2026-07-04\n2026-02-14');
+  p.type('businessRefund','Paid');
+  await p.click('businessAdd');
+  assert.match(p.field('businessStatus').textContent,/互不相同/);
+  p.type('businessRefund','Credit');
+  await p.click('businessAdd');
+  assert.match(p.field('businessList').innerHTML,/Date &lt;posted&gt;.*退款金额列.*Credit.*补班日 3/);
+  await p.click('businessSave');
+  await p.click('businessApply');
+  const expected = structuredClone(legacyFinancialSet);
+  Object.assign(expected.rules[3],{grace_mode:'business',allocation:'fifo',payment_date:'Date <posted>',refund:'Credit',
+    holidays:['2026-07-06'],workdays:['2026-02-14','2026-07-04','2026-09-27']});
+  assert.deepEqual(JSON.parse(p.local.getItem(businessStorage)).active,expected);
+  const restored = await openPage('http://localhost/',{savedStorage:p.local});
+  const exported = await exportFinancialSet(restored);
+  assert.deepEqual(JSON.parse(exported),expected);
+  const other = await openPage('http://localhost/');
+  await importBusiness(other,exported);
+  assert.match(other.field('businessList').innerHTML,/Payment or refund date.*Refund amount column.*Make-up workdays 3/);
+  editBusinessList(other,{edit:'3'});
+  assert.equal(other.field('businessPaymentDate').value,'Date <posted>');
+  assert.equal(other.field('businessRefund').value,'Credit');
+  assert.equal(other.field('businessWorkdays').value,expected.rules[3].workdays.join(', '));
+  other.select('businessGraceMode','calendar');
+  other.select('businessAllocation','direct');
+  await other.click('businessAdd');
+  assert.deepEqual(JSON.parse(await exportFinancialSet(other)),legacyFinancialSet);
+});
+
 test('financial imports enforce precision and grace bounds and do not overwrite active v1 rules', async () => {
   const p = await openPage('http://localhost/');
   await importBusiness(p,legacyFinancialSet);
@@ -6790,6 +6909,8 @@ test('financial imports enforce precision and grace bounds and do not overwrite 
   const before = p.local.getItem(businessStorage);
   const codes = Object.fromEntries(Array.from({length:32},(_,i)=>['A'+(i<26?'A':'B')+String.fromCharCode(65+i%26),i%5]));
   const [,tax,,schedule] = legacyFinancialSet.rules;
+  const business = {...schedule,grace_mode:'business'};
+  const fifo = {...schedule,allocation:'fifo'};
   const invalid = [
     ...[null,[],false,2,{USD:false},{JPY:'3'},{UsD:3,USD:4},{RMB:2,cny:3},{ABC:1.5},{CNY:-1},{JPY:5},
       {A1B:1},{...codes,ZZZ:2}].map(precision=>({...tax,precision})),
@@ -6798,6 +6919,13 @@ test('financial imports enforce precision and grace bounds and do not overwrite 
       Array.from({length:367},(_,i)=>(2000+i)+'-01-01')].map(holidays=>({...schedule,grace_mode:'business',holidays})),
     {...schedule,grace_mode:'work'},{...schedule,holidays:['2026-01-01']},{...schedule,allocation:'daily'},
     {...schedule,allocation:'fifo',planned:undefined},{...schedule,allocation:'fifo',due:undefined},
+    {...schedule,payment_date:'Posted'},{...schedule,refund:'Credit'},
+    {...fifo,payment_date:'Due',refund:' Due '},{...fifo,refund:'Planned'},
+    {...fifo,payment_date:null},{...fifo,refund:''},{...fifo,refund:12},
+    {...schedule,workdays:['2026-07-04']},{...business,holidays:['2026-07-04'],workdays:['2026-07-04']},
+    ...[null,'2026-07-04',[false],['2026-07-04','2026-07-04'],['2026-02-29'],['2026/07/04'],
+      Array.from({length:367},(_,i)=>(2000+i)+'-01-01')].map(workdays=>({...business,workdays})),
+    {...tax,workdays:[]},{...tax,payment_date:'Date'},{...tax,refund:'Credit'},
     {...tax,grace_mode:'business'},{...tax,allocation:'fifo'},
     {...tax,grace_days:3},{...schedule,precision:{USD:2}}
   ];
@@ -6810,4 +6938,100 @@ test('financial imports enforce precision and grace bounds and do not overwrite 
   await importBusiness(p,{name:'Precision',version:1,rules:[{...tax,precision:codes}]});
   assert.deepEqual(JSON.parse(await exportFinancialSet(p)).rules[0].precision,codes);
   assert.equal(p.local.getItem(businessStorage),before);
+});
+
+function sourceSegment(offset, next_offset, sheet = 0, truncated = false) {
+  return {html:'<table><tr><td>'+sheet+'!A'+(offset+1)+'</td></tr></table>', sheets:['<All>', '明细 & 总计'],
+    sheet, offset, limit:200, next_offset, truncated};
+}
+
+test('Excel source segments use physical cursors independently of extracted pages and edits', async () => {
+  const p = await serverPreview();
+  const path = '/task/one/source/segment';
+  const field = key => p.field('traceSegment'+key);
+  const query = () => Object.fromEntries(p.requests[0].searchParams);
+  await p.reply('/task/one/result',{...pagedRows(),source_segmented:true});
+  assert.ok(!field('Panel').classes.has('hidden'));
+  assert.equal(p.requests.length,0);
+  const grid = p.grid();
+  await p.click('traceSegmentToggle');
+  assert.deepEqual(query(),{sheet:'0',offset:'0',limit:'200'});
+  assert.equal(field('Toggle').getAttribute('aria-expanded'),'true');
+  await p.reply(path,sourceSegment(0,73,0,true));
+  assert.match(field('Sheet').innerHTML,/&lt;All&gt;.*明细 &amp; 总计/);
+  assert.match(field('Status').textContent,/exceed preview limits/);
+  assert.equal(field('Prev').disabled,true);
+  p.select('languageSelect','zh');
+  assert.match(field('Status').textContent,/超出预览限制/);
+  assert.match(field('Toggle').textContent,/Excel 原文/);
+  await p.click('traceSegmentNext');
+  assert.equal(query().offset,'73');
+  await p.reply(path,sourceSegment(73,241));
+  await p.click('traceSegmentNext');
+  assert.equal(query().offset,'241');
+  await p.reply(path,sourceSegment(241,null));
+  assert.equal(field('Next').disabled,true);
+  assert.match(field('Status').textContent,/已到末段/);
+  await p.click('traceSegmentPrev');
+  assert.equal(query().offset,'73');
+  await p.reply(path,sourceSegment(73,241));
+  p.select('traceSegmentSheet','1');
+  assert.deepEqual(query(),{sheet:'1',offset:'0',limit:'200'});
+  await p.reply(path,sourceSegment(0,200,1));
+  for (const value of ['0','1048577','2.5','']) {
+    p.type('traceSegmentRow',value);
+    await p.click('traceSegmentGo');
+    assert.equal(p.requests.length,0);
+    assert.match(field('Status').textContent,/整数行号/);
+  }
+  p.type('traceSegmentRow','50000');
+  inputEvent(p,field('Row'),'keydown',{key:'Enter',isComposing:true});
+  assert.equal(p.requests.length,0);
+  inputEvent(p,field('Row'),'keydown',{key:'Enter'});
+  assert.equal(query().offset,'49999');
+  await p.reply(path,sourceSegment(49999,null,1));
+  assert.match(field('View').innerHTML,/1!A50000/);
+  assert.equal(p.grid(),grid);
+  assert.equal(p.evaluate('resultPager.active()'),true);
+  await p.click('traceSegmentClose');
+  assert.equal(field('View').innerHTML,'');
+  assert.equal(field('Toggle').getAttribute('aria-expanded'),'false');
+});
+
+test('Excel source segments isolate full results, file switches, failed cursors, closed previews and new runs', async () => {
+  const p = await serverPreview(['one','skip','two'],{simple:true});
+  p.evaluate('window').AbortController = AbortController;
+  const sample = {...pagedRows(0,{full:true,total:1}),source_document:{segmented:true}};
+  const field = key => p.field('traceSegment'+key);
+  await p.reply('/task/one/result',sample);
+  await p.reply('/task/skip/result',pagedRows(0,{full:true,total:1}));
+  await p.reply('/task/two/result',sample);
+  assert.match(field('File').innerHTML,/one.*two/);
+  assert.doesNotMatch(field('File').innerHTML,/skip/);
+  await p.click('traceSegmentToggle');
+  const first = p.requests.shift();
+  assert.equal(first.path,'/task/one/source/segment');
+  p.select('traceSegmentFile','1');
+  assert.ok(first.options.signal.aborted);
+  const path = '/task/two/source/segment';
+  await p.reply(path,sourceSegment(0,100));
+  first.resolve({...sourceSegment(0,null),html:'stale'});
+  await tick();
+  assert.match(field('View').innerHTML,/0!A1/);
+  await p.click('traceSegmentNext');
+  await p.reply(path,sourceSegment(100,100));
+  assert.match(field('Status').textContent,/Incomplete source segment/);
+  assert.match(field('View').innerHTML,/0!A1/);
+  await p.click('traceSegmentNext');
+  await p.click('traceSegmentClose');
+  await p.reply(path,sourceSegment(100,null));
+  assert.equal(field('View').innerHTML,'');
+  await p.click('traceSegmentToggle');
+  await p.reply(path,new Error('bad input'));
+  assert.match(field('Status').textContent,/Could not load source segment/);
+  await p.click('traceSegmentGo');
+  p.evaluate('resetRunResults(currentMode())');
+  await p.reply(path,sourceSegment(0,100));
+  assert.equal(field('View').innerHTML,'');
+  assert.ok(field('Panel').classes.has('hidden'));
 });

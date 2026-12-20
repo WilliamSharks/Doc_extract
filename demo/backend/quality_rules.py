@@ -21,7 +21,8 @@ _EXTRA = {
 }
 for _kind in ('tax', 'discount'):
     _EXTRA[_kind].update(('rounding', 'precision'))
-_EXTRA['installments'].update(finance.SCHEDULE_FIELDS, ['as_of', 'grace_days', 'grace_mode', 'holidays', 'allocation'])
+_EXTRA['installments'].update(finance.SCHEDULE_FIELDS,
+                              ['as_of', 'grace_days', 'grace_mode', 'holidays', 'workdays', 'allocation'])
 _MAX_INSTALLMENT_GROUPS = 100_000
 _MAX_FIFO_PLANS = 100_000
 _FORMATS = ('YYYY-MM-DD', 'YYYY/MM/DD', 'YYYY.MM.DD', 'YYYYMMDD', 'YYYY年MM月DD日',
@@ -231,13 +232,16 @@ def _installment_options(item, rule, fields):
         _invalid()
     if mode == 'business':
         rule['grace_mode'] = mode
-    holidays = item.get('holidays', [])
-    if (not isinstance(holidays, list) or len(holidays) > 366 or (holidays and mode != 'business')
-            or any(not isinstance(day, str) or not _valid_date(day, 'YYYY-MM-DD') for day in holidays)
-            or len(set(holidays)) != len(holidays)):
+    for key in ('holidays', 'workdays'):
+        dates = item.get(key, [])
+        if (not isinstance(dates, list) or len(dates) > 366 or (dates and mode != 'business')
+                or any(not isinstance(day, str) or not _valid_date(day, 'YYYY-MM-DD') for day in dates)
+                or len(set(dates)) != len(dates)):
+            _invalid()
+        if dates:
+            rule[key] = sorted(dates)
+    if not set(rule.get('holidays', ())).isdisjoint(rule.get('workdays', ())):
         _invalid()
-    if holidays:
-        rule['holidays'] = sorted(holidays)
     allocation = item.get('allocation', 'direct')
     if allocation not in ('direct', 'fifo'):
         _invalid()
@@ -246,6 +250,8 @@ def _installment_options(item, rule, fields):
         if 'planned' not in rule or 'due' not in rule:
             _invalid()
         rule['allocation'] = allocation
+    elif 'payment_date' in rule or 'refund' in rule:
+        _invalid()
 
 
 def _validate(item):
@@ -401,9 +407,10 @@ def _amount(raw: str) -> Decimal | None:
 def _payment_entry(data, rule, fields, day, cutoff, unit, raw, declared):
     if fields is None:
         return None, '', None, 'schedule'
-    planned = _text(data.get(fields.get('planned')))
     amounts = []
-    for name, text in ((rule['payment'], raw), (rule['column'], declared), (fields.get('planned'), planned)):
+    for name, text in ((rule['payment'], raw), (rule['column'], declared),
+                       (fields.get('planned'), _text(data.get(fields.get('planned')))),
+                       (fields.get('refund'), _text(data.get(fields.get('refund'))))):
         if text:
             parsed = _number(text, unit)
             if not parsed or parsed.percent:
@@ -418,7 +425,10 @@ def _payment_entry(data, rule, fields, day, cutoff, unit, raw, declared):
     actual, target = values.get(rule['payment']), values.get(fields.get('planned'))
     status, due = _text(data.get(fields.get('status'))), _text(data.get(fields.get('due')))
     if rule.get('allocation') == 'fifo':
-        entry, reason = finance.fifo_payment(actual, target, status, due, day)
+        payment_date = _text(data.get(fields['payment_date'])) if 'payment_date' in fields else None
+        refund = values.get(fields['refund'], Decimal(0)) if 'refund' in fields else None
+        entry, reason = finance.fifo_payment(actual, target, status, due, day,
+                                             payment_date=payment_date, refund=refund)
     else:
         entry = finance.classify_payment(actual, target, status, due, day, rule['tolerance'], cutoff=cutoff)
         reason = 'schedule' if entry is None else None
@@ -537,7 +547,8 @@ class RuleSet:
                     contract = _text(data.get(rule['contract']))
                     raw, declared = _text(data.get(payment)), _text(data.get(column))
                     fields = bindings[index]
-                    if not (contract or raw or declared or (fields and _text(data.get(fields.get('planned'))))):
+                    if not (contract or raw or declared or (fields and (
+                            _text(data.get(fields.get('planned'))) or _text(data.get(fields.get('refund')))))):
                         continue
                     valid_id = contract and len(contract) <= 128 and len(contract.encode('utf-16-le')) <= 256
                     entry, currency, total, reason = _payment_entry(
@@ -560,7 +571,7 @@ class RuleSet:
                         issues[row, index] = finance.REASONS['installments'].index(reason)
                     # Never report a shortfall from a knowingly incomplete ledger.
                     # The invalid payment itself already carries the actionable issue.
-                    if entry is None and valid_id:
+                    if entry is None and reason and valid_id:
                         # FIFO can infer a shared currency from individually
                         # labelled amounts even without a currency column.
                         scope = (currency or unit) if rule.get('allocation') == 'fifo' else unit

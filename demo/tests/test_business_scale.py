@@ -3,6 +3,7 @@
 Run python -B -W default -m tests.test_business_scale -v for measurements.
 Append --large to raise the measured batch from 384 to 1,200 detail rows.
 Use --trace-10k instead for the separate 10,000-row XLSX tracing benchmark.
+Use --trace-50k to measure extraction and first, middle and final source segments.
 """
 import argparse
 from collections import OrderedDict
@@ -20,6 +21,7 @@ from threading import Event, Lock
 import time
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from docx import Document
 from docx.oxml import OxmlElement
@@ -35,6 +37,7 @@ from backend import quality_index
 
 _ROWS = 384
 _TRACE_10K = False
+_TRACE_50K = False
 _MIB = 1024 * 1024
 _MASK = "#,##0.00;(#,##0.00)"
 _CURRENCIES = ("CNY", "USD", "EUR")
@@ -236,6 +239,173 @@ class BusinessScaleUnitTests(unittest.TestCase):
                 self.assertEqual([r["source_selector"] for r in legacy[:12]], [""] * 12)
                 self.assertEqual(coordinates(legacy[12:]), coordinates(items[12:]))
                 search.assert_not_called()
+
+    def test_segmented_source_preview(self):
+        self.enterContext(offline_network())
+        load_test_app()
+        from backend.embedded import excel_backend as excel
+
+        count, limit = (50_000, 200) if _TRACE_50K else (24, 6)
+        book = Workbook(write_only=True)
+        sheet = book.create_sheet(_DETAIL)
+        sheet.append(LEDGER)
+        for i in range(count):
+            sheet.append([f"TX-{i:06}", i + 1, _CURRENCIES[i % 3], 100, 13, 113])
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        name = "分段 & 合同.xlsx"
+        path = os.path.join(folder, name)
+        book.save(path)
+        book.close()
+        self.enterContext(patch.object(excel, "excel_TRACE_XLSX_MAX_ROWS", limit))
+        gc.collect()
+        monitor = ProcessWindow()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            sampler = pool.submit(monitor.poll)
+            try:
+                started = time.perf_counter()
+                result = excel.excel_extract_excel_rows(path)
+                extracted = time.perf_counter()
+                self.assertEqual(result["row_count"], count)
+                self.assertEqual(result["rows"][-1].number, count + 1)
+                with patch.object(excel.excel_layout, "inspect_sheet", side_effect=AssertionError("full sheet scan")):
+                    excel.excel_attach_trace_bundle_to_result(result, path, name)
+                    previewed = time.perf_counter()
+                    self.assertTrue(result["source_document"]["segmented"])
+                    self.assertNotIn(f"TX-{count-1:06}", result["source_document"]["html"])
+                    self.assertEqual(result["trace_items"][0]["source_selector"], f"{_DETAIL}!A2")
+                    self.assertTrue(all(not item["source_selector"] for item in
+                                        result["trace_items"][(limit - 1) * len(LEDGER):]))
+                    timings = []
+                    for offset in (0, count // 2, count + 1 - limit):
+                        start = time.perf_counter()
+                        page = excel.excel_source_segment(path, name, offset=offset, limit=limit)
+                        timings.append(time.perf_counter() - start)
+                        stop = offset + limit
+                        self.assertEqual(page["next_offset"], stop if stop <= count else None)
+                        self.assertFalse(page["truncated"])
+                        self.assertEqual(page["html"].count("<tr "), limit)
+                        self.assertIn("分段 &amp; 合同.xlsx", page["html"])
+                        for num in range(max(offset + 1, 2), stop + 1):
+                            self.assertIn(f'data-source-cell="{_DETAIL}!A{num}"', page["html"])
+                            self.assertIn(f">TX-{num - 2:06}</td>", page["html"])
+                        monitor.sample()
+            finally:
+                monitor.stop.set()
+                sampler.result(timeout=5)
+        if _TRACE_50K:
+            del result, page
+            gc.collect()
+            rss, handles = zip(monitor.baseline, monitor.peak, monitor.probe())
+            print("Rows / segment", count, limit, "samples", monitor.samples)
+            print("Seconds (extract, initial trace, first/middle/last segment)",
+                  [round(t, 3) for t in (extracted - started, previewed - extracted, *timings)])
+            print("RSS MiB (baseline, sampled peak, after GC)",
+                  [round(x / _MIB, 2) for x in rss] if None not in rss else "unavailable")
+            print("Windows handles (baseline, sampled peak, after GC)",
+                  list(handles) if None not in handles else "unavailable")
+            self.assertGreater(monitor.samples, 5)
+            self.assertLess(time.perf_counter() - started, 60)
+            if sys.platform == "win32":
+                self.assertNotIn(None, rss)
+                self.assertNotIn(None, handles)
+            if None not in rss:
+                self.assertLess(rss[1] - rss[0], 128 * _MIB, rss)
+                self.assertLess(rss[2] - rss[0], 64 * _MIB, rss)
+            if None not in handles:
+                self.assertLessEqual(handles[2] - handles[0], 16, handles)
+
+    def test_source_segment_boundaries_and_selection(self):
+        self.enterContext(offline_network())
+        load_test_app()
+        from backend import layout
+        from backend.embedded import excel_backend as excel
+
+        book = Workbook()
+        public = book.active
+        public.append(["Key", "Amount"])
+        public.append(["ID-1", 7])
+        public.append(["ID-1", 7])
+        private = book.create_sheet("非公开")
+        private.sheet_state = "hidden"
+        private.append(["<script>", "1 & 2"])
+        raw = acceptance.office_bytes(book)
+        name = '来源".xlsx'
+
+        def read(**params):
+            return excel.excel_source_segment(BytesIO(raw), name, **params)
+
+        self.assertEqual(read()["sheets"], ["Sheet"])
+        for bad in ({"offset": -1}, {"offset": 3}, {"offset": 1_048_576}, {"limit": 0},
+                    {"limit": 501}, {"sheet": 1}, {"sheet": -1}, {"sheet": False}, {"limit": "1"}):
+            with self.subTest(bad=bad), self.assertRaises(excel.excel_HTTPException) as error:
+                read(**bad)
+            self.assertEqual(error.exception.status_code, 400)
+        with layout.capture("非公开"):
+            page = read(limit=500)
+            self.assertEqual(page["sheets"], ["非公开"])
+            self.assertIn("&lt;script&gt;", page["html"])
+            self.assertIn("1 &amp; 2", page["html"])
+            self.assertIn("来源&quot;.xlsx", page["html"])
+            self.assertIsNone(page["next_offset"])
+        with patch.multiple(excel, excel_TRACE_XLSX_MAX_ROWS=0, _XLSX_PREVIEW_ROWS=2,
+                            excel_TRACE_ITEM_LIMIT=0, _XLSX_TRACE_ITEMS=3):
+            result = excel.excel_extract_excel_rows(BytesIO(raw))
+            for native in (False, True):
+                preview = excel.excel__build_xlsx_trace_source(BytesIO(raw), name, native=native)
+                self.assertTrue(preview["segmented"])
+                self.assertNotIn("Sheet!A3", preview["html"])
+                payload = result if native else json.loads(json.dumps(result))
+                items = excel.excel_build_trace_items_for_result(payload, name, preview["cell_index"])
+                self.assertEqual([i["source_selector"] for i in items], ["Sheet!A2", "Sheet!B2", ""])
+                self.assertFalse(items[-1]["source_row_selector"])
+        with patch.multiple(excel, excel_TRACE_DOCUMENT_HTML_LIMIT=0, _XLSX_PREVIEW_CHARS=800):
+            page = read()
+            self.assertTrue(page["truncated"])
+            self.assertEqual(page["next_offset"], 1)
+            self.assertIn("Sheet!A2", read(offset=1)["html"])
+        with self.assertRaises(excel.excel_HTTPException) as error:
+            excel.excel_source_segment(BytesIO(b"invalid"), name)
+        self.assertEqual(error.exception.status_code, 422)
+        inflated = BytesIO()
+        with ZipFile(inflated, "w") as archive:
+            archive.writestr("xl/styles.xml", b" " * (4 * _MIB + 1))
+        with self.assertRaises(excel.excel_HTTPException) as error:
+            excel.excel_source_segment(inflated, name)
+        self.assertEqual(error.exception.status_code, 413)
+        self.assertFalse(inflated.closed)
+
+    def test_sparse_dimensions_and_result_budgets(self):
+        self.enterContext(offline_network())
+        load_test_app()
+        from backend.embedded import excel_backend as excel
+
+        book = Workbook()
+        book.active.append(["Key", "Amount"])
+        book.active.append(["ID-1", 7])
+        book.active.append(["ID-2", 3])
+        raw = acceptance.office_bytes(book)
+        for bounds in (b"A1:XFD1048576", b"A1"):
+            target = BytesIO()
+            with ZipFile(BytesIO(raw)) as source, ZipFile(target, "w") as output:
+                for name in source.namelist():
+                    data = source.read(name)
+                    if name.endswith("sheet1.xml"):
+                        self.assertIn(b"A1:B3", data)
+                        data = data.replace(b"A1:B3", bounds)
+                    output.writestr(name, data)
+            result = excel.excel_extract_excel_rows(target, max_rows=0)
+            self.assertEqual(result["source_row_count"], 2)
+            self.assertEqual(result["rows"][-1]["Key"], "ID-2")
+            first = excel.excel_source_segment(target, "a.xlsx", limit=2)
+            last = excel.excel_source_segment(target, "a.xlsx", offset=first["next_offset"])
+            self.assertIsNone(last["next_offset"])
+            self.assertIn("Sheet!B3", last["html"])
+            self.assertNotIn("Sheet!C3", last["html"])
+        for key, limit in (("_XLSX_RESULT_ROWS", 1), ("_XLSX_RESULT_CELLS", 3),
+                           ("_XLSX_RESULT_CHARS", 20), ("_XLSX_ROW_CHARS", 4)):
+            with self.subTest(key=key), patch.object(excel, key, limit), \
+                    self.assertRaisesRegex(excel.DocumentReadError, "safe processing limit"):
+                excel.excel_extract_excel_rows(BytesIO(raw), max_rows=0)
 
     def test_multisheet_source_index_after_filtering(self):
         self.enterContext(offline_network())
@@ -682,9 +852,13 @@ if __name__ == "__main__":
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--large", action="store_true")
     modes.add_argument("--trace-10k", action="store_true")
+    modes.add_argument("--trace-50k", action="store_true")
     options, rest = parser.parse_known_args(sys.argv[1:])
     if options.large:
         _ROWS = 1200
     _TRACE_10K = options.trace_10k
+    _TRACE_50K = options.trace_50k
     target = "BusinessScaleUnitTests.test_multisheet_source_index_after_filtering" if _TRACE_10K else None
+    if _TRACE_50K:
+        target = "BusinessScaleUnitTests.test_segmented_source_preview"
     unittest.main(argv=[sys.argv[0], *rest], defaultTest=target)

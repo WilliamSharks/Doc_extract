@@ -26,6 +26,21 @@ async function qualityFlow() {
   } else {
     await upload();
   }
+  // The physical worksheet has two header rows. The original cell must survive
+  // the edited result and reload, without moving the extraction's page cursor.
+  click("#traceSegmentToggle");
+  const source = $("#traceSegmentView");
+  await until("source-first", () => visible(source) && !$("#traceSegmentNext").disabled &&
+    source.querySelector('[data-source-cell="Ledger!A3"]')?.textContent === "R000");
+  check($("#traceSegmentSheet").options.length === 1 && !source.textContent.includes("PrivateRow"), "source-scope");
+  click("#traceSegmentNext");
+  await until("source-tail", () => !$("#traceSegmentPrev").disabled &&
+    source.querySelector('[data-source-cell="Ledger!A307"]')?.textContent === "R304");
+  check($("#traceSegmentNext").disabled && $("#traceSegmentRow").value === "201" &&
+    source.querySelector('[data-source-cell="Ledger!B242"]')?.textContent === "invalid", "source-original");
+  click("#traceSegmentClose");
+  check(!visible(source) && document.activeElement === $("#traceSegmentToggle") &&
+    $("#resultPageJump").value === "1", "source-close");
   click("#resultPageReview");
   const pending = saved ? 2 : 3, confirmed = saved ? 1 : 0;
   await results(pending, pending, confirmed);

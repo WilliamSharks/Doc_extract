@@ -89,6 +89,14 @@ MESSAGES = {
                'The grace period has ended with an unpaid balance. Check the payment and status.'),
     'allocation': ('无法按到期顺序分摊。请核对各期计划额、到期日和非负实付额。',
                    'Cannot allocate payments in due-date order. Check each planned amount, due date and nonnegative payment.'),
+    'payment_date': ('付款或退款日期缺失或无效，请填写实际交易日期。',
+                     'Missing or invalid payment or refund date. Enter the actual transaction date.'),
+    'double_refund': ('请核对冲销记录。负数付款和退款金额不能重复扣减。',
+                      'Check the reversal. A negative payment and a refund amount cannot both be deducted.'),
+    'over_refund': ('截至核对日，退款和冲销合计超过累计付款，请核对交易记录。',
+                    'Refunds and credits exceed payments as of the review date. Check the transactions.'),
+    'refund_record': ('退款或红冲状态需要负数付款或单列退款金额。',
+                      'A refund or reversal status requires a negative payment or a separate refund amount.'),
     'rounding0': ('税额相差不超过 1 个货币单位，请核对整数舍入方式。',
                    'Tax differs by up to one currency unit. Check whole-unit rounding.'),
     'rounding3': ('税额相差不超过 0.001 个货币单位，请核对三位小数的舍入方式。',
@@ -129,7 +137,7 @@ REASONS = {
     'discount': ('values', 'currency', 'excess', 'discount'),
     'refund': ('values', 'currency', 'excess', 'refund'),
     'installments': ('payment', 'currency', 'total', 'installments', 'overdue', 'schedule', 'coverage', 'overpaid',
-                     'grace', 'allocation'),
+                     'grace', 'allocation', 'payment_date', 'double_refund', 'over_refund', 'refund_record'),
 }
 ROUNDING = {'HALF_UP': ROUND_HALF_UP, 'HALF_EVEN': ROUND_HALF_EVEN}
 _PLACES = {'JPY': 0, 'KRW': 0, 'KWD': 3, 'BHD': 3}
@@ -209,6 +217,10 @@ SCHEDULE_FIELDS = {
     'due': set('到期日 到期日期 付款到期日 应付日期 应付款日期 计划付款日 duedate paymentduedate installmentdue due'.split()),
     'status': set('付款状态 支付状态 结算状态 分期状态 状态 paymentstatus installmentstatus status'.split()),
     'planned': set('计划额 计划金额 本期应付 本期应付金额 应付金额 应付额 本期计划额 planned plannedamount scheduledamount amountdue'.split()),
+    # Explicit bindings only. Existing sheets can contain refund or payment
+    # date columns unrelated to a previously configured installment rule.
+    'payment_date': frozenset(),
+    'refund': frozenset(),
 }
 _STATES = {
     'paid': set('已付 已支付 已付款 已结清 已完成 结清 paid settled completed fullypaid '
@@ -229,6 +241,8 @@ _STATES = {
                     '部分到账 partpaid partlypaid partialpayment partiallysettled paidinpart partiallycompleted'.split()),
 }
 _STATUS = {word: state for state, words in _STATES.items() for word in words}
+_REFUND_STATES = frozenset('退款 已退款 退回 已退回 退费 已退费 红冲 已红冲 冲销 已冲销 退款冲销 '
+                           'refund refunded reversal reversed credit credited creditnote'.split())
 
 
 def schedule_fields(rule, columns):
@@ -240,7 +254,7 @@ def schedule_fields(rule, columns):
             if rule[key] not in columns:
                 return None
             fields[key] = rule[key]
-        else:
+        elif aliases:
             matches = [name for name in columns if name not in used and label(name) in aliases]
             if len(matches) > 1:
                 return None
@@ -279,8 +293,9 @@ def warning_cutoff(as_of, rule):
     if not remaining or rule.get('grace_mode') != 'business':
         return day - remaining
     closed = {date.fromisoformat(value).toordinal() for value in rule.get('holidays', ())}
+    opened = {date.fromisoformat(value).toordinal() for value in rule.get('workdays', ())}
     while remaining and day > 0:
-        if (day - 1) % 7 < 5 and day not in closed:  # ordinal 1 was a Monday
+        if day in opened or ((day - 1) % 7 < 5 and day not in closed):  # ordinal 1 was a Monday
             remaining -= 1
         day -= 1
     return day
@@ -296,8 +311,9 @@ class Payment:
     plan: tuple[int, Decimal, bool] | None = None
 
 
-def _schedule(status, due, as_of):
-    state = _STATUS.get(label(status)) if status else ''
+def _schedule(status, due, as_of, *, allow_refund=False):
+    token = label(status) if status else ''
+    state = 'refund' if allow_refund and token in _REFUND_STATES else _STATUS.get(token) if status else ''
     day = calendar_day(due) if due else None
     if state is None or (due and not day):
         return None, None
@@ -306,22 +322,39 @@ def _schedule(status, due, as_of):
     return state, day
 
 
-def fifo_payment(actual, planned, status, due, as_of):
-    """Actuals are amounts already received. A status never creates a payment."""
-    state, day = _schedule(status, due, as_of)
+def fifo_payment(actual, planned, status, due, as_of, *, payment_date=None, refund=None):
+    """Return a plan and/or net receipt. None for a binding means it was omitted.
+
+    A separate future transaction has no effect on this statement, including
+    the location of its final finding. A plan on the same row is still due.
+    """
+    ledger = payment_date is not None or refund is not None
+    state, day = _schedule(status, due, as_of, allow_refund=ledger)
     if state is None:
         return None, 'schedule'
     paid = actual or Decimal(0)
-    if paid < 0 or (planned is not None and planned < 0):
+    if (not ledger and paid < 0) or (planned is not None and planned < 0):
         return None, 'allocation'
+    if paid < 0 and refund:
+        return None, 'double_refund'
+    if state == 'refund' and paid >= 0 and not refund:
+        return None, 'refund_record'
+    transaction = bool(paid or refund)
+    posted = None
+    if payment_date is not None and (payment_date or transaction):
+        posted = calendar_day(payment_date)
+        if posted is None:
+            return None, 'payment_date'
+    future = posted is not None and posted > as_of
+    net = Decimal(0) if future else paid - abs(refund) if refund else paid
     if not planned:
         # A separate receipt does not add another installment to the plan.
-        if not paid or day or state not in ('', 'paid', 'partial'):
+        if not transaction or day or state not in ('', 'paid', 'partial', 'refund'):
             return None, 'allocation'
-        return Payment(paid), None
+        return (None if future else Payment(net)), None
     if not day:
         return None, 'allocation'
-    return Payment(paid, plan=(day.toordinal(), planned, state == 'paid')), None
+    return Payment(net, plan=(day.toordinal(), planned, state == 'paid' and not future)), None
 
 
 def classify_payment(actual, planned, status, due, as_of, tolerance, grace_days=0, *, cutoff=None):
@@ -391,7 +424,9 @@ class Installments:
 
     def allocate(self, cutoff, tolerance, overdue_reason):
         """Apply each payment once, in due-date then source-row order."""
-        available = self.paid
+        if self.paid < -tolerance:
+            return  # Only the net credit can be established, not individual balances.
+        available = max(Decimal(0), self.paid)
         self.plans.sort()
         for day, row, amount, settled in self.plans:
             if available >= amount:
@@ -406,6 +441,8 @@ class Installments:
                     yield row, overdue_reason
 
     def issue(self, tolerance, scheduled):
+        if self.plans is not None and self.paid < -tolerance:
+            return 'over_refund'
         if self.plans == []:
             return 'allocation'
         if self.inconsistent or self.declared is None:

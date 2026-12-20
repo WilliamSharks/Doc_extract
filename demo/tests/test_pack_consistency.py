@@ -36,7 +36,7 @@ class WindowsPackConsistencyTests(unittest.TestCase):
         self.assertIn('backend/duplicate_retention.py', self.files)
         self.assertIn('backend/finance.py', self.files)
         for module in ('quality_rules', 'result_quality', 'batch_duplicates', 'duplicate_review',
-                       'embedded/excel_backend', 'storage_errors', 'sqlite_recovery'):
+                       'embedded/excel_backend', 'storage_errors', 'sqlite_recovery', 'data_snapshot', 'snapshot_archive'):
             self.assertIn(f'backend/{module}.py', self.files)
         self.assertIn('backend/pdf_tables.py', self.files)
         self.assertIn('backend/pdf_margins.py', self.files)
@@ -53,11 +53,12 @@ class WindowsPackConsistencyTests(unittest.TestCase):
         self.assertTrue({'tests/browser_smoke.py', 'tests/local_http_smoke.cjs', 'tests/test_pack_consistency.py',
                          'tests/browser_finance.js', 'tests/browser_finance_pages.js',
                          'tests/test_business_scale.py', 'tests/finance_cases.json',
+                         'tests/test_data_snapshot.py', 'tests/test_snapshot_archive.py',
                          'tests/test_duplicate_upgrade.py', 'tests/test_schema_upgrade.py',
                          'tests/test_database_recovery.py',
                          'tests/isolated_runtime.py', 'tools/benchmark_core.py'} <= scripts)
         for script in sorted(scripts | {'tests/finance_cases.json.bak', 'tests/finance_cases_v1.json',
-                                        'tests/trace-10k.json'}):
+                                        'tests/trace-10k.json', 'tests/trace-50k.json'}):
             leaf = Path(script).name
             with self.subTest(script=script):
                 archive = self.archive_metadata(script)
@@ -72,6 +73,13 @@ class WindowsPackConsistencyTests(unittest.TestCase):
                             verify.read_product()
                 # A wheel may legitimately contain a module with the same basename.
                 verify.check_path(verify.SITE + 'example/' + leaf)
+
+    def test_offline_snapshots_and_restore_staging_are_private(self):
+        for folder in ('.a23-snapshots', '.a23-snapshot-abc', '.a23-restore-temp'):
+            archive = self.archive_metadata(folder.upper() + '/manifest.json')
+            with self.subTest(folder=folder), self.assertRaisesRegex(verify.Invalid, '违禁目录'):
+                verify.inspect(verify.archive_entries(archive), self.files)
+            archive.read.assert_not_called()
 
     def test_read_product_needs_no_tests_or_tools_directories(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(verify, 'SOURCE', Path(tmp)):

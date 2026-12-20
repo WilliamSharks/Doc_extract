@@ -198,6 +198,80 @@ class ResultQualityTests(unittest.TestCase):
         self.assertEqual(self.check(**query, rules=[dict(fifo, grace_days=1)])['total'], len(expected) + 1)
         self.assertEqual(self.engine.pool.checkedout(), 0)
 
+    def test_dated_ledger_golden_pages_include_current_refunds_and_ignore_future_transactions(self):
+        cases = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))
+        columns = ['ID', 'CCY', 'Paid', 'Total', 'Planned', 'Due', 'Status', 'Date', 'Refund']
+        entries = cases['dated_schedule']
+        rows = [dict(zip(columns, entry[:-1], strict=True)) for entry in entries]
+        self.put(dict(mode='rows', columns=columns, rows=rows))
+        rule = dict(type='installments', column='Total', contract='ID', payment='Paid',
+                    as_of='2026-07-07', grace_mode='business', grace_days=2,
+                    holidays=['2026-07-06'], workdays=['2026-07-04'], allocation='fifo',
+                    planned='Planned', due='Due', payment_date='Date', refund='Refund')
+        expected = [(i, cases['messages'][r[-1]]) for i, r in enumerate(entries) if r[-1]]
+        for offset in range(0, len(expected), 4):
+            page = self.check(code='business', rules=[rule], limit=4, offset=offset)
+            self.assertEqual(page['total'], len(expected))
+            self.assertEqual([(r['row'], [x['zh'], x['en']]) for r in page['rows']
+                              for x in r['issues'] if x['code'] == 'business'], expected[offset:offset+4])
+
+        def findings(**options):
+            page = self.check(code='business', rules=[dict(rule, **options)], limit=100)
+            return {r['row']: x['en'] for r in page['rows'] for x in r['issues'] if x['code'] == 'business'}
+
+        self.assertNotIn(0, findings(workdays=[]))
+        self.assertEqual(findings(as_of='2026-07-08')[4], cases['messages']['schedule'][1])
+        self.assertNotIn(6, findings(as_of='2026-07-08'))
+        self.assertNotIn(12, findings(tolerance=0.001))
+        self.check(status=400, rules=[dict(rule, workdays=rule['holidays'])])
+        self.check(status=400, rules=[dict(rule, refund='Paid')])
+
+    def test_optional_ledger_columns_do_not_change_legacy_installments_or_silently_guess_dates(self):
+        rows = [dict(ID='A', CCY='USD', Paid=100, Total=100, Plan=100, Due='2026-07-02',
+                     Date='2026-07-07', Refund=0),
+                dict(ID='A', CCY='USD', Paid=-20, Date='2026-07-08', Refund=-20)]
+        self.put(dict(mode='rows', columns=list(rows[0]), rows=rows))
+        base = dict(type='installments', column='Total', contract='ID', payment='Paid', due='Due',
+                    allocation='fifo', planned='Plan', as_of='2026-07-07')
+
+        def issues(edit=None, **options):
+            result = self.check(code='business', rules=[dict(base, **options)],
+                                changes=[dict(row=1, field=k, value=v) for k, v in (edit or {}).items()])
+            return [(r['row'], x['en']) for r in result['rows'] for x in r['issues'] if x['code'] == 'business']
+
+        self.assertIn('nonnegative payment', issues()[0][1])
+        self.assertEqual(issues(payment_date='Date'), [])
+        self.assertIn('unpaid balance', issues(payment_date='Date', as_of='2026-07-08')[0][1])
+        self.assertIn('cannot both be deducted', issues(refund='Refund')[0][1])
+        self.assertIn('unpaid balance', issues(dict(Paid=''), refund='Refund')[0][1])
+        self.assertIn('Cannot verify', issues(refund='Missing')[0][1])
+        self.assertEqual(issues(dict(Paid='', Refund=20), refund='Refund', payment_date='Date'), [])
+
+    def test_late_refund_recomputes_first_page_on_date_or_amount_edit_and_save(self):
+        columns = ['合同号', '币种', '付款金额', '合同总额', '应付金额', '到期日期', '支付日期', '退款金额']
+        rows = [dict(合同号='A', 币种='CNY', 合同总额=100, 应付金额=100, 到期日期='2026-07-03',
+                     付款金额={'value': 100}, 支付日期={'value': '2026-06-30'})]
+        rows.extend(dict(合同号=str(i), 币种='CNY', 合同总额=5, 应付金额=5, 到期日期='2026-07-01',
+                         付款金额=5, 支付日期='2026-06-29') for i in range(201))
+        rows.append(dict(合同号='A', 币种='RMB', 退款金额={'value': 50}, 支付日期={'value': '2026-07-08'}))
+        self.put(dict(mode='rows', columns=columns, rows=rows))
+        rule = dict(type='installments', column='合同总额', contract='合同号', payment='付款金额',
+                    as_of='2026-07-07', planned='应付金额', due='到期日期', allocation='fifo',
+                    payment_date='支付日期', refund='退款金额')
+        self.assertEqual(self.check(rules=[rule])['total'], 0)
+        move = dict(row=202, field='支付日期', value='2026-07-07')
+        amended = self.check(rules=[rule], changes=[move], code='business', limit=1)
+        self.assertEqual([r['row'] for r in amended['rows']], [0])
+        self.assertIn('欠付', amended['rows'][0]['issues'][0]['zh'])
+        increase = dict(row=202, field='退款金额', value='-100.01')
+        deficit = self.check(rules=[rule], changes=[move, increase], code='business')
+        self.assertEqual([r['row'] for r in deficit['rows']], [202])
+        self.assertIn('超过累计付款', deficit['rows'][0]['issues'][0]['zh'])
+        self.assertEqual(self.check(rules=[rule])['total'], 0)
+        self.revise(changes=[move])
+        self.assertEqual(self.check(version=1, rules=[rule], code='business')['rows'], amended['rows'])
+        self.assertEqual(self.engine.pool.checkedout(), 0)
+
     def test_fifo_separate_receipt_recomputes_an_earlier_page_without_inventing_missing_values(self):
         columns = ['Contract No', 'Currency', 'Payment Amount', 'Contract Total', 'Amount Due', 'Due Date']
         rule = dict(type='installments', column=columns[3], contract=columns[0], payment=columns[2],

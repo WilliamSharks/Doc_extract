@@ -1,4 +1,5 @@
 """Read-only quality checks on one version of an extraction, with optional local edits."""
+from collections import ChainMap
 from contextlib import closing
 import hashlib
 from itertools import islice
@@ -204,10 +205,14 @@ def _check(db, item, offset, limit, rules, code, pending_only, builder=None):
         def projected(*, payment_pass=False):
             with closing(result_pages.iter_rows(db, task_id)) as source:
                 for i, data in enumerate(source):
-                    # The payment pass reads only bound fields and currency,
-                    # and already understands wrapped values. Avoid copying
-                    # every wide row twice for a cross-page FIFO calculation.
-                    yield data if payment_pass and i not in changes else overlay(i, data)
+                    if payment_pass:
+                        # A draft refund/date on a later page can reopen an
+                        # earlier installment. Project just the edited cells
+                        # over the raw row. The payment reader understands
+                        # wrapped values and never changes review decisions.
+                        yield ChainMap(changes[i], data) if i in changes else data
+                    else:
+                        yield overlay(i, data)
 
         # The final payment may be on any page. Use the same read snapshot and
         # edit overlay for both passes without retaining the full table.

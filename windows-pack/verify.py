@@ -31,7 +31,8 @@ ROOT_FILES = ('.env.example', '.gitignore', 'main.py', 'demo.html', 'llm_gateway
               'requirements.txt', 'README.md', 'ARCHITECTURE.md', 'OPTIMIZATION_NOTES.md')
 MODULES = '''__init__ api_security batch_history data_writer database database_maintenance excel_layout file_storage finance generic_date_normalizer layout
 generic_regex_rule_library llm_controller llm_gateway local_config model_endpoint model_limits model_usage parser
-template_matching excel_template word_template storage_cleanup storage_errors sqlite_recovery usage_reports result_revisions result_exports
+template_matching excel_template word_template storage_cleanup storage_errors sqlite_recovery data_snapshot snapshot_archive
+usage_reports result_revisions result_exports
 revision_history revision_diffs result_pages revision_merge editor_settings result_quality quality_rules revision_windows
 batch_duplicates duplicate_review duplicate_retention quality_index editor_html pdf_tables pdf_margins pdf_layout
 embedded/__init__ embedded/docx_backend embedded/excel_backend embedded/pdf_backend
@@ -42,8 +43,8 @@ PRODUCT_FILES = (*ROOT_FILES, *(f'backend/{m}.py' for m in MODULES), 'learning_d
 LOCAL_TEST_SCRIPTS = {'isolated_runtime.py', 'local_autoconfig_ui.cjs', 'local_http_smoke.cjs',
                       'review_fixture.cjs', 'benchmark_core.py'}
 # Exclude flattened browser scripts, financial fixtures (including versioned
-# copies for upgrade tests) and local --trace-10k benchmark artifacts.
-LOCAL_TEST_PREFIXES = ('test_', 'browser_', 'finance_cases.', 'finance_cases_', 'trace-10k.')
+# copies for upgrade tests) and local tracing benchmarks.
+LOCAL_TEST_PREFIXES = ('test_', 'browser_', 'finance_cases.', 'finance_cases_', 'trace-10k.', 'trace-50k.')
 # Public, blank deployment settings only. Compatibility aliases and parser tuning
 # knobs are not template entries. Some have different semantics when set to "".
 PUBLIC_SETTINGS = frozenset('''
@@ -77,7 +78,7 @@ TARGET_ENV = dict(implementation_name='cpython', implementation_version=VERSION,
 BLOCK_DIRS = {'.git', '.github', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache',
               'test', 'tests', 'tools', 'test_files', 'debug_logs', 'batch_summaries', 'venv', '.venv',
               '.cache', 'cache', 'build', 'dist', 'wheels', 'wheelhouse', 'go-build', 'windows-pack',
-              'qa-a23', '.agents', '.codex', '.aws', '.a23-temp'}
+              'qa-a23', '.agents', '.codex', '.aws', '.a23-temp', '.a23-snapshots'}
 LIBRARY_TOOLS = ('pandas/core/tools', 'langchain_core/tools', 'langchain_openai/tools')
 SECRET = re.compile(rb'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\bsk-[A-Za-z0-9_-]{24,}|\bgh[pousr]_[A-Za-z0-9]{32,}|\bAKIA[A-Z0-9]{16}\b|(?:https?|socks5h?)://[\w.%+-]+:[\w.%+-]+@', re.I)
 
@@ -155,7 +156,7 @@ def safe_name(name):
 def check_path(name):
     parts = safe_name(name.lower())
     for part in parts:
-        need(part not in BLOCK_DIRS, f'违禁目录 {name}')
+        need(part not in BLOCK_DIRS and not part.startswith(('.a23-snapshot-', '.a23-restore-')), f'违禁目录 {name}')
     leaf = parts[-1]
     need(not (leaf.startswith(('.a23_token', '..a23_token.', 'a23_llm_config.local.json', '.a23_llm_config.local.json'))
               or '.local.json' in leaf or '.db' in leaf or re.search(r'\.sqlite(?:3)?(?:$|[-.])', leaf)

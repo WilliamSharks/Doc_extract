@@ -40,6 +40,7 @@ _DOC = """
 _SHAPE = _DOC + """
     SELECT length(CAST(payload AS BLOB)) AS bytes,
            json_extract(payload, '$.mode') AS mode,
+           json_type(payload, '$.source_document.segmented')='true' AS segmented,
            json_type(payload, '$.rows') AS rows_kind,
            json_type(payload, '$.fields') AS fields_kind,
            json_array_length(payload, '$.rows') AS row_count,
@@ -195,6 +196,8 @@ def _row_result(names, declared_count, rows, total):
 def _sqlite_window(db, params, automatic, raw):
     info = db.execute(text(_SHAPE), params).one()
     def projected(result, total):
+        if info.segmented and not raw:
+            result['source_segmented'] = True
         if info.notices_json and not raw:
             result['reading_notices'] = _loads(info.notices_json)
         return result, total
@@ -295,6 +298,9 @@ def read_page(db, task_id, *, offset=0, limit=100, version=None, original=False,
             page = _legacy_window(data, legacy, params, automatic)
             if page is not None and not raw and data.get('reading_notices'):
                 page[0]['reading_notices'] = data['reading_notices']
+            source = data.get('source_document')
+            if page is not None and not raw and isinstance(source, dict) and source.get('segmented') is True:
+                page[0]['source_segmented'] = True
         if page is None:
             return None
         result, total = page
@@ -342,6 +348,43 @@ def response_page(db, task_id, *, offset=0, limit=None, version=None, original=F
     finally:
         if begin:
             db.rollback()
-    if automatic:
+    if automatic and not result.get('source_segmented'):
         storage_cleanup.release_source(task_id, path)
     return result
+
+
+def source_selection(db, task_id):
+    """Read only the immutable extraction's worksheet selection, never a client path."""
+    head = db.execute(select(ParseTask.file_path, ParseTask.file_name, ParseTask.status)
+                      .where(ParseTask.task_id == task_id)).first()
+    if not head:
+        raise HTTPException(404, 'Task not found.')
+    if head.status not in ('parsed', 'completed'):
+        raise HTTPException(409, _INCOMPLETE)
+    params = dict(task_id=task_id, original=True)
+    selection = None
+    if db.get_bind().dialect.name == 'sqlite' and sqlite3.sqlite_version_info >= (3, 38):
+        try:
+            selection = db.execute(text(_DOC + """
+                SELECT json_type(payload, '$.source_document.segmented')='true',
+                       json_extract(payload, '$.source_document.source_sheet_name')
+                FROM doc
+            """), params).one()
+        except OperationalError as error:
+            if 'malformed json' in str(error.orig).lower():
+                raise HTTPException(409, _INCOMPLETE) from None
+            if not _without_json1(error):
+                raise
+    if selection is None:
+        try:
+            data, _ = _legacy(db, task_id, True, raw=True)
+        except (ValueError, TypeError, RecursionError):
+            raise HTTPException(409, _INCOMPLETE) from None
+        source = data.get('source_document')
+        source = source if isinstance(source, dict) else {}
+        selection = source.get('segmented') is True, source.get('source_sheet_name')
+    segmented, sheet = selection
+    if (not segmented or not isinstance(head.file_name, str) or not head.file_name.lower().endswith('.xlsx')
+            or (sheet is not None and not isinstance(sheet, str))):
+        raise HTTPException(400, 'Invalid worksheet or source preview range.')
+    return head.file_path, safe_filename(head.file_name), sheet or ''
