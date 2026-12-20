@@ -461,12 +461,18 @@ class OfflineAcceptanceTests(unittest.TestCase):
 
     def test_pdf_continuation_through_prompt_paging_provenance_and_export(self):
         from tests.test_pdf_golden import EXPECTED, FIRST, SCAN, grid, pdf_bytes
+        from tests.test_pdf_margins import label
 
-        ledger = pdf_bytes(grid(FIRST), grid([
+        unruled = b"".join(label(value, x, y) for y in (230, 200, 170)
+                          for value, x in (("West", 30), ("Office", 150), ("Report", 280)))
+        pages = [grid(FIRST), grid([
             ("A102", "East", "-3.50", "2026-04-11"),
             FIRST[0],  # A repeated heading after the headerless first record.
             ("A103", "North", "0", "2026-04-12"),
-        ]), grid([("City", "Store", "Region", "Phone"), ("London", "HQ", "West", "123")]), SCAN)
+        ]), grid([("City", "Store", "Region", "Phone"), ("London", "HQ", "West", "123")]), SCAN,
+            unruled + label("Inter-", 24, 34), label("national", 24, 282)]
+        ledger = pdf_bytes(*(label("Audit copy", 20, 308) + body + b"\n" + label(f"Page {i} of 6", 215, 7)
+                             for i, body in enumerate(pages, 1)))
         self.api("/llm/config/save", json={"provider": "lmstudio", "model": "fixture",
                                            "base_url": "http://127.0.0.1:1234/v1"})
         echoed = [*EXPECTED[:3], dict(zip(FIRST[0], FIRST[0])), EXPECTED[3]]
@@ -481,6 +487,10 @@ class OfflineAcceptanceTests(unittest.TestCase):
         self.assertIn("A102 | East | -3.50 | 2026-04-11", prompt)
         self.assertEqual(prompt.count("Code | Region | Amount | Date"), 1)
         self.assertNotIn("pdf_table_uncertain", prompt)
+        for marker in ("Audit copy", "Page 2 of 6", "pdf_borderless", "pdf_split_row", "International"):
+            self.assertNotIn(marker, prompt)
+        for marker in ("Office", "Inter-", "national"):
+            self.assertIn(marker, prompt)
         self.assertEqual(result["rows"], EXPECTED)
         traces = {item["field"]: item["source_selector"] for item in result["trace_items"]
                   if item["row_index"] == 2}
@@ -489,8 +499,10 @@ class OfflineAcceptanceTests(unittest.TestCase):
         self.assertEqual(page["rows"], EXPECTED[2:])
         for response in (result, page):
             self.assertCountEqual(response["reading_notices"], [
-                dict(code="pdf_table_uncertain", pages=[3], count=1, total=4),
-                dict(code="pdf_ocr", pages=[4], count=1, total=4),
+                dict(code="pdf_table_uncertain", pages=[3], count=1, total=6),
+                dict(code="pdf_ocr", pages=[4], count=1, total=6),
+                dict(code="pdf_borderless", pages=[5], count=1, total=6),
+                dict(code="pdf_split_row", pages=[6], count=1, total=6),
             ])
         self.assertEqual(self.api(f"/export/json?task_id={task}"),
                          {"columns": list(EXPECTED[0]), "rows": EXPECTED})

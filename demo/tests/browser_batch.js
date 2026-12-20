@@ -42,6 +42,8 @@ async function batchFlow(bytes) {
     start.jobs[1].name === "second.xlsx" && $("#batchProgress").value === 0, "batch-start");
   secondOnly("queued", "Queued");
   approve("#cancelQueuedBtn", "Cancel only the 1 queued task? Tasks that have started will continue.");
+  // The first reader is deliberately held until the queued file is cancelled.
+  await waitForParse("batch-parse");
 
   await until("batch-cancelled", () => summary().includes("1 succeeded · 0 failed · 1 cancelled · 0 pending") &&
     visible($("#retryFailedBtn")) && !$("#retryFailedBtn").disabled);
@@ -49,6 +51,7 @@ async function batchFlow(bytes) {
   check(!visible($("#cancelQueuedBtn")) && $("#retryFailedBtn").textContent === "Retry all available (1)" &&
     visible($("#exportSuccessfulBtn")) && !$("#exportSuccessfulBtn").disabled, "batch-cancel-actions");
   click("#retryFailedBtn");
+  await waitForParse("batch-first-retry-parse");
 
   await until("batch-partial", () => summary().includes("1 succeeded · 1 failed · 0 pending") &&
     visible($("#retryFailedBtn")) && !$("#retryFailedBtn").disabled);
@@ -62,6 +65,7 @@ async function batchFlow(bytes) {
   check(unchanged(partial) && partial.jobs[1].task_id !== start.jobs[1].task_id, "batch-first-retry");
   approve("#retryFilteredBtn", ["Retry matches only (1)", batch, "second.xlsx (" + partial.jobs[1].task_id + ")",
     "Other files will stay unchanged. Continue?"].join("\n"));
+  await waitForParse("batch-filtered-retry-parse");
 
   await until("batch-done", () => summary().includes("2 succeeded · 0 failed · 0 pending") && !$("#startBtn").disabled);
   const done = record();

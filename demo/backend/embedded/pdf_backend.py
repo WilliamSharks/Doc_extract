@@ -30,6 +30,7 @@ from fastapi import UploadFile as pdf_UploadFile, File as pdf_File, Form as pdf_
 from backend.api_security import create_app, validate_save
 from backend import file_storage as storage
 from backend.layout import notice
+from backend.pdf_margins import body_page
 from backend.pdf_tables import PAGE_FIELDS, TableReader, drop_header_echoes, trace_index, take_trace
 from backend.parser import DocumentReadError
 from backend.llm_gateway import build_openai_client, public_task_result, redact_model_text, task_result_json, task_status_response
@@ -94,8 +95,10 @@ def pdf__page_text(page, *, failures=None) -> str:
 def pdf__page_content(page, page_idx: int, total_pages: int, *, failures=None, reader=None) -> str:
     """Share readable content and original page numbers across both model passes."""
     parts = []
-    text = pdf__page_text(page, failures=failures).strip()
-    tables = (reader or TableReader()).read(page, page_idx, failures)
+    reader = reader or TableReader()
+    tables = reader.read(page, page_idx, failures)
+    with body_page(page, reader.suppressed) as body:
+        text = pdf__page_text(body, failures=failures).strip()
     # Deduplicate only the structured block. A matching text line can be
     # a genuine heading outside the table.
     if text:
@@ -130,9 +133,9 @@ def pdf__read_file_for_langchain(file_path: str) -> str:
     total_chars = 0
     missing = {}
     truncated = False
-    reader = TableReader()
     try:
         with pdfplumber.open(file_path) as pdf:
+            reader = TableReader(pages=pdf.pages)
             total_pages = len(pdf.pages)
             for page_idx, page in enumerate(pdf.pages, start=1):
                 failures = []
@@ -161,7 +164,7 @@ def pdf__read_file_for_langchain(file_path: str) -> str:
     reader.report(total_pages)
     if not chunks:
         raise DocumentReadError('No readable text or tables found in the PDF. Run OCR on scanned pages and upload it again.')
-    instruction = '【PDF解析说明】以下内容来自 pdfplumber 提取，[结构化表格]区域为精确行列数据，请以表格区域为准，忽略普通文本因排版错乱产生的重复数据。'
+    instruction = '【PDF解析说明】以下内容来自 pdfplumber 提取，[结构化表格]区域为精确行列数据，请以表格区域为准，忽略普通文本因排版错乱产生的重复数据。不要拼接跨页残行或猜测不明确的列位置。'
     return '\n\n'.join([instruction, f'【总页数：{total_pages}】', *chunks])
 
 def pdf__llm_model_kwargs(engine_name: str) -> dict:
@@ -584,10 +587,10 @@ def pdf_extract_pdf_rows(file_path: str, max_rows: int=None, *, repeated_headers
     all_rows: pdf_List[pdf_Dict[str, str]] = []
     columns_order: pdf_List[str] = []
     seen_cols: set = set()
-    reader = TableReader(repeated_headers)
     row_sources = []
     try:
         with pdfplumber.open(file_path) as pdf:
+            reader = TableReader(repeated_headers, pages=pdf.pages)
             for page_idx, page in enumerate(pdf.pages, 1):
                 try:
                     for table_idx, table in enumerate(reader.read(page, page_idx), 1):
@@ -647,8 +650,8 @@ def pdf_build_pdf_source_trace(file_path: str, filename: str) -> pdf_Dict[str, p
     html_parts: pdf_List[str] = []
     html_chars = 0
     truncated = False
-    reader = TableReader()
     with pdfplumber.open(file_path) as pdf:
+        reader = TableReader(pages=pdf.pages)
         total_pages = len(pdf.pages)
         for page_idx, page in enumerate(pdf.pages, start=1):
             page_obj: pdf_Dict[str, pdf_Any] = {'page': page_idx, 'text_blocks': [], 'tables': []}
@@ -1608,8 +1611,8 @@ def pdf__extract_pdf_pages_for_completeness(file_path: str) -> pdf_List[pdf_Dict
     """Page-level extraction used by v5 supplement mode."""
     import pdfplumber
     pages: pdf_List[pdf_Dict[str, pdf_Any]] = []
-    reader = TableReader()
     with pdfplumber.open(file_path) as pdf:
+        reader = TableReader(pages=pdf.pages)
         total_pages = len(pdf.pages)
         for page_idx, page in enumerate(pdf.pages, start=1):
             try:
@@ -1707,8 +1710,8 @@ def pdf__extract_aligned_pdf_table_rows(file_path: str, template_headers: pdf_Li
     import pdfplumber
     out: pdf_List[pdf_Dict[str, pdf_Any]] = []
     min_matched = int(pdf_os.getenv('PDF_TABLE_MIN_MATCHED_HEADERS', '2'))
-    reader = TableReader()
     with pdfplumber.open(file_path) as pdf:
+        reader = TableReader(pages=pdf.pages)
         for page_idx, page in enumerate(pdf.pages, start=1):
             try:
                 tables = reader.read(page, page_idx)

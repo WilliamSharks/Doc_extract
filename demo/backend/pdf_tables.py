@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import re
 
 from backend.layout import notice
+from backend.pdf_margins import Margins, body_layout
 
 
 def _labels(cells):
@@ -158,15 +159,28 @@ class _Tail:
     clear: bool
 
 
-def _aligned(tail, edges, page, table):
+def _aligned(tail, edges, page, table, suppressed):
     if not (tail.edges and edges and tail.last and tail.clear):
         return False
     if len(edges) != len(tail.edges) or any(abs(a - b) > 3 for a, b in zip(edges, tail.edges)):
         return False
     top = table.bbox[1]
-    if top > page.height * 0.25 or any(c["text"].strip() and c["bottom"] < top for c in page.chars):
+    if top > page.height * 0.25 or any(c["text"].strip() and c["bottom"] < top
+                                     for c in page.chars if id(c) not in suppressed):
         return False
     return True
+
+
+def _split_word(left, right):
+    return right[:1].islower() and bool(re.search(r"[^\W\d_][-\u2010\u00ad]$", left))
+
+
+def _split_row(left, right):
+    if not right or len(left) != len(right):
+        return False
+    return (any(_split_word(a, b) for a, b in zip(left, right))
+            or (not right[0] and (sum(map(bool, right)) == 1
+                                  or any(not a and b for a, b in zip(left, right)))))
 
 
 def _can_continue(tail, fragment):
@@ -200,8 +214,11 @@ def _can_continue(tail, fragment):
 class TableReader:
     """One per PDF pass. Carry only the prior page's last table, never a page object."""
 
-    def __init__(self, repeated_headers=None):
+    def __init__(self, repeated_headers=None, *, pages=()):
         self.tail = None
+        self.margins = Margins(pages)
+        self.suppressed = set()
+        self.last_line = ""
         self.warnings = {}
         self.repeated_headers = repeated_headers
 
@@ -217,6 +234,8 @@ class TableReader:
 
     def read(self, page, number, failures=None):
         previous, self.tail = self.tail, None
+        previous_line, self.last_line = self.last_line, ""
+        self.suppressed = set()
         try:
             # find_tables() exposes ruled geometry. Text-only adapters with
             # extract_tables() cannot establish a headerless continuation.
@@ -228,6 +247,15 @@ class TableReader:
             if failures is not None:
                 failures.append("tables")
             return []
+        try:
+            self.suppressed, borderless, first_line, self.last_line = body_layout(page, number, tables, self.margins)
+        except Exception:
+            # Unusable coordinates must not prevent extraction of the original text.
+            borderless, first_line = False, ""
+        if borderless:
+            self._warn("pdf_borderless", number)
+        if _split_word(previous_line, first_line):
+            self._warn("pdf_split_row", number)
         fragments = []
         for index, (table, raw) in enumerate(tables):
             rows = [[str(v).strip() if v is not None else "" for v in row or []] for row in raw or []]
@@ -240,8 +268,20 @@ class TableReader:
             edges = _grid(table)
             if index == 0 and previous:
                 labels, prior = _labels(fragment.header), _labels(previous.header)
+                aligned = _aligned(previous, edges, page, table, self.suppressed)
+                repeated = bool(prior and labels == prior and leading is fragment.header)
+                candidate = next((row for _, row in fragment.records()), []) if repeated else leading
+                split = aligned and previous.near_bottom and _split_row(previous.last, candidate)
+                if split:
+                    self._warn("pdf_split_row", number)
                 if len(leading) != previous.width:
                     self._warn("pdf_table_width", number)
+                elif split and not repeated:
+                    # Neither turn a fragment into a header nor stitch two rows.
+                    # A later explicit header can independently anchor complete rows.
+                    first_header = next((i for i, row in enumerate(rows) if prior and _labels(row) == prior), -1)
+                    fragment.header = previous.header if first_header >= 0 else []
+                    fragment.header_index = first_header
                 elif not prior or not labels or leading is not fragment.header:
                     self._warn("pdf_table_uncertain", number)
                 elif labels == prior:
@@ -249,14 +289,14 @@ class TableReader:
                     # A section title or changed grid can start an independent
                     # table with the same explicit header.
                     fragment.header = previous.header
-                    if _aligned(previous, edges, page, table):
+                    if aligned:
                         fragment.continued = True
                         fragment.header_page = previous.header_page
                 elif sorted(labels) == sorted(prior):
                     # Explicitly reordered labels supersede the old column order.
                     canonical = dict(zip(prior, previous.header))
                     fragment.header = [canonical[label] for label in labels]
-                elif _aligned(previous, edges, page, table) and _can_continue(previous, fragment):
+                elif aligned and _can_continue(previous, fragment):
                     fragment.header, fragment.header_index = previous.header, -1
                     fragment.continued = True
                     fragment.header_page = previous.header_page
@@ -274,7 +314,8 @@ class TableReader:
                 if not labels or _labels(last) == labels or len(last) != len(header):
                     header = []
                 bottom = table.bbox[3] if table is not None else 0
-                clear = bool(edges) and not any(c["text"].strip() and c["top"] > bottom for c in page.chars)
+                clear = bool(edges) and not any(c["text"].strip() and c["top"] > bottom
+                                                for c in page.chars if id(c) not in self.suppressed)
                 self.tail = _Tail(len(leading), header, fragment.header_page, edges, last,
                                    bool(edges) and bottom >= page.height * 0.70, clear)
         return fragments

@@ -11,7 +11,7 @@ from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from backend import batch_history, result_revisions, storage_cleanup
 from backend.database import ParseTask, ResultRevision
 from backend.file_storage import safe_filename
-from backend.llm_gateway import public_task_result, redact_model_text
+from backend.llm_gateway import public_task_result, redact_model_text, task_status_response
 
 
 _STALE = 'This result has changed. Reload it before requesting another page.'
@@ -273,6 +273,10 @@ def read_page(db, task_id, *, offset=0, limit=100, version=None, original=False,
         raise HTTPException(409, _STALE)
     if head.status not in ('parsed', 'completed'):
         if automatic:
+            # Finish this poll on the same snapshot. A second read after
+            # worker completion could bypass paging and send the entire file.
+            if head.status in ('queued', 'uploaded', 'processing'):
+                return task_status_response(head.status, None)
             return None
         raise HTTPException(409, _INCOMPLETE)
     params = dict(task_id=task_id, original=original, offset=offset, limit=limit)
@@ -329,6 +333,8 @@ def response_page(db, task_id, *, offset=0, limit=None, version=None, original=F
         if result is None:
             return None
         batch_history.add_task_observations(db, task_id, result)
+        if 'result_page' not in result:
+            return result
         if automatic:
             path = db.scalar(select(ParseTask.file_path).where(ParseTask.task_id == task_id))
     except SQLAlchemyError:

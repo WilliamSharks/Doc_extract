@@ -145,6 +145,8 @@ Recent operations include successful, blocked and failed compactions. The report
 - **Excel formulas** use the last value saved by the spreadsheet application. Missing cached values stay empty. The notice includes a count and up to five cell addresses per affected sheet. Recalculate in Excel, save and upload again. The service cannot check whether a saved value is current.
 - **PDF** keeps pages with readable text or tables. A page containing images without readable text or tables may need OCR. Check the listed pages against the original. Blank pages and page reading errors are reported separately. Each group lists up to 60 page numbers and its full count. The service does not run OCR. If the whole file is unreadable, add a text layer before retrying.
 - **Tables spanning PDF pages** can reuse the previous page's headers when adjacent ruled tables have matching column positions, compatible data types and evidence of continuity. A repeated heading is excluded from structured data. The source preview retains the original page and row positions. If column counts differ or continuity is unclear, the tables stay separate. Check the indicated pages against the original, especially the first data row. Blank and image-only pages interrupt continuation.
+- **PDF margins** are checked on documents with at least three pages. The reader omits recurring, isolated headers, footers and matching page counters from extraction text. It checks physical position and preserves matching body text and table cells. The original page preview remains available for comparison. Unusual margins, rotated pages and uncertain counters may still appear.
+- **PDF layout warnings** identify possible borderless columns or a record split across a page break. Check column alignment in the source. For a split, compare the indicated page's first row with the previous page's last row. The reader keeps the fragments separate and leaves unruled text available for review.
 
 ### Preview and edit large results
 
@@ -278,6 +280,7 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `backend/parser.py` | Text conversion for TXT, DOCX, and XLSX files |
 | `backend/layout.py`, `backend/excel_layout.py` | Per-file reading notices, source worksheet selection and formula cache checks |
 | `backend/pdf_tables.py` | PDF table continuity, repeated header checks and exact source row matching |
+| `backend/pdf_margins.py` | Repeated PDF margins, page counters and possible unruled columns |
 | `backend/generic_regex_rule_library.py` | Local pattern matching rules |
 | `backend/learning/` | Reference examples, evidence alignment, and few-shot learning |
 | `backend/database.py`, `backend/database_maintenance.py` | SQLAlchemy data layer, SQLite health counters and guarded manual compaction |
@@ -314,8 +317,13 @@ With Node.js installed, the suite also starts a temporary HTTP server on a rando
 
 The second command reruns just the generated-document acceptance test included in discovery. It starts a real loopback server, replaces the model transport with fixed responses and generates its own XLSX, DOCX and PDF files. It checks mixed uploads and retry, budget enforcement, paged review, conflict resolution, rollback, duplicate decisions and downloads, both template formats, cleanup and SQLite maintenance in a disposable workspace.
 
-Discovery includes golden tests with explicit expected values for nested Word tables with merges and revisions, Excel sheets with hidden tabs, grouped headers and missing formula caches, and PDF tables spanning pages. They check missing, repeated and reordered PDF headers, ambiguous grids, source locations, and the page numbers in OCR and blank-page notices.
+Discovery includes golden tests with explicit expected values for nested Word tables with merges and revisions, Excel sheets with hidden tabs, grouped headers and missing formula caches, and PDF tables spanning pages. They check missing, repeated and reordered PDF headers, ambiguous grids, source locations, repeated margins, identical body text, page counters and page-specific warnings for scans, blank pages, split rows and borderless layouts.
 
-On Windows, run `python -B -W default tests/browser_smoke.py` from `demo/` separately. It uses an installed Edge or Chrome, disposable profiles and a loopback server. The four scenarios check language switching, worksheet selection, paged editing and safe XLSX download, draft recovery and discard after refresh, three-way merge choices, and queued cancellation followed by selective retries. The download check verifies all 305 row IDs and confirms that a formula-like edit remains plain text. To rerun individual scenarios, append one or more of `export`, `draft`, `conflict` or `batch`. No browser automation package or live model is needed. The tests supply files through the DOM and skip the native file picker.
+On Windows, run `python -B -W default tests/browser_smoke.py` from `demo/` separately. It uses an installed Edge or Chrome, disposable profiles and a loopback server. To rerun individual scenarios, append one or more names from the list below. The tests use DOM file inputs and skip the native picker. They need no browser automation package or live model.
+
+- `export`, `draft`, `conflict` and `batch` check language switching, sheet selection, paged editing, recovery and discard, merge choices and queued cancellation with selective retries. The downloaded XLSX must preserve all 305 row IDs and store the formula-like edit as text.
+- `quality` filters exceptions, corrects and confirms a record on page 24, then checks the saved review after reload.
+- `duplicates` compares two fields across files, saves keep and ignore decisions, reloads and reads both reports from disk. Checks cover CSV formula protection and the exact public fields in JSON.
+- `template` selects the target sheet, corrects a mapping, saves and reapplies a named rule, then verifies the downloaded workbook's values and cross-sheet formula.
 
 See `ARCHITECTURE.md` and `OPTIMIZATION_NOTES.md` beside `main.py` for implementation details, performance measurements, and compatibility information.

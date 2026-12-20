@@ -15661,11 +15661,11 @@
     async function previewTemplateMapping(sheetName = activeRun?.sheetName || "") {
       const file = activeOutputTemplateFile;
       if (!hasExportableResults() || !file || !activeRun) return false;
-      if (mappingIsCurrent()) invalidateMappedDownload(mappingReview);
-      const priorSheets = mappingIsCurrent() ? mappingReview.sheets : null;
+      const prior = mappingIsCurrent() ? mappingReview : null;
+      if (prior) invalidateMappedDownload(prior);
       resetTemplateMapping();
       const view = { run: activeRun, file, ids: currentTaskIds.join(","), page: 0, overrides: new Map(),
-        sheetName, sheets: priorSheets, loading: true };
+        sheetName, sheets: prior?.sheets, sheetInfo: prior?.sheetInfo, loading: true };
       mappingReview = view;
       function showSheetPicker() {
         if (!view.sheets || view.sheets.length < 2) return;
@@ -16253,6 +16253,8 @@
         case "pdf_empty":
         case "pdf_table_width":
         case "pdf_table_uncertain":
+        case "pdf_split_row":
+        case "pdf_borderless":
         case "pdf_unreadable": {
           if (!Array.isArray(item.pages) || !item.pages.length) return "";
           const pages = item.pages.slice(0, 60).join(", ") + (n > item.pages.length ? "…" : "");
@@ -16260,6 +16262,10 @@
             "The column count differs from the previous page. Tables were kept separate. Check the headers and first data row.") :
             item.code === "pdf_table_uncertain" ? ui.choose("无法确认表格是否接续上一页，已按独立表格保留。请核对表头和首行数据。",
               "Table continuity across pages is unclear. Tables were kept separate. Check the headers and first data row.") :
+            item.code === "pdf_split_row" ? ui.choose("疑似跨页断行，已分段保留。请对照上一页末行与本页首行核对。",
+              "A row may span two pages. The fragments were kept separate. Compare the last row of the previous page with the first row here.") :
+            item.code === "pdf_borderless" ? ui.choose("疑似无边框表格，已保留原文。请对照原件核对行列对齐情况。",
+              "Possible borderless table. The text was retained. Check row and column alignment against the original.") :
             item.code === "pdf_ocr" ? ui.choose("有图像但未读到文字或表格，疑似扫描页。请先进行文字识别（OCR）再上传。",
             "Images without readable text or tables. These may be scanned pages. Run OCR and upload again.") :
             item.code === "pdf_empty" ? ui.choose("未读到文字或表格，可能为空白页，请核对原文，必要时进行 OCR。",

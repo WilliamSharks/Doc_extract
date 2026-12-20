@@ -31,6 +31,12 @@
       await sleep(50);
     }
   }
+  async function waitForParse(label) {
+    // Hold virtual time while the real worker runs. The application still
+    // submits and polls the task itself, and must render the expected result.
+    root.dataset.step = label;
+    check((await fetch("/_smoke/parsed", {cache:"no-store"})).ok, label);
+  }
   function click(selector) {
     const node = $(selector);
     check(visible(node) && !node.disabled, "click-" + node?.id);
@@ -84,6 +90,7 @@
     language("en", "Smart Document Extraction", "Start extraction");
     check($(selector).value === "0" && $(selector).selectedOptions[0].text === "Ledger (very hidden)", "hidden-en");
     click("#startBtn");
+    await waitForParse("upload-parse");
     await firstPage(0);
   }
   function editCell(coord, value) {
@@ -95,12 +102,30 @@
       cell.textContent === value && cell.dataset.edited === "1", "input-focus");
   }
 
+  const downloads = new Set();
+  document.addEventListener("click", event => {
+    const link = event.target.closest?.("a[download]");
+    if (link?.href.startsWith("blob:" + location.origin + "/")) {
+      downloads.add(link.download.split(".").pop().toLowerCase());
+    }
+  }, true);
+  async function waitDownload(extension) {
+    await until("download-" + extension, () => downloads.has(extension));
+    // Hold virtual time until Chromium has committed the file on disk.
+    check((await fetch("/_smoke/download/" + extension, {cache:"no-store"})).ok, "download-" + extension);
+    await sleep(100);
+    check(!root.dataset.failure, "download");
+  }
+
   /*__SCENARIO__*/
   async function run() {
     await until("session", () => $("#a23AccessToken:disabled") && $("#llmGatewayStatus.ok") &&
       visible($("#languageSelect")) && !document.body.classList.contains("llm-gateway-active"));
     check(sessionStorage.getItem(key) !== "failed", "previous-page");
     switch ("__CASE__") {
+      case "quality": return qualityFlow();
+      case "duplicates": return duplicatesFlow(bytes);
+      case "template": return templateFlow(bytes);
       case "draft": return draftFlow();
       case "conflict": return conflictFlow();
       case "batch":
@@ -113,17 +138,8 @@
       check(sessionStorage.getItem(key) === "1" && performance.getEntriesByType("navigation")[0].type === "reload", "reload");
       await firstPage(1);
       await secondPage("=1+2");
-      document.addEventListener("click", e => {
-        const a = e.target.closest("a[download]");
-        if (a && a.href.startsWith("blob:" + location.origin + "/") && a.download.endsWith(".xlsx"))
-          root.dataset.download = "yes";
-      }, true);
       click("#resultPageExport");
-      await until("download", () => root.dataset.download === "yes");
-      // Hold virtual time until Chromium has committed the file on disk.
-      check((await fetch("/_smoke/download", {cache:"no-store"})).ok, "download");
-      await sleep(100);
-      check(!root.dataset.failure, "download");
+      await waitDownload("xlsx");
       root.dataset.smoke = "ready";
       return;
     }

@@ -30,32 +30,15 @@ def browser_path():
     raise SystemExit('No Windows Edge or Chrome found. This optional smoke requires an existing browser.')
 
 
-def check_download(downloads):
-    # Use the application's spreadsheet reader with formulas enabled. Cached
-    # values alone cannot distinguish safe text from an executable formula.
-    from openpyxl import load_workbook
-
-    files = list(downloads.iterdir())
-    if len(files) != 1 or files[0].suffix.lower() != '.xlsx':
-        raise RuntimeError('Expected one complete XLSX download')
-    book = load_workbook(files[0], data_only=False)
-    try:
-        header, *rows = book.active.rows
-        if [cell.value for cell in header] != ['ID', 'Amount', 'Checks / Units', 'Checks / Active']:
-            raise RuntimeError('Unexpected export columns')
-        if [row[0].value for row in rows] != [f'R{i:03}' for i in range(305)]:
-            raise RuntimeError('The download must include the entire selected worksheet in order')
-        if rows[10][1].value != '=1+2' or rows[10][1].data_type != 's':
-            raise RuntimeError('The saved edit must be exported as literal text')
-    finally:
-        book.close()
-
-
 def run_browser(binary, root, origin, downloads):
     prefs = root / 'profile' / 'Default' / 'Preferences'
     prefs.parent.mkdir(parents=True)
     settings = {'default_directory': str(downloads), 'prompt_for_download': False, 'directory_upgrade': True}
-    prefs.write_text(json.dumps({'download': settings}), encoding='utf-8')
+    # Headless has no permission prompt for the second report. Allow the
+    # CSV/JSON pair only on this ephemeral origin in the disposable profile.
+    rules = {'automatic_downloads': {f'{origin},*': {'setting': 1}}}
+    prefs.write_text(json.dumps({'download': settings, 'profile': {'content_settings': {'exceptions': rules}}}),
+                     encoding='utf-8')
     env = {key: os.environ[key] for key in ('SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'PATH') if key in os.environ}
     env.update({key: str(root) for key in ('TEMP', 'TMP', 'HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA')})
     # Route requests outside this exact test origin into a non-listening socket.
@@ -67,7 +50,7 @@ def run_browser(binary, root, origin, downloads):
                    '--window-size=1600,1100', '--disable-crashpad-for-testing',
                    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
                    f'--proxy-server=http://127.0.0.1:{sink.getsockname()[1]}', '--proxy-bypass-list=<-loopback>;' + origin,
-                   '--dump-dom', '--timeout=8000', '--virtual-time-budget=36000', origin + '/']
+                   '--dump-dom', '--timeout=10000', '--virtual-time-budget=60000', origin + '/']
         result = subprocess.run(command, cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True,
                                 timeout=22, creationflags=subprocess.CREATE_NO_WINDOW)
     marker = re.search(rb'<html\b[^>]*\bdata-smoke="(\w+)"', result.stdout[:1024])
@@ -82,7 +65,8 @@ def run_browser(binary, root, origin, downloads):
 
 
 SCRIPTS = {'export': '', 'draft': 'browser_revisions.js', 'conflict': 'browser_revisions.js',
-           'batch': 'browser_batch.js'}
+           'batch': 'browser_batch.js', 'quality': 'browser_quality.js',
+           'duplicates': 'browser_duplicates.js', 'template': 'browser_template.js'}
 
 
 def batch_reader(cancelled, reads):
@@ -121,39 +105,57 @@ def check_batch(reads):
             raise RuntimeError('Unexpected batch states or a cancelled task reached the reader')
 
 
-def check_requests(case, responses, tasks, reads, protected_export):
+def check_requests(case, responses, tasks, reads, protected):
     # Permit the intentional stale revision once. Never ignore another HTTP error.
     failures = {key: n for key, n in responses.items() if key[1] != 200}
     if failures != ({('/results/revisions', 409): 1} if case == 'conflict' else {}):
         raise RuntimeError(f'{case}: unexpected HTTP errors {failures}')
-    loads = {'export': 2, 'draft': 3, 'conflict': 1, 'batch': 1}[case]
-    single = int(case != 'batch')
-    exact = {'/': loads, '/auth/local-session': loads, '/llm/config/status': loads, '/source/sheets': single,
-             '/upload': single, '/llm/parse': single, '/export/excel': int(case == 'export'),
-             '/results/revisions': {'export': 1, 'conflict': 2}.get(case, 0),
-             '/results/revisions/plan': int(case == 'conflict'), '/llm/parse/batch': 1 - single,
-             '/task/*/cancel': 1 - single, '/batches/*/retry': 2 * (1 - single)}
+    loads = {'export': 2, 'draft': 3, 'quality': 2, 'duplicates': 2}.get(case, 1)
+    single = case not in ('batch', 'duplicates')
+    exact = {'/': loads, '/auth/local-session': loads, '/llm/config/status': loads,
+             '/source/sheets': int(single), '/upload': int(single), '/llm/parse': int(single),
+             '/llm/parse/batch': int(not single), '/export/excel': int(case == 'export'),
+             '/results/revisions': {'export': 1, 'conflict': 2, 'quality': 1}.get(case, 0),
+             '/results/revisions/plan': int(case == 'conflict'), '/task/*/cancel': int(case == 'batch'),
+             '/batches/*/retry': 2 if case == 'batch' else 0}
+    if case == 'duplicates':
+        exact.update({'/results/duplicates/groups': 3, '/results/duplicates/detail': 2,
+                      '/results/duplicates/decide': 2, '/results/duplicates/export': 2})
+    if case == 'template':
+        exact.update({'/autofill/sheets': 1, '/autofill/preview': 3, '/autofill': 1, '/download/*': 1})
     for path, expected in exact.items():
         if responses[path, 200] != expected:
             raise RuntimeError(f'{case}: expected {expected} successful requests for {path}, got {responses[path, 200]}')
+    files = {'export': 1, 'template': 1, 'duplicates': 2}.get(case, 0)
+    if len(protected) != files or not all(protected):
+        raise RuntimeError(f'{case}: expected {files} protected attachments without private URL parameters')
     if case == 'batch':
         check_batch(reads)
         return
-    pages = 2 if case == 'conflict' else 3
-    if len(tasks) != 1 or responses['/task/*/result', 200] < loads or responses['/task/*/result/page', 200] < pages:
-        raise RuntimeError(f'{case}: expected repeated reads of the same paged task')
-    if case == 'export' and not protected_export:
-        raise RuntimeError('Expected one protected attachment for the restored task')
+    pages = {'conflict': 2, 'quality': 2, 'template': 0, 'duplicates': 0}.get(case, 3)
+    count = 1 if single else 2
+    if (len(tasks) != count or responses['/task/*/result', 200] < loads * count
+            or responses['/task/*/result/page', 200] < pages):
+        raise RuntimeError(f'{case}: expected repeated reads of the same tasks')
+    if case == 'quality':
+        from backend.database import ResultRevision, SessionLocal
+        with SessionLocal() as db:
+            revision = db.get(ResultRevision, next(iter(tasks)))
+            if (responses['/task/*/result/quality', 200] < 8 or not revision or revision.version != 1
+                    or json.loads(revision.metadata_json)['confirmed'] != [239]):
+                raise RuntimeError('Missing review, unexpected version or incorrect global row')
 
 
 def run_flow(binary, case, root, app):
     from backend.unified import application
     from tests.isolated_runtime import offline_network
-    from tests.test_offline_acceptance import source_xlsx
+    from tests.browser_fixtures import check_downloads, inputs
 
     responses = Counter()
     tasks = set()
-    requested = protected_export = False
+    requested = False
+    parsed = asyncio.Queue()
+    protected = []
     reads = []
     cancelled = Event()
     downloads = root / 'downloads'
@@ -165,11 +167,22 @@ def run_flow(binary, case, root, app):
             return await app(scope, receive, send)
         requested = True
         path = scope['path']
-        if path == '/_smoke/download':
+        if path == '/_smoke/parsed':
+            # Edge accelerates JS timers while the real worker runs on wall
+            # time. Synchronize the driver without changing any app response.
+            try:
+                await asyncio.wait_for(parsed.get(), timeout=5)
+                status = 204
+            except asyncio.TimeoutError:
+                status = 408
+            await send({'type': 'http.response.start', 'status': status, 'headers': []})
+            await send({'type': 'http.response.body', 'body': b''})
+            return
+        if download := re.fullmatch(r'/_smoke/download/(xlsx|csv|json)', path):
             # Virtual timers may elapse before the Windows download manager
             # renames its partial file. Only the test server has this route.
             for _ in range(100):
-                if any(downloads.glob('*.xlsx')):
+                if any(downloads.glob('*.' + download[1])):
                     await asyncio.sleep(0.2)  # Let Chromium finish updating its download history.
                     status = 200
                     break
@@ -185,29 +198,37 @@ def run_flow(binary, case, root, app):
         if re.fullmatch('/batches/[^/]+/retry', path):
             path = '/batches/*/retry'
 
+        if path.startswith('/download/'):
+            path = '/download/*'
+
         async def record(message):
-            nonlocal protected_export
             if message['type'] == 'http.response.start':
                 responses[path, message['status']] += 1
                 if path == '/task/*/cancel' and message['status'] == 200 and scope['query_string'] == b'queued_only=true':
                     cancelled.set()
-                if path == '/export/excel':
+                if path in ('/export/excel', '/results/duplicates/export', '/download/*'):
                     headers = dict(message['headers'])
                     query = parse_qs(scope['query_string'].decode('ascii'), keep_blank_values=True)
-                    protected_export = (
-                        len(tasks) == 1 and query == {'task_id': list(tasks)}
+                    expected = {'task_id': list(tasks)} if path == '/export/excel' else {}
+                    protected.append(
+                        query == expected and b'sandbox' in headers.get(b'content-security-policy', b'')
                         and b'no-store' in headers.get(b'cache-control', b'')
                         and headers.get(b'x-content-type-options') == b'nosniff'
                         and headers.get(b'content-disposition', b'').startswith(b'attachment;'))
             await send(message)
 
         await app(scope, receive, record)
+        if path in ('/llm/parse', '/llm/parse/batch', '/batches/*/retry'):
+            # FastAPI has sent the submission response and awaited all its
+            # BackgroundTasks. Each sequential retry gets its own signal.
+            parsed.put_nowait(None)
 
     page = (DEMO / 'demo.html').read_bytes()
     flow = Path(__file__).with_name('browser_flow.js').read_bytes()
     extra = Path(__file__).with_name(SCRIPTS[case]).read_bytes() if SCRIPTS[case] else b''
     script = flow.replace(b'/*__SCENARIO__*/', extra).replace(b'__CASE__', case.encode())
-    script = script.replace(b'__FIXTURE__', b64encode(source_xlsx(hide_details=True)))
+    for name, content in inputs(case).items():
+        script = script.replace(f'__{name}__'.encode(), b64encode(content))
     (root / 'demo.html').write_bytes(page.replace(b'<title>', b'<script>' + script + b'</script><title>', 1))
     with (offline_network(), patch.object(application, 'PROJECT_ROOT', root),
           batch_reader(cancelled, reads) if case == 'batch' else nullcontext(),
@@ -237,9 +258,8 @@ def run_flow(binary, case, root, app):
             cancelled.set()  # Unblock the worker even when a browser assertion fails.
             server.should_exit = True
             serving.result(timeout=12)
-    check_requests(case, responses, tasks, reads, protected_export)
-    if case == 'export':
-        check_download(downloads)
+    check_requests(case, responses, tasks, reads, protected)
+    check_downloads(case, downloads)
     print(f'{binary.name} {case} OK on attempt {attempt}, 0 console messages, 0 page errors.', flush=True)
 
 

@@ -787,6 +787,7 @@ test('reading notices are bilingual, per-file and outside business rows and mark
     {code:'pdf_ocr',count:2,total:6,pages:[2,4]}, {code:'pdf_empty',count:1,total:6,pages:[5]},
     {code:'pdf_unreadable',count:1,total:6,pages:[6]}, {code:'pdf_limit',first:5,total:6},
     {code:'pdf_table_width',count:1,total:6,pages:[2]}, {code:'pdf_table_uncertain',count:1,total:6,pages:[3]},
+    {code:'pdf_split_row',count:1,total:6,pages:[4]}, {code:'pdf_borderless',count:2,total:6,pages:[1,3]},
     {code:'layout_limit'}, {code:'not-a-diagnostic',message:'do not show'}
   ]});
   const box = p.field('readingNotice');
@@ -796,10 +797,14 @@ test('reading notices are bilingual, per-file and outside business rows and mark
   assert.doesNotMatch(english, /do not show/);
   assert.match(english, /Pages 2 \(1\/6\) The column count differs from the previous page\. Tables were kept separate/);
   assert.match(english, /Pages 3 \(1\/6\) Table continuity across pages is unclear\. Tables were kept separate/);
+  assert.match(english, /Pages 4 \(1\/6\) A row may span two pages\. The fragments were kept separate/);
+  assert.match(english, /Pages 1, 3 \(2\/6\) Possible borderless table\. The text was retained/);
   assert.equal(box.innerHTML, undefined);
   p.select('languageSelect', 'zh');
   assert.match(box.textContent, /第 2 页（1\/6 页）表格列数与上一页不同，已按独立表格保留/);
   assert.match(box.textContent, /第 3 页（1\/6 页）无法确认表格是否接续上一页，已按独立表格保留/);
+  assert.match(box.textContent, /第 4 页（1\/6 页）疑似跨页断行，已分段保留。请对照上一页末行与本页首行核对/);
+  assert.match(box.textContent, /第 1, 3 页（2\/6 页）疑似无边框表格，已保留原文/);
   for (const label of ['批注','插入内容','8 层','极隐藏','缓存值','第 2, 4 页','疑似扫描','空白页','读取异常','首次提取','前 32 条'])
     assert.ok(box.textContent.includes(label), label);
   assert.match(p.evaluate('ui.text("The Excel workbook has no visible worksheets. Select a worksheet explicitly.")'), /手动选择/);
@@ -2208,6 +2213,31 @@ test('Word batches preview first, retain manual choices for export retry and sho
   assert.match(p.field('exportNotice').textContent, /Partial export.*two.pdf/s);
   p.select('languageSelect', 'zh');
   assert.match(p.field('exportNotice').textContent, /模板部分填充/);
+});
+
+test('the mapping picker retains hidden sheet labels while switching, on failure and during retry', async () => {
+  const p = await reviewPage();
+  const sheets = ['Summary', 'Data', 'Private'];
+  const sheet_info = sheets.map((name, i) => ({name, state:['visible','hidden','veryHidden'][i]}));
+  const labels = () => {
+    const html = p.field('mappingSheet').innerHTML;
+    assert.match(html, /data-zh="Data \(隐藏\)">Data \(hidden\)/);
+    assert.match(html, /data-zh="Private \(极隐藏\)">Private \(very hidden\)/);
+  };
+  await p.reply('/autofill/preview', {sheets, sheet_info, sheet_name:'Summary', ...mappingFixture});
+  labels();
+  p.select('mappingSheet', '1');
+  labels();
+  assert.ok(p.field('mappingEditor').classes.has('hidden'));
+  await p.reply('/autofill/preview', new Error('offline'));
+  labels();
+  assert.ok(!p.field('mappingRetry').classes.has('hidden'));
+  await p.click('mappingRetry');
+  labels();
+  assert.equal(p.requests[0].body.get('sheet_name'), 'Data');
+  await p.reply('/autofill/preview', {sheets, sheet_info, sheet_name:'Data', ...mappingFixture});
+  labels();
+  assert.ok(!p.field('mappingEditor').classes.has('hidden'));
 });
 
 test('sheet picker works on an empty cover and ignores late previews before export and editing', async () => {

@@ -1,0 +1,82 @@
+"""Generated browser inputs and independent checks on completed downloads."""
+import csv
+import json
+from contextlib import closing
+
+from openpyxl import Workbook, load_workbook
+
+from tests.test_offline_acceptance import office_bytes, source_xlsx
+
+
+def duplicate_sheet(prefix, note, decoy):
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["ID", "@Amount", "Note"])
+    for row in range(305):
+        # Amount alone matches every row, ID alone also finds the decoy.
+        identifier = "=1+2" if row == 60 else "decoy" if row == decoy else f"{prefix}{row:03}"
+        sheet.append([identifier, row, note])
+    sheet["A62"].data_type = "s"
+    return office_bytes(book)
+
+
+def inputs(case):
+    if case == "duplicates":
+        return {"FIXTURE": duplicate_sheet("A", "left-note", 20),
+                "SECOND": duplicate_sheet("B", "right-note", 21)}
+    if case == "template":
+        source = Workbook()
+        source.active.title = "Ledger"
+        source.active.append(["ID", "Amount", "Client"])
+        source.active.append(["A001", 100, "Alice"])
+        source.active.append(["A002", 200, "Bob"])
+        form = Workbook()
+        form.active.title = "Summary"
+        form.active.append(["Title", "Total"])
+        form.active["B2"] = "=SUM(Data!B2:B3)"
+        form.create_sheet("Data").append(["ID", "Amount", "Buyer"])
+        return {"FIXTURE": office_bytes(source), "TEMPLATE": office_bytes(form)}
+    return {"FIXTURE": source_xlsx(hide_details=True)}
+
+
+def check_reports(files):
+    summary = dict(files=2, skipped=0, total=1, rows=2, kept=1, ignored=1, pending=0, fields=["@amount", "id"])
+    records = [dict(group=1, task=1, row=61, status="keep"), dict(group=1, task=2, row=61, status="ignore")]
+    if json.loads(files["json"].read_text(encoding="utf-8")) != dict(summary=summary, records=records):
+        raise RuntimeError("Unexpected duplicate report data or extra private fields")
+    with files["csv"].open(encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.reader(stream))
+    # Only summary fields and one-based business coordinates may appear.
+    # The leading @ in the combined field label must be escaped in CSV.
+    expected = [["kind", *summary, *records[0]],
+                ["summary", "2", "0", "1", "2", "1", "1", "0", "'@amount | id", "", "", "", ""]]
+    expected.extend(["member", *([""] * len(summary)), *map(str, record.values())] for record in records)
+    if rows != expected:
+        raise RuntimeError("Unexpected duplicate CSV columns, formula protection or decisions")
+
+
+def check_downloads(case, downloads):
+    paths = list(downloads.iterdir())
+    files = {path.suffix.lower().lstrip("."): path for path in paths}
+    expected = {"duplicates": {"csv", "json"}, "template": {"xlsx"}, "export": {"xlsx"}}.get(case, set())
+    if len(paths) != len(expected) or set(files) != expected:
+        raise RuntimeError(f"{case}: missing, unexpected or incomplete download")
+    if case == "duplicates":
+        check_reports(files)
+    elif "xlsx" in files:
+        # Cached values alone cannot distinguish safe text from an executable formula.
+        with closing(load_workbook(files["xlsx"], data_only=False)) as book:
+            if case == "template":
+                if book.sheetnames != ["Summary", "Data"] or book["Summary"]["B2"].value != "=SUM(Data!B2:B3)":
+                    raise RuntimeError("Template sheet order or cross-sheet formula changed")
+                rows = [[str(cell.value) for cell in row] for row in book["Data"].rows]
+                if rows != [["ID", "Amount", "Buyer"], ["A001", "100", "Alice"], ["A002", "200", "Bob"]]:
+                    raise RuntimeError("The filled worksheet does not match the saved mapping")
+                return
+            header, *rows = book.active.rows
+            if [cell.value for cell in header] != ["ID", "Amount", "Checks / Units", "Checks / Active"]:
+                raise RuntimeError("Unexpected export columns")
+            if [row[0].value for row in rows] != [f"R{i:03}" for i in range(305)]:
+                raise RuntimeError("The download must include the entire selected worksheet in order")
+            if rows[10][1].value != "=1+2" or rows[10][1].data_type != "s":
+                raise RuntimeError("The saved edit must be exported as literal text")

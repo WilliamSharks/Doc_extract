@@ -175,6 +175,28 @@ class ResultPageTests(unittest.TestCase):
         self.assertEqual(second['rows'], [{'N': 'edited'}])
         self.assertEqual(second['revision']['pending'], [200])
 
+    def test_worker_completion_between_preview_check_and_response_keeps_paging(self):
+        self.put('finishing', {}, 'processing')
+        rows = [{'ID': i} for i in range(305)]
+        read = result_pages.response_page
+
+        def finish_after_check(*args, **kwargs):
+            response = read(*args, **kwargs)
+            with self.factory() as db:
+                task = db.get(ParseTask, 'finishing')
+                task.result_json = json.dumps(dict(mode='rows', rows=rows))
+                task.status = 'parsed'
+                db.commit()
+            return response
+
+        with patch.object(result_pages, 'response_page', finish_after_check), patch.object(
+                storage_cleanup, 'release_source') as release:
+            pending = self.get('finishing', preview=True)
+            self.assertEqual(pending['status'], 'processing')
+            self.assertNotIn('rows', pending)
+            release.assert_not_called()
+        self.assertEqual(self.get('finishing', preview=True)['rows'], rows[:10])
+
     def test_auth_validation_and_non_success_results(self):
         self.put('legacy', {'rows': [{'x': 0}]})
         with api_client(self.app, authenticated=False) as guest:
