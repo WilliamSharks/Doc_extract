@@ -3317,6 +3317,53 @@ test('grace periods use calendar days, preserve the total and recheck edited ins
   check(3,'grace');
 });
 
+test('business-day cutoffs and due-order allocations match the shared bilingual ledger', async () => {
+  const fixture = require('./finance_cases.json');
+  const p = await openPage('http://localhost/');
+  const rules = p.evaluate('businessRules');
+  const base = {type:'installments',column:'Total',contract:'ID',payment:'Paid',as_of:'2026-07-07',
+    grace_days:2,grace_mode:'business',holidays:['2026-07-06']};
+  for (const fifo of [false,true]) {
+    const input = fifo ? fixture.fifo_schedule : fixture.business_schedule;
+    const rule = fifo ? {...base,allocation:'fifo',planned:'Planned',due:'Due'} : base;
+    const rows = input.map(([ID,CCY,Paid,Total,Planned,Due,Status]) =>
+      ({taskId:'ledger',data:{ID,CCY,Paid,Total,Planned,Due,Status}}));
+    const engine = rules.create(rows,[rule]);
+    const messages = (i, source = engine) => Array.from(source.issues(i), issue => [issue.zh,issue.en]);
+    const check = (i,reason) => assert.deepEqual(messages(i),reason ? [fixture.messages[reason]] : [], String(i));
+    input.forEach((row,i) => check(i,row[7]));
+    if (!fifo) {
+      assert.equal(rules.create(rows,[{...rule,holidays:[]}]).issues(0).length,1);
+      assert.equal(rules.create(rows,[{...rule,grace_days:0}]).issues(5)[0].en,fixture.messages.overdue[1]);
+      continue;
+    }
+    function edit(i, data) {
+      rows[i] = {...rows[i],data:{...rows[i].data,...data}};
+      const affected = new Set(engine.update(i, rows[i]));
+      const rebuilt = rules.create(rows,[rule]);
+      rows.forEach((_,j) => assert.deepEqual(messages(j),messages(j,rebuilt),String(j)));
+      return affected;
+    }
+    const changed = edit(4,{Paid:120});
+    assert.ok(changed.has(2) && !changed.has(1));
+    check(2,null);
+    check(1,'grace');
+    edit(4,{CCY:'USD',Paid:100});
+    check(3,'schedule');
+    check(1,null);
+    edit(4,{CCY:'CNY',Paid:-10});
+    check(4,'allocation');
+    check(2,null);
+    edit(4,{Paid:90});
+    check(2,'grace');
+    edit(2,{Due:'2026-06-29'});
+    check(2,null);
+    check(3,'schedule');
+    const single = [rows[1],{...rows[4],taskId:'other',data:{...rows[4].data,CCY:'USD',Paid:100}}];
+    assert.equal(rules.create(single,[rule]).issues(0)[0].en,fixture.messages.grace[1]);
+  }
+});
+
 test('installments isolate documents and currencies and move terminal warnings on incremental edits', async () => {
   const fixture = require('./finance_cases.json');
   const p = await openPage('http://localhost/');
@@ -5047,6 +5094,9 @@ test('server messages and location labels switch between English and Chinese', a
   assert.match(page.evaluate('ui.text("The selected worksheet was not found in the Excel template. Select a worksheet and try again.")'), /重新选择/);
   assert.match(page.evaluate('ui.text("A named range in the Excel template cannot be adjusted safely. Use a fixed cell range or add blank data rows before the totals.")'), /命名区域/);
   assert.match(page.evaluate('ui.text("The amount currency conflicts with the Excel template. Use a matching currency or a plain number format.")'), /币种.*普通数字格式/);
+  assert.match(page.evaluate('ui.text("Not enough disk space. Free some space and try again.")'), /磁盘空间不足/);
+  assert.match(page.evaluate('ui.text("The file or database is read-only or access was denied. Check write permissions and try again.")'), /只读.*写入权限/);
+  assert.match(page.evaluate('ui.text("The file or database is in use. Close other applications using it and try again.")'), /占用/);
   assert.equal(page.evaluate('ui.text("Formatting applied to 3 targets.")'), '已按命令完成格式调整，共应用到 3 个目标。');
   assert.match(page.evaluate('ui.span("No supporting source evidence found")'), /data-zh="未找到可用原文证据"/);
   page.select('languageSelect', 'en');
@@ -6601,6 +6651,7 @@ test('legacy v1 financial JSON and browser storage preserve the exact review key
     const explicitDefaults = structuredClone(legacyFinancialSet);
     explicitDefaults.rules[1].precision = {};
     explicitDefaults.rules[3].grace_days = 0;
+    Object.assign(explicitDefaults.rules[3],{allocation:'direct',grace_mode:'calendar',holidays:[]});
     await importBusiness(p,explicitDefaults);
     assert.equal(await exportFinancialSet(p),raw);
   }
@@ -6686,6 +6737,51 @@ test('financial forms reject invalid digits, repeated codes and non-integer days
   assert.equal(p.local.getItem(businessStorage),null);
 });
 
+test('the schedule editor validates dates, stores ordered holidays and preserves allocation on import', async () => {
+  const p = await openPage('http://localhost/');
+  await importBusiness(p,legacyFinancialSet);
+  editBusinessList(p,{edit:'3'});
+  assert.ok(p.field('businessHolidayFields').classes.has('hidden'));
+  p.select('businessGraceMode','business');
+  p.select('businessAllocation','fifo');
+  assert.ok(!p.field('businessHolidayFields').classes.has('hidden'));
+  assert.ok(!p.field('businessAllocationHint').classes.has('hidden'));
+  assert.match(p.field('businessAllocationHint').textContent,/earliest due/);
+  p.type('businessHolidays','2026-02-29');
+  await p.click('businessAdd');
+  assert.match(p.field('businessStatus').textContent,/unique valid/);
+  p.select('languageSelect','zh');
+  assert.match(p.field('businessAllocationHint').textContent,/按原行序/);
+  assert.match(p.field('businessGraceDaysHint').textContent,/周末/);
+  p.type('businessHolidays','2026-10-01，2026-01-01\n2026-07-06');
+  p.type('businessGraceDays','2');
+  p.type('businessDue','');
+  await p.click('businessAdd');
+  assert.match(p.field('businessStatus').textContent,/计划额列和到期日列/);
+  p.type('businessDue','Deadline');
+  await p.click('businessAdd');
+  assert.match(p.field('businessList').innerHTML,/工作日.*节假日 3.*按到期日从早到晚分摊/);
+  await p.click('businessSave');
+  await p.click('businessApply');
+  const expected = structuredClone(legacyFinancialSet);
+  Object.assign(expected.rules[3],{grace_days:2,grace_mode:'business',allocation:'fifo',
+    holidays:['2026-01-01','2026-07-06','2026-10-01']});
+  const fresh = await openPage('http://localhost/',{savedStorage:p.local});
+  const raw = await exportFinancialSet(fresh);
+  assert.deepEqual(JSON.parse(raw),expected);
+  const other = await openPage('http://localhost/');
+  await importBusiness(other,raw);
+  assert.match(other.field('businessList').innerHTML,/Business days.*Holidays 3.*Earliest due first/);
+  editBusinessList(other,{edit:'3'});
+  assert.equal(other.field('businessHolidays').value,expected.rules[3].holidays.join(', '));
+  assert.equal(other.field('businessAllocation').value,'fifo');
+  other.select('businessGraceMode','calendar');
+  other.select('businessAllocation','direct');
+  other.type('businessGraceDays','0');
+  await other.click('businessAdd');
+  assert.deepEqual(JSON.parse(await exportFinancialSet(other)),legacyFinancialSet);
+});
+
 test('financial imports enforce precision and grace bounds and do not overwrite active v1 rules', async () => {
   const p = await openPage('http://localhost/');
   await importBusiness(p,legacyFinancialSet);
@@ -6698,6 +6794,11 @@ test('financial imports enforce precision and grace bounds and do not overwrite 
     ...[null,[],false,2,{USD:false},{JPY:'3'},{UsD:3,USD:4},{RMB:2,cny:3},{ABC:1.5},{CNY:-1},{JPY:5},
       {A1B:1},{...codes,ZZZ:2}].map(precision=>({...tax,precision})),
     ...[null,true,'0',-1,366,1.5].map(grace_days=>({...schedule,grace_days})),
+    ...[null,'2026-01-01',[1],['2026-1-1'],['2026-01-01','2026-01-01'],['2026-02-29'],
+      Array.from({length:367},(_,i)=>(2000+i)+'-01-01')].map(holidays=>({...schedule,grace_mode:'business',holidays})),
+    {...schedule,grace_mode:'work'},{...schedule,holidays:['2026-01-01']},{...schedule,allocation:'daily'},
+    {...schedule,allocation:'fifo',planned:undefined},{...schedule,allocation:'fifo',due:undefined},
+    {...tax,grace_mode:'business'},{...tax,allocation:'fifo'},
     {...tax,grace_days:3},{...schedule,precision:{USD:2}}
   ];
   for (const rule of invalid) {

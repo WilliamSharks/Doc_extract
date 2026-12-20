@@ -22,6 +22,7 @@ from uuid import uuid4
 from typing import Any, Dict
 
 from backend.local_config import read_model_settings
+from backend import storage_errors
 from backend.model_endpoint import InvalidModelConfig, MODEL_MAX_RETRIES, model_http_client, model_request_timeout, same_origin, validate_base_url
 from openai import OpenAI
 
@@ -53,6 +54,7 @@ _PARSE_FAILED = "Parsing failed. Check the document and model settings."
 # Only fixed, user-facing diagnostics may cross the task boundary. In particular,
 # saved errors predate the current parser and may contain paths or provider bodies.
 _TASK_MESSAGES = frozenset({
+    storage_errors.FULL, storage_errors.READ_ONLY, storage_errors.BUSY, storage_errors.UNAVAILABLE,
     "Could not decode the text file. Save it as UTF-8 and upload it again.",
     "Could not read the Excel workbook. Check the file and upload it again.",
     "Could not read the Excel template. Check the file and upload it again.",
@@ -114,6 +116,8 @@ def _public_error(value):
 
 def task_error_message(exc, engine):
     # Keep the worker signature, but never need credentials to sanitize failures.
+    if failure := storage_errors.storage_error(exc):
+        return failure.detail
     return _public_error(str(exc))
 
 

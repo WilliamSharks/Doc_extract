@@ -266,24 +266,14 @@ class BusinessScaleUnitTests(unittest.TestCase):
             return
         preview = excel.excel__build_xlsx_trace_source(BytesIO(raw), name)
         index = preview["cell_index"]
-
-        class CountedCells(list):
-            scans = 0
-
-            def __iter__(self):
-                self.scans += 1
-                return super().__iter__()
-
-        records = index["__cells__"] = CountedCells(index["__cells__"])
         prepared = time.perf_counter()
         native = excel.excel_build_trace_items_for_result(result, name, index)
         located = time.perf_counter()
-        self.assertEqual(records.scans, 1)
         serialized = json.loads(json.dumps(result))
         restored = time.perf_counter()
         copied = excel.excel_build_trace_items_for_result(serialized, name, index)
         elapsed = (prepared - started, located - prepared, time.perf_counter() - restored)
-        self.assertEqual(records.scans, 2)
+        self.assertNotIn("__cells__", index)
         if __name__ == "__main__":
             print("XLSX source rows / selected / items", _ROWS, len(expected), len(native),
                   "seconds (read+filter+preview, native, JSON fallback)", [round(t, 3) for t in elapsed])
@@ -320,6 +310,8 @@ class BusinessScaleUnitTests(unittest.TestCase):
                 monitor.stop.set()
                 sampler.result(timeout=5)
         self.assertNotIn("trace-source-truncated", preview["html"])
+        if not native:
+            self.assertNotIn("__cells__", preview["cell_index"], "Unexpected eager materialization")
         self.check_trace(items, result, expected)
         del preview, items
         gc.collect()
@@ -336,10 +328,78 @@ class BusinessScaleUnitTests(unittest.TestCase):
             self.assertNotIn(None, rss)
             self.assertNotIn(None, handles)
         if None not in rss:
-            self.assertLess(rss[1] - rss[0], (60 if native else 110) * _MIB, rss)
+            # Both paths now use the same memory budget. The previous JSON
+            # index could hold every rich cell and every grouped row at once.
+            self.assertLess(rss[1] - rss[0], 60 * _MIB, rss)
             self.assertLess(rss[2] - rss[0], 48 * _MIB, rss)
         if None not in handles:
             self.assertLessEqual(handles[2] - handles[0], 16, handles)
+
+    def test_json_index_scores_only_candidates_and_keeps_legacy_cell_view(self):
+        self.enterContext(offline_network())
+        load_test_app()
+        from backend.embedded import excel_backend as excel
+
+        raw, expected = trace_workbook(80)
+        name = "跨表 & 隐藏行.xlsx"
+        copied = json.loads(json.dumps(excel.excel_extract_excel_rows(BytesIO(raw))))
+        copied["rows"], copied["date_filter"] = excel.excel_filter_rows_by_requirement_date_range(
+            copied["rows"], copied["columns"], "2026/1/2 至 2026/1/3")
+        index = excel.excel__build_xlsx_trace_source(BytesIO(raw), name)["cell_index"]
+        expanded = []
+        expand = excel._TraceRow.expand
+
+        def recorded(row):
+            expanded.append((row.title, row.number))
+            return expand(row)
+
+        with patch.object(excel._TraceRow, "expand", recorded), patch.object(
+                excel, "excel__trace_source_rows_from_index", side_effect=AssertionError("flattened index")):
+            actual = excel.excel_build_trace_items_for_result(copied, name, index)
+        self.check_trace(actual, copied, expected)
+        # One header per sheet, then just the selected records. Excluded
+        # anchors must supply merged labels without expanding entire rows.
+        self.assertEqual(expanded, [("东区", 2), ("西区", 2)] + [(s, r) for s, r, _ in expected])
+        self.assertNotIn("__cells__", index)
+        # An explicit request for the old list should still give physical
+        # records, with no merged values added by the preceding lookup.
+        records = index.get("__cells__")
+        self.assertIs(index["__cells__"], records)
+        self.assertIsInstance(records, list)
+        self.assertNotIn("东区!A4", [cell["selector"] for cell in records])
+
+        class CountedCells(list):
+            scans = 0
+
+            def __iter__(self):
+                self.scans += 1
+                return super().__iter__()
+
+        records = index["__cells__"] = CountedCells(records)
+        self.assertEqual(excel.excel_build_trace_items_for_result(copied, name, index), actual)
+        self.assertEqual(records.scans, 1)
+        self.assertEqual(excel.excel_build_trace_items_for_result(copied, name, index), actual)
+        self.assertEqual(records.scans, 2)
+
+    def test_aligned_json_limits_scoring_and_preserves_literal_index_keys(self):
+        self.enterContext(offline_network())
+        load_test_app()
+        from backend.embedded import excel_backend as excel
+
+        book = Workbook()
+        book.active.append(["Invoice", "Amount"])
+        for _ in range(80):
+            book.active.append(["__cells__", 0])
+        raw = acceptance.office_bytes(book)
+        copied = json.loads(json.dumps(excel.excel_extract_excel_rows(BytesIO(raw))))
+        name = "重复行.xlsx"
+        index = excel.excel__build_xlsx_trace_source(BytesIO(raw), name)["cell_index"]
+        with patch.object(excel, "excel_TRACE_ITEM_LIMIT", 3), patch.object(
+                excel._ExcelTraceIndex, "_values", side_effect=AssertionError("unneeded value index")):
+            items = excel.excel_build_trace_items_for_result(copied, name, index)
+        self.assertEqual([item["source_selector"] for item in items], ["Sheet!A2", "Sheet!B2", "Sheet!A3"])
+        self.assertNotIn("__cells__", index)
+        self.assertEqual(index["__cells__"][2]["value"], "__cells__")
 
     def test_native_preview_defers_cell_scoring_and_preserves_coordinates(self):
         self.enterContext(offline_network())

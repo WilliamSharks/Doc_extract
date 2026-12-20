@@ -454,20 +454,27 @@ def ensure_parse_active():
 
 
 async def _watch_parse(worker, args, options, late_cleanup, source_sheet=''):
-    from backend.database import SessionLocal, start_queued_task, task_processing, update_task
+    from backend.database import (SessionLocal, start_queued_task, task_processing, update_task,
+                                  worker_storage_failure)
     from backend.database_maintenance import worker_guard
+    from backend.storage_errors import storage_error
     task_id = args[0]
 
     def fail(status, message):
-        with SessionLocal() as db:
-            payload = json.dumps({'code': status, 'error': message})
-            update_task(db, task_id, status, payload, unless_cancelled=True)
+        try:
+            with SessionLocal() as db:
+                payload = json.dumps({'code': status, 'error': message})
+                update_task(db, task_id, status, payload, unless_cancelled=True)
+        except Exception as exc:
+            if not worker_storage_failure(task_id, 'processing', exc):
+                raise
 
-    if not await _parse_queue.acquire(task_id):
-        return
-    launched = False
+    acquired = launched = False
     try:
         # Claim atomically against cancellation. Start the deadline only now.
+        acquired = await _parse_queue.acquire(task_id)
+        if not acquired:
+            return
         if not await run_in_threadpool(start_queued_task, task_id):
             return
         run = _ParseRun(task_id)
@@ -480,8 +487,9 @@ async def _watch_parse(worker, args, options, late_cleanup, source_sheet=''):
                 with worker_guard(), layout.capture(source_sheet):
                     if not run.stopped() and task_processing(task_id):
                         worker(*args, **options)
-            except Exception:
-                fail('error', 'The parser stopped unexpectedly. Retry extraction.')
+            except Exception as exc:
+                if not worker_storage_failure(task_id, 'processing', exc):
+                    fail('error', 'The parser stopped unexpectedly. Retry extraction.')
             finally:
                 try:
                     if run.stopped() and late_cleanup:
@@ -500,8 +508,14 @@ async def _watch_parse(worker, args, options, late_cleanup, source_sheet=''):
         except RuntimeError:
             await run_in_threadpool(fail, 'error', 'Could not start the parser. Retry later.')
             return
+    except Exception as exc:
+        # An exception escaping BackgroundTasks would strand all subsequent
+        # files in this batch. Only absorb classified local storage failures.
+        if not await run_in_threadpool(worker_storage_failure, task_id, 'queued', exc):
+            raise
+        return
     finally:
-        if not launched:
+        if acquired and not launched:
             _parse_queue.release()
 
     while not run.stopped():
@@ -511,7 +525,13 @@ async def _watch_parse(worker, args, options, late_cleanup, source_sheet=''):
                 return
             break
         except asyncio.TimeoutError:
-            if not await run_in_threadpool(task_processing, task_id):
+            try:
+                active = await run_in_threadpool(task_processing, task_id)
+            except Exception as exc:
+                if storage_error(exc):
+                    continue  # The worker may still finish before its deadline.
+                raise
+            if not active:
                 run.stop.set()
                 return
     run.stop.set()

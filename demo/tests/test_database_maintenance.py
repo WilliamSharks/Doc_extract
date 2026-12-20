@@ -1,5 +1,6 @@
 """Only isolated databases under the test workspace are compacted."""
 import asyncio
+import errno
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,8 @@ from sqlalchemy import create_engine, delete, event, select
 from sqlalchemy.orm import sessionmaker
 
 from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app, offline_network
-from backend import batch_history, database, database_maintenance as maintenance, file_storage, storage_cleanup
+from backend import (batch_history, database, database_maintenance as maintenance, file_storage,
+                     storage_cleanup, storage_errors)
 from backend.database import ParseTask, ParseTaskOwner, StorageCleanupAudit
 
 
@@ -274,6 +276,41 @@ class DatabaseMaintenanceTests(unittest.TestCase):
             compact.assert_not_called()
         self.assertEqual(response.status_code, 503)
         self.assertNotIn('private-test', response.text)
+
+    def test_read_only_gate_and_failed_vacuum_preserve_rows_and_release_locks(self):
+        with self.factory() as db:
+            db.add(ParseTask(task_id='saved', file_name='item', status='parsed', result_json='{"saved":true}'))
+            db.commit()
+        with self.engine.connect() as conn:
+            conn.exec_driver_sql('PRAGMA query_only=ON')
+        try:
+            with patch.object(maintenance, '_compact') as compact:
+                response = self.client.post('/storage/vacuum')
+                self.assertEqual((response.status_code, response.json()['detail']), (503, storage_errors.READ_ONLY))
+                compact.assert_not_called()
+        finally:
+            with self.engine.connect() as conn:
+                conn.exec_driver_sql('PRAGMA query_only=OFF')
+        for exc, status, detail in ((OSError(errno.ENOSPC, str(self.path)), 507, storage_errors.FULL),
+                                    (PermissionError(str(self.path)), 503, storage_errors.READ_ONLY)):
+            with self.subTest(exc=exc), patch.object(maintenance, '_compact', side_effect=exc):
+                response = self.client.post('/storage/vacuum')
+                self.assertEqual((response.status_code, response.json()['detail']), (status, detail))
+                self.assertNotIn('private-test', response.text)
+                self.assertEqual(self.preview()['recent_cleanups'][0]['failed'], 1)
+            with self.factory() as db, maintenance._gate(self.path, exclusive=True):
+                self.assertEqual(db.get(ParseTask, 'saved').result_json, '{"saved":true}')
+                self.assertEqual(db.connection().exec_driver_sql('PRAGMA integrity_check').scalar_one(), 'ok')
+                self.assertEqual(db.connection().exec_driver_sql('PRAGMA busy_timeout').scalar_one(), 5000)
+        self.client.post('/storage/vacuum').raise_for_status()
+
+    def test_audit_out_of_space_blocks_compaction_even_when_error_audit_also_fails(self):
+        with patch.object(maintenance, '_audit', side_effect=OSError(errno.ENOSPC, str(self.path))), \
+                patch.object(maintenance, '_compact') as compact:
+            response = self.client.post('/storage/vacuum')
+            self.assertEqual((response.status_code, response.json()['detail']), (507, storage_errors.FULL))
+            compact.assert_not_called()
+        self.client.post('/storage/vacuum').raise_for_status()
 
     def test_busy_writer_is_bounded_and_unsupported_database_skips_vacuum(self):
         with self.engine.connect() as writer:

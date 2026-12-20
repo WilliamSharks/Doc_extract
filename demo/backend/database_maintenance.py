@@ -7,10 +7,11 @@ import stat
 
 from fastapi import HTTPException
 from sqlalchemy import event, insert, or_, select, update
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from backend.database import ParseTask, ParseTaskOwner, StorageCleanupAudit
+from backend.database import ParseTask, ParseTaskOwner, StorageCleanupAudit, durable_journal
+from backend.storage_errors import BUSY, READ_ONLY, storage_error
 
 
 _ACTIVE = 'Stop or finish all parsing tasks before compacting the database.'
@@ -89,8 +90,8 @@ def reserve_registration(db):
             db.info[_REGISTRATION] = _gate(path, exclusive=False)
     except BlockingIOError:
         raise HTTPException(409, _BUSY) from None
-    except OSError:
-        raise HTTPException(503, _BUSY) from None
+    except OSError as exc:
+        raise (storage_error(exc) or HTTPException(503, _BUSY)) from None
 
 
 @event.listens_for(Session, 'after_transaction_end')
@@ -144,7 +145,7 @@ def health(db):
         if not path:
             return result
         result.update(supported=True, **_size(connection))
-        if not _writable(connection, path):
+        if not _writable(connection, path) or not durable_journal(connection):
             result['reason'] = 'unavailable'
         elif _active(connection):
             result['reason'] = 'active'
@@ -185,11 +186,16 @@ def _compact(connection):
 
 def _run(connection):
     audit_id = None
+    audit_allowed = True
     try:
         path = _path(connection)
         if not path:
             raise HTTPException(409, _UNSUPPORTED)
         if not _writable(connection, path):
+            audit_allowed = False
+            raise HTTPException(503, READ_ONLY)
+        if not durable_journal(connection):
+            audit_allowed = False
             raise HTTPException(503, _FAILED)
         if _active(connection):
             raise HTTPException(409, _ACTIVE)
@@ -220,19 +226,17 @@ def _run(connection):
             return dict(before_bytes=before, after_bytes=after, reclaimed_bytes=saved)
     except (HTTPException, OSError, SQLAlchemyError, sqlite3.Error) as exc:
         connection.rollback()
-        original = exc.orig if isinstance(exc, OperationalError) else exc
-        code = getattr(original, 'sqlite_errorcode', 0) & 0xff
         if isinstance(exc, HTTPException):
             error = exc
-        elif isinstance(exc, BlockingIOError) or code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-            error = HTTPException(409, _BUSY)
         else:
-            error = HTTPException(503, _FAILED)
-        if audit_id is None or error.status_code == 409:
+            error = storage_error(exc) or HTTPException(503, _FAILED)
+            if isinstance(exc, BlockingIOError) or error.detail == BUSY:
+                error = HTTPException(409, _BUSY)
+        if audit_allowed and (audit_id is None or error.status_code == 409):
             try:
                 blocked = int(error.status_code == 409)
                 _audit(connection, audit_id, skipped=blocked, failed=1 - blocked)
-            except SQLAlchemyError:
+            except (OSError, sqlite3.Error, SQLAlchemyError):
                 # A locked or read-only database may not accept even an audit.
                 connection.rollback()
         raise error from None
@@ -250,5 +254,5 @@ def vacuum(db):
                 return _run(connection)
             finally:
                 connection.exec_driver_sql(f'PRAGMA busy_timeout={int(timeout)}')
-    except SQLAlchemyError:
-        raise HTTPException(503, _FAILED) from None
+    except (OSError, sqlite3.Error, SQLAlchemyError) as exc:
+        raise (storage_error(exc) or HTTPException(503, _FAILED)) from None

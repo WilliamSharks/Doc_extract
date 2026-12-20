@@ -119,6 +119,26 @@ class QualityIndexTests(unittest.TestCase):
             self.assertEqual(issues(tax, dict(schedule, grace_days=1)), ['Total'])
             self.assertEqual(scan.call_count, 6)
 
+    def test_holiday_order_shares_a_cached_check_but_allocation_and_calendar_changes_rebuild(self):
+        self.put(dict(rows=[dict(CCY='CNY', ID='A', Total=100, Paid=0, Planned=60, Due='2026-07-03'),
+                            dict(CCY='CNY', ID='A', Paid=80, Planned=40, Due='2026-07-07')]))
+        plan = dict(type='installments', contract='ID', payment='Paid', column='Total',
+                    due='Due', planned='Planned', as_of='2026-07-07', grace_days=2, grace_mode='business')
+        holidays = ['2026-07-06', '2026-07-05']
+
+        def warnings(**changes):
+            data = self.check(rules=[{**plan, **changes}], rules_key='fixed', code='business')
+            return [row['row'] for row in data['rows']]
+
+        with patch.object(result_pages, 'iter_rows', wraps=result_pages.iter_rows) as scan:
+            self.assertEqual(warnings(holidays=holidays), [1])
+            self.assertEqual(warnings(holidays=holidays[::-1], allocation='direct'), [1])
+            self.assertEqual(scan.call_count, 2)
+            self.assertEqual(warnings(), [0, 1])
+            self.assertEqual(warnings(allocation='fifo'), [])
+            self.assertEqual(warnings(allocation='fifo', grace_mode='calendar', grace_days=0), [1])
+            self.assertEqual(scan.call_count, 8)
+
     def test_rule_definitions_drafts_and_decisions_never_share_different_candidates(self):
         self.put(dict(rows=[{'A': 3}, {'A': 6}]))
 

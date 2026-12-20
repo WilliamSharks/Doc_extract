@@ -201,15 +201,18 @@ def _check(db, item, offset, limit, rules, code, pending_only, builder=None):
     else:
         schema, required = _schema(names)
 
-        def projected():
+        def projected(*, payment_pass=False):
             with closing(result_pages.iter_rows(db, task_id)) as source:
                 for i, data in enumerate(source):
-                    yield overlay(i, data)
+                    # The payment pass reads only bound fields and currency,
+                    # and already understands wrapped values. Avoid copying
+                    # every wide row twice for a cross-page FIFO calculation.
+                    yield data if payment_pass and i not in changes else overlay(i, data)
 
         # The final payment may be on any page. Use the same read snapshot and
         # edit overlay for both passes without retaining the full table.
         if rules.installments:
-            with closing(projected()) as payments:
+            with closing(projected(payment_pass=True)) as payments:
                 optional = rules.prepare_installments(payments, columns)
             # A schedule may leave actuals blank. Explicit required markers still apply.
             required = [(pos, name) for pos, name in required if name not in optional or

@@ -21,8 +21,9 @@ _EXTRA = {
 }
 for _kind in ('tax', 'discount'):
     _EXTRA[_kind].update(('rounding', 'precision'))
-_EXTRA['installments'].update(finance.SCHEDULE_FIELDS, ['as_of', 'grace_days'])
+_EXTRA['installments'].update(finance.SCHEDULE_FIELDS, ['as_of', 'grace_days', 'grace_mode', 'holidays', 'allocation'])
 _MAX_INSTALLMENT_GROUPS = 100_000
+_MAX_FIFO_PLANS = 100_000
 _FORMATS = ('YYYY-MM-DD', 'YYYY/MM/DD', 'YYYY.MM.DD', 'YYYYMMDD', 'YYYY年MM月DD日',
             'DD/MM/YYYY', 'MM/DD/YYYY')
 _SPACE = ' \t\n\r\f\v\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'
@@ -213,6 +214,40 @@ def _precision(mapping):
     return dict(sorted(normalized.items()))
 
 
+def _installment_options(item, rule, fields):
+    for key in finance.SCHEDULE_FIELDS:
+        if key in item:
+            rule[key] = _name(item[key])
+            fields.append(rule[key])
+    if 'as_of' in item:
+        value = item['as_of']
+        if not isinstance(value, str) or not _valid_date(value, 'YYYY-MM-DD'):
+            _invalid()
+        rule['as_of'] = value
+    if grace := _integer(item.get('grace_days', 0), 365):
+        rule['grace_days'] = grace
+    mode = item.get('grace_mode', 'calendar')
+    if mode not in ('calendar', 'business'):
+        _invalid()
+    if mode == 'business':
+        rule['grace_mode'] = mode
+    holidays = item.get('holidays', [])
+    if (not isinstance(holidays, list) or len(holidays) > 366 or (holidays and mode != 'business')
+            or any(not isinstance(day, str) or not _valid_date(day, 'YYYY-MM-DD') for day in holidays)
+            or len(set(holidays)) != len(holidays)):
+        _invalid()
+    if holidays:
+        rule['holidays'] = sorted(holidays)
+    allocation = item.get('allocation', 'direct')
+    if allocation not in ('direct', 'fifo'):
+        _invalid()
+    if allocation == 'fifo':
+        # Never choose an amount or a due date by guesswork when reallocating.
+        if 'planned' not in rule or 'due' not in rule:
+            _invalid()
+        rule['allocation'] = allocation
+
+
 def _validate(item):
     kind = item.get('type') if isinstance(item, dict) else None
     if not isinstance(kind, str) or kind not in _EXTRA or item.keys() - {'type', 'column'} - _EXTRA[kind]:
@@ -250,17 +285,7 @@ def _validate(item):
             if 'precision' in item and (precision := _precision(item['precision'])):
                 rule['precision'] = precision
             if kind == 'installments':
-                for key in finance.SCHEDULE_FIELDS:
-                    if key in item:
-                        rule[key] = _name(item[key])
-                        fields.append(rule[key])
-                if 'as_of' in item:
-                    value = item['as_of']
-                    if not isinstance(value, str) or not _valid_date(value, 'YYYY-MM-DD'):
-                        _invalid()
-                    rule['as_of'] = value
-                if grace := _integer(item.get('grace_days', 0), 365):
-                    rule['grace_days'] = grace
+                _installment_options(item, rule, fields)
             if len(set(fields)) != len(fields):
                 _invalid()
         elif kind == 'sum':
@@ -373,7 +398,7 @@ def _amount(raw: str) -> Decimal | None:
     return number.value if number else None
 
 
-def _payment_entry(data, rule, fields, day, unit, raw, declared):
+def _payment_entry(data, rule, fields, day, cutoff, unit, raw, declared):
     if fields is None:
         return None, '', None, 'schedule'
     planned = _text(data.get(fields.get('planned')))
@@ -390,13 +415,14 @@ def _payment_entry(data, rule, fields, day, unit, raw, declared):
     if not currency:
         return None, '', None, 'currency'
     values = {name: number.value for name, number in amounts}
-    entry = finance.classify_payment(
-        values.get(rule['payment']), values.get(fields.get('planned')),
-        _text(data.get(fields.get('status'))), _text(data.get(fields.get('due'))), day, rule['tolerance'],
-        rule.get('grace_days', 0))
-    if entry is None:
-        return None, '', None, 'schedule'
-    return entry, currency, values.get(rule['column']), None
+    actual, target = values.get(rule['payment']), values.get(fields.get('planned'))
+    status, due = _text(data.get(fields.get('status'))), _text(data.get(fields.get('due')))
+    if rule.get('allocation') == 'fifo':
+        entry, reason = finance.fifo_payment(actual, target, status, due, day)
+    else:
+        entry = finance.classify_payment(actual, target, status, due, day, rule['tolerance'], cutoff=cutoff)
+        reason = 'schedule' if entry is None else None
+    return entry, currency, values.get(rule['column']), reason
 
 
 @dataclass
@@ -491,6 +517,7 @@ class RuleSet:
             return set()
         bindings = {i: finance.schedule_fields(rule, columns) for i, rule in active.items()}
         dates = {i: date.fromisoformat(rule['as_of']) if 'as_of' in rule else self.today for i, rule in active.items()}
+        cutoffs = {i: finance.warning_cutoff(dates[i], rule) for i, rule in active.items()}
         optional = {rule['column'] for rule in active.values()}
         for i, fields in bindings.items():
             if fields:
@@ -498,6 +525,7 @@ class RuleSet:
                 optional.add(active[i]['payment'])
         names = finance.currency_columns(columns)
         groups, incomplete = {}, set()
+        plan_count = 0
         # Store a small integer per finding instead of the names, text or amounts.
         issues = self._installment_issues
         with localcontext() as context:
@@ -513,12 +541,18 @@ class RuleSet:
                         continue
                     valid_id = contract and len(contract) <= 128 and len(contract.encode('utf-16-le')) <= 256
                     entry, currency, total, reason = _payment_entry(
-                        data, rule, fields, dates[index], unit, raw, declared) if valid_id else (
+                        data, rule, fields, dates[index], cutoffs[index], unit, raw, declared) if valid_id else (
                             None, '', None, 'payment')
                     if entry is not None:
                         key = index, contract, currency
                         if key not in groups:
-                            groups[key] = finance.Installments()
+                            plans = [] if rule.get('allocation') == 'fifo' else None
+                            groups[key] = finance.Installments(plans=plans)
+                        if entry.plan:
+                            plan_count += 1
+                            if plan_count > _MAX_FIFO_PLANS:
+                                raise HTTPException(413, 'Too many planned installments for payment allocation. '
+                                                         'Split the file or use fewer rules.')
                         groups[key].add(row, entry, total)
                         if entry.overdue:
                             reason = 'grace' if rule.get('grace_days') and _text(data.get(fields.get('due'))) else 'overdue'
@@ -526,15 +560,24 @@ class RuleSet:
                         issues[row, index] = finance.REASONS['installments'].index(reason)
                     # Never report a shortfall from a knowingly incomplete ledger.
                     # The invalid payment itself already carries the actionable issue.
-                    if entry is None and valid_id and unit:
-                        incomplete.add((index, contract, unit))
+                    if entry is None and valid_id:
+                        # FIFO can infer a shared currency from individually
+                        # labelled amounts even without a currency column.
+                        scope = (currency or unit) if rule.get('allocation') == 'fifo' else unit
+                        if scope:
+                            incomplete.add((index, contract, scope))
                     if len(groups) + len(issues) > _MAX_INSTALLMENT_GROUPS:
                         raise HTTPException(413, 'Too many installment groups or invalid entries. Split the file or use fewer rules.')
             for key, group in groups.items():
                 if key in incomplete:
                     continue
                 index = key[0]
-                reason = group.issue(active[index]['tolerance'], bool(bindings[index]))
+                rule = active[index]
+                if group.plans:
+                    overdue = 'grace' if rule.get('grace_days') else 'overdue'
+                    for row, reason in group.allocate(cutoffs[index], rule['tolerance'], overdue):
+                        issues[row, index] = finance.REASONS['installments'].index(reason)
+                reason = group.issue(rule['tolerance'], bool(bindings[index]))
                 if reason:
                     issues.setdefault((group.last, index), finance.REASONS['installments'].index(reason))
         return optional

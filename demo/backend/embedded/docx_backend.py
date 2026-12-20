@@ -40,7 +40,6 @@ from backend.model_endpoint import MODEL_MAX_RETRIES, model_http_client, ModelRe
 from fastapi.responses import FileResponse as docx_FileResponse, Response as docx_Response
 from sqlalchemy.orm import Session as docx_Session
 from typing import List as docx_List, Dict as docx_Dict, Any as docx_Any, Tuple as docx_Tuple, Union as docx_Union
-import openpyxl as docx_openpyxl
 import os as docx_os
 import docx as docx_docx
 import uuid as docx_uuid
@@ -1063,14 +1062,8 @@ def docx_apply_table_format_instructions_to_workbook(wb, user_requirement: str='
     return {'applied': True, 'applied_cells': applied_cells, 'auto_fit': bool(config.get('auto_fit')), 'auto_fit_result': auto_fit_result, 'rules': config.get('rules', [])}
 
 def docx_save_dataframe_to_excel_with_format(df: docx_pd.DataFrame, output_path: str, user_requirement: str='', format_config: docx_Dict[str, docx_Any]=None) -> docx_Dict[str, docx_Any]:
-    df.to_excel(output_path, index=False)
-    wb = docx_openpyxl.load_workbook(output_path)
-    try:
-        result = docx_apply_table_format_instructions_to_workbook(wb, user_requirement=user_requirement, format_config=format_config, header_row_index=1)
-        wb.save(output_path)
-        return result
-    finally:
-        wb.close()
+    return _excel_shared.excel_save_dataframe_to_excel_with_format(
+        df, output_path, user_requirement=user_requirement, format_config=format_config)
 
 docx_parse_llm_json = excel_parse_llm_json  # shared identical helper
 
@@ -1831,7 +1824,9 @@ def docx_autofill_excel_flex(template_path: str, output_path: str, payload: dict
                     diagnostics['target_sheet_name'] = best_fill_sheet
         format_result = docx_apply_table_format_instructions_to_workbook(wb, user_requirement=str(payload.get('user_requirement', '') or ''), format_config=payload.get('format_instructions') if isinstance(payload, dict) else None, header_row_index=diagnostics.get('template_header_row_index'), sheet_name=diagnostics.get('target_sheet_name', ''))
         diagnostics['formatting'] = format_result
-        wb.save(output_path)
+        from backend.result_exports import atomic_output
+        with atomic_output(output_path) as stream:
+            wb.save(stream)
         return diagnostics
     finally:
         wb.close()

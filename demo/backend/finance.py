@@ -87,6 +87,8 @@ MESSAGES = {
                    'Tax differs by up to 0.0001 currency units. Check four-decimal rounding.'),
     'grace': ('付款宽限期已满，本期仍有欠付金额。请核对实付额及付款状态。',
                'The grace period has ended with an unpaid balance. Check the payment and status.'),
+    'allocation': ('无法按到期顺序分摊。请核对各期计划额、到期日和非负实付额。',
+                   'Cannot allocate payments in due-date order. Check each planned amount, due date and nonnegative payment.'),
     'rounding0': ('税额相差不超过 1 个货币单位，请核对整数舍入方式。',
                    'Tax differs by up to one currency unit. Check whole-unit rounding.'),
     'rounding3': ('税额相差不超过 0.001 个货币单位，请核对三位小数的舍入方式。',
@@ -126,7 +128,8 @@ REASONS = {
     'tax': ('invalid', 'currency', 'rounding', 'tax', 'rounding0', 'rounding3', 'rounding1', 'rounding4'),
     'discount': ('values', 'currency', 'excess', 'discount'),
     'refund': ('values', 'currency', 'excess', 'refund'),
-    'installments': ('payment', 'currency', 'total', 'installments', 'overdue', 'schedule', 'coverage', 'overpaid', 'grace'),
+    'installments': ('payment', 'currency', 'total', 'installments', 'overdue', 'schedule', 'coverage', 'overpaid',
+                     'grace', 'allocation'),
 }
 ROUNDING = {'HALF_UP': ROUND_HALF_UP, 'HALF_EVEN': ROUND_HALF_EVEN}
 _PLACES = {'JPY': 0, 'KRW': 0, 'KWD': 3, 'BHD': 3}
@@ -209,6 +212,7 @@ SCHEDULE_FIELDS = {
 }
 _STATES = {
     'paid': set('已付 已支付 已付款 已结清 已完成 结清 paid settled completed fullypaid '
+                 '提前付款 提前支付 提前付清 预付款 已预付 预付 prepaid paidinadvance earlypayment advancepayment '
                  '已付清 付清 已全额支付 已全额付款 已结算 已收款 已到账 已支付全款 已清偿 '
                  '已结款 paidinfull paidoff fullysettled settledinfull paymentreceived paymentcomplete paymentcompleted cleared'.split()),
     'due': set('到期 已到期 逾期 已逾期 已到期未付 到期未付 逾期未付 欠付 到期欠付 overdue due pastdue '
@@ -263,6 +267,25 @@ def calendar_day(text):
         return None
 
 
+def warning_cutoff(as_of, rule):
+    """Latest due ordinal whose grace has ended, calculated once per rule.
+
+    Count the days *after* a due date through the check date. Walking back
+    over at most 365 workdays and 366 closures avoids scanning one calendar
+    per row. Ordinals below 1 mean no representable date is overdue yet.
+    """
+    remaining = rule.get('grace_days', 0)
+    day = as_of.toordinal()
+    if not remaining or rule.get('grace_mode') != 'business':
+        return day - remaining
+    closed = {date.fromisoformat(value).toordinal() for value in rule.get('holidays', ())}
+    while remaining and day > 0:
+        if (day - 1) % 7 < 5 and day not in closed:  # ordinal 1 was a Monday
+            remaining -= 1
+        day -= 1
+    return day
+
+
 @dataclass(frozen=True, slots=True)
 class Payment:
     paid: Decimal
@@ -270,15 +293,41 @@ class Payment:
     future: Decimal = Decimal(0)
     unknown_balance: bool = False
     overdue: bool = False
+    plan: tuple[int, Decimal, bool] | None = None
 
 
-def classify_payment(actual, planned, status, due, as_of, tolerance, grace_days=0):
-    """Separate actuals from outstanding amounts without guessing a missing plan."""
+def _schedule(status, due, as_of):
     state = _STATUS.get(label(status)) if status else ''
     day = calendar_day(due) if due else None
     if state is None or (due and not day):
-        return None
+        return None, None
     if (state == 'due' and day and day > as_of) or (state == 'future' and day and day <= as_of):
+        return None, None
+    return state, day
+
+
+def fifo_payment(actual, planned, status, due, as_of):
+    """Actuals are amounts already received. A status never creates a payment."""
+    state, day = _schedule(status, due, as_of)
+    if state is None:
+        return None, 'schedule'
+    paid = actual or Decimal(0)
+    if paid < 0 or (planned is not None and planned < 0):
+        return None, 'allocation'
+    if not planned:
+        # A separate receipt does not add another installment to the plan.
+        if not paid or day or state not in ('', 'paid', 'partial'):
+            return None, 'allocation'
+        return Payment(paid), None
+    if not day:
+        return None, 'allocation'
+    return Payment(paid, plan=(day.toordinal(), planned, state == 'paid')), None
+
+
+def classify_payment(actual, planned, status, due, as_of, tolerance, grace_days=0, *, cutoff=None):
+    """Separate actuals from outstanding amounts without guessing a missing plan."""
+    state, day = _schedule(status, due, as_of)
+    if state is None:
         return None
     if state == 'partial' and (planned is None or actual is None or not day or not 0 < actual < planned):
         return None
@@ -306,8 +355,9 @@ def classify_payment(actual, planned, status, due, as_of, tolerance, grace_days=
         return None
     if due_now:
         # Grace delays the warning only. Keep the full balance in the contract.
-        # Subtract calendar days to avoid overflow near the year 9999.
-        warn = day is None or (as_of - day).days >= grace_days
+        if cutoff is None:
+            cutoff = as_of.toordinal() - grace_days
+        warn = day is None or day.toordinal() <= cutoff
         return Payment(paid, due=outstanding, unknown_balance=unknown,
                        overdue=warn and (unknown or outstanding > tolerance))
     return Payment(paid, future=outstanding, unknown_balance=unknown)
@@ -323,6 +373,7 @@ class Installments:
     unknown_balance: bool = False
     declared: Decimal | None = None
     inconsistent: bool = False
+    plans: list[tuple[int, int, Decimal, bool]] | None = None
 
     def add(self, index, payment, total):
         self.last = index
@@ -330,17 +381,42 @@ class Installments:
         self.due += payment.due
         self.future += payment.future
         self.unknown_balance |= payment.unknown_balance
+        if payment.plan:
+            due, amount, settled = payment.plan
+            self.plans.append((due, index, amount, settled))
         if total is not None:
             if self.declared is not None and self.declared != total:
                 self.inconsistent = True
             self.declared = total
 
+    def allocate(self, cutoff, tolerance, overdue_reason):
+        """Apply each payment once, in due-date then source-row order."""
+        available = self.paid
+        self.plans.sort()
+        for day, row, amount, settled in self.plans:
+            if available >= amount:
+                available -= amount
+                continue
+            balance = amount - available
+            available = Decimal(0)
+            if balance > tolerance:
+                if settled:
+                    yield row, 'schedule'
+                elif day <= cutoff:
+                    yield row, overdue_reason
+
     def issue(self, tolerance, scheduled):
+        if self.plans == []:
+            return 'allocation'
         if self.inconsistent or self.declared is None:
             return 'total'
         if scheduled and self.paid - self.declared > tolerance:
             return 'overpaid'
-        gap = self.declared - self.paid - self.due - self.future
+        if self.plans is not None:
+            # An excess payment must not conceal a missing plan row.
+            gap = self.declared - sum(amount for _, _, amount, _ in self.plans)
+        else:
+            gap = self.declared - self.paid - self.due - self.future
         if abs(gap) > tolerance and not (gap > 0 and self.unknown_balance):
             if scheduled:
                 return 'coverage'

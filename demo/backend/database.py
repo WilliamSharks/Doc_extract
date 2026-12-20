@@ -10,14 +10,17 @@ import secrets
 import sqlite3
 import threading
 import time
+import weakref
 
 from sqlalchemy import (BigInteger, Column, DateTime, Index, Integer, LargeBinary, String, Text, create_engine, delete,
                         event, func, insert, inspect, select, update)
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.pool import QueuePool
+
+from backend.storage_errors import console_message, storage_error
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATABASE_PATH = PROJECT_ROOT / "A23_data.db"
@@ -213,12 +216,23 @@ _METRIC_INDEXES = (
 )
 
 
+def durable_journal(conn):
+    """A file-backed upgrade or VACUUM must survive process termination."""
+    return conn.exec_driver_sql('PRAGMA main.journal_mode').scalar_one() in ('wal', 'delete', 'truncate', 'persist')
+
+
 def initialize_schema(bind):
     # create_all skips columns and indexes of existing tables. Serialize the
     # additive SQLite upgrade so two local processes can start together.
     with bind.begin() as conn:
         if conn.dialect.name == 'sqlite':
             conn.exec_driver_sql('BEGIN IMMEDIATE')
+            # An explicit transaction covers every CREATE, ALTER and index.
+            # In-memory SQLite is deliberately ephemeral (e.g. isolated tests).
+            if not durable_journal(conn) and any(row[2] for row in conn.exec_driver_sql('PRAGMA database_list')
+                                                  if row[1] == 'main'):
+                raise RuntimeError('Database upgrade requires a persistent SQLite journal. '
+                                   '数据库升级需要启用持久化 SQLite 日志。')
         Base.metadata.create_all(conn)
         if 'retry_of' not in {c['name'] for c in inspect(conn).get_columns('task_model_usage')}:
             conn.exec_driver_sql('ALTER TABLE task_model_usage ADD COLUMN retry_of VARCHAR(64)')
@@ -231,7 +245,14 @@ def initialize_schema(bind):
             index.create(conn, checkfirst=True)
 
 
-initialize_schema(engine)
+try:
+    initialize_schema(engine)
+except (SQLAlchemyError, OSError, sqlite3.Error) as exc:
+    # The browser cannot translate a startup failure before the app exists.
+    engine.dispose()
+    if message := console_message(exc):
+        raise RuntimeError(message) from None
+    raise
 
 
 # A single companion file carries nonblocking byte-range locks, not task data.
@@ -389,9 +410,11 @@ def write_with_retry(db, write, *, registering=False):
             result = write()
             db.commit()
             return result
-        except OperationalError as exc:
+        except BaseException as exc:
+            # Release any registration gate even for a filesystem error or
+            # interruption between two writes. Only SQLite locks are replayable.
             db.rollback()
-            if not isinstance(exc.orig, sqlite3.OperationalError):
+            if not isinstance(exc, OperationalError) or not isinstance(exc.orig, sqlite3.OperationalError):
                 raise
             code = getattr(exc.orig, "sqlite_errorcode", 0) & 0xff
             locked = code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or "database is locked" in str(exc.orig).lower()
@@ -548,9 +571,79 @@ def save_batch_result(db, batch_id, task_ids_json, result_json):
         write_with_retry(db, lambda: db.merge(BatchResult(batch_id=batch_id, **values)))
 
 
+# If the disk cannot even record a terminal error, remember only the safe
+# message and ownership. Never retain input data, exceptions or parser calls.
+_failed_workers = {}
+_failed_lock = threading.Lock()
+_flush_lock = threading.Lock()
+_retry_after = 0.0
+
+
+def worker_storage_failure(task_id, expected, exc):
+    failure = storage_error(exc)
+    if not failure:
+        return False
+    try:
+        slot = _local_worker()
+    except OSError:
+        return True  # No reliable ownership evidence.
+    with SessionLocal() as db:
+        bind = db.get_bind()
+    if not slot or bind.dialect.name != 'sqlite':
+        return True
+    key = (weakref.ref(bind), slot, task_id, expected)
+    with _failed_lock:
+        if key not in _failed_workers and len(_failed_workers) >= 512:
+            # Older entries remain recoverable through normal crash detection.
+            _failed_workers.pop(next(iter(_failed_workers)))
+        _failed_workers[key] = json.dumps({'error': failure.detail})
+    _flush_worker_failures(bind)
+    return True
+
+
+def _save_worker_failures(bind, pending):
+    with bind.connect() as conn:
+        timeout = conn.exec_driver_sql('PRAGMA busy_timeout').scalar_one()
+        try:
+            # Do not stall status polls behind a busy writer or replay model calls.
+            conn.exec_driver_sql('PRAGMA busy_timeout=0')
+            conn.exec_driver_sql('BEGIN IMMEDIATE')
+            for (_, slot, task_id, expected), payload in pending.items():
+                owner = (ParseTaskOwner.task_id == task_id) & (ParseTaskOwner.worker_slot == slot)
+                claim = update(ParseTask).where(ParseTask.task_id == task_id, ParseTask.status == expected,
+                                                select(ParseTaskOwner.task_id).where(owner).exists())
+                if conn.execute(claim.values(status='error', result_json=payload)).rowcount:
+                    _record_transition(conn, task_id, 'error', payload)
+                    conn.execute(delete(ParseTaskOwner).where(owner))
+            conn.commit()
+        finally:
+            conn.rollback()
+            conn.exec_driver_sql(f'PRAGMA busy_timeout={int(timeout)}')
+
+
+def _flush_worker_failures(bind):
+    global _retry_after
+    if not _failed_workers or time.monotonic() < _retry_after or not _flush_lock.acquire(blocking=False):
+        return
+    try:
+        with _failed_lock:
+            pending = {key: msg for key, msg in _failed_workers.items() if key[0]() is bind}
+        if pending:
+            _save_worker_failures(bind, pending)
+            with _failed_lock:
+                for key in pending:
+                    _failed_workers.pop(key, None)
+    except (OSError, sqlite3.Error, SQLAlchemyError):
+        _retry_after = time.monotonic() + 2
+    finally:
+        _flush_lock.release()
+
+
 def get_db():
     db = SessionLocal()
     try:
+        if _failed_workers:
+            _flush_worker_failures(db.get_bind())
         yield db
     finally:
         db.close()

@@ -1,5 +1,6 @@
 """Stream only the selected table values, without task or document metadata."""
 import csv
+import errno
 from contextlib import ExitStack, contextmanager
 from io import StringIO
 import json
@@ -12,6 +13,8 @@ from urllib.parse import quote
 
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
+
+from backend.storage_errors import storage_error
 
 
 SAVE_ERROR = "Could not save the output file. Check disk space and try again."
@@ -53,22 +56,77 @@ def download_url(filename):
     return "/download/" + quote(filename, safe="")
 
 
+class _StagedWriter:
+    """Let Office ZIP writers finish closing their archives after a failed write.
+
+    Some writers only remove worksheet XML and close the ZIP on their normal
+    return path. Remember the first I/O failure and never publish this stage.
+    """
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.error = None
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+    def __iter__(self):
+        return iter(self.stream)
+
+    def write(self, data):
+        if self.error is None:
+            try:
+                if self.stream.write(data) != len(data):
+                    raise OSError(errno.EIO, 'Incomplete output write')
+            except OSError as exc:
+                self.error = exc
+        return len(data)
+
+    def seek(self, *args):
+        if self.error is None:
+            try:
+                return self.stream.seek(*args)
+            except OSError as exc:
+                self.error = exc
+        return 0
+
+    def tell(self):
+        return self.stream.tell() if self.error is None else 0
+
+    def flush(self):
+        if self.error is None:
+            try:
+                self.stream.flush()
+            except OSError as exc:
+                self.error = exc
+
+
 @contextmanager
-def atomic_output(path):
+def atomic_output(path, *, failure_message=SAVE_ERROR):
     """Close the private temporary file before publishing a complete Office document."""
     target = Path(path)
     temporary = None
     try:
         with NamedTemporaryFile(mode="w+b", dir=target.parent, prefix=".a23-write-", delete=False) as stream:
             temporary = Path(stream.name)
-            yield stream
+            writer = _StagedWriter(stream)
+            yield writer
+            writer.flush()
+            if writer.error is not None:
+                raise writer.error
+            os.fsync(stream.fileno())
         os.replace(temporary, target)
         temporary = None
-    except OSError:
-        raise HTTPException(500, SAVE_ERROR) from None
+    except OSError as exc:
+        raise (storage_error(exc) or HTTPException(500, failure_message)) from None
     finally:
         if temporary is not None:
-            temporary.unlink(missing_ok=True)
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                # Keep the original failure. The private .a23-write- prefix
+                # is excluded from downloads and eligible for later cleanup.
+                pass
 
 
 def _json(value):

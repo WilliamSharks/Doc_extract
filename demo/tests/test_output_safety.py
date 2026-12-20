@@ -1,9 +1,11 @@
 """Exercise file output boundaries using local documents and the isolated test DB."""
 import csv
+import errno
 from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -12,10 +14,12 @@ from uuid import uuid4
 from docx import Document
 from docx.document import Document as WordDocument
 from openpyxl import Workbook, load_workbook
+from sqlalchemy.exc import OperationalError
 
 from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app, offline_network
 from backend.database import ParseTask, SessionLocal, save_batch_result
 from backend.data_writer import save_json_to_excel
+from backend import file_storage, result_exports, storage_errors, word_template
 
 
 class OutputSafetyTests(unittest.TestCase):
@@ -289,6 +293,112 @@ class OutputSafetyTests(unittest.TestCase):
         response = self.client.get("/table/edit/source", params={"filename": path.name})
         self.assertEqual(response.status_code, 413)
         path.unlink()
+
+    def test_disk_full_mid_archive_cleans_excel_xml_and_never_publishes_partial_files(self):
+        from openpyxl.worksheet._writer import ALL_TEMP_FILES
+
+        key = self.task({"Name": "新记录", "Amount": 100})
+        factory = result_exports.NamedTemporaryFile
+        writes = []
+
+        def short_disk(*args, **kwargs):
+            handle = factory(*args, **kwargs)
+            write = handle.write
+
+            def limited(data):
+                if handle.tell() >= 256:
+                    writes.append(handle.tell())
+                    raise OSError(errno.ENOSPC, "private details", str(self.root))
+                return write(data)
+
+            handle.write = limited
+            return handle
+
+        for route in ("excel", "excel/batch", "word", "word/batch"):
+            with self.subTest(route=route):
+                url = "/export/" + route
+                params = {"task_ids" if route.endswith("/batch") else "task_id": key}
+                self.client.get(url, params=params).raise_for_status()
+                before = {p.name: p.read_bytes() for p in self.root.iterdir()}
+                prior = list(ALL_TEMP_FILES)
+                with patch.object(result_exports, "NamedTemporaryFile", short_disk):
+                    response = self.client.get(url, params=params)
+                self.assertEqual(response.status_code, 507, response.text)
+                self.assertEqual(response.json(), {"detail": storage_errors.FULL})
+                self.assertEqual({p.name: p.read_bytes() for p in self.root.iterdir()}, before)
+                self.assertEqual(ALL_TEMP_FILES, prior)
+        self.assertEqual(len(writes), 4)
+
+    def test_failed_batch_worksheet_footer_is_closed_and_discarded_without_retry(self):
+        from openpyxl.worksheet._writer import ALL_TEMP_FILES, WorksheetWriter
+
+        key = self.task({"Name": "sample"})
+        prior = list(ALL_TEMP_FILES)
+        with patch.object(WorksheetWriter, "write_tail", side_effect=OSError(errno.ENOSPC, "private")) as tail:
+            result = self.client.get("/export/excel/batch", params={"task_ids": key})
+        tail.assert_called_once()
+        self.assertEqual(result.status_code, 507, result.text)
+        self.assertEqual(result.json(), {"detail": storage_errors.FULL})
+        self.assertEqual(ALL_TEMP_FILES, prior)
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_sync_read_only_and_busy_failures_preserve_previous_outputs(self):
+        from fastapi import HTTPException
+
+        target = self.root / "合同.docx"
+        doc = Document()
+        doc.add_paragraph("original")
+        word_template.save_template(doc, target)
+        original = target.read_bytes()
+        doc.add_paragraph("new")
+        for method, code, status, message in (
+            ("fsync", errno.ENOSPC, 507, storage_errors.FULL),
+            ("replace", errno.EROFS, 503, storage_errors.READ_ONLY),
+            ("replace", errno.EBUSY, 423, storage_errors.BUSY),
+        ):
+            with self.subTest(method=method, code=code):
+                error = OSError(code, "private path", str(target))
+                with patch.object(os, method, side_effect=error), self.assertRaises(HTTPException) as raised:
+                    word_template.save_template(doc, target)
+                self.assertEqual((raised.exception.status_code, raised.exception.detail), (status, message))
+                self.assertEqual(list(self.root.iterdir()), [target])
+                self.assertEqual(target.read_bytes(), original)
+        word_template.save_template(doc, target)
+        self.assertEqual(Document(target).paragraphs[-1].text, "new")
+
+    def test_api_failed_upload_and_revision_commit_keep_original_results_and_hide_error_details(self):
+        from backend.llm_gateway import public_task_result, task_error_message
+
+        key = self.task({"Name": "original"})
+        payload = {"items": [{"task_id": key, "version": 0, "changes": [
+            {"row": 0, "field": "Name", "value": "edited"}]}]}
+        for code, status, message in ((errno.ENOSPC, 507, storage_errors.FULL),
+                                      (errno.EACCES, 503, storage_errors.READ_ONLY),
+                                      (errno.EBUSY, 423, storage_errors.BUSY)):
+            error = OSError(code, "private details", str(self.root))
+            with patch.object(file_storage, "copy_upload", side_effect=error):
+                result = self.client.post("/upload", files={"file": ("数据.txt", b"data")})
+            self.assertEqual(result.status_code, status, result.text)
+            self.assertEqual(result.json(), {"detail": message})
+            self.assertFalse(list(self.root.iterdir()))
+            public = task_error_message(error, "")
+            self.assertEqual(json.loads(public_task_result(json.dumps({"error": public}), error=True))["error"], message)
+        for failure, status, message in (
+            ("database or disk is full", 507, storage_errors.FULL),
+            ("attempt to write a readonly database", 503, storage_errors.READ_ONLY),
+            ("database is locked", 423, storage_errors.BUSY),
+        ):
+            error = OperationalError("sensitive SQL", {}, sqlite3.OperationalError(failure))
+            with patch.object(SessionLocal.class_, "commit", side_effect=error):
+                result = self.client.post("/results/revisions", json=payload)
+            self.assertEqual(result.status_code, status, result.text)
+            self.assertEqual(result.json(), {"detail": message})
+            with SessionLocal() as db:
+                saved = db.get(ParseTask, key)
+                self.assertEqual(saved.status, "parsed")
+                self.assertEqual(json.loads(saved.result_json)["rows"], [{"Name": "original"}])
+        self.client.post("/results/revisions", json=payload).raise_for_status()
+        self.assertEqual(self.client.get("/export/json", params={"task_id": key}).json()["rows"], [{"Name": "edited"}])
 
     def test_failed_export_does_not_truncate_or_leave_a_partial_file(self):
         key = self.task({"Name": "Example"})

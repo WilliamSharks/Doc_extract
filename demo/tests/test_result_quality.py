@@ -167,6 +167,60 @@ class ResultQualityTests(unittest.TestCase):
         tax = dict(type='tax', column='Tax', base='Base', rate='Rate', precision={'USD': 5})
         self.check(status=400, rules=[tax])
 
+    def test_business_days_and_fifo_golden_pages_and_partial_prepayment_overlay(self):
+        cases = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))
+        columns = ['ID', 'CCY', 'Paid', 'Total', 'Planned', 'Due', 'Status']
+        common = dict(type='installments', column='Total', contract='ID', payment='Paid',
+                      as_of='2026-07-07', grace_mode='business', grace_days=2, holidays=['2026-07-06'])
+        fifo = dict(common, allocation='fifo', planned='Planned', due='Due')
+        for key, rule in (('business_schedule', common), ('fifo_schedule', fifo)):
+            rows = [dict(zip(columns, entry[:7], strict=True)) for entry in cases[key]]
+            self.put(dict(mode='rows', columns=columns, rows=rows), task=key)
+            expected = [(i, cases['messages'][r[-1]]) for i, r in enumerate(cases[key]) if r[-1]]
+            for offset in range(0, len(expected), 3):
+                page = self.check(task=key, code='business', rules=[rule], limit=3, offset=offset)
+                self.assertEqual(page['total'], len(expected))
+                self.assertEqual([(r['row'], [x['zh'], x['en']]) for r in page['rows']
+                                  for x in r['issues'] if x['code'] == 'business'], expected[offset:offset+3])
+        query = dict(task='fifo_schedule', code='business', limit=100)
+        edited = self.check(**query, rules=[fifo], changes=[dict(row=4, field='Paid', value=120)])
+        self.assertEqual([r['row'] for r in edited['rows']], [i for i, _ in expected if i != 2])
+        self.assertEqual(self.check(**query, rules=[fifo])['total'], len(expected))
+        lower = self.check(**query, rules=[fifo], changes=[dict(row=4, field='Paid', value=50)])
+        third, = [r for r in lower['rows'] if r['row'] == 3]
+        self.assertEqual(third['issues'][0]['en'], cases['messages']['schedule'][1])
+        close = self.check(**query, rules=[dict(fifo, tolerance=0.0001)])
+        self.assertEqual([r['row'] for r in close['rows']], [i for i, _ in expected if i != 29])
+        self.check(status=400, **query, rules=[dict(fifo, holidays=['2026-02-29'])])
+        with patch('backend.quality_rules._MAX_FIFO_PLANS', 2):
+            error = self.check(status=413, **query, rules=[dict(fifo, grace_days=1)])
+            self.assertIn('Too many planned installments', error['detail'])
+        self.assertEqual(self.check(**query, rules=[dict(fifo, grace_days=1)])['total'], len(expected) + 1)
+        self.assertEqual(self.engine.pool.checkedout(), 0)
+
+    def test_fifo_separate_receipt_recomputes_an_earlier_page_without_inventing_missing_values(self):
+        columns = ['Contract No', 'Currency', 'Payment Amount', 'Contract Total', 'Amount Due', 'Due Date']
+        rule = dict(type='installments', column=columns[3], contract=columns[0], payment=columns[2],
+                    as_of='2026-07-07', planned=columns[4], due=columns[5], allocation='fifo')
+        rows = [{'Contract No': 'A', 'Currency': {'value': 'USD'}, 'Contract Total': 100,
+                 'Amount Due': {'value': 60}, 'Due Date': {'value': '2026-06-30'}},
+                {'Contract No': 'A', 'Currency': 'USD', 'Amount Due': 40, 'Due Date': '2026-07-01'}]
+        rows.extend({'Contract No': str(n), 'Currency': 'USD', 'Contract Total': 5,
+                     'Payment Amount': 5, 'Amount Due': 5, 'Due Date': '2026-07-01'} for n in range(300))
+        rows.append({'Contract No': {'value': 'A'}, 'Currency': 'USD', 'Payment Amount': {'value': 65}})
+        self.put(dict(mode='rows', columns=columns, rows=rows))
+        page = self.check(rules=[rule])
+        self.assertEqual(page['total'], 1)
+        self.assertEqual(page['rows'][0]['row'], 1)
+        self.assertIn('unpaid balance', page['rows'][0]['issues'][0]['en'])
+        edit = dict(row=302, field='Payment Amount', value=100)
+        self.assertEqual(self.check(rules=[rule], changes=[edit], code='business')['total'], 0)
+        reopened = self.check(rules=[rule], changes=[dict(edit, value=10)], code='business')
+        self.assertEqual([r['row'] for r in reopened['rows']], [0, 1])
+        self.assertEqual(self.check(rules=[rule], code='missing')['total'], 0)
+        self.revise(changes=[edit])
+        self.assertEqual(self.check(version=1, rules=[rule], code='business')['total'], 0)
+
     def test_cutoff_advances_cache_and_explicit_binding_resolves_ambiguous_columns(self):
         row = dict(合同='A', 币种='JPY', 实付='', 合同总额=100, 计划额=100, 到期日='2026-06-30', 到期日期='2026-07-01')
         self.put(dict(mode='rows', columns=list(row), rows=[row]))

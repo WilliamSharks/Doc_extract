@@ -102,6 +102,21 @@ The default SQLite database is `A23_data.db` in the application root. To use a d
 export A23_DATABASE_URL=sqlite:///./your_data.db
 ```
 
+### Back up or restore a local SQLite database
+
+Before upgrading or compacting, stop the service and choose a private folder with enough free space. In a source checkout, run the following commands from `demo/` using Python. Substitute the actual database path if you changed it. The first command creates a backup. Use the second only when you need a restored copy.
+
+```powershell
+python -B -m backend.sqlite_recovery A23_data.db A23_backup.db
+python -B -m backend.sqlite_recovery A23_backup.db A23_restored.db
+```
+
+Both commands require a new destination name. Keep the original database and its companion files together. The tool copies committed SQLite data, including committed changes in the write-ahead log, and checks the copy before making it available. If the destination or one of its SQLite companion files exists, choose a different name. To use the restored copy, point `A23_DATABASE_URL` at it before starting the service and verify the results and review history. Keep your backup until you have checked the restored data.
+
+The copy contains sensitive task records. Back up the history folder, learning library and local settings separately. Browser drafts and named rules stay in the browser. Export named rules as JSON if you need them elsewhere.
+
+If saving or exporting fails, free disk space, check write permissions or close other programs holding the file, then retry. The app writes Office exports to a temporary file and replaces the destination only after a successful write. If storage cannot record a background failure, refresh the task list after restoring write access. The service retries saving the failure status without repeating the model request.
+
 ### Review storage and clean up old files
 
 In Professional mode open **File history**. The page shows counts and sizes for uploads, temporary files, history outputs and other files in the managed history folder and its private `.a23-temp` folder. A separate row includes local SQLite files and their companion files in the total. They are always excluded from cleanup. The system temp directory, separate debug logs and learning library are outside the inventory.
@@ -263,9 +278,14 @@ To change the rounding precision for a single tax or discount rule, enter `USD=4
 
 Use a complete ledger for installments. With no schedule, the rule compares signed payments with the total. For a schedule, enter **Due date**, **Payment status** and **Planned amount** column names as available. Blank bindings detect common headings automatically. Set **As of** to reproduce a historical check or leave it blank for today.
 
-- With a planned amount, enter actual payments separately. For example, 60 paid against 100 leaves 40 outstanding. **Grace period in days** (`grace_days`) accepts 0–365 whole calendar days. With the default of 0 the warning starts on the due date. With 2 days, a March 1 balance is flagged starting March 3. Outstanding balances still count toward the total during the grace period and before the due date.
+- With a planned amount, enter actual payments separately. For example, 60 paid against 100 leaves 40 outstanding. **Grace period in days** (`grace_days`) accepts 0–365 whole days. With the default of 0 the warning starts on the due date, even on weekends. Otherwise counting starts the next day. The balance is flagged on the last day of grace and still counts toward the contract total.
+- **Calendar days** is the default. **Business days** skips Saturdays, Sundays and up to 366 unique holiday dates entered as `YYYY-MM-DD`. For example, with two business days of grace after Friday July 3, 2026 and Monday July 6 listed as a holiday, warnings start on Wednesday July 8. Rule JSON uses `"grace_mode":"business","grace_days":2,"holidays":["2026-07-06"]`. No external holiday calendar is used.
 - With one amount column, use **Paid** for settled installments, **Upcoming** for future installments or **Overdue** for amounts already due. A future date indicates a plan unless marked paid. An undated **Pending** status alone does not establish lateness. For partial payments use a plan, actual payment and due date.
 - The rule also recognizes phrases such as **Paid in full**, **Not due yet**, **Awaiting payment**, **Part paid** and **In arrears**. An explicit overdue status without a date still triggers a warning. Check unknown statuses, conflicting dates and ambiguous headings manually. The rule does not remove duplicate payments. The other three financial checks also work on a single document's field list.
+
+**Check each row** is the default payment allocation. For advance or partial payments across installments, select **Earliest due first** (`"allocation":"fifo"`) and specify the planned amount and due date columns. Give each positive plan a due date. Enter each actual payment through the review date once, on a plan row or on a separate payment row with a blank date and no plan amount. A paid status alone contributes no money. Use a nonnegative ledger for this mode and review credits separately.
+
+Within one file, contract and currency, a payment of 90 against two installments of 60 covers the earlier installment and leaves 30 on the next. Ties follow source row order. The check leaves original amounts unchanged. Supply a ledger as of the date you are checking. The app cannot reconstruct historical receipts from today's totals.
 
 Older rule sets keep their defaults. For a ledger open overnight, recheck it to update date-based findings. Existing confirmations stay attached to unchanged data. Review any new warnings even on confirmed rows.
 
@@ -328,6 +348,7 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `backend/generic_regex_rule_library.py` | Local pattern matching rules |
 | `backend/learning/` | Reference examples, evidence alignment, and few-shot learning |
 | `backend/database.py`, `backend/database_maintenance.py` | SQLAlchemy data layer, SQLite health counters and guarded manual compaction |
+| `backend/sqlite_recovery.py`, `backend/storage_errors.py` | Verified SQLite copies, offline restore and safe storage diagnostics |
 | `backend/result_revisions.py`, `backend/result_exports.py` | Versioned edits, original snapshots, review history and streamed CSV and JSON downloads |
 | `backend/revision_history.py`, `backend/revision_diffs.py` | Retained versions, rollback, cell comparisons and change downloads |
 | `backend/result_pages.py`, `backend/revision_merge.py` | Version-checked preview pages and three-way merge planning |

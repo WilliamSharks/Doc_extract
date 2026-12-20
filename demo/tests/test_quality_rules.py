@@ -1,5 +1,6 @@
 """Offline business-rule checks for streamed rows and vertical field results."""
 from copy import deepcopy
+from datetime import date, timedelta
 from decimal import localcontext
 import json
 from pathlib import Path
@@ -8,7 +9,7 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 
-from backend import quality_rules
+from backend import finance, quality_rules
 from backend.quality_rules import compile_rules
 
 
@@ -94,6 +95,48 @@ class QualityRuleTests(unittest.TestCase):
         self.assertInvalid([plan, dict(plan, grace_days=0)])
         self.assertInvalid([tax, dict(tax, precision={})])
         self.assertInvalid([dict(tax, precision={'RMB': 4}), dict(tax, precision={'cny': 4})])
+
+    def test_calendar_and_allocation_defaults_and_strict_import_validation(self):
+        plan = dict(type='installments', column='Total', contract='ID', payment='Paid')
+        default = dict(plan, grace_mode='calendar', holidays=[], allocation='direct')
+        self.assertEqual(compile_rules([plan]).rules, compile_rules([default]).rules)
+        self.assertInvalid([plan, default])
+        business = dict(plan, grace_mode='business')
+        dates = [(date(2028, 1, 1) + timedelta(days=i)).isoformat() for i in range(367)]
+        long = dict(business, holidays=dates[:366][::-1])
+        self.assertEqual(compile_rules([long]).rules[0]['holidays'], dates[:366])
+        self.assertInvalid([long, dict(business, holidays=dates[:366])])
+        self.assertInvalid([dict(plan, holidays=['2028-02-29'])])
+        for bad in (None, {}, False, '2028-02-29', dates, ['2028-01-01', '2028-01-01'], ['2027-02-29'],
+                    ['2028-2-1'], ['2028-02-01 '], [None], [[]], [1], ['2028-03-01T00:00:00Z']):
+            with self.subTest(holidays=str(bad)[:50]):
+                self.assertInvalid([dict(business, holidays=bad)])
+        for bad in ('week', '', None, [], 1):
+            self.assertInvalid([dict(plan, grace_mode=bad)])
+            self.assertInvalid([dict(plan, allocation=bad)])
+        fifo = dict(plan, allocation='fifo')
+        for binding in ({}, {'planned': 'Plan'}, {'due': 'Due'}, {'planned': 'Due', 'due': 'Due'}):
+            self.assertInvalid([{**fifo, **binding}])
+        self.assertEqual(compile_rules([dict(fifo, planned='Plan', due='Due')]).rules[0]['allocation'], 'fifo')
+        for prop in (dict(grace_mode='business'), dict(holidays=[]), dict(allocation='direct')):
+            self.assertInvalid([dict(type='required', column='Ref', **prop)])
+
+    def test_business_cutoff_counts_distinct_open_days_after_due_including_check_day(self):
+        closed = {date(2028, 2, 29), date(2028, 3, 4), date(2028, 3, 6)}
+        rule = dict(grace_mode='business', holidays=sorted(d.isoformat() for d in closed))
+        # Independent forward counting across leap day, a weekend closure,
+        # and a Monday holiday. Saturday/Sunday due dates remain unshifted.
+        for days in (0, 1, 2, 5, 10):
+            for offset in range(15):
+                as_of = date(2028, 2, 26) + timedelta(days=offset)
+                through = finance.warning_cutoff(as_of, dict(rule, grace_days=days))
+                for span in range(21):
+                    due = as_of - timedelta(days=span)
+                    elapsed = sum(d.weekday() < 5 and d not in closed
+                                  for d in (as_of - timedelta(days=n) for n in range(span)))
+                    self.assertEqual(due.toordinal() <= through, elapsed >= days, (due, as_of, days))
+        self.assertLess(finance.warning_cutoff(date.min, dict(rule, grace_days=365)), 1)
+        self.assertEqual(finance.warning_cutoff(date.max, dict(rule, grace_days=0)), date.max.toordinal())
 
     def assertInvalid(self, rules):
         with self.assertRaises(HTTPException) as caught:

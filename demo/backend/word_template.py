@@ -6,9 +6,7 @@ from dataclasses import dataclass, field
 import json
 import math
 import os
-from pathlib import Path
 import re
-from tempfile import mkstemp
 from zipfile import ZipFile
 
 from docx import Document
@@ -19,6 +17,7 @@ from docx.table import _Cell, _Row
 from docx.text.paragraph import Paragraph
 from fastapi import HTTPException
 
+from backend.result_exports import atomic_output
 from backend.template_matching import detail_rows, is_blank, match_headers
 
 
@@ -138,16 +137,12 @@ def load_template(source):
         raise HTTPException(422, UNREADABLE) from None
 
 
-def save_template(doc, output_path):
-    target = Path(output_path)
+def save_template(doc, output_path: str | os.PathLike):
     try:
-        fd, temp = mkstemp(dir=target.parent, prefix=".word-")
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                doc.save(stream)
-            os.replace(temp, target)
-        finally:
-            Path(temp).unlink(missing_ok=True)
+        with atomic_output(output_path, failure_message=SAVE_ERROR) as stream:
+            doc.save(stream)
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(500, SAVE_ERROR) from None
 

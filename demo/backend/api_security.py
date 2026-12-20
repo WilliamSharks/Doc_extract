@@ -5,6 +5,7 @@ from ipaddress import ip_address
 import os
 import re
 import secrets
+import sqlite3
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
@@ -12,6 +13,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException
@@ -20,6 +22,7 @@ from backend.file_storage import max_batch_files, max_upload_bytes
 from backend.local_config import access_token
 from backend.llm_gateway import model_config_scope
 from backend.model_endpoint import InvalidModelConfig
+from backend.storage_errors import UNAVAILABLE, storage_error
 
 LOCAL_SESSION_PATH = '/auth/local-session'
 LOCAL_SESSION_COOKIE = 'a23_local_session'
@@ -255,7 +258,20 @@ def create_app(*, title, local_sessions=False, lifespan=None):
     async def request_error(request, exc):
         if exc.status_code == 400 and exc.detail == _TOO_LARGE:
             return JSONResponse({'detail': _TOO_LARGE}, status_code=413)
+        # Writers may have wrapped a driver error in a generic 5xx response.
+        # Preserve domain conflicts (especially revision and VACUUM HTTP 409).
+        if exc.status_code >= 500 or (exc.status_code == 400 and exc.detail == 'There was an error parsing the body'):
+            exc = storage_error(exc) or exc
         return await http_exception_handler(request, exc)
+
+    @app.exception_handler(OSError)
+    @app.exception_handler(sqlite3.Error)
+    @app.exception_handler(SQLAlchemyError)
+    async def storage_failure(request, exc):
+        failure = storage_error(exc)
+        if failure is None:
+            failure = HTTPException(500, UNAVAILABLE)
+        return await http_exception_handler(request, failure)
 
     @app.exception_handler(InvalidModelConfig)
     async def invalid_model_config(request, exc):

@@ -1680,15 +1680,23 @@ def _export_task_ids_to_excel_response(task_ids: str, db: Session):
                 if line[-1] is None:
                     line[-1] = openpyxl.cell.WriteOnlyCell(sheet, value="")
                 sheet.append(line)
+        # Finalize the worksheet XML before starting the ZIP. If its own
+        # temporary volume filled up, there is no open archive to abandon.
+        sheet.close()
         with result_exports.atomic_output(output_path) as stream:
             workbook.save(stream)
     finally:
         workbook.close()
-        # On failed writes openpyxl leaves the worksheet XML until process exit.
-        if not sheet.closed:
-            sheet.close()
-        if sheet._writer and Path(sheet._writer.out).exists():
-            sheet._writer.cleanup()
+        writer = sheet._writer
+        if writer and Path(writer.out).exists():
+            # A failed footer must not be written a second time on cleanup.
+            try:
+                if not sheet.closed:
+                    if sheet._rows is not None:
+                        sheet._rows.close()
+                    writer.close()
+            finally:
+                writer.cleanup()
     return FileResponse(
         str(output_path),
         filename=output_name,

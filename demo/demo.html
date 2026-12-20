@@ -3591,7 +3591,21 @@
                     <input id="businessAsOf" type="date" aria-describedby="businessInstallmentHint"></label>
                   <label><span id="businessGraceDaysLabel" data-zh="宽限天数（默认 0 天）">Grace period in days (default 0)</span>
                     <input id="businessGraceDays" inputmode="numeric" aria-describedby="businessGraceDaysHint"></label>
-                  <p id="businessGraceDaysHint" data-zh="填写 0–365 的整数。到期日加上宽限天数当天起提示欠付。没有到期日时按明确的逾期状态判断。">Enter 0–365 whole days. Unpaid balances are flagged from the due date plus the grace period. Without a due date, explicit overdue status still applies.</p>
+                  <label><span id="businessGraceModeLabel" data-zh="宽限期计日方式">Grace period calendar</span>
+                    <select id="businessGraceMode" aria-describedby="businessGraceDaysHint">
+                      <option value="calendar" data-zh="自然日">Calendar days</option>
+                      <option value="business" data-zh="工作日">Business days</option>
+                    </select></label>
+                  <p id="businessGraceDaysHint" data-zh="填写 0–365 的整数。0 天从到期日当天提示欠付，否则从次日起计，达到宽限天数当天提示欠付。工作日跳过周末和指定节假日。无到期日时按明确的逾期状态判断。">Enter 0–365 whole days. Zero flags unpaid balances on the due date. Otherwise count from the following day and flag them on the last day of grace. Business days exclude weekends and listed holidays. Without a due date, explicit overdue status still applies.</p>
+                  <label id="businessHolidayFields" class="hidden"><span id="businessHolidaysLabel" data-zh="节假日（可选）">Holidays (optional)</span>
+                    <textarea id="businessHolidays" rows="2" maxlength="8192" placeholder="2026-01-01, 2026-05-01" data-zh-placeholder="2026-01-01，2026-05-01" aria-describedby="businessHolidaysHint"></textarea>
+                    <span id="businessHolidaysHint" data-zh="最多 366 个不重复的 YYYY-MM-DD 日期，用逗号或换行分隔。">Enter up to 366 unique YYYY-MM-DD dates, separated by commas or new lines.</span></label>
+                  <label><span id="businessAllocationLabel" data-zh="付款分摊方式">Payment allocation</span>
+                    <select id="businessAllocation" aria-describedby="businessAllocationHint">
+                      <option value="direct" data-zh="逐行核对">Check each row</option>
+                      <option value="fifo" data-zh="按到期日从早到晚分摊">Earliest due first</option>
+                    </select></label>
+                  <p class="hidden" id="businessAllocationHint" data-zh="请指定计划额列和到期日列。每笔实付只录一次，填写截至核对日的实际付款。可单列付款行，到期日留空。按同一文件、合同和币种从最早到期的计划开始抵扣，同日按原行序。仅用于核对，不改原值。">Specify the planned amount and due date columns. Enter each actual payment through the review date once. For a separate payment row, leave the due date blank. Within each file, contract and currency, payments cover the earliest due amounts first, in row order for ties. Source values stay unchanged.</p>
                   <p id="businessInstallmentHint" data-zh="未填列名时自动识别常见列。有计划额列时，付款列填写实付金额，未到期差额不计欠付。没有计划额列时，待付或未来到期的金额视为计划，已付状态优先。没有状态和日期时按实付金额核对。">Leave column names blank to detect common headings. With a planned amount column, enter actual payments in the payment column. Future balances are not overdue. Without a plan column, pending or future payments count as planned unless marked paid. With no status or date, amounts count as paid.</p>
                 </div>
                 <div class="quality-line hidden" id="businessToleranceFields">
@@ -4130,7 +4144,7 @@
           ...Object.fromEntries(Object.entries(operands).map(([type, names]) => [type, [...names, "tolerance"]]))};
         extra.tax.push("rounding","precision");
         extra.discount.push("rounding","precision");
-        extra.installments.push("due","status","planned","as_of","grace_days");
+        extra.installments.push("due","status","planned","as_of","grace_days","grace_mode","holidays","allocation");
         if (typeof type !== "string" || !Object.hasOwn(extra, type)) reject("不支持此规则类型。", "Unsupported rule type.");
         keys(input, ["type","column",...extra[type]]);
         const rule = {type, column: name(input.column)};
@@ -4174,6 +4188,28 @@
                 reject("宽限期须为 0 至 365 天的整数。","Enter an integer from 0 to 365 for grace days.");
               }
               if (input.grace_days) rule.grace_days = input.grace_days;
+            }
+            if (Object.hasOwn(input,"grace_mode") && !["calendar","business"].includes(input.grace_mode)) {
+              reject("请选择自然日或工作日。","Choose calendar days or business days.");
+            }
+            if (input.grace_mode === "business") rule.grace_mode = "business";
+            if (Object.hasOwn(input,"holidays")) {
+              const dates = input.holidays;
+              if (!Array.isArray(dates) || dates.length > 366 || dates.some(date => typeof date !== "string" ||
+                  !validDate(date,"YYYY-MM-DD")) || new Set(dates).size !== dates.length) {
+                reject("节假日须为最多 366 个不重复的 YYYY-MM-DD 有效日期。",
+                  "Use up to 366 unique valid YYYY-MM-DD dates for holidays.");
+              }
+              if (dates.length && !rule.grace_mode) reject("节假日仅适用于工作日模式。","Holidays require business days.");
+              if (dates.length) rule.holidays = dates.slice().sort();
+            }
+            if (Object.hasOwn(input,"allocation") && !["direct","fifo"].includes(input.allocation)) {
+              reject("付款分摊方式无效。","Invalid payment allocation mode.");
+            }
+            if (input.allocation === "fifo") {
+              if (!rule.planned || !rule.due) reject("按到期日分摊须指定计划额列和到期日列。",
+                "Specify both the planned amount and due date columns for allocation.");
+              rule.allocation = "fifo";
             }
           }
           if (new Set([rule.column,...fields]).size !== fields.length + 1) {
@@ -4272,6 +4308,7 @@
         rounding1: ["税额相差不超过 0.1 个货币单位，请核对一位小数的舍入方式。","Tax differs by up to 0.1 currency units. Check one-decimal rounding."],
         rounding4: ["税额相差不超过 0.0001 个货币单位，请核对四位小数的舍入方式。","Tax differs by up to 0.0001 currency units. Check four-decimal rounding."],
         grace: ["付款宽限期已满，本期仍有欠付金额。请核对实付额及付款状态。","The grace period has ended with an unpaid balance. Check the payment and status."],
+        allocation: ["无法按到期顺序分摊。请核对各期计划额、到期日和非负实付额。","Cannot allocate payments in due-date order. Check each planned amount, due date and nonnegative payment."],
         rounding0: ["税额相差不超过 1 个货币单位，请核对整数舍入方式。","Tax differs by up to one currency unit. Check whole-unit rounding."],
         rounding3: ["税额相差不超过 0.001 个货币单位，请核对三位小数的舍入方式。","Tax differs by up to 0.001 currency units. Check three-decimal rounding."],
         overdue: ["本期已到期，仍有欠付金额。请核对实付额及付款状态。","This installment is due and has an unpaid balance. Check its payment and status."],
@@ -4348,7 +4385,7 @@
         planned: new Set("计划额 计划金额 本期应付 本期应付金额 应付金额 应付额 本期计划额 planned plannedamount scheduledamount amountdue".split(" ")),
       };
       const paymentStates = {
-        paid: new Set("已付 已支付 已付款 已结清 已完成 结清 paid settled completed fullypaid 已付清 付清 已全额支付 已全额付款 已结算 已收款 已到账 已支付全款 已清偿 已结款 paidinfull paidoff fullysettled settledinfull paymentreceived paymentcomplete paymentcompleted cleared".split(" ")),
+        paid: new Set("已付 已支付 已付款 已结清 已完成 结清 paid settled completed fullypaid 已付清 付清 已全额支付 已全额付款 已结算 已收款 已到账 已支付全款 已清偿 已结款 paidinfull paidoff fullysettled settledinfull paymentreceived paymentcomplete paymentcompleted cleared 提前付款 提前支付 提前付清 预付款 已预付 预付 prepaid paidinadvance earlypayment advancepayment".split(" ")),
         due: new Set("到期 已到期 逾期 已逾期 已到期未付 到期未付 逾期未付 欠付 到期欠付 overdue due pastdue 已逾期未付 到期未支付 到期未付款 已到期未付款 已到期未支付 逾期未付款 逾期未支付 逾期欠付 已拖欠 拖欠 到期应付 pastdueunpaid overdueunpaid inarrears delinquent paymentoverdue pastduedate dueandunpaid".split(" ")),
         future: new Set("未到期 尚未到期 未到期计划 notdue notyetdue upcoming future 未届期 尚未届期 未到付款日 未到期未付 即将到期 未来应付 notdueyet duesoon futuredue upcomingpayment notmatured".split(" ")),
         pending: new Set("待付 未付 待支付 未支付 未付款 计划 计划中 pending planned scheduled unpaid outstanding 待付款 待结算 待支付款 未结清 未结算 尚未支付 尚未付款 尚未付 待收款 未付清 计划付款 计划支付 awaitingpayment pendingpayment paymentpending notpaid unpaidbalance tobepaid open".split(" ")),
@@ -4373,13 +4410,33 @@
         const now = new Date();
         return [now.getFullYear(), String(now.getMonth()+1).padStart(2,"0"), String(now.getDate()).padStart(2,"0")].join("-");
       }
-      function classifyPayment(actual, planned, status, due, asOf, tolerance, graceDays) {
+      // Count back from the review day once per rule. The last counted day
+      // must be strictly after the due date, even when the latter is a weekend.
+      function graceCutoff(rule, asOf) {
+        const day = 86400000;
+        let time = Date.parse(asOf), remaining = rule.grace_days || 0;
+        if (rule.grace_mode !== "business") return time - remaining * day;
+        const holidays = new Set((rule.holidays || []).map(date => Date.parse(date)));
+        for (; remaining; time -= day) {
+          const weekday = new Date(time).getUTCDay();
+          if (weekday && weekday !== 6 && !holidays.has(time)) remaining--;
+        }
+        return time;
+      }
+      function classifyPayment(actual, planned, status, due, asOf, rule) {
+        const tolerance = rule.allowed;
         const normalized = financeLabel(status);
         const state = status ? Object.keys(paymentStates).find(key => paymentStates[key].has(normalized)) : "";
         if (state === undefined) return null;
         const day = due ? calendarDay(due) : "";
         if (due && !day) return null;
         if (day && ((state === "due" && day > asOf) || (state === "future" && day <= asOf))) return null;
+        if (rule.allocation === "fifo") {
+          if (planned?.n < 0n || actual?.n < 0n) return {error:"allocation"};
+          if (planned?.n) return day ? {paid:actual || zero, planned, day, settled:state === "paid"} : {error:"allocation"};
+          if (!actual?.n || day || !["","paid","partial"].includes(state)) return {error:"allocation"};
+          return {paid:actual};
+        }
         if (state === "partial" && (!planned || !actual || !day || actual.n <= 0n || add(planned,actual,-1n).n <= 0n)) return null;
         if (state === "paid") {
           if (!actual || (planned && exceedsTolerance(actual, planned, tolerance))) return null;
@@ -4396,10 +4453,82 @@
         const unknown = !planned && !target?.n;
         if (!dueNow && !future && state !== "pending" && remaining.n) return null;
         // Both dates are validated, date-only ISO strings. UTC midnight avoids DST day lengths.
-        const grace = graceDays && day;
-        const overdue = dueNow && (!grace || Date.parse(asOf) - Date.parse(day) >= graceDays * 86400000) &&
+        const grace = rule.grace_days && day;
+        const overdue = dueNow && (!grace || Date.parse(day) <= rule.cutoff) &&
           (unknown || exceedsTolerance(remaining,zero,tolerance));
         return {paid, outstanding:remaining, unknown, overdue:overdue && (grace ? "grace" : "overdue")};
+      }
+
+      function allocationIndex(rows, ids, rule, watched, entry) {
+        // Keep payment pools private to one task, contract and currency.
+        // An edit can move a payment between pools. Revisit only those pools.
+        const pools = new Map(), findings = new Map();
+        function put(i, item) {
+          if (!item?.key) {
+            if (item?.error) findings.set(i,item.error);
+            return;
+          }
+          if (!pools.has(item.key)) pools.set(item.key,new Map());
+          pools.get(item.key).set(i,item);
+        }
+        function allocate(pool, affected) {
+          let paid = zero, planned = zero, total, inconsistent = false, invalid = false, last = -1;
+          const plans = [];
+          for (const [i,item] of pool) {
+            if (findings.delete(i)) affected?.add(i);
+            if (item.error) {
+              findings.set(i,item.error);
+              invalid = true;
+              continue;
+            }
+            last = Math.max(last,i);
+            paid = add(paid,item.paid);
+            if (item.total) {
+              if (total && exceedsTolerance(total,item.total,zero)) inconsistent = true;
+              total = item.total;
+            }
+            if (item.planned) {
+              planned = add(planned,item.planned);
+              plans.push(i);
+            }
+          }
+          if (invalid || last < 0) return;
+          plans.sort((a,b) => {
+            const left = pool.get(a).day, right = pool.get(b).day;
+            return left === right ? a-b : left < right ? -1 : 1;
+          });
+          let remaining = paid;
+          for (const i of plans) {
+            const item = pool.get(i), unpaid = add(item.planned,remaining,-1n);
+            remaining = unpaid.n > 0n ? zero : add(remaining,item.planned,-1n);
+            if (add(unpaid,rule.allowed,-1n).n <= 0n) continue;
+            if (item.settled) findings.set(i,"schedule");
+            else if (Date.parse(item.day) <= rule.cutoff) findings.set(i,rule.grace_days ? "grace" : "overdue");
+            if (findings.has(i)) affected?.add(i);
+          }
+          if (findings.has(last)) return;
+          if (!plans.length) findings.set(last,"allocation");
+          else if (!total || inconsistent) findings.set(last,"total");
+          else if (add(add(paid,total,-1n),rule.allowed,-1n).n > 0n) findings.set(last,"overpaid");
+          else if (exceedsTolerance(planned,total,rule.allowed)) findings.set(last,"coverage");
+          if (findings.has(last)) affected?.add(last);
+        }
+        for (const i of ids) put(i,entry(rows[i]));
+        for (const pool of pools.values()) allocate(pool);
+        return {
+          issue: i => findings.get(i),
+          update(i, old, next, affected) {
+            if (!watched.some(k => cell(old,k) !== cell(next,k))) return;
+            const before = entry(old), after = entry(next);
+            findings.delete(i);
+            pools.get(before?.key)?.delete(i);
+            put(i,after);
+            for (const key of new Set([before?.key,after?.key])) {
+              if (pools.get(key)?.size) allocate(pools.get(key),affected);
+              else pools.delete(key);
+            }
+          }
+        };
       }
 
       function installmentIndex(rows, group, rule, today) {
@@ -4429,9 +4558,11 @@
           if (!scheduled && !raw) return {error:"payment", key};
           const currency = commonUnit(unit, amounts);
           if (!currency) return {error:"currency", key};
-          const split = classifyPayment(paid,plan,optional("status"),optional("due"),asOf,rule.allowed,rule.grace_days);
-          return split ? {key:JSON.stringify([contract, currency]), ...split, total} : {error:"schedule",key};
+          const split = classifyPayment(paid,plan,optional("status"),optional("due"),asOf,rule);
+          const resolved = JSON.stringify([contract, currency]);
+          return split ? {key:resolved, ...split, total} : {error:"schedule",key:rule.allocation === "fifo" ? resolved : key};
         }
+        if (rule.allocation === "fifo") return allocationIndex(rows,group.ids,rule,watched,entry);
         function apply(i, item, sign, affected, keepPosition = false) {
           if (!item) return;
           if (item.error) {
@@ -4562,6 +4693,7 @@
         const installments = rules.filter(rule => rule.type === "installments");
         // One cutoff for the whole review, even if a large batch spans midnight.
         const today = installments.some(rule => !rule.as_of) ? localDay() : "";
+        for (const rule of installments) rule.cutoff = graceCutoff(rule,rule.as_of || today);
         const usesMoney = rules.some(rule => rule.money);
         rows.forEach((row, i) => {
           if (!groups.has(row.taskId)) groups.set(row.taskId, {ids:[], totals:new Map()});
@@ -4953,11 +5085,16 @@
         "复核参数无效。": "Invalid review parameters.",
         "表格过大，无法安全编辑。请缩小表格或直接导出。": "The table is too large to edit safely. Use a smaller table or export the file.",
         "无法保存输出文件，请检查磁盘空间后重试。": "Could not save the output file. Check disk space and try again.",
+        "无法访问本地存储，请检查数据目录后重试。": "Could not access local storage. Check the data folder and try again.",
+        "磁盘空间不足，请释放空间后重试。": "Not enough disk space. Free some space and try again.",
+        "文件或数据库为只读，或访问被拒绝。请检查写入权限后重试。": "The file or database is read-only or access was denied. Check write permissions and try again.",
+        "文件或数据库正在使用中。请关闭占用它的其他程序后重试。": "The file or database is in use. Close other applications using it and try again.",
         "Excel 转换失败。": "Excel conversion failed.",
         "请保持工作表行列数不变，以保留公式和合并单元格。": "Keep the worksheet dimensions unchanged to preserve formulas and merged cells.",
         "无法检查结果质量，请稍后重试。": "Could not check result quality. Try again later.",
         "业务规则无效，请核对规则集后重试。": "Invalid business rules. Check the rule set and try again.",
         "分期分组或无效记录过多，请拆分文件或减少规则。": "Too many installment groups or invalid entries. Split the file or use fewer rules.",
+        "待分摊的计划行过多，请拆分文件或减少规则。": "Too many planned installments for payment allocation. Split the file or use fewer rules.",
         "规则检查过于复杂，请减少正则表达式或简化写法。": "The rule check is too complex. Use fewer or simpler patterns.",
         "暂时无法对比待保存的修订，请稍后重试。": "Could not compare pending revisions. Try again later.",
         "只能修订提取完成且数据完整的结果。": "Only complete extraction results can be revised.",
@@ -14926,10 +15063,29 @@
             if (value) detail += " · " + ui.text(label) + " “" + value + "”";
           }
           if (rule.grace_days) detail += ui.choose(" · 宽限天数 ", " · Grace period (days) ") + rule.grace_days;
+          if (rule.grace_mode) detail += ui.choose(" · 工作日", " · Business days");
+          if (rule.holidays) detail += ui.choose(" · 节假日 ", " · Holidays ") + rule.holidays.length;
+          if (rule.allocation) detail += ui.choose(" · 按到期日从早到晚分摊", " · Earliest due first");
         }
         return [rule.column, ui.text(labels[rule.type]), detail || rule.format || rule.pattern].filter(Boolean).join(" · ");
       }
+      function updateScheduleInputs() {
+        el("HolidayFields").classList.toggle("hidden", el("GraceMode").value !== "business");
+        const allocate = el("Allocation").value === "fifo";
+        el("AllocationHint").classList.toggle("hidden", !allocate);
+        el("InstallmentHint").classList.toggle("hidden", allocate);
+        for (const id of ["Due","Planned"]) {
+          const labels = id === "Due" ? ui.msg("到期日列","Due date column") : ui.msg("本期计划额列","Planned amount column");
+          const label = el(id+"Label");
+          ui.set(label,allocate ? labels : id === "Due" ? ui.msg("到期日列（可选）","Due date column (optional)")
+            : ui.msg("本期计划额列（可选）","Planned amount column (optional)"));
+          el(id).placeholder = allocate ? ui.choose("请指定列名","Specify column") : ui.choose("自动识别","Auto-detect");
+          el(id).setAttribute("aria-required", String(allocate));
+          el(id).setAttribute("aria-describedby", allocate ? "businessAllocationHint" : "businessInstallmentHint");
+        }
+      }
       function updateInputs() {
+        updateScheduleInputs();
         const type = el("Type").value;
         for (const key of ["Range","Sum","Subtotal","Date","Regex"]) {
           el(key + "Fields").classList.toggle("hidden", key.toLowerCase() !== type);
@@ -14975,6 +15131,9 @@
         el("Rounding").value = rule.rounding || "HALF_UP";
         el("Precision").value = precisionText(rule);
         el("GraceDays").value = String(rule.grace_days ?? "");
+        el("GraceMode").value = rule.grace_mode || "calendar";
+        el("Holidays").value = (rule.holidays || []).join(", ");
+        el("Allocation").value = rule.allocation || "direct";
         for (const [id, key] of installmentFields) el(id).value = rule[key] || "";
       }
       function edit(index = -1) {
@@ -15005,7 +15164,8 @@
         if (["Operand1","Operand2","Tolerance"].some(key => el(key).value.trim())) return true;
         if (usesRounding(type)) return el("Rounding").value !== "HALF_UP" || !!el("Precision").value.trim();
         return type === "installments" &&
-          (el("AsOf").validity?.badInput || !!el("GraceDays").value.trim() || installmentFields.some(([id]) => el(id).value.trim()));
+          (el("AsOf").validity?.badInput || !!el("GraceDays").value.trim() || el("GraceMode").value === "business" ||
+            el("Allocation").value === "fifo" || installmentFields.some(([id]) => el(id).value.trim()));
       }
       const canReplace = () => !(dirty || pendingRule()) ||
         confirm(ui.choose("放弃当前未保存的规则修改？", "Discard unsaved rule changes?"));
@@ -15069,6 +15229,12 @@
             if (!/^\d{1,3}$/.test(days)) throw ui.error("宽限期须为 0 至 365 天的整数。", "Enter an integer from 0 to 365 for grace days.");
             rule.grace_days = Number(days);
           }
+          if (el("GraceMode").value === "business") {
+            rule.grace_mode = "business";
+            const dates = el("Holidays").value.trim();
+            if (dates) rule.holidays = dates.split(/[,，\r\n]+/).map(s => s.trim());
+          }
+          if (el("Allocation").value === "fifo") rule.allocation = "fifo";
           for (const [id, key] of installmentFields) {
             const value = el(id).value.trim();
             if (value) rule[key] = value;
@@ -15089,6 +15255,8 @@
         el("Columns").innerHTML = [...fields].map(name => '<option value="' + escapeHtml(name) + '"></option>').join("");
       });
       el("Name").addEventListener("input", () => { dirty = true; version++; });
+      el("GraceMode").addEventListener("change", updateScheduleInputs);
+      el("Allocation").addEventListener("change", updateScheduleInputs);
       el("Type").addEventListener("change", () => {
         // The shared inputs represent different fields after a type switch.
         setFinanceInputs();

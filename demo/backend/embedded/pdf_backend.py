@@ -1121,7 +1121,9 @@ def pdf_autofill_excel_flex(template_path: str, output_path: str, payload: dict,
                 diagnostics['header_hits'] += fill_result.get('header_hits', 0)
                 diagnostics['template_header_row_index'] = fill_result.get('header_row_index')
                 diagnostics['header_mapping'].update(fill_result.get('header_mapping', {}))
-        wb.save(output_path)
+        from backend.result_exports import atomic_output
+        with atomic_output(output_path) as stream:
+            wb.save(stream)
         return diagnostics
     finally:
         wb.close()
