@@ -1,6 +1,7 @@
 // Reuse the exact rule and workbook rows from the backend and Node golden tests.
 const auditSet = {version:1, name:"Receipts", rules:[JSON.parse(atob("__AUDIT_RULE__"))]};
-localStorage.setItem("a23.business.rules.v1", JSON.stringify({sets:[auditSet], active:auditSet}));
+const laterSet = {version:1, name:"Next day", rules:[{...auditSet.rules[0], as_of:"2026-07-08"}]};
+localStorage.setItem("a23.business.rules.v1", JSON.stringify({sets:[auditSet,laterSet], active:auditSet}));
 
 async function financeAuditFlow(bytes) {
   const files = new DataTransfer();
@@ -36,6 +37,9 @@ async function financeAuditFlow(bytes) {
   const grid = $("#financeAuditScroll");
   const amounts = () => Array.from($("#financeAuditTotals").querySelectorAll("dd"), n => n.textContent).join("/");
   await until("audit-receipts", () => visible($("#financeAuditResult")));
+  const fingerprint = () => $("#financeAuditFingerprint").textContent;
+  const savedDigest = fingerprint();
+  check(/^[a-f0-9]{64}$/.test(savedDigest), "audit-fingerprint");
   check(amounts() === "100/20/80/100/20/20" && grid.querySelectorAll("tbody tr").length === 7 &&
     grid.textContent.includes("After review date") && $("#financeAuditSummary").textContent.includes("CNY"),
     "audit-summary");
@@ -66,6 +70,14 @@ async function financeAuditFlow(bytes) {
   // Two real saves leave v1 between the original (v0) and the current ledger (v2).
   const payment = () => $('#docEditor tbody tr[data-qorigin="3"]').cells[2];
   for (const [value, version] of [["80", 1], ["90", 2]]) {
+    if (version === 2) {
+      click("#businessPanel > summary");
+      select("#businessSets", "1");
+      click("#businessLoad");
+      click("#businessApply");
+      check($("#businessActive").textContent.includes("Next day"), "audit-next-day");
+      click("#businessPanel > summary");
+    }
     const cell = payment();
     cell.focus();
     getSelection().selectAllChildren(cell);
@@ -78,17 +90,32 @@ async function financeAuditFlow(bytes) {
   openAudit();
   const versions = "#financeAuditVersion";
   await until("audit-v2", () => visible($("#financeAuditResult")) && $(versions).querySelector('option[value="1"]'));
-  check(amounts() === "120/20/100/100/0/0", "audit-latest");
+  const source = "#financeAuditSource", currentDigest = fingerprint();
+  check(amounts() === "180/20/160/100/0/0" && currentDigest !== savedDigest &&
+    $("#financeAuditSummary").textContent.includes("2026-07-08"), "audit-latest");
   select(versions, "1");
-  await until("audit-v1", () => visible($("#financeAuditResult")) && amounts() === "110/20/90/100/10/10");
+  await until("audit-v1-current", () => visible($("#financeAuditResult")) && amounts() === "170/20/150/100/0/0");
+  check(fingerprint() === currentDigest && $(source).value === "current", "audit-recalculated");
+  select(source, "snapshot");
+  await until("audit-v1-replay", () => visible($("#financeAuditResult")) && amounts() === "110/20/90/100/10/10");
+  check(fingerprint() === savedDigest && $("#financeAuditSummary").textContent.includes("2026-07-07"), "audit-replayed");
+  click("#financeAuditSnapshot summary");
+  check(visible($("#financeAuditDigest")) && /^[a-f0-9]{64}$/.test($("#financeAuditDigest").textContent) &&
+    $("#financeAuditDigest").textContent !== savedDigest, "audit-full-fingerprint");
   language("zh", "文档智能提取", "开始提取");
   check($(versions).value === "1" && $("#financeAuditSummary").textContent.includes("数据版本 v1") &&
+    $(source).value === "snapshot" && $("#financeAuditSummary").textContent.includes("当时规则快照") &&
     $("#financeAuditJson").textContent.includes("导出审计"), "audit-historical-language");
   click("#financeAuditJson");
   await waitDownload("json");
   select(versions, "0");
-  await until("audit-original", () => visible($("#financeAuditResult")) && amounts() === "100/20/80/100/20/20");
+  check($("#financeAuditCheck").disabled && $("#financeAuditSourceNote").textContent.includes("没有财务规则快照") &&
+    !visible($("#financeAuditResult")) && !fingerprint(), "audit-no-fallback");
   language("en", "Smart Document Extraction", "Start extraction");
+  check($("#financeAuditSourceNote").textContent.includes("no financial rule snapshot"), "audit-no-snapshot-en");
+  select(source, "current");
+  await until("audit-original", () => visible($("#financeAuditResult")) && amounts() === "160/20/140/100/0/0");
+  check(fingerprint() === currentDigest, "audit-current-again");
   check($(versions).value === "0" && $("#financeAuditCsv").textContent === "Export audit CSV", "audit-original-en");
   click("#financeAuditCsv");
   await waitDownload("csv");

@@ -9,8 +9,8 @@ import zlib
 from fastapi import HTTPException
 from sqlalchemy import case, delete, func, insert, select, text
 
-from backend import result_revisions as revisions
-from backend.database import ParseTask, ResultRevision, ResultRevisionHistory as History
+from backend import finance, quality_rules, result_revisions as revisions
+from backend.database import FinanceRuleSnapshot, ParseTask, ResultRevision, ResultRevisionHistory as History
 
 
 _UNAVAILABLE = 'This result version is unavailable. Refresh the version list.'
@@ -190,8 +190,46 @@ def archive(db, task_id, current_json, revision, *, projected=None):
                                      summary_json=json.dumps(summary), snapshot=zlib.compress(encoded)))
     cutoff = select(History.version).where(History.task_id == task_id).order_by(
         History.version.desc()).offset(history_limit()).limit(1)
+    # Both deletes share the same cutoff before the history rows disappear.
+    db.execute(delete(FinanceRuleSnapshot).where(FinanceRuleSnapshot.task_id == task_id,
+                                                FinanceRuleSnapshot.version <= cutoff.scalar_subquery())
+               .execution_options(synchronize_session=False))
     db.execute(delete(History).where(History.task_id == task_id, History.version <= cutoff.scalar_subquery())
                .execution_options(synchronize_session=False))
+
+
+def save_finance_snapshot(db, task_id, version, definitions):
+    if definitions:
+        raw = finance.rule_json(dict(task_id=task_id, version=version, **definitions))
+        db.execute(insert(FinanceRuleSnapshot).values(task_id=task_id, version=version,
+                                                     rules_json=raw, sha256=finance.rule_sha256(definitions)))
+
+
+def finance_snapshot(db, task_id, version):
+    model = FinanceRuleSnapshot
+    row = db.execute(select(model.rules_json, model.sha256).where(
+        model.task_id == task_id, model.version == version)).first()
+    if row:
+        return quality_rules.load_finance_snapshot(task_id, version, row.rules_json, row.sha256)
+    return None
+
+
+def _finance_summaries(db, task_id, entries):
+    by_version = {entry['version']: entry for entry in entries}
+    model = FinanceRuleSnapshot
+    query = select(model.version, model.rules_json, model.sha256).where(
+        model.task_id == task_id, model.version.in_(by_version))
+    for version, raw, digest in db.execute(query):
+        try:
+            snapshot = quality_rules.load_finance_snapshot(task_id, version, raw, digest)
+        except HTTPException:
+            by_version[version]['finance'] = dict(damaged=True, rules=[])
+            continue
+        # Only the field labels required to select an installment audit leave storage.
+        choices = [dict(rule=i, column=r['column'], contract=r['contract'], payment=r['payment'],
+                        as_of=r['as_of'], sha256=finance.rule_sha256(r))
+                   for i, r in enumerate(snapshot['rules']) if r['type'] == 'installments']
+        by_version[version]['finance'] = dict(sha256=digest, rules=choices, review_date=snapshot['review_date'])
 
 
 def _record(db, task_id, version, crc):
@@ -266,6 +304,7 @@ def versions(db, task_id):
             History.task_id == task_id, History.version < version).order_by(History.version.desc()).limit(limit)
         for key, raw in db.execute(stmt):
             entries.append(_summary(key, revisions._decode(raw)))
+        _finance_summaries(db, task_id, entries)
     at = task.created_at.replace(tzinfo=timezone.utc).isoformat() if task.created_at else None
     entries.append(dict(version=0, at=at, action='original', changed=0, confirmed=0))
     return dict(version=version, limit=limit, versions=entries)

@@ -1,6 +1,7 @@
 """Request-scoped business checks matching demo.html's businessRules."""
 from __future__ import annotations
 
+import json
 import math
 import re
 import unicodedata
@@ -780,3 +781,44 @@ def compile_rules(rules) -> RuleSet:
         if rule['type'] == 'regex':
             rule['matcher'] = _Pattern(rule['pattern'])
     return RuleSet(validated)
+
+
+def effective_rule(rule, review_date=None):
+    """Materialize the same installment cutoff used by the calculation, including implicit dates."""
+    plain = dict(rule)
+    tolerance = rule['tolerance']
+    plain['tolerance'] = int(tolerance) if tolerance == tolerance.to_integral_value() else float(tolerance)
+    if rule['type'] == 'installments' and 'as_of' not in rule:
+        plain['as_of'] = review_date
+    return plain
+
+
+def freeze_finance(items, review_date, *, stored=False):
+    """Reject unrelated rules and unknown keys. Do not archive patterns, names or client hashes."""
+    if (not isinstance(review_date, str) or not _valid_date(review_date, 'YYYY-MM-DD')
+            or not isinstance(items, list) or len(items) > 32
+            or any(not isinstance(item, dict) or not isinstance(item.get('type'), str)
+                   or item['type'] not in finance.OPERANDS for item in items)):
+        _invalid()
+    # Distinct inputs (today and a fixed date) may become identical when
+    # frozen. Preserve selection indices without relaxing compile_rules.
+    validated = [_validate(item) for item in items] if stored else compile_rules(items).rules
+    rules = [effective_rule(rule, review_date) for rule in validated]
+    return dict(review_date=review_date, rules=rules) if rules else None
+
+
+def load_finance_snapshot(task_id, version, raw, sha256):
+    """Verify identity and canonical form before using any stored date, column or rule."""
+    try:
+        stored = json.loads(raw)
+        checked = freeze_finance(stored['rules'], stored['review_date'], stored=True)
+        if (not checked or raw != finance.rule_json(dict(task_id=task_id, version=version, **checked))
+                or finance.rule_sha256(checked) != sha256):
+            raise ValueError
+        return checked
+    except (HTTPException, KeyError, TypeError, ValueError, RecursionError, ArithmeticError):
+        raise HTTPException(409, 'The financial rule snapshot is damaged. Restore a verified backup.') from None
+
+
+def replay_finance(snapshot):
+    return RuleSet([_validate(rule) for rule in snapshot['rules']])

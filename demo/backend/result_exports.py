@@ -224,18 +224,22 @@ class _InstallmentReport:
             # An invalid receipt late in the file can invalidate earlier entries.
             raise HTTPException(409, "Cannot export an incomplete installment breakdown. Check the ledger first.")
         summary = {key: audit[key] for key in _AUDIT_FIELDS}
+        provenance = {key: audit[key] for key in ("source", "sha256", "snapshot_sha256", "snapshot_review_date")
+                      if key in audit}
+        summary.update(provenance)
         if output == "csv":
             self.write("\ufeff")
             writer = csv.writer(self, quoting=csv.QUOTE_ALL)
-            writer.writerow(_AUDIT_COLUMNS)
+            columns = (*_AUDIT_COLUMNS, *provenance)
+            writer.writerow(columns)
             common = {k: summary[k] for k in ("currency", "as_of", "allocation", "grace_mode", "grace_days", "rule")}
-            common.update(version=version, draft=draft)
+            common.update(version=version, draft=draft, **provenance)
             for kind, items in (("summary", (summary,)), ("entry", self._rows(self.entries)),
                                 ("allocation", self._rows(self.links))):
                 for item in items:
                     row = dict(common, record=kind, **item)
                     writer.writerow(_csv_cell(_json(v) if isinstance(v, bool) else v)
-                                    for v in map(row.get, _AUDIT_COLUMNS))
+                                    for v in map(row.get, columns))
         else:
             self.write('{"version":' + str(version) + ',"draft":' + _json(draft) + ',"audit":{')
             for key, value in summary.items():

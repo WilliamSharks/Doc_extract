@@ -246,7 +246,7 @@ class StabilityTests(unittest.TestCase):
         self.assertIn('北京', result)
         self.assertFalse(transient in result or llm_gateway.LLM_CONFIG_PREFIX in result)
 
-    def test_new_database_has_wal_configured_timeout_and_both_orm_tables(self):
+    def test_new_database_has_wal_configured_timeout_and_all_orm_tables(self):
         with engine.connect() as connection:
             self.assertEqual(connection.exec_driver_sql('PRAGMA busy_timeout').scalar_one(), 30000)
         path = self.root / 'wal-check.db'
@@ -256,7 +256,7 @@ from backend.database import Base, engine
 assert set(Base.metadata.tables) == {'parse_tasks', 'batch_results', 'parse_batches', 'parse_task_owners',
                                      'storage_cleanup_audit', 'parse_task_metrics', 'task_model_usage', 'daily_model_usage',
                                      'daily_model_breakdown', 'result_revisions', 'result_revision_history',
-                                     'duplicate_reviews', 'duplicate_decisions'}
+                                     'revision_finance_rules', 'duplicate_reviews', 'duplicate_decisions'}
 assert set(inspect(engine).get_table_names()) == set(Base.metadata.tables)
 for _ in range(2):
     with engine.connect() as connection:

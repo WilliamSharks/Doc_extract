@@ -3235,8 +3235,13 @@ test('quality checks explain missing fields, malformed values, empty and repeate
   assert.deepEqual(p.calls.map(r => r.route), [sessionPath, statusPath]);
 });
 
+function auditFixture() {
+  const data=require('./finance_cases.json').audit;
+  return {...data,expected:{...data.expected,source:'current',sha256:'a'.repeat(64)}};
+}
+
 test('installment breakdown isolates the selected file, requires consent and explains the golden ledger in both languages', async () => {
-  const {columns,rows,rule,expected,allocations}=require('./finance_cases.json').audit;
+  const {columns,rows,rule,expected,allocations}=auditFixture();
   const active={version:1,name:'local only',rules:[{type:'required',column:'ID'},rule]};
   const ledger=rows.map(values=>Object.fromEntries(columns.map((k,i)=>[k,values[i]])));
   const p=await reviewEditor([
@@ -3260,7 +3265,7 @@ test('installment breakdown isolates the selected file, requires consent and exp
   p.field('qualityIssues').dataset={qaudit:'0'};
   await p.click('qualityIssues');
   assert.deepEqual(sent,[['/task/one/result/quality',{version:0,changes:[],rules:[{...rule,tolerance:0}],offset:0,limit:10,
-    audit:{row:0,rule:0,view:'entries'}}]]);
+    audit:{row:0,rule:0,view:'entries',source:'current'}}]]);
   assert.match(p.field('financeAuditTotals').innerHTML,/Net paid.*80.*Due to date.*100.*Unpaid after grace.*20/);
   assert.match(grid.innerHTML,/2026-07-07.*Holidays.*2026-07-06.*Make-up workdays.*2026-07-04.*After review date/);
   p.select('languageSelect','zh');
@@ -3286,7 +3291,7 @@ test('installment breakdown isolates the selected file, requires consent and exp
 });
 
 test('paged installment audit fetches bounded details and ignores closed or mismatched responses',async()=>{
-  const {rule,expected}=require('./finance_cases.json').audit;
+  const {rule,expected}=auditFixture();
   const p=await serverPreview();
   await p.reply('/task/one/result',pagedRows());
   p.evaluate('window').rule=rule;
@@ -3298,7 +3303,7 @@ test('paged installment audit fetches bounded details and ignores closed or mism
   assert.match(p.field('pageReviewRows').innerHTML,/data-action="audit"/);
   await reviewAction(p,0,'audit');
   const body=()=>JSON.parse(p.requests[0].body);
-  assert.deepEqual(body(),{version:2,changes:[],rules:[rule],offset:0,limit:10,audit:{row:0,rule:0,view:'entries'}});
+  assert.deepEqual(body(),{version:2,changes:[],rules:[rule],offset:0,limit:10,audit:{row:0,rule:0,view:'entries',source:'current'}});
   const entries=Array.from({length:11},(_,row)=>({...expected.entries[0],row}));
   await p.reply(path,{version:2,audit:{...expected,total:11,entries:entries.slice(0,10)}});
   await p.reply('/task/one/versions',{version:2,versions:[{version:2},{version:0}]});
@@ -3326,7 +3331,7 @@ test('paged installment audit fetches bounded details and ignores closed or mism
   p.select('languageSelect','zh');
   assert.match(p.field('financeAuditStatus').textContent,/明细不完整/);
   p.select('financeAuditVersion','1');
-  assert.deepEqual(body().audit,{row:0,rule:0,view:'entries',version:1});
+  assert.deepEqual(body().audit,{row:0,rule:0,view:'entries',version:1,source:'current'});
   p.select('financeAuditVersion','0');
   await p.reply(path,{version:1,row_count:8,audit:expected});
   assert.ok(p.field('financeAuditResult').classes.has('hidden'));
@@ -3342,24 +3347,28 @@ test('paged installment audit fetches bounded details and ignores closed or mism
   assert.equal(p.requests.length,0);
 });
 
-async function openAuditEditor() {
-  const {columns,rows,rule,expected}=require('./finance_cases.json').audit;
+async function openAuditEditor({inactive=false,mismatch=false}={}) {
+  const {columns,rows,rule,expected}=auditFixture();
   const localRule={...rule};
   delete localRule.as_of;
   const active={version:1,name:'private rule set',rules:[localRule]};
   const ledger=rows.map(values=>Object.fromEntries(columns.map((k,i)=>[k,values[i]])));
   const docs=['one','two'].map(task_id=>({task_id,result:{mode:'rows',rows:structuredClone(ledger),
     revision:{version:3,pending:[],confirmed:[]}}}));
-  const p=await reviewEditor(docs,{savedStorage:storage([[businessStorage,JSON.stringify({sets:[active],active})]])});
+  const p=await reviewEditor(docs,{savedStorage:storage([[businessStorage,JSON.stringify({sets:[active],active:inactive?null:active})]])});
   const reads=[],downloads=[],posts=[],wait=[];
+  const summary={rule:2,column:'<b>Total</b>',contract:'ID',payment:'Paid',as_of:'2026-07-06',sha256:'b'.repeat(64)};
   revisionPage(p,async (url,opts)=>{
     const path=new URL(url).pathname;
-    if (path.endsWith('/versions')) return {version:3,versions:[{version:3},{version:1},{version:0}]};
+    if (path.endsWith('/versions')) return {version:3,versions:[{version:3,finance:{damaged:true,rules:[]}},
+      {version:1,finance:{sha256:'c'.repeat(64),review_date:'2026-07-05',rules:[summary]}},{version:0}]};
     const body=JSON.parse(opts.body);
     reads.push({path,body});
     const row=body.audit.row, version=body.audit.version ?? 3;
     const detail=body.audit.view==='allocations'?{view:'allocations',total:0,entries:[]}:{};
-    return {version,row_count:version===1?12:8,audit:{...expected,row,...detail}};
+    const saved=body.audit.source==='snapshot' ? {source:'snapshot',rule:2,as_of:summary.as_of,
+      sha256:summary.sha256,snapshot_review_date:'2026-07-05',snapshot_sha256:(mismatch?'d':'c').repeat(64)} : {};
+    return {version,row_count:version===1?12:8,audit:{...expected,row,...detail,...saved}};
   });
   p.evaluate('window').downloadBlob=(blob,name)=>downloads.push(name);
   p.evaluate('window').fetch=(url,opts)=>new Promise(resolve=>{
@@ -3387,7 +3396,7 @@ test('audit downloads bind the checked date, head and draft while original and r
   await p.click('financeAuditCsv');
   assert.equal(p.posts.length,1);
   const {body}=p.posts[0];
-  assert.deepEqual(body.audit,{row:0,rule:0,format:'json'});
+  assert.deepEqual(body.audit,{row:0,rule:0,format:'json',source:'current'});
   assert.equal(body.version,3);
   assert.equal(body.rules[0].as_of,'2026-07-07');
   assert.deepEqual(body.changes,[{row:3,field:'Paid',value:'65'}]);
@@ -3409,7 +3418,7 @@ test('audit downloads bind the checked date, head and draft while original and r
     await p.click('financeAuditCsv');
     const report=p.posts.at(-1).body;
     assert.equal(report.version,3);
-    assert.deepEqual(report.audit,{row:version===1?11:0,rule:0,version,format:'csv'});
+    assert.deepEqual(report.audit,{row:version===1?11:0,rule:0,version,format:'csv',source:'current'});
     assert.deepEqual(report.changes,[]);
     await p.finish();
     p.type('financeAuditRow','1');
@@ -3423,6 +3432,62 @@ test('audit downloads bind the checked date, head and draft while original and r
   assert.match(versions.innerHTML,/含草稿.*已保存 v1.*原始结果/);
   assert.equal(versions.value,'3');
   assert.equal(p.evaluate('resultRevisions.dirty()'),true);
+});
+
+test('snapshot replay excludes the draft, checks the saved index and digest, and never silently switches sources',async()=>{
+  const p=await openAuditEditor();
+  const pick=async(key,value)=>{p.select('financeAudit'+key,value);await tick();};
+  const field=key=>p.field('financeAudit'+key);
+  assert.equal(field('Fingerprint').textContent,'a'.repeat(64));
+  await pick('Source','snapshot');
+  assert.equal(p.reads.length,1);
+  assert.ok(field('Check').disabled && field('Csv').disabled);
+  assert.equal(field('Fingerprint').textContent,'');
+  assert.match(field('SourceNote').textContent,/damaged/);
+  await pick('Version','1');
+  assert.doesNotMatch(field('Rule').innerHTML,/<b>/);
+  assert.match(field('Rule').innerHTML,/&lt;b&gt;Total.*2026-07-06/);
+  assert.deepEqual(p.reads.at(-1).body,{version:3,changes:[],rules:[],offset:0,limit:10,
+    audit:{rule:2,row:0,version:1,view:'entries',source:'snapshot'}});
+  assert.equal(field('Fingerprint').textContent,'b'.repeat(64));
+  assert.equal(field('Digest').textContent,'c'.repeat(64));
+  assert.equal(field('Date').textContent,'2026-07-05');
+  await p.click('financeAuditAllocations');
+  p.select('languageSelect','zh');
+  assert.match(field('Summary').textContent,/2026-07-06.*v1.*当时规则快照/);
+  await p.click('financeAuditJson');
+  assert.deepEqual(p.posts[0].body,{version:3,changes:[],rules:[],
+    audit:{rule:2,row:0,version:1,source:'snapshot',format:'json'}});
+  await p.finish();
+  await pick('Version','0');
+  assert.ok(field('Check').disabled && field('Json').disabled);
+  assert.match(field('SourceNote').textContent,/没有财务规则快照/);
+  assert.equal(p.reads.length,3);
+  await pick('Source','current');
+  assert.equal(field('Digest').textContent,'');
+  assert.equal(field('Fingerprint').textContent,'a'.repeat(64));
+  assert.deepEqual(p.reads.at(-1).body.changes,[]);
+  await pick('Version','current');
+  assert.equal(p.reads.at(-1).body.changes[0].value,'65');
+  assert.match(field('Summary').textContent,/当前规则重算.*含未保存修改/);
+});
+
+test('saved installment details work without a local rule and refuse a mismatched replay response',async()=>{
+  for(const mismatch of [false,true]){
+    const p=await openAuditEditor({inactive:true,mismatch});
+    assert.equal(p.field('financeAuditSource').value,'snapshot');
+    assert.equal(p.reads.length,0);
+    p.select('financeAuditVersion','1');
+    await tick();
+    assert.equal(p.reads.length,1);
+    assert.equal(p.field('financeAuditCsv').disabled,mismatch);
+    if(mismatch) assert.match(p.field('financeAuditStatus').textContent,/Incomplete installment/);
+    else assert.match(p.field('financeAuditSummary').textContent,/Saved rule snapshot/);
+    p.select('financeAuditSource','current');
+    assert.ok(p.field('financeAuditCheck').disabled);
+    assert.match(p.field('financeAuditSourceNote').textContent,/Apply an installment rule/);
+    assert.equal(p.reads.length,1);
+  }
 });
 
 test('audit download rejects expired versions, invalid attachments and late responses after file switches',async()=>{
@@ -4079,6 +4144,28 @@ test('legacy approvals survive recheck across leap day and reload of a rolling i
   }
   p.edit(0,2,'50');
   assert.match(p.evaluate('qualityReview.badge(0)'),/Review/);
+});
+
+test('review-only saves bind the effective financial subset without the local set or unrelated rules',async()=>{
+  const {rule,columns,rows}=auditFixture();
+  const implicit={...rule};
+  delete implicit.as_of;
+  const active={version:1,name:'Private',rules:[{type:'required',column:'Absent'},implicit]};
+  const docs=[{task_id:'one',result:{mode:'rows',rows:rows.map(row=>Object.fromEntries(columns.map((k,i)=>[k,row[i]])))}}];
+  const p=await reviewEditor(docs,{savedStorage:storage([[businessStorage,JSON.stringify({sets:[active],active})]])});
+  const requests=[];
+  revisionPage(p,async(url,opts)=>{
+    const [item]=JSON.parse(opts.body).items;
+    requests.push(item);
+    return {items:[savedRevision(item)]};
+  });
+  p.confirmRow(0);
+  await p.click('revisionSave');
+  assert.deepEqual(requests[0].changes,[]);
+  assert.deepEqual(requests[0].confirmed,[0]);
+  assert.deepEqual(requests[0].finance_rules,[{...implicit,tolerance:0}]);
+  assert.match(requests[0].finance_review_date,/^\d{4}-\d\d-\d\d$/);
+  assert.doesNotMatch(JSON.stringify(requests),/Private|Absent|required/);
 });
 
 test('configured day-first dates override the year-first check, with rules bound to the saved decision', async () => {
@@ -5276,7 +5363,7 @@ test('active business rules require consent for page checks and a rule change pr
   assert.match(p.field('pageReviewStatus').textContent,/规则.*加载完整结果/);
 });
 
-test('first paged check binds active rules on an edit-only save and never sends their definitions to the revision writer',async()=>{
+test('first paged check binds a nonfinancial rule by identifier on an edit-only save',async()=>{
   const p=await serverPreview();
   await p.reply('/task/one/result',pagedRows(0,{version:0}));
   p.evaluate('enabledBusinessSet={name:"orders",rules:[{type:"range",column:"Amount",min:25}]}');
@@ -5293,6 +5380,25 @@ test('first paged check binds active rules on an edit-only save and never sends 
   assert.deepEqual(item.review_delta,{pending:[0],confirmed:[],cleared:[]});
   await p.reply('/task/one/result/quality',findings([finding(0,'manual','')],{version:1}));
   assert.equal(p.evaluate('currentResults[0].result.revision.rules_key'),key);
+});
+
+test('paged revisions freeze the actual service review date only after an approved check',async()=>{
+  const p=await serverPreview();
+  await p.reply('/task/one/result',pagedRows(0,{version:0}));
+  const rule={type:'installments',column:'Amount',contract:'ID',payment:'Paid'};
+  p.evaluate('window').rule=rule;
+  p.evaluate('enabledBusinessSet={name:"orders",rules:[rule,{type:"range",column:"Amount",min:25}]}');
+  p.evaluate('window').confirm=()=>true;
+  await p.click('resultPageReview');
+  await p.reply('/task/one/result/quality',findings([finding(0)],{version:0,rules_changed:false,review_date:'2026-07-01'}));
+  typePageValue(p,0,'Amount','42');
+  await p.reply('/task/one/result/quality',findings([finding(0)],{version:0,rules_changed:false,review_date:'2026-07-02'}));
+  await p.click('resultPageSave');
+  assert.doesNotMatch(p.requests[0].body,/"rules"|orders|"min"/);
+  const [item]=await acknowledgePages(p);
+  assert.deepEqual(item.finance_rules,[rule]);
+  assert.equal(item.finance_review_date,'2026-07-02');
+  await p.reply('/task/one/result/quality',findings([finding(0,'manual','')],{version:1,review_date:'2026-07-03'}));
 });
 
 test('cross-file summary posts only saved versions, pages matches and locates both rows without losing drafts', async () => {

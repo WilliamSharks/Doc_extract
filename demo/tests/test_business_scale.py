@@ -5,6 +5,7 @@ Append --large to raise the measured batch from 384 to 1,200 detail rows.
 Use --trace-10k instead for the separate 10,000-row XLSX tracing benchmark.
 Use --trace-50k to measure extraction, random jumps, all segments and concurrent readers.
 Use --trace-lru to alternate among 40 worksheets of 50,000 rows across ten files.
+Use --trace-complex for twelve rounds with formula caches, formats and merged cells.
 """
 import argparse
 from collections import OrderedDict
@@ -24,7 +25,7 @@ from threading import Barrier, Event, Lock
 import time
 import unittest
 from unittest.mock import patch
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from docx import Document
 from docx.oxml import OxmlElement
@@ -42,6 +43,7 @@ _ROWS = 384
 _TRACE_10K = False
 _TRACE_50K = False
 _TRACE_LRU = False
+_TRACE_COMPLEX = False
 _MIB = 1024 * 1024
 _MASK = "#,##0.00;(#,##0.00)"
 _CURRENCIES = ("CNY", "USD", "EUR")
@@ -99,6 +101,51 @@ def trace_workbook(count):
             sheet.append([])
         sheet.auto_filter.ref = f"A2:F{sheet.max_row}"
     return acceptance.office_bytes(book), expected
+
+
+def complex_trace_books(paths, sheets, rows):
+    """Reuse one XML fixture. openpyxl does not write calculated formula caches."""
+    book = Workbook()
+    book.active.title = "分期0"
+    for tab in range(1, sheets):
+        book.create_sheet(f"分期{tab}")
+    sheet = book.active
+    sheet.append(["批次", "单号", "退款", "税率", "差额", "日期", "原值", "序号"])
+    styles = []
+    for col, mask in enumerate(("00000000", '"¥"#,##0.00;("¥"#,##0.00)', "0.00%", _MASK, "yyyy-mm-dd"), 1):
+        cell = sheet.cell(2, col)
+        cell.number_format = mask
+        styles.append(cell.style_id)
+    batch, currency, percent, amount, date = styles
+    # Every fourth A cell is a cached formula spanning four rows. An
+    # indexed jump to e.g. row 129 lands inside A126:A129, not at its root.
+    data, merges = [], []
+    for n in range(2, rows + 1):
+        key = f"BOOK{n:05}"
+        anchor = ""
+        if n % 4 == 2:
+            anchor = f'<c r="A{n}" s="{batch}"><f>B{n}</f><v>{key}</v></c>'
+            merges.append(f'<mergeCell ref="A{n}:A{min(n+3, rows)}"/>')
+        data.append(f'<row r="{n}">{anchor}<c r="B{n}"><v>{key}</v></c>'
+                    f'<c r="C{n}" s="{currency}"><f>-B{n}</f><v>-{key}</v></c>'
+                    f'<c r="D{n}" s="{percent}"><v>0.125</v></c>'
+                    f'<c r="E{n}" s="{amount}"><f>B{n}+C{n}</f><v>0</v></c>'
+                    f'<c r="F{n}" s="{date}"><v>46023</v></c>'
+                    f'<c r="G{n}" s="{amount}"><v>-1234.567</v></c><c r="H{n}"><v>{n}</v></c></row>')
+    with ZipFile(BytesIO(acceptance.office_bytes(book))) as base:
+        header = base.read("xl/worksheets/sheet1.xml").split(b'</row>', 1)[0] + b'</row>'
+        header = header.replace(b'A1:H2"', f'A1:H{rows}"'.encode())
+        xml = header + "".join(data).encode() + b'</sheetData>' + (
+            f'<mergeCells count="{len(merges)}">{"".join(merges)}</mergeCells></worksheet>').encode()
+        for i, path in enumerate(paths):
+            with ZipFile(path, "w", compression=ZIP_DEFLATED) as archive:
+                for name in base.namelist():
+                    match = re.fullmatch(r"xl/worksheets/sheet(\d+)\.xml", name)
+                    if match:
+                        slot = (int(match[1]) - 1) * len(paths) + i
+                        archive.writestr(name, xml.replace(b"BOOK", str(slot + 1).encode()))
+                    else:
+                        archive.writestr(name, base.read(name))
 
 
 def excel_template():
@@ -385,7 +432,7 @@ class BusinessScaleUnitTests(unittest.TestCase):
                 self.assertLessEqual(handles[1] - handles[0], 64, handles)
                 self.assertLessEqual(handles[2] - handles[0], 16, handles)
 
-    def test_source_offsets_under_concurrent_lru_eviction(self):
+    def _lru_workspace(self):
         self.enterContext(offline_network())
         load_test_app()
         from backend.embedded import excel_backend as excel
@@ -395,9 +442,13 @@ class BusinessScaleUnitTests(unittest.TestCase):
         cache = OffsetCacheProbe()
         self.enterContext(patch.object(anchors, "_cache", cache))
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        paths = [folder / f"账本-{i}.xlsx" for i in range(10)]
+        return excel, cache, paths
+
+    def test_source_offsets_under_concurrent_lru_eviction(self):
+        excel, cache, paths = self._lru_workspace()
         rows, limit = (50_000, 200) if _TRACE_LRU else (1280, 8)
         sheets = 4
-        paths = [folder / f"账本-{i}.xlsx" for i in range(10)]
         total = len(paths) * sheets
         # Alternate readers switching between files with a simultaneous
         # request for every sheet, exceeding the cache capacity in one wave.
@@ -425,6 +476,60 @@ class BusinessScaleUnitTests(unittest.TestCase):
             self.assertEqual(page["next_offset"], offset + limit if offset + limit < rows else None)
             self.assertEqual([(int(t), int(n), int(k)) for t, n, k in ids.findall(page["html"])],
                              [(tab, n, (slot + 1) * 100_000 + n) for n in range(offset + 1, offset + limit + 1)])
+            return page["html"]
+
+        self._exercise_lru(cache, paths, rows, readers, total, read, measure=_TRACE_LRU)
+
+    def test_complex_source_offsets_under_concurrent_lru_eviction(self):
+        from backend import layout
+
+        excel, cache, paths = self._lru_workspace()
+        rows, limit = (4096, 96) if _TRACE_COMPLEX else (160, 8)
+        sheets = 4
+        total = len(paths) * sheets
+        readers = (8, 16, total, 8) * 3 if _TRACE_COMPLEX else (8,)
+        if not _TRACE_COMPLEX:
+            self.enterContext(patch.object(excel.excel_segments, "_BUILD_FROM", 128))
+        complex_trace_books(paths, sheets, rows)
+        cells = re.compile(r'data-source-cell="分期(\d+)!([A-H])(\d+)"[^>]*>([^<]*)</td>')
+
+        def values(slot, n, *, physical):
+            base = (slot + 1) * 100_000
+            anchor = n - (n - 2) % 4
+            batch = "" if physical and n != anchor else f"{base + anchor:08}"
+            return (batch, str(base + n), f"(¥{base+n:,.2f})", "12.50%", "0.00", "2026-01-01", "(1,234.567)", str(n))
+
+        def check_anchors():
+            # The eviction victim. Native extraction inherits the merged
+            # value and records its address, but physical HTML must not
+            # invent a second copy in the covered cells of the next window.
+            with layout.capture("分期0"):
+                result = excel.excel_extract_excel_rows(paths[1], max_rows=rows)
+            self.assertEqual(result["row_count"], rows - 1)
+            for n, row in enumerate(result["rows"], 2):
+                anchor = n - (n - 2) % 4
+                self.assertEqual((row.number, (row.anchors or {}).get("批次", n)), (n, anchor))
+                self.assertEqual(tuple(row[k] for k in result["columns"]), values(1, n, physical=False))
+
+        def read(slot, turn=0):
+            tab, index = divmod(slot, len(paths))
+            path = paths[index]
+            low = max(128, rows // 2)
+            offset = low + ((slot - 1) * 97 + turn * 7919) % (rows - limit - low + 1)
+            page = excel.excel_source_segment(path, path.name, sheet=tab, offset=offset, limit=limit)
+            self.assertFalse(page["truncated"])
+            self.assertEqual(page["next_offset"], offset + limit if offset + limit < rows else None)
+            expected = [(str(tab), col, str(n), value) for n in range(offset + 1, offset + limit + 1)
+                        for col, value in zip("ABCDEFGH", values(slot, n, physical=True), strict=True)]
+            self.assertEqual(cells.findall(page["html"]), expected)
+            return page["html"]
+
+        check_anchors()
+        self._exercise_lru(cache, paths, rows, readers, total, read, measure=_TRACE_COMPLEX)
+        check_anchors()
+
+    def _exercise_lru(self, cache, paths, rows, readers, total, read, *, measure):
+        folder = paths[0].parent
 
         def parallel(slots, turn, workers):
             ready = Barrier(workers)
@@ -439,7 +544,9 @@ class BusinessScaleUnitTests(unittest.TestCase):
 
         # Exercise the real capacity. Touch the oldest, then open sheet 33:
         # the second-oldest should be the only victim, even during insertion.
-        for slot in range(32):
+        read(0)
+        victim_html = read(1)
+        for slot in range(2, 32):
             read(slot)
         self.assertEqual(len(cache), 32)
         first, victim = list(cache)[:2]
@@ -450,6 +557,7 @@ class BusinessScaleUnitTests(unittest.TestCase):
         self.assertIn(first, cache)
         self.assertNotIn(victim, cache)
         parallel([1] * 8, 1, 8)
+        self.assertEqual(read(1), victim_html)
         self.assertEqual(cache.writes, 34)
         self.assertEqual(cache[victim].tobytes(), original)
 
@@ -479,7 +587,7 @@ class BusinessScaleUnitTests(unittest.TestCase):
                 poll.result(timeout=5)
         self.assertEqual(set(folder.iterdir()), set(paths))
         rss, handles = zip(monitor.baseline, monitor.peak, *settled, monitor.probe())
-        if _TRACE_LRU:
+        if measure:
             print("Books / sheets / rows per sheet / readers by round", len(paths), total, rows, readers)
             print("Seconds per round", [round(x, 3) for x in seconds], "builds", builds, "samples", monitor.samples)
             print("Peak sheets / retained offset bytes", cache.peak, sum(len(a) * a.itemsize for a in cache.values()))
@@ -1134,15 +1242,19 @@ if __name__ == "__main__":
     modes.add_argument("--trace-10k", action="store_true")
     modes.add_argument("--trace-50k", action="store_true")
     modes.add_argument("--trace-lru", action="store_true")
+    modes.add_argument("--trace-complex", action="store_true")
     options, rest = parser.parse_known_args(sys.argv[1:])
     if options.large:
         _ROWS = 1200
     _TRACE_10K = options.trace_10k
     _TRACE_50K = options.trace_50k
     _TRACE_LRU = options.trace_lru
+    _TRACE_COMPLEX = options.trace_complex
     target = "BusinessScaleUnitTests.test_multisheet_source_index_after_filtering" if _TRACE_10K else None
     if _TRACE_50K:
         target = "BusinessScaleUnitTests.test_segmented_source_preview"
     if _TRACE_LRU:
         target = "BusinessScaleUnitTests.test_source_offsets_under_concurrent_lru_eviction"
+    if _TRACE_COMPLEX:
+        target = "BusinessScaleUnitTests.test_complex_source_offsets_under_concurrent_lru_eviction"
     unittest.main(argv=[sys.argv[0], *rest], defaultTest=target)

@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from sqlalchemy import func, insert, literal, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
+from backend import quality_rules
 from backend.database import ParseTask, ResultRevision, write_with_retry
 
 
@@ -47,7 +48,7 @@ async def read_request(request):
         raise HTTPException(400, _INVALID) from None
 
 
-def _validate(payload, restore, rollback=False):
+def _validate(payload, restore, rollback=False, *, snapshots=None):
     if not isinstance(payload, dict) or set(payload) != {'items'}:
         raise HTTPException(400, _INVALID)
     items = payload['items']
@@ -58,7 +59,9 @@ def _validate(payload, restore, rollback=False):
     keys = {'task_id', 'version'}
     if rollback:
         keys.add('target_version')
-    allowed = keys if restore or rollback else keys | {'changes', 'confirmed', 'pending', 'rules_key', 'review_delta'}
+    allowed = keys if restore or rollback else keys | {
+        'changes', 'confirmed', 'pending', 'rules_key', 'review_delta', 'finance_rules', 'finance_review_date'}
+    today = None
     known, total, limit = set(), 0, max_changes()
     for item in items:
         if not isinstance(item, dict) or not keys <= item.keys() <= allowed:
@@ -75,6 +78,11 @@ def _validate(payload, restore, rollback=False):
             continue
         if restore:
             continue
+        if 'finance_rules' in item or 'finance_review_date' in item:
+            today = today or quality_rules.date.today().isoformat()
+            frozen = quality_rules.freeze_finance(item.get('finance_rules'), item.get('finance_review_date', today))
+            if snapshots is not None:
+                snapshots[task_id] = frozen
         rules_key = item.get('rules_key', '')
         if not isinstance(rules_key, str) or (rules_key and not _ID.fullmatch(rules_key)):
             raise HTTPException(400, _INVALID)
@@ -266,7 +274,7 @@ def _load(db, task_id):
 
 
 def _store(db, task_id, task, revision, state, *, changed=0, samples=(), restore=False, legacy=False, target=None,
-           projected=None):
+           projected=None, finance_rules=None):
     from backend import revision_history
     action = 'rollback' if target is not None else 'restore' if restore else 'save'
     entry = dict(at=datetime.now(timezone.utc).isoformat(), action=action,
@@ -293,6 +301,7 @@ def _store(db, task_id, task, revision, state, *, changed=0, samples=(), restore
             ['task_id', 'original_json', *values], source.where(ParseTask.task_id == task_id)))
     else:
         db.execute(insert(ResultRevision).values(task_id=task_id, original_json=task.result_json, **values))
+    revision_history.save_finance_snapshot(db, task_id, version, finance_rules)
     return dict(version=version, has_original=True, **state)
 
 
@@ -307,7 +316,7 @@ def protect_legacy_save(db, task_id):
         _store(db, task_id, task, revision, state, legacy=True)
 
 
-def _save_window(db, item):
+def _save_window(db, item, finance_rules):
     from backend import revision_history, revision_windows as windows
 
     head = windows.candidate(db, item)
@@ -327,7 +336,7 @@ def _save_window(db, item):
         # the complete dictionary comparison to preserve schema changes.
         return None
     saved = _store(db, key, head, head if head.version else None, state, changed=changed, samples=samples,
-                   projected=(data, *delta))
+                   projected=(data, *delta), finance_rules=finance_rules)
     if changed:
         windows.update_rows(db, key, data, changes)
     elif head.status != 'completed':
@@ -337,7 +346,8 @@ def _save_window(db, item):
 
 def apply(db, payload, *, restore=False, rollback=False):
     from backend import revision_history
-    items = _validate(payload, restore, rollback)
+    snapshots = {}
+    items = _validate(payload, restore, rollback, snapshots=snapshots)
 
     def write():
         _begin(db)
@@ -346,8 +356,9 @@ def apply(db, payload, *, restore=False, rollback=False):
         # at a time. A later conflict rolls back the entire selection.
         for item in sorted(items, key=lambda entry: entry['task_id']):
             key = item['task_id']
+            finance_rules = snapshots.get(key)
             if not restore and not rollback:
-                result = _save_window(db, item)
+                result = _save_window(db, item, finance_rules)
                 if result is not None:
                     saved[key] = result
                     continue
@@ -360,6 +371,8 @@ def apply(db, payload, *, restore=False, rollback=False):
             target = item.get('target_version')
             if rollback and target != 0:
                 data, review = revision_history.archived(db, key, target, revision.original_json)
+                # Read before archiving the current head can evict the rollback target.
+                finance_rules = revision_history.finance_snapshot(db, key, target)
                 raw = json.dumps(data, ensure_ascii=False, allow_nan=False)
                 del data
                 state.update(review)
@@ -377,7 +390,7 @@ def apply(db, payload, *, restore=False, rollback=False):
                 raw = json.dumps(data, ensure_ascii=False, allow_nan=False) if changed else task.result_json
                 del data
             saved[key] = _store(db, key, task, revision, state, changed=changed, samples=samples, restore=restore,
-                                target=target)
+                                target=target, finance_rules=finance_rules)
             if restore or rollback or changed:
                 db.execute(update(ParseTask).where(ParseTask.task_id == key).values(status='completed', result_json=raw))
             elif task.status != 'completed':

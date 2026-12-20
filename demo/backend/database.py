@@ -88,6 +88,16 @@ class ResultRevisionHistory(Base):
     snapshot = Column(LargeBinary, nullable=False)
 
 
+class FinanceRuleSnapshot(Base):
+    """Validated financial definitions frozen at a revision, separate from result and review data."""
+    __tablename__ = "revision_finance_rules"
+
+    task_id = Column(String, primary_key=True)
+    version = Column(Integer, primary_key=True)
+    rules_json = Column(Text, nullable=False)
+    sha256 = Column(String(64), nullable=False)
+
+
 class DuplicateReview(Base):
     """One revision counter per ordered selection, saved document snapshot and match rule."""
     __tablename__ = "duplicate_reviews"

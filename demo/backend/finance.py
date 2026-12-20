@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP
 from functools import lru_cache
+import hashlib
+import json
 import re
 import unicodedata
 
@@ -22,6 +24,15 @@ PREFIX = rf'人民币|日元|韩元|{MONEY_CODE}|[¥$€£₩]'
 SUFFIX = rf'日元|韩元|{MONEY_CODE}|[¥$€£₩元]'
 _UNIT = re.compile(rf'^[+(-]?\s*({PREFIX})|({SUFFIX})\s*\)?$', re.I)
 CONFLICT = '!'
+
+
+def rule_json(value):
+    """Stable UTF-8 representation for validated, date-resolved financial definitions."""
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(',', ':'))
+
+
+def rule_sha256(value):
+    return hashlib.sha256(rule_json(value).encode('utf-8')).hexdigest()
 
 
 def label(name):

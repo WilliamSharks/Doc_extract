@@ -15,9 +15,10 @@ from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
 
 from tests.isolated_runtime import TEST_ROOT, offline_network
-from backend import data_snapshot as snapshots, database, snapshot_archive
+from backend import data_snapshot as snapshots, database, result_quality, result_revisions, snapshot_archive
 from backend.learning.service import LearningService
 
 
@@ -391,6 +392,45 @@ class DataSnapshotTests(unittest.TestCase):
         with self.assertRaises(snapshots.SnapshotError):
             self.create()
         self.assertFalse(self.archive.exists())
+
+    def test_financial_snapshot_restore_replays_history_and_rejects_damaged_or_unbound_rules(self):
+        task = '1234abcd'
+        rule = dict(type='installments', column='Total', contract='ID', payment='Paid')
+        ledger = dict(mode='rows', rows=[dict(ID='A', CCY='CNY', Total=80, Paid=50)])
+        self.writer.execute('UPDATE parse_tasks SET result_json=?', (json.dumps(ledger),))
+        self.writer.commit()
+        source = create_engine('sqlite:///' + self.db.as_posix())
+        self.addCleanup(source.dispose)
+        with Session(source) as db:
+            for version in (0, 1):
+                item = dict(task_id=task, version=version, confirmed=[0], finance_rules=[rule],
+                            finance_review_date=f'2026-07-0{version + 1}')
+                result_revisions.apply(db, {'items': [item]})
+        self.create()
+        manifest = snapshots.restore_snapshot(self.archive, self.restored)
+        restored_db = self.restored / self.db.name
+        target = create_engine('sqlite:///' + restored_db.as_posix())
+        try:
+            with Session(target) as db:
+                for version in (1, 2):
+                    audit = dict(row=0, rule=0, version=version, source='snapshot')
+                    details = result_quality.check(db, task, dict(version=2, audit=audit))['audit']
+                    self.assertEqual((details['as_of'], details['paid']), (f'2026-07-0{version}', '50'))
+        finally:
+            target.dispose()
+        files = {entry['path']: self.restored / entry['path'] for entry in manifest['files']}
+        # Even with a rebuilt archive digest, an unbound version or invalid internal hash is unsafe.
+        for i, statement in enumerate(("UPDATE revision_finance_rules SET sha256='bad'",
+                                       'DELETE FROM result_revision_history')):
+            altered = self.base / f'altered-{i}.db'
+            shutil.copyfile(restored_db, altered)
+            with closing(sqlite3.connect(altered)) as db, db:
+                db.execute(statement)
+            archive = self.base / f'bad-{i}.zip'
+            snapshot_archive.create_archive(archive, {**files, self.db.name: altered}, manifest['metadata'])
+            with self.assertRaises(snapshots.SnapshotError):
+                snapshots.restore_snapshot(archive, self.base / 'unsafe')
+            self.assertFalse((self.base / 'unsafe').exists())
 
     def test_active_jobs_and_legacy_credentials_fail_closed(self):
         self.writer.execute("UPDATE parse_tasks SET status='processing'")

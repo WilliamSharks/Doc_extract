@@ -139,7 +139,7 @@ def check_requests(case, responses, tasks, reads, protected):
         exact.update({'/results/duplicates/groups': 2, '/results/duplicates/detail': 1,
                       '/results/duplicates/decide': 0, '/results/duplicates/export': 0})
     if case == 'finance-audit':
-        exact.update({'/task/*/result/quality': 8, '/task/*/versions': 1})
+        exact.update({'/task/*/result/quality': 9, '/task/*/versions': 1})
     if case == 'template':
         exact.update({'/autofill/sheets': 1, '/autofill/preview': 3, '/autofill': 1, '/download/*': 1})
     if case in ('ime', 'dpi'):

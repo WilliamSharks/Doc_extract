@@ -660,7 +660,7 @@
     #financeAuditTotals { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); gap: 6px; }
     #financeAuditTotals div { background: #f3f7fa; border-radius: 6px; padding: 10px; overflow-wrap: anywhere; }
     #financeAuditTotals dd { font-weight: 650; margin: 4px 0 0; font-size: 16px; }
-    #financeAuditSummary, #financeAuditStatus { overflow-wrap: anywhere; }
+    #financeAuditSummary, #financeAuditStatus, #financeAuditPanel code { overflow-wrap: anywhere; }
     #financeAuditScroll { overflow: auto; max-height: min(46vh, 440px); }
     #financeAuditScroll table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
     #financeAuditScroll th, #financeAuditScroll td { text-align: start; border-bottom: 1px solid var(--line); padding: 7px; vertical-align: top; white-space: nowrap; }
@@ -3568,7 +3568,7 @@
 
             <details id="businessPanel" class="quality-box">
               <summary><span data-zh="业务规则集">Business rules</span> · <span id="businessActive"></span></summary>
-              <p data-zh="按字段名精确匹配。保存和导入不会自动启用。启用后会检查当前和后续提取结果，直到停用。仅在本浏览器保存规则定义，请勿填写敏感数据。">Match exact field names. Saving or importing does not activate a set. Once applied, it checks current and future results until disabled. Definitions stay in this browser. Keep sensitive data out of rules.</p>
+              <p data-zh="按字段名精确匹配。保存和导入不会自动启用。启用后会检查当前和后续提取结果，直到停用。命名规则集保存在本浏览器。保存修订时，生效的财务规则和核对日将随版本保存在服务端。请勿填写敏感数据。">Match exact field names. Saving or importing does not activate a set. Once applied, it checks current and future results until disabled. Named sets stay in this browser. Saving revisions stores the applied financial rules and review date with the version on the server. Keep sensitive data out of rules.</p>
               <div class="quality-line">
                 <label for="businessSets" data-zh="已保存">Saved sets</label>
                 <select id="businessSets"></select>
@@ -3716,18 +3716,30 @@
               </div>
               <div class="quality-line">
                 <label for="financeAuditFile" data-zh="文件">File</label><select id="financeAuditFile"></select>
-                <label for="financeAuditRule" data-zh="分期规则">Installment rule</label><select id="financeAuditRule"></select>
                 <label for="financeAuditVersion" data-zh="数据版本">Data version</label>
                 <select id="financeAuditVersion" aria-describedby="financeAuditVersionNote"></select>
+                <label for="financeAuditSource" data-zh="规则来源">Rule source</label>
+                <select id="financeAuditSource" aria-describedby="financeAuditSourceNote">
+                  <option value="current" data-zh="按当前规则重算">Recalculate with current rules</option>
+                  <option value="snapshot" data-zh="按当时规则快照复现">Replay saved rule snapshot</option>
+                </select>
+                <label for="financeAuditRule" data-zh="分期规则">Installment rule</label><select id="financeAuditRule"></select>
                 <label for="financeAuditRow" data-zh="文件内的结果行号">Result row in file</label>
                 <input type="number" id="financeAuditRow" value="1" step="1" min="1">
                 <button id="financeAuditCheck" class="btn primary" type="button" data-zh="查看计算依据">Show calculation</button>
               </div>
-              <p data-zh="按所选结果行的合同和币种核对。历史版本按当前规则和核对日重算，不含草稿。行号从 1 开始。空缺或无法核实的金额显示为 —。">Checks use the selected result row’s contract and currency. Saved versions use the current rule and review date without draft edits. Rows start at 1. A dash marks missing or unverifiable amounts.</p>
+              <p data-zh="按所选行的合同和币种核对。快照仅使用已保存数据及当时的核对日。行号从 1 开始，空缺或无法核实的金额显示为 —。">Checks use the selected row’s contract and currency. Replay uses saved data and the original review date. Rows start at 1. A dash marks missing or unverifiable amounts.</p>
               <div id="financeAuditVersionNote" role="status"></div>
+              <div id="financeAuditSourceNote" role="status"></div>
               <div id="financeAuditStatus" role="status" aria-live="polite"></div>
               <div id="financeAuditResult" class="hidden">
                 <p id="financeAuditSummary"></p>
+                <p><span data-zh="分期规则指纹（含核对日） · SHA256">Installment rule fingerprint including review date · SHA256</span> <code id="financeAuditFingerprint"></code></p>
+                <details id="financeAuditSnapshot" class="hidden">
+                  <summary data-zh="完整财务规则快照指纹">Full financial snapshot fingerprint</summary>
+                  <p><span data-zh="快照默认核对日">Default review date</span> <span id="financeAuditDate"></span></p>
+                  <span data-zh="快照 SHA256">Snapshot SHA256</span> <code id="financeAuditDigest"></code>
+                </details>
                 <div class="quality-line">
                   <button class="btn" type="button" id="financeAuditJson" data-zh="导出审计 JSON">Export audit JSON</button>
                   <button class="btn" type="button" id="financeAuditCsv" data-zh="导出审计 CSV">Export audit CSV</button>
@@ -3751,6 +3763,7 @@
               <div class="quality-line" id="revisionSaveLine">
                 <span id="revisionStatus" aria-live="polite" role="status"></span>
                 <button type="button" class="btn primary" id="revisionSave" data-zh="保存修订与复核状态">Save revisions and reviews</button>
+                <small data-zh="保存时，服务端会随版本保留生效的财务规则和核对日。">Saving keeps the applied financial rules and review date with this version on the server.</small>
                 <small data-zh="本机草稿未加密，请使用可信的浏览器配置。">Local drafts are unencrypted. Use a trusted browser profile.</small>
               </div>
               <div id="revisionDraftStatus" role="status"></div>
@@ -4995,8 +5008,8 @@
         }
         return {issues, update, today};
       }
-      // Saves carry only this identifier. A paged check can include the
-      // active definitions after the user approves that request.
+      // This local key tracks review compatibility. The server separately
+      // fingerprints the applied financial subset on save.
       function rulesKey(rules) {
         if (!rules.length) return "";
         const text = JSON.stringify(rules);
@@ -5191,6 +5204,8 @@
         "请仅提供单个任务编号或一组任务编号。": "Provide either task_id or task_ids.",
         "修订请求格式有误。": "Invalid result revision request.",
         "该版本已不可用，请刷新版本列表。": "This result version is unavailable. Refresh the version list.",
+        "此版本没有财务规则快照，请选择当前规则重算。": "This version has no financial rule snapshot. Select current rules to recalculate.",
+        "财务规则快照损坏，请从已验证的备份恢复。": "The financial rule snapshot is damaged. Restore a verified backup.",
         "保存的历史版本已损坏，无法使用。": "The saved version is damaged and cannot be used.",
         "复核规则已变化，请保存完整复核状态。": "The review rules have changed. Save the full review state.",
         "结果对比参数有误。": "Invalid result comparison request.",
@@ -12903,8 +12918,8 @@
 
     // Review annotations stay outside the table. Only task-local cell changes
     // and review decisions are submitted, never HTML or display row numbers.
-    // One read-only calculation for both editors. The service sees only the
-    // selected installment rule and changes to the selected file, on demand.
+    // Both editors use one read-only calculation. Replay addresses a saved
+    // rule by index and never sends a local rule or unsaved changes.
     const financeAudit = (() => {
       const el = key => document.getElementById("financeAudit" + key);
       const pick = ui.choose;
@@ -12922,6 +12937,7 @@
         el("Panel").classList.add("hidden");
         el("File").innerHTML = el("Rule").innerHTML = el("Version").innerHTML = "";
         ui.set(el("VersionNote"),"");
+        ui.set(el("SourceNote"),"");
         if (focus) returnFocus(opener,toggle);
       }
       function clear() {
@@ -12929,7 +12945,9 @@
         state.request = state.data = state.basis = null;
         el("Result").classList.add("hidden");
         el("Totals").innerHTML = el("Scroll").innerHTML = "";
-        el("Summary").textContent = el("Range").textContent = el("Basis").textContent = "";
+        el("Summary").textContent = el("Range").textContent = el("Basis").textContent = el("Fingerprint").textContent = "";
+        el("Digest").textContent = el("Date").textContent = "";
+        el("Snapshot").open = false;
         ui.set(el("Status"),"");
         ui.set(el("Download"),"");
         controls();
@@ -12938,26 +12956,49 @@
       const active = s => state === s && s.results === currentResults && s.run === activeRun;
       const endpoint = s => API_BASE + "/task/" + encodeURIComponent(s.file.id);
       function controls() {
-        el("Check").disabled = !!state.request;
+        el("Check").disabled = !!state.request || !state.choices.length;
         el("Json").disabled = el("Csv").disabled = !!state.request || state.data?.paid == null;
+      }
+      const fingerprint = hash => typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash);
+      function ruleOptions() {
+        const s = state, snapshot = s.snapshots.get(s.selected ?? s.file.version);
+        const replay = s.source === "snapshot";
+        s.choices = replay ? snapshot?.rules || [] : s.rules;
+        el("Source").value = s.source;
+        el("Rule").innerHTML = s.choices.map((r,i) => '<option value="' + i + '">' + (i+1) + " · " +
+          escapeHtml([r.column,r.contract,r.payment].join(" / ") + (replay ? " · " + r.as_of : "")) + "</option>").join("");
+        if (!s.choices[s.index]) s.index = 0;
+        el("Rule").value = String(s.index);
+        el("Rule").disabled = s.choices.length < 2;
+        let note = "";
+        if (!replay && !s.choices.length) note = ui.msg("请启用分期规则再重算。","Apply an installment rule to recalculate.");
+        else if (replay && s.loaded && !s.choices.length) {
+          if (snapshot?.damaged) note = ui.msg("财务规则快照损坏，请从已验证的备份恢复。","The financial rule snapshot is damaged. Restore a verified backup.");
+          else if (snapshot) note = ui.msg("该快照未包含分期规则。","This snapshot has no installment rule.");
+          else note = ui.msg("此版本没有财务规则快照，请选择当前规则重算。","This version has no financial rule snapshot. Select current rules to recalculate.");
+        }
+        ui.set(el("SourceNote"),note);
+        controls();
       }
       function versions() {
         if (!state) return;
         const {file,selected,hasEdits,retained} = state, head = file.version;
+        ruleOptions();
         const original = pick("原始结果","Original") + " (v0)";
         const saved = n => n ? pick("已保存","Saved") + " v" + n : original;
-        const options = [["current",hasEdits ? pick("含草稿，基于 v","With draft based on v") + head :
+        const replay = state.source === "snapshot";
+        const options = [["current",replay ? saved(head) : hasEdits ? pick("含草稿，基于 v","With draft based on v") + head :
           hasEdits == null ? pick("当前数据","Current data") : saved(head)]];
-        if (hasEdits) options.push([head,saved(head)]);
+        if (hasEdits && !replay) options.push([head,saved(head)]);
         for (const v of retained) options.push([v,saved(v)]);
         if (head) options.push([0,original]);
         el("Version").innerHTML = options.map(([value,label]) => '<option value="' + value + '">' +
           escapeHtml(label) + '</option>').join("");
-        el("Version").value = String(selected ?? "current");
+        el("Version").value = replay && selected === head ? "current" : String(selected ?? "current");
         el("Version").disabled = options.length < 2;
       }
       async function loadVersions(s) {
-        if (s.file.version < 2) return;
+        if (!s.file.version) return;
         const request = s.history = controller();
         const current = () => active(s) && s.history === request;
         ui.set(el("VersionNote"),ui.msg("正在读取可用版本…","Loading available versions…"));
@@ -12973,9 +13014,23 @@
               ids.some(n => !Number.isSafeInteger(n) || n < 0 || n > data.version)) {
             throw ui.error("版本列表无效，请重试。","Invalid version list. Try again.");
           }
+          const snapshots = new Map();
+          for (const {version,finance} of data.versions) {
+            if (!finance) continue;
+            if (!Array.isArray(finance.rules) || (finance.damaged ? finance.rules.length :
+                !fingerprint(finance.sha256) || typeof finance.review_date !== "string" ||
+                finance.rules.some(r => !Number.isSafeInteger(r?.rule) || r.rule < 0 ||
+                  !fingerprint(r.sha256) || ![r.column,r.contract,r.payment,r.as_of].every(v => typeof v === "string")))) {
+              throw ui.error("版本列表无效，请重试。","Invalid version list. Try again.");
+            }
+            snapshots.set(version,finance);
+          }
+          s.snapshots = snapshots;
+          s.loaded = true;
           s.retained = ids.filter(n => n > 0 && n < data.version).sort((a,b) => b-a);
           versions();
           ui.set(el("VersionNote"),"");
+          if (s.source === "snapshot") void query();
         } catch (error) {
           if (current()) ui.set(el("VersionNote"),ui.failure("读取版本失败，请重新打开明细","Reopen the breakdown to reload versions",error));
         }
@@ -12985,13 +13040,15 @@
         s.history?.abort?.();
         s.history = s.selected = null;
         s.file = s.files[Number(el("File").value)];
+        s.loaded = !s.file.version;
+        s.snapshots = new Map();
         s.hasEdits = null;
         s.retained = [];
         el("Row").max = String(s.file.count);
         ui.set(el("VersionNote"),"");
         versions();
       }
-      function validate(response,query,count) {
+      function validate(response,query,count,rule,snapshot) {
         const a = response?.audit;
         const amount = v => v === null || (typeof v === "string" && v.length <= 4096 &&
           /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(v));
@@ -13005,7 +13062,11 @@
           ["date","due_date","deadline"].every(key => x[key] === null || date(x[key])) &&
           dates(x.holidays) && dates(x.workdays);
         if (!a || response.version !== (query.audit.version ?? query.version) ||
-            !Number.isSafeInteger(count) || !row(a.row) || a.rule !== 0 || a.row !== query.audit.row ||
+            !Number.isSafeInteger(count) || !row(a.row) || a.rule !== query.audit.rule || a.row !== query.audit.row ||
+            a.source !== query.audit.source || !fingerprint(a.sha256) ||
+            (a.source === "snapshot" && (a.sha256 !== rule.sha256 || a.as_of !== rule.as_of ||
+              a.snapshot_sha256 !== snapshot?.sha256 || !date(a.snapshot_review_date) ||
+              a.snapshot_review_date !== snapshot?.review_date)) ||
             a.view !== query.audit.view || a.offset !== query.offset || a.limit !== limit ||
             !Number.isSafeInteger(a.total) || a.total < 0 || !Array.isArray(a.entries) ||
             a.entries.length !== Math.max(0,Math.min(limit,a.total - a.offset)) ||
@@ -13057,8 +13118,13 @@
           fifo ? pick("按到期日分摊","Earliest due first") : pick("逐行核对","Check each row"),
           pick("宽限天数 ","Grace period (days) ") + a.grace_days + " · " + mode,
           pick("数据版本 v","Data version v") + state.version,
+          a.source === "snapshot" ? pick("当时规则快照","Saved rule snapshot") : pick("当前规则重算","Current rules"),
           state.edited ? pick("含未保存修改","Includes unsaved edits") : ""
         ].filter(Boolean).join(" · ");
+        el("Fingerprint").textContent = a.sha256;
+        el("Snapshot").classList.toggle("hidden",a.source !== "snapshot");
+        el("Digest").textContent = a.snapshot_sha256 || "";
+        el("Date").textContent = a.snapshot_review_date || "";
         const labels = pick(["累计付款","退款与红冲","净已付","已到期应付","剩余欠付（含宽限期内）","已满宽限期的欠付"],
           ["Gross receipts","Refunds and credits","Net paid","Due to date","Unpaid including grace","Unpaid after grace"]);
         el("Totals").innerHTML = aligned.map((key,i) => '<div data-amount="' + key + '"><dt>' +
@@ -13078,7 +13144,9 @@
       async function query(view = "entries", offset = 0) {
         const s = state;
         if (!s || s.request || resultRevisions.busy()) return;
-        const file = s.file, rule = s.rules[Number(el("Rule").value)];
+        const file = s.file, rule = s.choices[s.index];
+        if (!rule) return;
+        const replay = s.source === "snapshot";
         const row = Number(el("Row").value) - 1;
         if (!file || !rule || !Number.isSafeInteger(row) || row < 0 || (s.selected == null && row >= file.count)) {
           clear();
@@ -13091,25 +13159,26 @@
         ui.set(el("Download"),"");
         ui.set(el("Status"),ui.msg("正在核对分期明细…","Checking installments…"));
         try {
-          const audit = {row,rule:0};
-          if (s.selected !== null) audit.version = s.selected;
-          const draft = s.selected === null ? s.read(file.id) : {version:file.version,changes:[]};
+          const audit = {row,rule:replay ? rule.rule : 0,source:s.source};
+          if (replay || s.selected !== null) audit.version = s.selected ?? file.version;
+          const draft = audit.version == null ? s.read(file.id) : {version:file.version,changes:[]};
           const navigating = s.data && (offset !== s.data.offset || view !== s.data.view);
-          const basis = {version:draft.version,changes:draft.changes,rules:navigating ? s.basis.rules : [rule],audit};
+          const rules = replay ? [] : navigating ? s.basis.rules : [rule];
+          const basis = {version:draft.version,changes:draft.changes,rules,audit};
           const body = {...basis,offset,limit,audit:{...audit,view}};
           const result = await apiJson(endpoint(s) + "/result/quality", {
             method:"POST",cache:"no-store",signal:request.signal,headers:{"Content-Type":"application/json"},
             body:JSON.stringify(body)
           });
           if (!current()) return;
-          const count = s.selected === null ? file.count : result?.row_count;
-          s.data = validate(result,body,count);
+          const count = audit.version == null ? file.count : result?.row_count;
+          s.data = validate(result,body,count,rule,s.snapshots.get(audit.version));
           el("Row").max = String(count);
           s.version = result.version;
           s.edited = draft.changes.length > 0;
-          if (s.selected === null) s.hasEdits = s.edited;
+          if (audit.version == null) s.hasEdits = s.edited;
           // Freeze the displayed ledger and review date, even if the download crosses midnight.
-          s.basis = {...basis,rules:[{...rule,as_of:s.data.as_of}]};
+          s.basis = replay ? basis : {...basis,rules:[{...rule,as_of:s.data.as_of}]};
           render();
         } catch (error) {
           if (current()) {
@@ -13153,27 +13222,26 @@
           if (!current()) return;
           if (error.status === 409 && error.message !== "Cannot export an incomplete installment breakdown. Check the ledger first.") {
             clear();
-            ui.set(el("Status"),ui.msg("审计版本已变更或不可用，请刷新结果后重试。",
-              "The audit version changed or is unavailable. Reload the results and retry."));
+            ui.set(el("Status"),s.source === "snapshot" ? ui.failure("快照导出失败","Snapshot export failed",error) :
+              ui.msg("审计版本已变更或不可用，请刷新结果后重试。",
+                "The audit version changed or is unavailable. Reload the results and retry."));
           } else ui.set(el("Download"),ui.failure("审计导出失败","Could not export audit report",error));
         } finally {
           if (current()) { s.request = null; controls(); }
         }
       }
       function open({files,id,row,rules,read,opener,toggle,column,paged}) {
-        if (resultRevisions.busy() || !files.length || !rules.length) return;
+        if (resultRevisions.busy() || !files.length) return;
         if (state && opener === toggle) return close(true);
-        if (!paged && !confirm(pick("查看明细时将把所选分期规则和当前文件的修改发送至本服务核对，不保存、不调用模型。继续？",
+        if (!paged && rules.length && !confirm(pick("查看明细时将把所选分期规则和当前文件的修改发送至本服务核对，不保存、不调用模型。继续？",
           "Send the selected installment rule and edits for the selected file to this service for calculation? Nothing is saved and no model is called."))) return;
         close();
-        state = {files,rules,read,opener,toggle,results:currentResults,run:activeRun};
+        state = {files,rules,read,opener,toggle,results:currentResults,run:activeRun,
+          source:rules.length ? "current" : "snapshot",index:Math.max(0,rules.findIndex(r => r.column === column))};
         const options = values => values.map((v,i) => '<option value="' + i + '">' + escapeHtml(v) + "</option>").join("");
         el("File").innerHTML = options(files.map(f => f.name));
-        el("File").value = String(Math.max(0,files.findIndex(f => f.id === id)));
+        el("File").value = String(Math.max(0,files.findIndex(f => id ? f.id === id : !rules.length && f.version)));
         el("File").disabled = files.length === 1;
-        el("Rule").innerHTML = options(rules.map((r,i) => (i+1) + " · " + [r.column,r.contract,r.payment].join(" / ")));
-        el("Rule").value = String(Math.max(0,rules.findIndex(r => r.column === column)));
-        el("Rule").disabled = rules.length === 1;
         el("Row").value = String(row + 1);
         setFile();
         toggle.setAttribute("aria-expanded","true");
@@ -13198,9 +13266,23 @@
         clear();
         state.selected = el("Version").value === "current" ? null : Number(el("Version").value);
         el("Row").max = state.selected === null ? String(state.file.count) : "";
+        if (state.source === "snapshot") state.index = 0;
+        ruleOptions();
         void query();
       });
-      el("Rule").addEventListener("change",() => { if (state) clear(); });
+      el("Source").addEventListener("change",() => {
+        if (!state) return;
+        clear();
+        state.source = el("Source").value;
+        state.index = 0;
+        versions();
+        void query();
+      });
+      el("Rule").addEventListener("change",() => {
+        if (!state) return;
+        state.index = Number(el("Rule").value);
+        clear();
+      });
       el("Row").addEventListener("input",() => { if (state) clear(); });
       onKey(el("Row"),event => { if (event.key === "Enter") { event.preventDefault(); void query(); } });
       el("Check").addEventListener("click",() => query());
@@ -13269,8 +13351,9 @@
         el("Counts").textContent = counts + duplicates;
         if (segmentSize) tableRange();
         el("Panel").classList.toggle("hidden", !mounted);
-        const audit = mounted && !template && currentResultMode === "rows" && activeRules().some(r => r.type === "installments");
-        el("Audit").classList.toggle("hidden",!audit);
+        const ledger = mounted && !template && currentResultMode === "rows";
+        const audit = ledger && activeRules().some(r => r.type === "installments");
+        el("Audit").classList.toggle("hidden",!audit && !(ledger && currentResults.some(t => t.result?.revision?.version > 0)));
         if (!mounted) {
           el("Issues").innerHTML = "";
           return;
@@ -13960,7 +14043,7 @@
       return { begin, clear, attach, recheck, flush, onEdit, allowBulkEdit, badge, traceChanged, rulesChanged, payload, saved, recover, reason,
         mountPages, paged:() => !!segmentSize, lockedCell, allRowsHtml, trackedRow, undoReview, undoCell, headerReviews,
         snapshot: () => new Map(Array.from(touched, ([i, stamp]) => [i, {stamp, data:rows[i].data}])),
-        showingTemplate: () => template };
+        reviewDate: () => business?.today, showingTemplate: () => template };
     })();
 
     const revisionDrafts = (() => {
@@ -14953,7 +15036,19 @@
 
       async function submit(action, items) {
         const headers = {"Content-Type":"application/json"};
-        if (action === "revisions" && resultPager.editing()) headers["X-A23-Preview"] = "1";
+        if (action === "revisions") {
+          const paged = resultPager.editing();
+          if (paged) headers["X-A23-Preview"] = "1";
+          // Bind only applied rules on the final write, never to a draft or a merge plan.
+          const rules = activeBusinessRules(), key = rulesKey(rules);
+          const financial = rules.filter(r => businessRules.operands[r.type]);
+          if (financial.length) items = items.map(item => {
+            if (item.rules_key !== key) return item;
+            const day = paged ? resultPager.reviewDate(item.task_id,key) : qualityReview.reviewDate();
+            if (paged && day === undefined) return item;
+            return {...item,finance_rules:financial,...(day ? {finance_review_date:day} : {})};
+          });
+        }
         const response = await apiJson(API_BASE + "/results/" + action, {
           method:"POST", headers, body:JSON.stringify({items})
         });
@@ -16202,7 +16297,8 @@
         const field = key => document.getElementById("pageReview" + key);
         const valid = (v,s) => current(v) && !!s && v.review === s;
         const codes = new Set(["missing","empty","duplicate","date","number","amount","business","manual"]);
-        const canAudit = v => v.page?.mode === "rows" && v.review.rules.some(rule => rule.type === "installments");
+        const canAudit = v => v.page?.mode === "rows" &&
+          (v.review.rules.some(rule => rule.type === "installments") || revisionOf(v.first[v.index]) > 0);
         function controls(v,blocked) {
           const s = v.review;
           if (!s) return;
@@ -16313,6 +16409,7 @@
               headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
             if (!stillCurrent()) return;
             validate(result,v,version,offset);
+            if (!result.rules_changed) v.reviewDates.set(task.task_id,{key:s.key,day:result.review_date || ""});
             if (!result.rules_changed && s.key !== (task.result.revision?.rules_key || "")) {
               // A first review can bind a rule set, even if the user only
               // corrects a cell. Never migrate existing decisions this way.
@@ -16341,8 +16438,8 @@
           if (v.review) { close(v); draw(v); return; }
           const rules = activeBusinessRules(), key = businessRules.key(rules);
           if (rules.length && v.approvedRules !== key) {
-            if (!confirm(ui.choose("分页复核需将当前启用的业务规则发送至本服务，仅用于本次结果的检查，不保存规则，不调用模型。继续？",
-              "Send active business rules to this service for checks on these results? The service will not store the rules or call a model."))) return;
+            if (!confirm(ui.choose("分页复核会将启用的业务规则发送至本服务。保存修订时会保留生效的财务规则和核对日，不调用模型。继续？",
+              "Send active business rules to this service for checks on these results? Saving revisions retains applied financial rules and the review date. No model is called."))) return;
             v.approvedRules = key;
           }
           activate();
@@ -16700,7 +16797,7 @@
         if (!currentResults.some(item => item.result?.result_page != null)) return false;
         const v = view = {run:activeRun, items:currentResults, first:currentResults.map(item => item.result),
           indices:new Map(currentResults.map((item,i) => [item.task_id,i])), edits:new Map(), targets:new Map(),
-          editing:false, reload:new Set(), decisions:new Map(), checkedRules:new Map(),
+          editing:false, reload:new Set(), decisions:new Map(), checkedRules:new Map(), reviewDates:new Map(),
           conflicts:new Set(), loadingAll:false};
         const names = currentTaskFilenames();
         el("File").innerHTML = v.items.map(({task_id, result}, i) => '<option value="' + i + '">' +
@@ -16765,6 +16862,7 @@
             v.items[v.index].result = page;
             duplicateGroups.sync();
             v.checkedRules.delete(v.items[v.index].task_id);
+            v.reviewDates.delete(v.items[v.index].task_id);
             v.conflicts.delete(v.index);
             select(v, v.index);
           } else {
@@ -16913,6 +17011,10 @@
       }
       return {begin, clear, complete, active:() => current(view), selected:() => view.items[view.index],
         edit, payload, pageDraft, recover, saved, prepareMerge, editing:() => !!view?.editing,
+        reviewDate(id,key) {
+          const applied = view.reviewDates.get(id);
+          return applied?.key === key ? applied.day : undefined;
+        },
         hasEdits:id => id == null ? !!(view.edits.size || view.decisions.size) : hasEdits(view,id),
         canSubmit:() => current(view) && !view.request && !view.loadingAll,
         refreshControls:() => { if (current(view) && view.editing) controls(view); },

@@ -3,6 +3,7 @@ import ast
 import base64
 from email.message import Message
 import importlib.util
+import os
 from pathlib import Path
 import re
 import stat
@@ -60,7 +61,8 @@ class WindowsPackConsistencyTests(unittest.TestCase):
                          'tests/test_database_recovery.py',
                          'tests/isolated_runtime.py', 'tools/benchmark_core.py'} <= scripts)
         for script in sorted(scripts | {'tests/finance_cases.json.bak', 'tests/finance_cases_v1.json',
-                                        'tests/trace-10k.json', 'tests/trace-50k.json', 'tests/trace-lru.json'}):
+                                        'tests/trace-10k.json', 'tests/trace-50k.json', 'tests/trace-lru.json',
+                                        'tests/trace-complex.json'}):
             leaf = Path(script).name
             with self.subTest(script=script):
                 archive = self.archive_metadata(script)
@@ -446,3 +448,91 @@ class WindowsPackConsistencyTests(unittest.TestCase):
         self.assertRegex(launcher, r'\baddress\s*=\s*"127\.0\.0\.1:8000"')
         for term in (verify.EXE, verify.ZIP_NAME, verify.TITLE + ' Setup.exe', 'http://127.0.0.1:8000/'):
             self.assertIn(term, readme.decode('utf-8'))
+
+
+class OfflineGateTests(unittest.TestCase):
+    def setUp(self):
+        self.audit = self.enterContext(patch.object(verify, 'audit'))
+        self.run = self.enterContext(patch.object(verify.subprocess, 'run'))
+        self.summary = f'Ran {len(verify.OFFLINE_CASES)} tests in 0.123s\n\nOK\n'
+        self.run.return_value = Mock(returncode=0, stdout='', stderr=self.summary)
+        self.enterContext(patch('builtins.print'))
+
+    def test_offline_runs_only_selected_checks_without_build_or_user_configuration(self):
+        with patch.dict(os.environ, OPENAI_API_KEY='private', A23_DATABASE_URL='private', PYTHONPATH='private'):
+            verify.main(['--offline'])
+        self.audit.assert_not_called()
+        self.run.assert_called_once()
+        args, opts = self.run.call_args
+        self.assertEqual(args[0], [sys.executable, '-B', '-W', 'default', '-m', 'unittest', '-v', *verify.OFFLINE_CASES])
+        self.assertEqual(opts['cwd'], verify.SOURCE)
+        self.assertGreater(opts['timeout'], 0)
+        self.assertFalse({'OPENAI_API_KEY', 'A23_DATABASE_URL', 'PYTHONPATH'} & opts['env'].keys())
+        self.assertEqual(opts['env']['PYTHON_DOTENV_DISABLED'], '1')
+        scratch = Path(opts['env']['TEMP'])
+        self.assertEqual(scratch.parent, PACK.parent)
+        self.assertFalse(scratch.exists())
+
+        cases = verify.OFFLINE_CASES
+        self.assertEqual(len(cases), len(set(cases)))
+        for must_cover in ('test_product_imports_have_windows_distributions', 'test_windows_metadata_matches_lock',
+                           'test_every_registered_api_requires_authentication', 'test_csv_prefixes_preserve_json',
+                           'test_audit_snapshot_replay_and_current_exports', 'test_audit_snapshot_rejects_untrusted',
+                           'test_audit_export_combines_both_views', 'test_multisheet_source_labels_preserve_user_headers'):
+            self.assertTrue(any(must_cover in case for case in cases), must_cover)
+        for case in cases:
+            self.assertRegex(case, r'^tests\.test_\w+\.\w+\.test_\w+$')
+            self.assertNotIn('OfflineGateTests', case)
+
+    def test_offline_case_names_resolve_without_importing_the_application(self):
+        selected = set(verify.OFFLINE_CASES)
+        for module in {case.split('.')[1] for case in selected}:
+            path = verify.SOURCE / 'tests' / f'{module}.py'
+            for cls in ast.parse(path.read_bytes(), filename=path.name).body:
+                if isinstance(cls, ast.ClassDef):
+                    for method in cls.body:
+                        if isinstance(method, ast.FunctionDef):
+                            selected.discard(f'tests.{module}.{cls.name}.{method.name}')
+        self.assertFalse(selected)
+        with patch.object(verify, 'OFFLINE_CASES', ('tests.test_nonexistent.MyClass.test_one',)):
+            with self.assertRaisesRegex(verify.Invalid, 'test_nonexistent'):
+                verify.main(['--offline'])
+        self.run.assert_not_called()
+
+    def test_byte_mismatch_and_bad_lock_fail_before_child_tests(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(verify, 'SOURCE', Path(folder) / 'demo'):
+            readme = Path(folder) / 'README.md'
+            readme.write_bytes(b'a\r\n')
+            with patch.object(verify, 'read_product', return_value={'README.md': b'a\n'}):
+                with self.assertRaisesRegex(verify.Invalid, 'README.md'):
+                    verify.main(['--offline'])
+            files = {'README.md': readme.read_bytes(), 'requirements.txt': b'changed'}
+            with patch.object(verify, 'read_product', return_value=files):
+                with self.assertRaisesRegex(verify.Invalid, '依赖锁'):
+                    verify.main(['--offline'])
+        self.run.assert_not_called()
+        self.audit.assert_not_called()
+
+    def test_child_failures_skips_warnings_and_incomplete_runs_block_preflight(self):
+        for code, stderr in ((1, 'FAIL: test_example\nprivate'), (0, self.summary.replace('OK', 'OK (skipped=1)')),
+                             (0, 'ResourceWarning: private\n' + self.summary), (0, ''), (0, 'OK')):
+            self.run.return_value = Mock(returncode=code, stdout='', stderr=stderr)
+            with self.subTest(output=stderr), self.assertRaises(verify.Invalid) as failure:
+                verify.main(['--offline'])
+            self.assertNotIn('private', str(failure.exception))
+            self.assertFalse(Path(self.run.call_args.kwargs['env']['TEMP']).exists())
+        self.run.side_effect = verify.subprocess.TimeoutExpired('unittest', 120)
+        with self.assertRaisesRegex(verify.Invalid, '超时'):
+            verify.main(['--offline'])
+        self.assertFalse(Path(self.run.call_args.kwargs['env']['TEMP']).exists())
+        self.audit.assert_not_called()
+
+    def test_existing_artifact_modes_are_unchanged_and_exclusive(self):
+        with patch.object(sys, 'stderr'), self.assertRaises(SystemExit) as rejected:
+            verify.main(['--offline', '--dist', 'unused'])
+        self.assertEqual(rejected.exception.code, 2)
+        self.audit.assert_not_called()
+        for args, directory, frozen in (([], PACK / 'dist', True), (['--dist', 'unused'], Path('unused'), False)):
+            verify.main(args)
+            self.audit.assert_called_with(directory / verify.TITLE, directory / verify.ZIP_NAME, require_frozen=frozen)
+        self.run.assert_not_called()

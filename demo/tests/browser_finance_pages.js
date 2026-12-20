@@ -39,7 +39,7 @@ async function financePagesFlow(bytes) {
     try {
       window.confirm = message => {
         check(message === "Send active business rules to this service for checks on these results? " +
-          "The service will not store the rules or call a model.", "installment-consent");
+          "Saving revisions retains applied financial rules and the review date. No model is called.", "installment-consent");
         prompts++;
         return true;
       };

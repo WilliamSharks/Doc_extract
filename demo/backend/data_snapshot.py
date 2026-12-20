@@ -36,7 +36,7 @@ A23_DUPLICATE_RETENTION_DAYS A23_DRAFT_RETENTION_DAYS A23_DRAFT_CAPACITY_KIB
 _SETTING = re.compile(r'[0-9]{1,16}(?:\.[0-9]{1,9})?')
 _FLAGS = {'enabled', 'verified_only', 'require_evidence_review'}
 _LIMITS = {'top_k': (1, 5), 'max_prompt_chars': (3000, 30000), 'min_score': (0, 1)}
-_TABLES = set('''parse_tasks result_revisions result_revision_history duplicate_reviews duplicate_decisions
+_TABLES = set('''parse_tasks result_revisions result_revision_history revision_finance_rules duplicate_reviews duplicate_decisions
 parse_task_owners parse_task_metrics task_model_usage daily_model_usage daily_model_breakdown
 parse_batches batch_results storage_cleanup_audit sqlite_sequence sqlite_stat1 sqlite_stat4'''.split())
 # Fail closed on recognizable credentials accidentally pasted into text or
@@ -169,6 +169,30 @@ def _check_library(files, open_member):
                     _require(hashlib.file_digest(stream, 'sha256').hexdigest() == item['sha256'])
 
 
+def _check_finance(db):
+    from fastapi import HTTPException
+    from backend import quality_rules
+
+    # A rule snapshot must belong to a task's head or one retained prior version.
+    rows = db.execute("""
+        SELECT f.task_id, f.version, f.rules_json, f.sha256, t.task_id, r.version, h.version
+          FROM revision_finance_rules AS f
+          LEFT JOIN parse_tasks AS t ON t.task_id=f.task_id
+          LEFT JOIN result_revisions AS r ON r.task_id=f.task_id
+          LEFT JOIN result_revision_history AS h ON h.task_id=f.task_id AND h.version=f.version
+    """)
+    # A traceback can retain an unfinished cursor and lock the staging DB on Windows.
+    with closing(rows):
+        for task_id, version, raw, digest, owner, head, retained in rows:
+            if (not isinstance(task_id, str) or owner is None or type(head) is not int
+                    or type(version) is not int or not 0 < version <= head or (version != head and retained is None)):
+                raise SnapshotError(_DAMAGED_DB)
+            try:
+                quality_rules.load_finance_snapshot(task_id, version, raw, digest)
+            except HTTPException:
+                raise SnapshotError(_DAMAGED_DB) from None
+
+
 def _check_database(path, *, history=None, root=None):
     """Validate on the private copy. Only the producer rewrites source paths."""
     uri = path.as_uri() + ('?mode=rw' if history else '?mode=ro')
@@ -179,6 +203,8 @@ def _check_database(path, *, history=None, root=None):
                      for name, kind, sql in schema))
         tables = {row[0] for row in schema}
         _require('parse_tasks' in tables)
+        if 'revision_finance_rules' in tables:
+            _check_finance(db)
         if db.execute("SELECT 1 FROM parse_tasks WHERE status IN ('queued','processing') LIMIT 1").fetchone() or (
                 'parse_task_owners' in tables and db.execute('SELECT 1 FROM parse_task_owners LIMIT 1').fetchone()):
             raise SnapshotError(_BUSY)

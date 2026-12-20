@@ -1,5 +1,6 @@
 """Generated browser inputs and independent checks on completed downloads."""
 import csv
+import hashlib
 import json
 from contextlib import closing
 from pathlib import Path
@@ -103,23 +104,35 @@ def check_reports(files):
 
 
 def check_audits(files):
-    """v1 changed one receipt. v0 still contains the unapplied historical credit."""
+    """v1 uses its saved cutoff. The new v0 calculation includes the next day's receipt."""
     if {path.name for path in files.values()} != {"installment-audit-v1.json", "installment-audit-v0.csv"}:
         raise RuntimeError("Audit downloads did not preserve their version labels")
     case = json.loads(Path(__file__).with_name("finance_cases.json").read_text(encoding="utf-8"))["audit"]
+
+    def digest(day):
+        rule = dict(case["rule"], tolerance=0, as_of=day)
+        return hashlib.sha256(json.dumps(rule, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
     expected = {k: v for k, v in case["expected"].items() if k not in ("view", "offset", "limit", "total")}
+    expected.update(source="snapshot", sha256=digest("2026-07-07"))
+    report = json.loads(files["json"].read_text(encoding="utf-8"))
+    day = report["audit"]["snapshot_review_date"]
+    snapshot = dict(rules=[dict(case["rule"], tolerance=0)], review_date=day)
+    canonical = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
+    expected.update(snapshot_review_date=day, snapshot_sha256=hashlib.sha256(canonical).hexdigest())
     expected.update(gross="110", paid="90", unpaid="10", overdue="10", allocations=case["allocations"])
     expected["entries"][0].update(allocated="50", balance="10")
     expected["entries"][3].update(gross="80", net="80")
     expected["allocations"][2]["amount"] = "50"
-    if json.loads(files["json"].read_text(encoding="utf-8")) != dict(version=1, draft=False, audit=expected):
+    if report != dict(version=1, draft=False, audit=expected):
         raise RuntimeError("Intermediate audit report differs from the expected ledger")
     with files["csv"].open(encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
-    if ([row["record"] for row in rows] != ["summary"] + ["entry"] * 7 + ["allocation"] * 3 or
+    if ([row["record"] for row in rows] != ["summary"] + ["entry"] * 7 + ["allocation"] * 4 or
+            {(r["source"], r["as_of"], r["sha256"]) for r in rows} != {("current", "2026-07-08", digest("2026-07-08"))} or
             any((row["version"], row["draft"], row["currency"]) != ("0", "false", "CNY") for row in rows) or
-            (rows[0]["paid"], rows[0]["unpaid"], rows[1]["deadline"]) != ("80", "20", "2026-07-07") or
-            rows[6]["net"] != "'-20" or [r["amount"] for r in rows[-3:]] != ["30", "10", "40"]):
+            (rows[0]["paid"], rows[0]["unpaid"], rows[1]["deadline"]) != ("140", "0", "2026-07-07") or
+            rows[6]["net"] != "'-20" or [r["amount"] for r in rows[-4:]] != ["30", "10", "60", "20"]):
         raise RuntimeError("Original audit CSV did not preserve credit, grace period or allocations")
 
 

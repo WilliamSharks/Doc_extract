@@ -65,9 +65,12 @@ def _parameters(task_id, payload):
     rules = quality_rules.compile_rules(payload.get('rules', []))
     if 'audit' in payload:
         audit = payload['audit']
-        if (not isinstance(audit, dict) or not audit.keys() <= {'row', 'rule', 'view', 'version', 'format'}
+        if (not isinstance(audit, dict) or not audit.keys() <= {'row', 'rule', 'view', 'version', 'format', 'source'}
                 or type(audit.get('row')) is not int or not 0 <= audit['row'] < 2**63
-                or type(audit.get('rule')) is not int or audit['rule'] not in rules.installments
+                or type(audit.get('rule')) is not int or not 0 <= audit['rule'] < 32
+                or audit.get('source', 'current') not in ('snapshot', 'current')
+                or (audit.get('source') == 'snapshot' and ('version' not in audit or rules.rules))
+                or (audit.get('source') != 'snapshot' and audit['rule'] not in rules.installments)
                 or ('version' in audit and (type(audit['version']) is not int or not 0 <= audit['version'] < 2**63
                                             or item['changes'] or payload.get('review_delta')))
                 or ('format' in audit and audit['format'] not in ('json', 'csv'))
@@ -345,7 +348,11 @@ def check(db, task_id, payload):
     params = _parameters(task_id, payload)
     output = payload.get('audit', {}).get('format')
     if not output:
-        return _read(db, task_id, payload, *params)
+        result = _read(db, task_id, payload, *params)
+        rules = params[-1]
+        if 'audit' not in payload and rules.installments:
+            result['review_date'] = (rules.today or quality_rules.date.today()).isoformat()
+        return result
     try:
         with result_exports.installment_report(output) as report:
             result = _read(db, task_id, payload, *params, report=report)
@@ -366,6 +373,14 @@ def _read(db, task_id, payload, item, offset, limit, rules, *, report=None):
         # The findings index stores no transaction details or monetary values.
         # Never index caller-owned transactions, which may later roll back.
         audit = payload.get('audit')
+        if audit and audit.get('source') == 'snapshot':
+            # Pin the effective rules and data to the same SQLite read transaction.
+            snapshot = revision_history.finance_snapshot(db, task_id, audit['version'])
+            if snapshot is None:
+                raise HTTPException(409, 'This version has no financial rule snapshot. Select current rules to recalculate.')
+            rules = quality_rules.replay_finance(snapshot)
+            if audit['rule'] not in rules.installments:
+                raise HTTPException(400, _INVALID)
         budget = quality_index.capacity_bytes() if owned and not audit else 0
         if budget:
             key = _cache_key(connection, item, rules)
@@ -379,6 +394,12 @@ def _read(db, task_id, payload, item, offset, limit, rules, *, report=None):
                         return quality_index.page(cached, item['version'], offset, limit, rules, code, pending_only)
                 builder = quality_index.Builder(rules, budget)
         result = _check(db, item, offset, limit, rules, code, pending_only, builder, audit, report)
+        if audit and 'source' in audit:
+            definition = quality_rules.effective_rule(rules.installments[audit['rule']], result['audit']['as_of'])
+            result['audit'].update(source=audit['source'], sha256=finance.rule_sha256(definition))
+            if audit['source'] == 'snapshot':
+                result['audit'].update(snapshot_sha256=finance.rule_sha256(snapshot),
+                                       snapshot_review_date=snapshot['review_date'])
         if builder is not None:
             builder.store(key, result['rules_changed'])
         if connection.dialect.name != 'sqlite':

@@ -1,13 +1,16 @@
-"""Audit the Windows release without extracting it or importing product code."""
+"""Audit a Windows release, or run the source-only offline preflight."""
 import argparse
 import base64
 import csv
 import hashlib
 import io
+import os
 import re
 import stat
 import struct
+import subprocess
 import sys
+import tempfile
 import zipfile
 from collections import deque
 from email.parser import BytesParser
@@ -44,7 +47,8 @@ LOCAL_TEST_SCRIPTS = {'isolated_runtime.py', 'local_autoconfig_ui.cjs', 'local_h
                       'review_fixture.cjs', 'benchmark_core.py'}
 # Exclude flattened browser scripts, financial fixtures (including versioned
 # copies for upgrade tests) and local tracing benchmarks.
-LOCAL_TEST_PREFIXES = ('test_', 'browser_', 'finance_cases.', 'finance_cases_', 'trace-10k.', 'trace-50k.', 'trace-lru.')
+LOCAL_TEST_PREFIXES = ('test_', 'browser_', 'finance_cases.', 'finance_cases_', 'trace-10k.',
+                       'trace-50k.', 'trace-lru.', 'trace-complex.')
 # Public, blank deployment settings only. Compatibility aliases and parser tuning
 # knobs are not template entries. Some have different semantics when set to "".
 PUBLIC_SETTINGS = frozenset('''
@@ -470,11 +474,85 @@ def audit(directory, archive_path, *, require_frozen=False):
     return results[0]
 
 
-if __name__ == '__main__':
+# Name cases explicitly. Avoid discovery, loopback servers and tests of this
+# command itself. A removed/renamed baseline case must fail.
+OFFLINE_CASES = (
+    'tests.test_pack_consistency.WindowsPackConsistencyTests.test_product_imports_have_windows_distributions',
+    'tests.test_pack_consistency.WindowsPackConsistencyTests.test_windows_metadata_matches_lock_and_target_markers_without_wheels',
+    'tests.test_pack_consistency.WindowsPackConsistencyTests.test_wheel_record_checks_sizes_hashes_and_own_registration',
+    'tests.test_pack_consistency.WindowsPackConsistencyTests.test_public_settings_match_application_literals_and_provider_keys',
+    'tests.test_pack_consistency.WindowsPackConsistencyTests.test_original_runtime_pins_and_private_data_exclusions',
+    'tests.test_pack_consistency.WindowsPackConsistencyTests.test_docs_agree_with_source_and_windows_entry_points',
+    'tests.test_batch1_security.SecurityRegressionTests.test_offline_guard_allows_event_loop_but_blocks_model_connections',
+    'tests.test_batch1_security.SecurityRegressionTests.test_every_registered_api_requires_authentication_before_body_parsing',
+    'tests.test_batch1_security.SecurityRegressionTests.test_upload_files_downloads_and_deletes_in_one_directory',
+    'tests.test_security_boundaries.SecurityBoundaryTests.test_private_headers_and_ambiguous_credentials_on_all_apps',
+    'tests.test_security_boundaries.SecurityBoundaryTests.test_history_rejects_aliases_debug_and_internal_paths_and_downloads_are_passive',
+    'tests.test_output_safety.OutputSafetyTests.test_csv_prefixes_preserve_json_and_xlsx_literal_values',
+    'tests.test_output_safety.OutputSafetyTests.test_template_downloads_encode_filename_and_keep_formulas_only_in_template',
+    'tests.test_output_safety.OutputSafetyTests.test_failed_export_does_not_truncate_or_leave_a_partial_file',
+    'tests.test_revision_exports.RevisionExportTests.test_revised_wrapped_values_are_exported_without_evidence_or_history',
+    'tests.test_result_quality.ResultQualityTests.test_audit_export_combines_both_views_once_and_escapes_negative_cells',
+    'tests.test_result_quality.ResultQualityTests.test_audit_snapshot_replay_and_current_exports',
+    'tests.test_result_quality.ResultQualityTests.test_audit_snapshot_rejects_untrusted_and_tampered_definitions',
+    'tests.test_core_regression.ParserRegressionTests.test_multisheet_source_labels_preserve_user_headers',
+    'tests.test_core_regression.ParserRegressionTests.test_pdf_page_labels_preserve_extracted_fields',
+    'tests.test_core_regression.RouterCompatibilityTests.test_public_routes_remain_available',
+)
+
+
+def offline_preflight():
+    """Validate tracked inputs and selected in-process ASGI checks, never dist/."""
+    files = read_product()
+    readme = SOURCE.parent / 'README.md'
+    for path in (readme, REQUIREMENTS_LOCK, BASE / 'runtime-win312.sha256'):
+        need(path.resolve() == path and path.is_file(), f'离线校验文件缺失或为链接 {path.name}')
+    need(readme.read_bytes() == files['README.md'], '根目录和 demo 的 README.md 字节不一致')
+    pins = check_requirements_lock(files['requirements.txt'], REQUIREMENTS_LOCK.read_text(encoding='utf-8'))
+    runtime = original_runtime()
+    print(f'源码清单 {len(files)} 项，README.md 逐字节一致，Windows 依赖锁 {len(pins)} 项，运行时摘要 {len(runtime)} 项。')
+
+    # Never fall through to an unrelated installed 'tests' package.
+    modules = {'__init__', 'isolated_runtime', *(case.split('.')[1] for case in OFFLINE_CASES)}
+    for name in sorted(modules):
+        path = SOURCE / 'tests' / f'{name}.py'
+        need(path.resolve() == path and path.is_file(), f'离线测试缺失或为链接 tests/{path.name}')
+
+    # Keep the verifier free of backend imports. Tests initialize isolated
+    # storage before importing the app and use TestClient without a listener.
+    env = {key: os.environ[key] for key in ('PATH', 'SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE',
+                                           'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'HOME') if key in os.environ}
+    with tempfile.TemporaryDirectory(prefix='.a23-check-', dir=SOURCE.parent) as folder:
+        env.update(TEMP=folder, TMP=folder, TMPDIR=folder, PYTHON_DOTENV_DISABLED='1', PYTHONUTF8='1')
+        try:
+            result = subprocess.run([sys.executable, '-B', '-W', 'default', '-m', 'unittest', '-v', *OFFLINE_CASES],
+                                    cwd=SOURCE, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                                    encoding='utf-8', errors='replace', timeout=120)
+        except subprocess.TimeoutExpired:
+            raise Invalid('离线自检超时') from None
+    # Never echo a traceback, response body or local path from the child.
+    failed = re.findall(r'^(?:ERROR|FAIL): (test_\w+)', result.stderr, re.M)
+    need(result.returncode == 0, '离线自检失败，' + (', '.join(failed) or '请单独运行对应 Python 测试'))
+    need(not re.search(r'Warning:|Exception ignored', result.stderr + result.stdout), '离线自检出现警告或清理异常')
+    need(re.search(rf'^Ran {len(OFFLINE_CASES)} tests in [^\n]+\n\nOK\s*\Z', result.stderr, re.M),
+         '离线自检未完整执行或含跳过项')
+    print(f'依赖元数据、权限、导出安全与核心离线自检 {len(OFFLINE_CASES)} 项通过。未构建或检查安装产物。')
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--dist', type=Path, default=BASE/'dist')
-    args = parser.parse_args()
-    try:
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--dist', type=Path, default=BASE/'dist')
+    mode.add_argument('--offline', action='store_true', help='仅检查源码、依赖元数据和离线回归，不读取或构建发行包')
+    args = parser.parse_args(argv)
+    if args.offline:
+        offline_preflight()
+    else:
         audit(args.dist/TITLE, args.dist/ZIP_NAME, require_frozen=args.dist.resolve() == BASE/'dist')
-    except (Invalid, OSError) as err:
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (Invalid, OSError, UnicodeError) as err:
         sys.exit(str(err))

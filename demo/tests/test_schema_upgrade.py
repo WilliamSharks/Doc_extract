@@ -216,7 +216,8 @@ with offline_network():
         with self.connection() as db:
             self.assertEqual(db.execute('SELECT * FROM parse_tasks ORDER BY task_id').fetchall(), tasks)
             self.assertEqual(db.execute('SELECT * FROM batch_results').fetchall(), batch)
-            for table in ('parse_batches', 'result_revisions', 'result_revision_history', 'task_model_usage',
+            for table in ('parse_batches', 'result_revisions', 'result_revision_history', 'revision_finance_rules',
+                          'task_model_usage',
                           'daily_model_usage', 'daily_model_breakdown', 'duplicate_reviews', 'duplicate_decisions'):
                 self.assertEqual(db.execute(f'SELECT count(*) FROM {table}').fetchone(), (0,))
             self.assert_indexes(db)
