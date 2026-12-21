@@ -3365,17 +3365,22 @@ test('targeted audit renders escaped payment IDs, translates reference rows and 
   assert.equal(next.length,0);
 });
 
-async function splitAuditEditor({rule,columns,rows,splits},exact=false) {
-  const active = {version:1,name:'split',rules:[rule]};
+function splitAuditData({columns,rows,splits},exact) {
   const ledger = rows.map(values => Object.fromEntries(columns.map((key,i) => [key,values[i]])));
-  const p = await reviewEditor([{task_id:'one',result:{mode:'rows',rows:ledger}}],
-    {savedStorage:storage([[businessStorage,JSON.stringify({sets:[active],active})]])});
   const {expected} = auditFixture();
   const entries = [...new Set(splits.map(([row])=>row))].map(row => ({...expected.entries[0],row,payment_id:null,
     refund:String(ledger[row].Refund || -ledger[row].Paid),refund_ref:ledger[row].Original,refund_payment_row:null,
     refund_splits:splits.filter(([r])=>r===row).map(([,payment_row,payment_id,amount,before,after])=>
       ({payment_row,payment_id,amount,before,after,...(exact ? {requested:amount} : {})}))}));
   const good = {...expected,targeted:true,refund_precision:2,reason:null,total:entries.length,entries};
+  return {ledger,entries,good};
+}
+
+async function splitAuditEditor(data,exact=false) {
+  const active = {version:1,name:'split',rules:[data.rule]};
+  const {ledger,entries,good} = splitAuditData(data,exact);
+  const p = await reviewEditor([{task_id:'one',result:{mode:'rows',rows:ledger}}],
+    {savedStorage:storage([[businessStorage,JSON.stringify({sets:[active],active})]])});
   const masked = structuredClone(good);
   for (const item of masked.entries) {
     item.refund_ref='[Redacted]';
@@ -3470,6 +3475,341 @@ test('explicit refund audit checks every requested amount and blocks inconsisten
   assert.match(grid.innerHTML,/退款冲减明细 · 1.*B-02.*指定金额 .*20.5/);
   assert.ok(!p.field('financeAuditJson').disabled && !p.field('financeAuditCsv').disabled);
   await rejectRefundDetails(p,grid,next);
+});
+
+// This is the second refund of the shared exact ledger. Undo its own
+// deductions when calculating availability, but retain the earlier refund.
+function receiptChoices(edited=false) {
+  const entries = (edited ? [[2,'=A-01','30','15.25'],[3,'B-02','40','25'],[4,'C-03','30.25',null]] :
+    [[4,'C-03','30.25','10.25'],[3,'B-02','40','30'],[2,'=A-01','30',null]])
+    .map(([payment_row,payment_id,available,selected])=>({payment_row,payment_id,available,selected}));
+  return {view:'refunds',source:'current',sha256:'a'.repeat(64),engine_version:goldenVersion,
+    rule:0,row:6,as_of:financeCases.exact.rule.as_of,currency:'CNY',refund_precision:2,
+    refund:'40.25',entries,total:entries.length,offset:0,limit:50,reason:null,explicit:true,unchanged:!edited};
+}
+
+const refundChange = {row:6,field:'Original',value:'=A-01:15.25, B-02:25'};
+
+// The Node fixture does not parse innerHTML. Give the rendered controls
+// focus and input events without replacing the page's validation or handlers.
+function refundControls(p) {
+  const field = name => p.field('refund'+name);
+  const panel = field('Editor'), choices = field('Choices'), audit = p.field('financeAuditScroll');
+  const nodes = new Map();
+  const focusable = control => Object.assign(control,{tabIndex:0,getClientRects:()=>[{}],
+    focus() { p.document.activeElement=this; }});
+  const first = focusable(field('Cancel')), last = focusable(field('Apply'));
+  const opener = focusable(p.document.createElement('button'));
+  opener.dataset.refundEdit = '6';
+  panel.showModal = () => { panel.open=true; };
+  panel.close = () => { panel.open=false; };
+  panel.querySelectorAll = () => [first,...[...nodes.values()].filter(n=>n.tabIndex===0),last];
+  let markup = '';
+  Object.defineProperty(choices,'innerHTML',{
+    get:()=>markup,
+    set(value) {
+      markup = value;
+      nodes.clear();
+      for (const [tag,kind,index] of value.matchAll(/<[^>]*data-refund-(check|input|left)="(\d+)"[^>]*>/g)) {
+        const control = p.document.createElement(kind==='left' ? 'span' : 'input');
+        control.dataset['refund'+kind[0].toUpperCase()+kind.slice(1)] = index;
+        if (kind!=='left') {
+          focusable(control);
+          control.value = tag.match(/\bvalue="([^"]*)"/)?.[1] || '';
+          control.disabled = /\sdisabled\b/.test(tag);
+          control.checked = /\schecked\b/.test(tag);
+        }
+        nodes.set(kind+index,control);
+      }
+    }
+  });
+  choices.querySelector = selector => {
+    const [,kind,index] = selector.match(/\[data-refund-(check|input|left)="(\d+)"\]/) || [];
+    return nodes.get(kind+index);
+  };
+  function amount(index,value) {
+    const node = nodes.get('input'+index);
+    node.value = value;
+    inputEvent(p,node,'input',{},choices);
+  }
+  function check(index,value) {
+    const node = nodes.get('check'+index);
+    node.checked = value;
+    inputEvent(p,node,'change',{},choices);
+  }
+  return {panel,opener,first,last,field,amount,check,node:key=>nodes.get(key),
+    edit() { check(4,false); amount(3,'25'); amount(2,'15.25'); },
+    async open() {
+      assert.match(audit.innerHTML,/data-refund-edit="6"/);
+      inputEvent(p,opener,'click',{},audit);
+      await tick();
+    }};
+}
+
+async function openReceiptEditor() {
+  const {p,good}=await splitAuditEditor(financeCases.exact,true);
+  const controls = refundControls(p);
+  const checks = [], saves = [], answers = [receiptChoices()];
+  revisionPage(p, async(url,opts)=>{
+    const body = JSON.parse(opts.body);
+    if (new URL(url).pathname==='/results/revisions') {
+      saves.push(...body.items);
+      return {items:body.items.map(savedRevision)};
+    }
+    if (body.audit.view==='entries') return {version:0,audit:{...good,as_of:financeCases.exact.rule.as_of}};
+    assert.equal(new URL(url).pathname,'/task/one/result/quality');
+    checks.push(body);
+    const audit = await answers.shift();
+    if (audit instanceof Error) throw audit;
+    return {version:0,audit};
+  });
+  await p.click('qualityAudit');
+  return {p,checks,saves,answers,...controls};
+}
+
+test('refund editor recalculates exact cents and balances before one validated revision change',async()=>{
+  const {p,open,panel,field,node,amount,check,checks,saves,answers,last,first} = await openReceiptEditor();
+  await open();
+  assert.equal(panel.open,true);
+  assert.equal(p.document.activeElement,first);
+  assert.equal(checks.length,1);
+  assert.deepEqual(checks[0],{version:0,changes:[],offset:0,limit:50,rules:[{...financeCases.exact.rule,tolerance:0}],
+    audit:{row:6,rule:0,source:'current',view:'refunds'}});
+  const delta = () => field('Difference').textContent;
+  assert.equal(node('input4').value,'10.25');
+  assert.equal(node('input3').value,'30');
+  assert.equal(delta(),'0');
+  assert.equal(last.disabled,false);
+  check(4,false);
+  assert.equal(delta(),'10.25');
+  assert.equal(last.disabled,true);
+  amount(3,'25');
+  assert.equal(delta(),'15.25');
+  for (const value of ['0','-1','1e1','15.250','30.01','']) {
+    amount(2,value);
+    assert.equal(last.disabled,true,value);
+    assert.equal(node('input2').getAttribute('aria-invalid'),String(!!value),value);
+  }
+  await p.click('refundApply');
+  assert.equal(checks.length,1);
+  assert.deepEqual(draftItems(p.local),[]);
+  amount(2,'15.26');
+  assert.equal(delta(),'-0.01');
+  assert.ok(last.disabled);
+  amount(2,'15.25');
+  assert.equal(node('input2').getAttribute('aria-invalid'),'false');
+  assert.ok(node('check2').checked);
+  assert.equal(delta(),'0');
+  assert.equal(node('left2').textContent,'14.75');
+  assert.equal(node('left3').textContent,'15');
+  assert.equal(last.disabled,false);
+  answers.push(receiptChoices(true));
+  await p.click('refundApply');
+  assert.deepEqual(checks[1],{...checks[0],changes:[refundChange]});
+  assert.equal(panel.open,false);
+  assert.ok(p.field('financeAuditPanel').classes.has('hidden'));
+  assert.equal(p.rows[6].cells[10].textContent,refundChange.value);
+  assert.equal(p.rows[5].cells[10].textContent,financeCases.exact.rows[5][10]);
+  assert.equal(saves.length,0);
+  assert.deepEqual(draftItems(p.local)[0].changes,[refundChange]);
+  await p.click('revisionSave');
+  assert.equal(saves.length,1);
+  assert.deepEqual(saves[0].changes,[refundChange]);
+  assert.equal(saves[0].task_id,'one');
+  assert.deepEqual(draftItems(p.local),[]);
+  assert.equal(p.evaluate('resultRevisions.dirty()'),false);
+});
+
+test('refund editor contains keyboard focus and respects composition, language switches and cancellation',async()=>{
+  const {p,panel,open,opener,first,last,node,field,amount,checks} = await openReceiptEditor();
+  const key = (target,key,extra={}) => inputEvent(p,target,'keydown',{key,...extra},panel);
+  await open();
+  assert.match(field('Choices').innerHTML,/Available 30\.25.*Refund amount.*After/);
+  assert.ok(key(first,'Tab',{shiftKey:true}));
+  assert.equal(p.document.activeElement,last);
+  assert.ok(key(last,'Tab'));
+  assert.equal(p.document.activeElement,first);
+  const text=node('input4');
+  text.focus();
+  for (const flags of [{isComposing:true},{keyCode:229}]) {
+    key(text,'Escape',flags);
+    key(text,'Enter',flags);
+    assert.ok(key(text,'Tab',flags));
+    assert.equal(p.document.activeElement,text);
+    assert.equal(panel.open,true);
+  }
+  inputEvent(p,text,'compositionstart');
+  amount(4,'10.255');
+  for (const k of ['Tab','Escape','Enter']) assert.ok(key(text,k));
+  assert.equal(panel.open,true);
+  assert.equal(field('Difference').textContent,'0');
+  inputEvent(p,text,'compositionend');
+  assert.equal(last.disabled,true);
+  assert.match(field('Message').textContent,/decimal|precision/i);
+  p.select('languageSelect','zh');
+  assert.match(field('Message').textContent,/小数|精度/);
+  assert.match(field('Choices').innerHTML,/可退 30\.25.*冲减金额.*冲减后/);
+  assert.equal(node('input4').value,'10.255');
+  assert.equal(last.disabled,true);
+  assert.ok(key(node('input4'),'Escape'));
+  assert.equal(panel.open,false);
+  assert.equal(p.document.activeElement,opener);
+  assert.deepEqual(draftItems(p.local),[]);
+  assert.equal(checks.length,1);
+});
+
+test('refund editor refuses inconsistent candidate identity, scope, precision and available balances',async()=>{
+  for (const corrupt of [
+    a=>{a.sha256='b'.repeat(64);}, a=>{a.currency='USD';}, a=>{a.refund_precision=3;},
+    a=>{a.engine_version='0.0.1';}, a=>{a.as_of='2026-07-09';},
+    a=>{a.row=5;}, a=>{a.entries[0].available='10.24';}, a=>{a.entries[0].available='-1';},
+    a=>{a.entries[2].payment_row=a.entries[1].payment_row;},
+    a=>{a.entries[2].payment_id=a.entries[1].payment_id;},
+    a=>{a.entries[2].payment_id='[Redacted]';}, a=>{a.entries[2].payment_id='A;B';}
+  ]) {
+    const {p,open,last,checks,answers}=await openReceiptEditor();
+    corrupt(answers[0]);
+    await open();
+    assert.ok(last.disabled,String(corrupt));
+    assert.match(p.field('refundMessage').textContent,/Payment details changed/);
+    await p.click('refundApply');
+    assert.equal(checks.length,1);
+    assert.deepEqual(draftItems(p.local),[]);
+  }
+});
+
+test('refund editor rejects altered server allocations, and late responses after cancel',async()=>{
+  const {p,open,panel,edit,answers,checks,last} = await openReceiptEditor();
+  const current = () => p.rows[6].cells[10].textContent;
+  await open();
+  edit();
+  const wrong = receiptChoices(true);
+  wrong.entries[0].selected = '15.26';
+  wrong.entries[1].selected = '24.99';
+  answers.push(wrong);
+  await p.click('refundApply');
+  assert.equal(current(),financeCases.exact.rows[6][10]);
+  assert.deepEqual(draftItems(p.local),[]);
+  assert.ok(panel.open);
+  assert.match(p.field('refundMessage').textContent,/conflicts with an existing payment ID/);
+  await p.click('refundCancel');
+  let resolve;
+  answers.push(new Promise(r=>{resolve=r;}));
+  await open();
+  assert.equal(last.disabled,true);
+  await p.click('refundCancel');
+  resolve(receiptChoices());
+  await tick();
+  assert.equal(panel.open,false);
+  assert.equal(checks.length,3);
+  assert.deepEqual(draftItems(p.local),[]);
+});
+
+test('refund editor repairs a missing reference without discarding other unsaved edits',async()=>{
+  const {p,good} = await splitAuditEditor(financeCases.exact,true);
+  const c=refundControls(p), requests=[];
+  const missing = {...good,reason:'refund_ref',paid:null,entries:[],total:0,as_of:financeCases.exact.rule.as_of};
+  const eligible = receiptChoices();
+  eligible.entries.forEach(entry=>{entry.selected=null;});
+  eligible.explicit=false;
+  eligible.reason='refund_ref';
+  revisionPage(p,async(_,opts)=>{
+    const body=JSON.parse(opts.body);
+    if (body.audit.view==='entries') return {version:0,audit:{...missing,row:body.audit.row}};
+    requests.push(body);
+    return {version:0,audit:requests.length===1 ? eligible : receiptChoices(true)};
+  });
+  p.edit(7,2,'16');
+  p.edit(6,10,'');
+  await p.click('qualityAudit');
+  p.type('financeAuditRow','7');
+  await p.click('financeAuditCheck');
+  assert.ok(!p.field('financeAuditRepair').classes.has('hidden'));
+  await p.click('financeAuditRepair');
+  assert.equal(requests[0].audit.row,6);
+  assert.equal(c.field('Difference').textContent,'40.25');
+  assert.ok(c.last.disabled);
+  c.amount(2,'15.25');
+  c.amount(3,'25');
+  await p.click('refundApply');
+  const expected = [{row:7,field:'Paid',value:'16'},refundChange];
+  assert.deepEqual(requests[1].changes,expected);
+  assert.deepEqual(draftItems(p.local)[0].changes,expected);
+  assert.equal(c.panel.open,false);
+});
+
+async function pagedRefundEditor() {
+  const p=await serverPreview();
+  const {ledger,good} = splitAuditData(financeCases.exact,true);
+  const {columns,rule} = financeCases.exact;
+  await p.reply('/task/one/result',{...pagedRows(),rows:ledger,columns});
+  p.evaluate('window').rule=rule;
+  p.evaluate('enabledBusinessSet={name:"refunds",rules:[rule]}');
+  p.evaluate('window').confirm=()=>true;
+  const c=refundControls(p);
+  const path='/task/one/result/quality', body=()=>JSON.parse(p.requests[0].body);
+  await p.click('resultPageReview');
+  await p.reply(path,findings([]));
+  await p.click('pageReviewAudit');
+  await p.reply(path,{version:2,audit:{...good,as_of:rule.as_of}});
+  await p.reply('/task/one/versions',{version:2,versions:[{version:2},{version:0}]});
+  await c.open();
+  return {p,c,path,body};
+}
+
+test('refund candidate pages retain unsaved allocations, cap selections and reject changed totals',async()=>{
+  const {p,c,path,body}=await pagedRefundEditor();
+  const initial = receiptChoices();
+  const receipts = Array.from({length:48},(_,i)=>({payment_row:10+i,payment_id:'R'+i,selected:null,available:'20'}));
+  const entries = [...initial.entries,...receipts];
+  const page = offset => ({version:2,audit:{...initial,offset,total:51,entries:entries.slice(offset,offset+50)}});
+  await p.reply(path,page(0));
+  c.check(4,false);
+  assert.equal(c.field('Difference').textContent,'10.25');
+  await p.click('refundNext');
+  assert.equal(body().offset,50);
+  await p.reply(path,page(50));
+  c.amount(57,'10.25');
+  assert.equal(c.field('Difference').textContent,'0');
+  assert.ok(!c.last.disabled);
+  await p.click('refundPrev');
+  assert.equal(body().offset,0);
+  await p.reply(path,page(0));
+  assert.equal(c.node('check4').checked,false);
+  assert.equal(c.field('Difference').textContent,'0');
+  for (let i=10;i<25;i++) c.amount(i,'1');
+  assert.ok(c.last.disabled);
+  assert.match(c.field('Message').textContent,/16/);
+  assert.equal(c.node('check24').checked,false);
+  assert.equal(c.node('input24').value,'');
+  assert.equal(c.field('Difference').textContent,'-14');
+  await p.click('refundNext');
+  await p.reply(path,{version:2,audit:{...page(50).audit,total:52,entries:[entries.at(-1),{...entries.at(-1),payment_row:58,payment_id:'R48'}]}});
+  assert.ok(c.last.disabled);
+  assert.match(c.field('Message').textContent,/Payments changed/);
+  assert.deepEqual(draftItems(p.local),[]);
+});
+
+test('paged refund edits use the current revision and save without requesting the full result',async()=>{
+  const {p,c,path,body}=await pagedRefundEditor();
+  assert.equal(body().version,2);
+  await p.reply(path,{version:2,audit:receiptChoices()});
+  c.edit();
+  await p.click('refundApply');
+  assert.deepEqual(body().changes,[refundChange]);
+  await p.reply(path,{version:2,audit:receiptChoices(true)});
+  assert.deepEqual(body().changes,[refundChange]);
+  assert.deepEqual(body().review_delta.pending,[6]);
+  await p.reply(path,findings([]));
+  assert.match(p.grid(),/=A-01:15.25, B-02:25/);
+  await p.click('resultPageSave');
+  const [saved] = await acknowledgePages(p);
+  assert.deepEqual(saved.changes,[refundChange]);
+  assert.equal(saved.version,2);
+  await p.reply(path,findings([],{version:3}));
+  assert.equal(p.requests.length,0);
+  assert.equal(p.evaluate('currentRowData.length'),0);
+  assert.deepEqual(draftItems(p.local),[]);
 });
 
 test('paged installment audit fetches bounded details and ignores closed or mismatched responses',async()=>{

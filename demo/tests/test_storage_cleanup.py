@@ -1,5 +1,6 @@
 """Only confirmed, unchanged, unreferenced application artifacts may expire."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -23,9 +24,10 @@ from backend import database, file_storage as storage, storage_cleanup as cleanu
 from backend.database import BatchResult, ParseBatch, ParseTask, ParseTaskOwner, StorageCleanupAudit
 
 
-_KILL_AFTER_UNLINK = """
+_CLEANUP_CHILD = """
 from pathlib import Path
 import os, sys, time
+from fastapi import HTTPException
 from backend import local_config
 root = Path(os.environ["HISTORY_FILE_DIR"]).parent
 local_config.CONFIG_PATH = root / "models.json"
@@ -34,20 +36,38 @@ from backend import database, storage_cleanup as cleanup
 from backend.embedded import docx_backend
 docx_backend.docx_BATCH_SUMMARY_DIR = root / "batch_summaries"
 cleanup._CHECKPOINT_FILES = 2
+target, mode = sys.argv[1:]
+def wait_for(signal):
+    limit = time.monotonic() + 45
+    while not (root / signal).exists():
+        if time.monotonic() > limit:
+            raise TimeoutError(signal)
+        time.sleep(0.02)
+
 remove = cleanup._remove
 def pause(item, base):
     outcome = remove(item, base)
-    if item.name == sys.argv[1]:
+    if item.name == target:
         assert outcome == "deleted"
-        (root / "ready").touch()
-        # Pause after the physical unlink and before even the in-memory
-        # counters change. The parent kills this process, without unwinding.
-        time.sleep(60)
+        # No counter update yet. Keep the OS gate until the parent either
+        # kills this process or confirms that all contenders were blocked.
+        (root / f"{os.getpid()}.owner").touch()
+        wait_for("release")
     return outcome
 cleanup._remove = pause
 with database.SessionLocal() as db:
     plan = cleanup.preview(db)
-    cleanup.cleanup(db, plan["token"])
+    if mode == "race":
+        (root / f"{os.getpid()}.ready").touch()
+        wait_for("start")
+    try:
+        result = cleanup.cleanup(db, plan["token"])
+    except HTTPException as exc:
+        if mode != "race" or exc.status_code != 409:
+            raise
+        (root / f"{os.getpid()}.blocked").touch()
+    else:
+        assert mode == "race" and result["deleted"] == plan["count"]
 """
 
 
@@ -510,28 +530,77 @@ class StorageCleanupTests(unittest.TestCase):
             self.assertEqual([entry["deleted"] for entry in recent], [3, 3])
             self.assertEqual(recent[1], partial)
 
-    def _kill_cleanup(self, target, completed):
+    def _cleanup_child(self, target, mode):
         env = {**os.environ, "A23_DATABASE_URL": "sqlite:///" + self.database_path.as_posix(),
                "PYTHONIOENCODING": "utf-8"}
-        ready = self.root / "ready"
-        with subprocess.Popen([sys.executable, "-B", "-W", "default", "-c", _KILL_AFTER_UNLINK, target.name],
-                              cwd=Path(__file__).resolve().parents[1], env=env, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, encoding="utf-8") as child:
+        return subprocess.Popen([sys.executable, "-B", "-W", "default", "-c", _CLEANUP_CHILD, target.name, mode],
+                                cwd=Path(__file__).resolve().parents[1], env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, encoding="utf-8")
+
+    def _await_children(self, children, *states):
+        limit = time.monotonic() + 30
+        for child in children:
+            markers = [self.root / f"{child.pid}.{state}" for state in states]
+            while True:
+                # Poll before reading markers so a child exiting between the
+                # two checks cannot look like an early exit without a marker.
+                code = child.poll()
+                if any(path.exists() for path in markers):
+                    break
+                if code is not None:
+                    self.fail(child.communicate()[1] or "No expected marker before child exit")
+                self.assertLess(time.monotonic(), limit, f"Timed out waiting for {states}")
+                time.sleep(0.02)
+
+    def test_concurrent_child_cleanups_have_one_owner(self):
+        protected = self.task("abcd1111", "processing")
+        self.db.commit()
+        files = [self.file(f"{i:08x}_race.txt") for i in range(4)]
+        # Avoid racing three unrelated first-time journal mode transitions.
+        self.assertEqual(self.db.connection().exec_driver_sql("PRAGMA journal_mode=WAL").scalar(), "wal")
+        self.db.close()
+        with ExitStack() as stack:
+            children = []
             try:
-                limit = time.monotonic() + 30
-                while not ready.exists():
-                    if child.poll() is not None:
-                        self.fail(child.communicate()[1])
-                    self.assertLess(time.monotonic(), limit, "Timed out waiting for the child unlink")
-                    time.sleep(0.02)
+                for _ in range(3):
+                    children.append(stack.enter_context(self._cleanup_child(files[0], "race")))
+                self._await_children(children, "ready")
+                (self.root / "start").touch()
+                self._await_children(children, "owner", "blocked")
+                self.assertEqual(len(list(self.root.glob("*.owner"))), 1)
+                self.assertEqual(len(list(self.root.glob("*.blocked"))), 2)
+                self.assertEqual([p for p in files if p.exists()], files[1:])
+                concurrent = cleanup.preview(self.db)
+                active, = concurrent["recent_cleanups"]
+                self.assertEqual((active["status"], active["deleted"]), ("running", 0))
+                (self.root / "release").touch()
+                for child in children:
+                    _, error = child.communicate(timeout=30)
+                    self.assertEqual((child.returncode, error), (0, ""))
+            finally:
+                for child in children:
+                    if child.poll() is None:
+                        child.kill()
+        with self.assertRaises(HTTPException) as stale:
+            cleanup.cleanup(self.db, concurrent["token"])
+        self.assertEqual(stale.exception.status_code, 409)
+        finished, = cleanup.preview(self.db)["recent_cleanups"]
+        self.assertNotIn("status", finished)
+        self.assertEqual((finished["deleted"], finished["bytes"], finished["failed"]), (4, 16, 0))
+        self.assertEqual(list(self.history.iterdir()), [protected])
+
+    def _kill_cleanup(self, target, completed):
+        with self._cleanup_child(target, "kill") as child:
+            try:
+                self._await_children([child], "owner")
                 self.assertFalse(target.exists())
                 # Peers see only committed counts. Their recovery probes cannot
                 # mistake an active OS lease for a crash, even between commits.
                 with self.factory() as peer:
                     snapshot = cleanup.preview(peer)
-                    audit, = snapshot["recent_cleanups"]
+                    audit = snapshot["recent_cleanups"][0]
                     self.assertEqual((audit["status"], audit["deleted"]), ("running", completed))
-                    row = peer.scalars(select(StorageCleanupAudit)).one()
+                    row = peer.scalars(select(StorageCleanupAudit).filter_by(status="running")).one()
                     self.assertTrue(row.pending)
                     for private in (str(self.history), target.name, snapshot["token"]):
                         self.assertNotIn(private.encode(), row.pending)
@@ -544,6 +613,7 @@ class StorageCleanupTests(unittest.TestCase):
                 _, error = child.communicate(timeout=15)
             self.assertNotEqual(child.returncode, 0)
             self.assertEqual(error, "")
+            (self.root / f"{child.pid}.owner").unlink()
 
     def test_kill_before_first_checkpoint_is_reconciled_once_at_startup(self):
         first = self.file("a23_learning_abcdefgh.csv", directory=cleanup.temp_dir())
@@ -585,6 +655,92 @@ class StorageCleanupTests(unittest.TestCase):
         self.assertEqual(final["recent_cleanups"][1], interrupted)
         self.assertEqual({p for p in self.history.iterdir()}, {held, files[3], files[4]})
         self.assertEqual(self.db.connection().exec_driver_sql("PRAGMA quick_check").scalar_one(), "ok")
+
+    def test_two_kills_reconcile_cumulative_deletions_once(self):
+        held = self.task("abcd1234", "processing")
+        self.db.commit()
+        files = [self.file(f"{i:08x}_item.txt") for i in range(8)]
+        self._kill_cleanup(files[2], completed=2)
+        first_retry = cleanup.preview(self.db)
+        first, = first_retry["recent_cleanups"]
+        self.assertEqual((first["status"], first["deleted"], first["skipped"], first["bytes"]),
+                         ("interrupted", 3, 5, 12))
+        self._kill_cleanup(files[4], completed=0)
+        # Another process could already have recovered the second crash.
+        # The first retry's token should not silently authorize a third pass.
+        cleanup.recover_interrupted()
+        cleanup.recover_interrupted()
+        with self.assertRaises(HTTPException) as expired:
+            cleanup.cleanup(self.db, first_retry["token"])
+        self.assertEqual(expired.exception.status_code, 409)
+        self.assertEqual([p for p in files if p.exists()], files[5:])
+        latest = cleanup.preview(self.db)
+        second, previous = latest["recent_cleanups"]
+        self.assertEqual(previous, first)
+        self.assertEqual((second["status"], second["deleted"], second["skipped"], second["bytes"]),
+                         ("interrupted", 2, 3, 8))
+        self.task("00000005", "queued", files[5])
+        self.db.commit()
+        self.assertEqual(cleanup.cleanup(self.db, latest["token"]),
+                         dict(deleted=2, skipped=1, failed=0, bytes=8))
+        audits = cleanup.preview(self.db)["recent_cleanups"]
+        self.assertEqual(audits[1:], [second, first])
+        self.assertEqual(sum(row["deleted"] for row in audits), 7)
+        self.assertEqual(sum(row["bytes"] for row in audits), 28)
+        self.assertEqual(set(self.history.iterdir()), {held, files[5]})
+        self.assertEqual(self.db.connection().exec_driver_sql("PRAGMA quick_check").scalar_one(), "ok")
+
+    def test_recovery_write_failure_rolls_back_and_releases_gate(self):
+        keep = self.file("1234abcd_keep.txt")
+        manifests = []
+        for i in range(2):
+            path = self.file(f"{i:08x}_gone.txt")
+            pending = cleanup._manifest(self.history, [cleanup._inspect(path)])
+            manifests.append(pending)
+            self.db.add(StorageCleanupAudit(action="cleanup", status="running", pending=pending,
+                                            deleted=0, bytes=0, skipped=1, failed=0))
+            path.unlink()
+        self.db.commit()
+        table = StorageCleanupAudit.__table__.c
+        query = select(table.status, table.pending, table.deleted, table.skipped, table.bytes).order_by(table.id)
+        # Force the *second* recovery write to fail. Neither transition may
+        # commit, including when SQLite reports a successful zero-row update.
+        for failure in ("ABORT, 'private diagnostic'", "IGNORE"):
+            self.db.connection().exec_driver_sql(
+                "CREATE TRIGGER deny_recovery BEFORE UPDATE ON storage_cleanup_audit "
+                "WHEN NEW.status='interrupted' AND EXISTS "
+                "(SELECT 1 FROM storage_cleanup_audit WHERE status='interrupted') "
+                f"BEGIN SELECT RAISE({failure}); END")
+            self.db.commit()
+            with self.assertLogs(cleanup.__name__, "WARNING") as log:
+                cleanup.recover_interrupted()
+            self.assertNotIn("private diagnostic", str(log.output))
+            with self.assertRaises(HTTPException) as failed:
+                cleanup.preview(self.db)
+            self.assertEqual(failed.exception.status_code, 503)
+            self.assertNotIn("private diagnostic", failed.exception.detail)
+            self.assertFalse(self.db.in_transaction())
+            self.assertEqual(self.db.execute(query).all(), [("running", m, 0, 1, 0) for m in manifests])
+            self.assertTrue(keep.exists())
+            self.db.connection().exec_driver_sql("DROP TRIGGER deny_recovery")
+            self.db.commit()
+        confirmed = cleanup.preview(self.db)
+        self.assertEqual(self.db.execute(query).all(), [("interrupted", None, 1, 0, 4)] * 2)
+        self.assertEqual(cleanup.cleanup(self.db, confirmed["token"])["deleted"], 1)
+        self.assertFalse(keep.exists())
+
+    def test_ignored_audit_insert_cannot_authorize_unlink(self):
+        path = self.file("abcde012_keep.txt")
+        token = cleanup.preview(self.db)["token"]
+        self.db.connection().exec_driver_sql(
+            "CREATE TRIGGER ignore_audit BEFORE INSERT ON storage_cleanup_audit "
+            "BEGIN SELECT RAISE(IGNORE); END")
+        self.db.commit()
+        with self.assertRaises(HTTPException) as denied:
+            cleanup.cleanup(self.db, token)
+        self.assertEqual(denied.exception.status_code, 503)
+        self.assertTrue(path.exists())
+        self.assertEqual(cleanup.preview(self.db)["recent_cleanups"], [])
 
     def test_recovery_cannot_infer_deletions_from_a_changed_root_or_damaged_manifest(self):
         item = self.file("11112222_held.txt")

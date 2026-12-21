@@ -751,6 +751,93 @@ class ResultQualityTests(unittest.TestCase):
         self.put(dict(mode='rows', rows=rows))
         return case['rule'], case
 
+    def test_refund_editor_reserves_other_credits_and_checks_exact_draft_before_revision(self):
+        rule, case = self.targeted_ledger('exact')
+
+        def page(row, **kw):
+            return self.check(rules=[rule], audit=dict(view='refunds', rule=0, row=row, source='current'), **kw)['audit']
+
+        # Opening an earlier credit restores its own deductions but reserves
+        # later ones. Only two of the three eligible payments are selected.
+        first = page(5, limit=2)
+        self.assertEqual((first['total'], first['currency'], first['refund'], first['refund_precision']),
+                         (3, 'CNY', '70.75', 2))
+        self.assertTrue(first['explicit'] and first['unchanged'])
+        self.assertEqual(first['entries'], [
+            dict(payment_id='B-02', payment_row=3, available='30.5', selected='20.5'),
+            dict(payment_id='=A-01', payment_row=2, available='80.25', selected='50.25')])
+        self.assertEqual(page(5, offset=2, limit=2)['entries'],
+                         [dict(payment_id='C-03', payment_row=4, available='20', selected=None)])
+        second = page(6)
+        self.assertEqual([(r['payment_row'], r['available']) for r in second['entries']],
+                         [(4, '30.25'), (3, '40'), (2, '30')])
+        self.assertNotIn('OTHER', str(second))
+        self.assertNotIn('FX', str(second))
+        self.assertNotIn('FUTURE', str(second))
+        changes = [dict(row=6, field='Original', value='=A-01:15.25, B-02:25')]
+        proposed = page(6, changes=changes)
+        self.assertFalse(proposed['unchanged'])
+        self.assertEqual([(p['payment_row'],p['selected']) for p in proposed['entries']],
+                         [(2, '15.25'), (3, '25'), (4, None)])
+        self.assertEqual(page(6), second)
+        self.revise(changes=changes, finance_rules=[rule])
+        self.assertTrue(page(6, version=1)['unchanged'])
+        self.check(status=409, rules=[rule], audit=dict(view='refunds',rule=0,row=6))
+        audit = self._report(None, head=1, audit=dict(source='snapshot', version=1)).json()['audit']
+        self.assertEqual(audit['paid'], case['paid'])
+        self.assertEqual([r['amount'] for r in audit['allocations']], ['14.75', '15', '20.25', '10'])
+        self.assertEqual(self.engine.pool.checkedout(), 0)
+
+    def test_refund_editor_handles_bad_references_masks_secrets_and_rejects_noncurrent_views(self):
+        rule, _ = self.targeted_ledger('exact')
+        audit = dict(rule=0, row=6, view='refunds')
+        def options(*changes, row=6):
+            return self.check(rules=[rule], audit=dict(audit,row=row),
+                              changes=[dict(row=i, field=field, value=value) for i,field,value in changes])['audit']
+
+        # The selected invalid reference is repairable. A different unresolved
+        # credit, a future payment or a non-credit row cannot supply balances.
+        for value,reason in [('', 'refund_ref'), ('bad', 'refund_scope'), ('C-03:0', 'refund_amount')]:
+            data = options((6,'Original',value))
+            self.assertEqual((data['reason'], data['total'], data['explicit']), (reason,3,False))
+            self.assertTrue(all(p['selected'] is None for p in data['entries']))
+        self.assertEqual(options((5,'Original','missing'))['entries'], [])
+        self.assertEqual(options(row=2)['entries'], [])
+        self.assertEqual(options((6,'Date','2026-07-11'))['entries'], [])
+        # No payment posted after the edited refund, even on the same day.
+        early = options((5,'Original',''), (4,'Date','2026-07-02'), row=5)
+        self.assertEqual([p['payment_row'] for p in early['entries']], [2,3])
+        for private in ('sk-private-sample-key','C:\\private\\file','old,receipt','[Redacted]'):
+            available = options((2,'Receipt',private), (5,'Original','B-02:30'), (5,'Refund','30'))
+            self.assertEqual(available['total'], 2)
+            self.assertNotIn(private, str(available))
+            masked = options((4,'Receipt',private),(6,'Original',private),(6,'Paid','-5'))
+            self.assertEqual(masked['entries'], [])
+            self.assertNotIn(private, str(masked))
+        unbound = {k:v for k,v in rule.items() if k not in ('payment_id','refund_ref')}
+        self.check(rules=[unbound], audit=audit, status=400)
+        for extra in (dict(version=0),dict(format='csv'),dict(format='json'),dict(source='snapshot')):
+            self.check(rules=[rule], audit={**audit, **extra}, status=400)
+
+    def test_refund_editor_paginates_receipts_and_pins_off_page_selections(self):
+        rule = dict(type='installments', column='Total', contract='ID', payment='Paid', planned='Plan',
+                    due='Due', allocation='fifo', payment_id='Receipt', refund_ref='Original', precision={'JPY':1})
+        rows = [dict(ID='X', CCY='JPY', Paid=10, Receipt=f'P{i}', Original='', Plan='', Due='', Total='')
+                for i in range(110)]
+        rows[0].update(Plan=1099, Total=1099, Due='2025-02-01')
+        rows.append(dict(ID='X', CCY='JPY', Paid=-1, Original='P109:0.1, P51:0.9'))
+        rows.append(dict(ID='X', CCY='JPY', Paid=1, Receipt='LATE'))
+        self.put(dict(mode='rows',rows=rows))
+        items = []
+        for offset in (0,50,100):
+            detail = self.check(rules=[rule], offset=offset, limit=50,
+                                audit=dict(row=110,rule=0,view='refunds'))['audit']
+            self.assertEqual((detail['refund_precision'],detail['total']),(1,110))
+            self.assertLessEqual(len(detail['entries']), 50)
+            items.extend(detail['entries'])
+        self.assertEqual([p['payment_row'] for p in items[:2]], [109,51])
+        self.assertEqual(sorted(p['payment_row'] for p in items), list(range(110)))
+
     def test_exact_refund_pages_exports_and_historical_precision(self):
         rule, case = self.targeted_ledger('exact')
         report = self._report(rule).json()['audit']

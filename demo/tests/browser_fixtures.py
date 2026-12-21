@@ -73,6 +73,8 @@ def refund_drafts(case, data, messages):
 
 
 def inputs(case):
+    if case == "finance-editor":
+        case = "finance-exact"
     if case == "dpi":
         return {"FIXTURE": b""}
     if case == "duplicates":

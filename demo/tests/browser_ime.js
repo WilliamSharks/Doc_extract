@@ -1,42 +1,5 @@
 // CDP drives Chromium's composition engine and real keys without a system IME.
 async function imeFlow() {
-  const focused = node => visible(node) && node === document.activeElement;
-  const value = node => node.isContentEditable ? node.textContent : node.value;
-  async function compose(node, label) {
-    accessible(node, label);
-    node.focus();
-    if (node.isContentEditable) getSelection().selectAllChildren(node);
-    else node.select();
-    check(focused(node), label + "-focus");
-    const dirty = () => $("#revisionStatus").classList.contains("dirty");
-    const wasDirty = dirty();
-    let started = false, preedit = false, committed = false, ended = null;
-    const observe = event => {
-      // Edge can mark compositionend untrusted after Input.insertText. Require
-      // trusted start, preedit and commit input events, plus the final value.
-      if (event.type === "compositionend") ended = event.data;
-      if (!event.isTrusted) return;
-      if (event.type === "compositionstart") started = true;
-      if (event.type === "input" && event.isComposing && event.data === "zhong") preedit = true;
-      if (event.type === "input" && event.data === "中文") committed = true;
-    };
-    const events = ["compositionstart", "input", "compositionend"];
-    for (const type of events) node.addEventListener(type, observe);
-    try {
-      root.dataset.ime = "begin";
-      await until(label + "-composition", () => started && preedit);
-      for (const key of ["Enter", "Tab", "Escape"]) {
-        await press(key, label + "-composing-" + key, true);
-        check(focused(node) && value(node) === "zhong" && !committed && ended === null, label + "-held-" + key);
-        check(dirty() === wasDirty && !node.hasAttribute("data-edited"), label + "-no-preedit-save");
-      }
-      root.dataset.ime = "commit";
-      await until(label + "-commit", () => committed && ended === "中文");
-      check(focused(node) && value(node) === "中文", label + "-value");
-    } finally {
-      for (const type of events) node.removeEventListener(type, observe);
-    }
-  }
   function panel(node, role, opener, modal = false) {
     const title = document.getElementById(node.getAttribute("aria-labelledby"));
     check(visible(node) && node.getAttribute("role") === role &&

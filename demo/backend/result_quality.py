@@ -81,7 +81,9 @@ def _parameters(task_id, payload):
                 or ('version' in audit and (type(audit['version']) is not int or not 0 <= audit['version'] < 2**63
                                             or item['changes'] or payload.get('review_delta')))
                 or ('format' in audit and audit['format'] not in ('json', 'csv'))
-                or audit.get('view', 'entries') not in ('entries', 'allocations')):
+                or audit.get('view', 'entries') not in ('entries', 'allocations', 'refunds')
+                or (audit.get('view') == 'refunds' and (
+                    'version' in audit or 'format' in audit or 'payment_id' not in rules.installments[audit['rule']]))):
             raise HTTPException(400, _INVALID)
     return item, offset, limit, rules
 
@@ -305,6 +307,14 @@ def _check(db, item, offset, limit, rules, code, pending_only, builder=None, aud
             with closing(projected()) as records:
                 details = quality_rules.installment_audit(audit, rules, columns, anchor, records, offset, limit,
                                                           report=report, display_id=_public_reference)
+            if audit.get('view') == 'refunds':
+                # An edit may target a cell outside the visible result page.
+                # Allow reverting a draft without returning the original value.
+                field = rules.installments[audit['rule']]['refund_ref']
+                original_cell = page['rows'][0].get(field)
+                if isinstance(original_cell, dict):
+                    original_cell = original_cell.get('value')
+                details['unchanged'] = original_cell == anchor.get(field)
             result = dict(version=target, audit=details)
             if 'version' in audit:
                 result['row_count'] = count

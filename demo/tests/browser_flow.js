@@ -60,6 +60,43 @@
       removeEventListener("keyup", observe, true);
     }
   }
+  const focused = node => visible(node) && node === document.activeElement;
+  async function compose(node, label) {
+    const value = () => node.isContentEditable ? node.textContent : node.value;
+    accessible(node, label);
+    node.focus();
+    if (node.isContentEditable) getSelection().selectAllChildren(node);
+    else node.select();
+    check(focused(node), label + "-focus");
+    const dirty = () => $("#revisionStatus").classList.contains("dirty");
+    const wasDirty = dirty();
+    let started = false, preedit = false, committed = false, ended = null;
+    const observe = event => {
+      // Edge can mark compositionend untrusted after Input.insertText. Require
+      // trusted start, preedit and commit input events, plus the final value.
+      if (event.type === "compositionend") ended = event.data;
+      if (!event.isTrusted) return;
+      if (event.type === "compositionstart") started = true;
+      if (event.type === "input" && event.isComposing && event.data === "zhong") preedit = true;
+      if (event.type === "input" && event.data === "中文") committed = true;
+    };
+    const events = ["compositionstart", "input", "compositionend"];
+    for (const type of events) node.addEventListener(type, observe);
+    try {
+      root.dataset.ime = "begin";
+      await until(label + "-composition", () => started && preedit);
+      for (const key of ["Enter", "Tab", "Escape"]) {
+        await press(key, label + "-composing-" + key, true);
+        check(focused(node) && value() === "zhong" && !committed && ended === null, label + "-held-" + key);
+        check(dirty() === wasDirty && !node.hasAttribute("data-edited"), label + "-no-preedit-save");
+      }
+      root.dataset.ime = "commit";
+      await until(label + "-commit", () => committed && ended === "中文");
+      check(focused(node) && value() === "中文", label + "-value");
+    } finally {
+      for (const type of events) node.removeEventListener(type, observe);
+    }
+  }
   async function waitForParse(label) {
     // Hold virtual time while the real worker runs. The application still
     // submits and polls the task itself, and must render the expected result.
@@ -207,6 +244,7 @@
       case "finance-pages": return financePagesFlow(bytes);
       case "finance-audit": return financeAuditFlow();
       case "finance-reversal": return financeReversalFlow();
+      case "finance-editor": return financeEditorFlow();
       case "finance-targeted":
       case "finance-exact":
       case "finance-split": return financeTargetedFlow();

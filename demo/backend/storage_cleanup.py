@@ -462,6 +462,15 @@ def trim_audit(connection):
                                            table.c.status.is_distinct_from("running")))
 
 
+def _write_audit(connection, statement):
+    # A trigger can silently ignore an INSERT or UPDATE. In particular, a
+    # lastrowid from an earlier operation is not proof of a durable intent.
+    result = connection.execute(statement)
+    if result.rowcount != 1:
+        raise HTTPException(503, _AUDIT_ERROR)
+    return result
+
+
 @dataclass
 class _CleanupProgress:
     """One cumulative row, including unvisited candidates as skipped until processed."""
@@ -480,13 +489,12 @@ class _CleanupProgress:
         table = StorageCleanupAudit.__table__
         values = dict(status=status, pending=pending, **self.counts)
         if self.audit_id is None:
-            row = connection.execute(insert(table).values(action="cleanup", **values))
+            row = _write_audit(connection, insert(table).values(action="cleanup", **values))
             self.audit_id = row.inserted_primary_key[0]
         else:
             active = update(table).where(table.c.id == self.audit_id, table.c.action == "cleanup",
                                          table.c.status == "running")
-            if connection.execute(active.values(**values)).rowcount != 1:
-                raise HTTPException(503, _AUDIT_ERROR)
+            _write_audit(connection, active.values(**values))
         trim_audit(connection)
 
 
@@ -524,10 +532,10 @@ def _deleting(db, action=None):
         stats = {"deleted": 0, "bytes": 0, "skipped": 0, "failed": 0}
         if action:
             table = StorageCleanupAudit.__table__
-            row = connection.execute(insert(table).values(action=action, **stats))
+            row = _write_audit(connection, insert(table).values(action=action, **stats))
         yield stats
         if action:
-            connection.execute(update(table).where(table.c.id == row.inserted_primary_key[0]).values(**stats))
+            _write_audit(connection, update(table).where(table.c.id == row.inserted_primary_key[0]).values(**stats))
             trim_audit(connection)
 
 
@@ -555,6 +563,16 @@ class _Preview:
     database: set[Path]
     policy: _Retention
     candidates: list[_File]
+    audit_id: int | None
+
+
+def _preview_epoch(connection):
+    """A preview opened during cleanup never authorizes a later retry."""
+    table = StorageCleanupAudit.__table__.c
+    last, running = connection.execute(select(
+        func.max(table.id), func.max(case((table.status == "running", 1), else_=0))
+    )).one()
+    return None if running else last or 0
 
 
 def _mark(salt, path):
@@ -632,7 +650,8 @@ def _recover(db, *, gate_held=False):
             deleted, freed = _missing(row.pending, row.skipped)
             if row.bytes + freed >= 2**63:
                 deleted = freed = 0
-            connection.execute(update(table).where(table.c.id == row.id).values(
+            active = update(table).where(table.c.id == row.id, table.c.status == "running")
+            _write_audit(connection, active.values(
                 status="interrupted", pending=None, deleted=row.deleted + deleted,
                 bytes=row.bytes + freed, skipped=row.skipped - deleted))
         trim_audit(connection)
@@ -652,6 +671,7 @@ def preview(db):
     from backend.database_maintenance import health
     try:
         _recover(db)
+        audit_id = _preview_epoch(db.connection())
     except (OSError, SQLAlchemyError):
         raise HTTPException(503, _AUDIT_ERROR) from None
     root = _root()
@@ -678,7 +698,7 @@ def preview(db):
             if len(_previews) < _PREVIEW_LIMIT and _previews[first].expires > clock:
                 break
             del _previews[first]
-        _previews[token] = _Preview(clock + _TTL, root, reserved, policy, candidates)
+        _previews[token] = _Preview(clock + _TTL, root, reserved, policy, candidates, audit_id)
     return {"usage": usage, "candidates": [item.public() for item in candidates], "token": token,
             "count": len(candidates), "bytes": sum(item.size for item in candidates), "protected": len(protected),
             "retention_days": policy.days, "temporary_hours": policy.hours,
@@ -715,6 +735,11 @@ def _confirmed_cleanup(db, plan):
     size = min(_MAX_SEGMENT, max(_CHECKPOINT_FILES, (count + _MAX_CHECKPOINTS - 1) // _MAX_CHECKPOINTS))
     for start in range(0, max(count, 1), size):
         with _reserved(db) as (connection, own):
+            # Another process may have finished recovery already, leaving
+            # no running row for _recover() to detect. Check under the writer
+            # reservation before the first intent, never after our own writes.
+            if start == 0 and (plan.audit_id is None or _preview_epoch(connection) != plan.audit_id):
+                raise HTTPException(409, _EXPIRED)
             # Exclude files already missing or replaced before this segment.
             candidates = [item for item in plan.candidates[start:start + size]
                           if _inspect(item.path, item.path.parent != plan.root) == item]

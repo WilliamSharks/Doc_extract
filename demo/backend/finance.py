@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP
 from functools import lru_cache
+from itertools import chain
 import hashlib
 import json
 import re
@@ -777,6 +778,7 @@ class InstallmentAudit:
         self.rows = {}
         self.transactions = []
         self.targeted = TargetedLedger() if 'payment_id' in rule else None
+        self.refund_target = None
         self.display_id = display_id
         self.payment_ids = {}
         self.gross = self.refund = self.due = self.unpaid = self.overdue = Decimal(0)
@@ -835,6 +837,13 @@ class InstallmentAudit:
 
     def add(self, row, entry, total, *, actual, target, status, due, posted, refund):
         """Retain only visible entries, FIFO plans and (for the links view) nonzero receipts and credits."""
+        if self.header['view'] == 'refunds':
+            self.count += 1
+            if entry and entry.posting and self.targeted:
+                self.targeted.add(row, entry.posting)
+                if row == self.header['row'] and entry.posting.credit:
+                    self.refund_target = entry.posting
+            return
         day = calendar_day(due) if due else None
         recorded = calendar_day(posted) if posted else None
         included = recorded is None or recorded <= self.as_of
@@ -960,7 +969,52 @@ class InstallmentAudit:
         else:
             self.rows[row].update(values)
 
+    def _refund_choices(self, currency):
+        """Reserve the actual debits of every *other* credit, including later ones."""
+        target, row = self.refund_target, self.header['row']
+        if target is None:
+            return self.invalid('refund_ref', currency)
+        selected = {}
+        explicit = False
+
+        def capture(index, single, deductions, specified):
+            nonlocal explicit
+            if index == row:
+                explicit = specified
+                selected.update((key, debit) for key, _, debit in deductions)
+
+        places = currency_places(self.rule, currency)
+        errors = self.targeted.reconcile(places=places, record=capture)
+        # A missing or invalid reference on the edited credit can be repaired.
+        # Never offer balances from an otherwise incomplete ledger.
+        for index, reason in errors.items():
+            if index != row or reason in ('payment_id', 'duplicate_id'):
+                return self.invalid(reason, currency)
+        receipts = self.targeted.receipts
+        count, entries = 0, []
+        # The selected IDs (at most 16) come first, even on a large ledger.
+        for key in chain(selected, (k for k in receipts if k not in selected)):
+            day, index, balance = receipts[key]
+            if (day, index) > (target.day, row):
+                continue
+            debit = selected.get(key)
+            available = balance + debit if debit is not None else balance
+            if not available:
+                continue
+            if self._id(key) != key or key == '[Redacted]' or _REF_SEPARATOR.search(key):
+                if debit is not None:
+                    return self.invalid('refund_scope', currency)
+                continue
+            if count in self.window:
+                entries.append(dict(payment_id=key, payment_row=index, available=_money(available),
+                                    selected=_money(debit)))
+            count += 1
+        return dict(self.header, currency=currency, refund_precision=places, refund=_money(target.credit),
+                    explicit=explicit, reason=errors.get(row), entries=entries, total=count)
+
     def result(self, currency, scheduled):
+        if self.header['view'] == 'refunds':
+            return self._refund_choices(currency)
         if self.targeted:
             places = currency_places(self.rule, currency)
             errors = self.targeted.reconcile(places=places,

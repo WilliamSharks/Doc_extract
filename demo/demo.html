@@ -672,6 +672,45 @@
     #financeAuditScroll .refund-parts ol { padding-inline-start: 1.6em; margin: 4px 0; min-width: 13em; }
     #financeAuditScroll .refund-parts li { border-top: 1px solid var(--line); padding: 5px 0; overflow-wrap: anywhere; }
     #financeAuditScroll .refund-parts bdi { font-weight: 650; }
+    #financeAuditScroll [data-refund-edit] { display: block; margin-top: 6px; }
+    #refundEditor {
+      width: min(42rem, 94vw); max-height: 92vh; max-height: 92dvh;
+      margin: auto; padding: 0; overflow: auto; color: var(--text);
+      border: 1px solid var(--line); border-radius: 16px; box-shadow: 0 18px 56px #172d4933;
+      font-variant-numeric: tabular-nums;
+    }
+    #refundEditor::backdrop { background: rgb(15 35 57 / 48%); }
+    #refundEditor .refund-bar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 8px 16px; padding: 14px 18px; background: #f2f7fc;
+    }
+    #refundEditor h3, #refundEditor p { margin: 0; }
+    #refundEditor h3 { font-size: 18px; }
+    #refundEditor .refund-body { padding: 12px 18px; }
+    #refundEditor #refundHint { font-size: 13px; line-height: 1.6; }
+    #refundChoices { max-height: 43vh; overflow: auto; margin-top: 8px; scroll-padding: 6px; }
+    #refundChoices .refund-item {
+      display: grid; grid-template-columns: minmax(8em, 1fr) minmax(7em, .72fr) minmax(6em, .6fr);
+      gap: 10px; padding: 12px 6px; border-top: 1px solid var(--line); align-items: center;
+      overflow-wrap: anywhere; font-size: 13px;
+    }
+    #refundChoices label { display: block; }
+    #refundChoices input[type="text"] { width: 100%; padding: 8px; margin-top: 4px; }
+    #refundChoices input[type="checkbox"] { width: 1rem; height: 1rem; vertical-align: middle; }
+    #refundChoices [aria-invalid="true"] { border: 2px solid #ac3526; }
+    #refundEditor :focus-visible { outline: 3px solid #1263ad; outline-offset: 2px; }
+    #refundEditor [role="status"] { overflow-wrap: anywhere; }
+    #refundEditor #refundMessage { flex: 1 1 13em; font-size: 13px; }
+    #refundEditor #refundMessage[data-error="1"] { color: #972c20; }
+    #refundEditor #refundDifference { font-size: 18px; }
+    @media (max-width: 560px) {
+      #refundChoices .refund-item { grid-template-columns: 1fr 1fr; }
+      #refundChoices .refund-item > :first-child { grid-column: 1 / -1; }
+    }
+    @media (forced-colors: active) {
+      #refundEditor { border: 2px solid CanvasText; }
+      #refundEditor :focus-visible { outline-color: Highlight; }
+    }
     #financeAuditScroll tr[data-selected] { background: #fff3da; box-shadow: inset 3px 0 #905500; }
     #financeAuditCompareBox { margin: 10px 0; padding-top: 8px; border-top: 1px solid var(--line); }
     #financeAuditDifferences { max-height: 38vh; overflow: auto; overflow-wrap: anywhere; }
@@ -3763,6 +3802,29 @@
                 </div>
               </div>
               <div id="financeAuditStatus" role="status" aria-live="polite"></div>
+              <button type="button" id="financeAuditRepair" class="btn hidden" aria-haspopup="dialog" aria-controls="refundEditor" data-zh="编辑所选行的退款拆分">Edit refund split for selected row</button>
+              <dialog id="refundEditor" class="hidden" role="dialog" aria-modal="true" aria-labelledby="refundTitle" aria-describedby="refundHint">
+                <div class="refund-bar">
+                  <div><h3 id="refundTitle" data-zh="编辑退款拆分">Edit refund split</h3><p id="refundContext"></p></div>
+                  <button class="btn" type="button" id="refundCancel" data-zh="取消">Cancel</button>
+                </div>
+                <div class="refund-body">
+                  <p id="refundHint" data-zh="仅列出本合同同币种、退款时已入账的可用付款。可退额已加回本笔冲减，保留其他退款占用。最多选择 16 笔，写回后请保存修订。">Only posted payments for this contract and currency are eligible. Balances restore this refund and reserve all others. Choose up to 16 payments, then save the revision after applying.</p>
+                  <div id="refundChoices" role="group" aria-label="Eligible payments" data-zh-aria-label="可用原付款"></div>
+                  <div id="refundPages" class="quality-line hidden">
+                    <button id="refundPrev" class="btn" type="button" data-zh="上一页付款">Previous payments</button>
+                    <span id="refundRange" role="status"></span>
+                    <button id="refundNext" class="btn" type="button" data-zh="下一页付款">Next payments</button>
+                  </div>
+                </div>
+                <div class="refund-bar">
+                  <div role="status" aria-live="polite" aria-atomic="true">
+                    <span data-zh="待分配差额">Unassigned</span> <strong id="refundDifference">—</strong>
+                  </div>
+                  <span id="refundMessage" role="status" aria-live="polite"></span>
+                  <button class="btn primary" type="button" id="refundApply" disabled data-zh="写回退款引用">Apply split</button>
+                </div>
+              </dialog>
               <div id="financeAuditResult" class="hidden">
                 <p id="financeAuditSummary"></p>
                 <p id="financeAuditEngine"></p>
@@ -5226,7 +5288,8 @@
         }
         return "v1_" + (a >>> 0).toString(36) + "_" + (b >>> 0).toString(36);
       }
-      return {create, validate, validateRule, formats, operands, scheduleFields, engineVersion, currencyPlaces, validRefundBreakdown, key:rulesKey,
+      return {create, validate, validateRule, formats, operands, scheduleFields, engineVersion, currencyPlaces, validRefundBreakdown,
+        auditAmount, add, showAmount, key:rulesKey,
         explanation: reason => Object.hasOwn(financeMessages,reason) ? financeMessages[reason] : null};
     })();
 
@@ -13144,6 +13207,230 @@
       const aligned = ["gross","refund","paid","due","unpaid","overdue"];
       const limit = 10;
       let state = null;
+      // Keep tentative edits in this dialog only. Recheck the exact serialized
+      // reference against the same ledger before touching the revision draft.
+      const split = (() => {
+        const field = key => document.getElementById("refund" + key);
+        const panel = field("Editor"), list = field("Choices"), size = 50;
+        const {auditAmount, add, showAmount} = businessRules;
+        let session = null;
+        const usable = s => s?.basis && s.source === "current" && s.selected === null &&
+          s.data.targeted && s.data.view === "entries" && s.basis.rules[0]?.refund_ref;
+        function dismiss(focus = true) {
+          const t = session;
+          if (!t) return;
+          session = null;
+          t.request?.abort?.();
+          panel.close?.();
+          panel.classList.add("hidden");
+          list.innerHTML = "";
+          field("Message").textContent = field("Context").textContent = "";
+          if (focus) returnFocus(t.opener,el("Title"));
+        }
+        function notice(message, error = false) {
+          field("Message").textContent = message;
+          field("Message").dataset.error = error ? "1" : "0";
+        }
+        function validatePage(t, result, offset) {
+          const a = result?.audit, r = t.basis.rules[0];
+          const invalid = () => { throw ui.error("付款明细已变化或不完整，请重新打开审计。",
+            "Payment details changed or are incomplete. Reopen the breakdown."); };
+          if (result?.version !== t.basis.version || a?.view !== "refunds" || a.row !== t.row ||
+              a.rule !== 0 || a.source !== "current" || a.as_of !== r.as_of ||
+              a.sha256 !== t.s.data.sha256 || a.engine_version !== businessRules.engineVersion) invalid();
+          const issue = businessRules.explanation(a.reason);
+          if (!a.refund && issue) throw ui.error(...issue);
+          if (!/^[A-Z]{3}$/.test(a.currency) || a.currency !== t.s.data.currency ||
+              a.refund_precision !== businessRules.currencyPlaces(r,a.currency) ||
+              !auditAmount(a.refund)?.n || typeof a.explicit !== "boolean" || typeof a.unchanged !== "boolean" ||
+              (t.page && a.refund !== t.page.refund) || a.offset !== offset || a.limit !== size ||
+              !Number.isSafeInteger(a.total) || a.total < 0 || a.total > t.s.file.count ||
+              !Array.isArray(a.entries) || a.entries.length !== Math.min(size,a.total-offset)) invalid();
+          const ids = new Set(), rows = new Set();
+          for (const p of a.entries) {
+            if (!Number.isSafeInteger(p?.payment_row) || p.payment_row < 0 || p.payment_row >= t.s.file.count ||
+                rows.has(p.payment_row) || !validPaymentId(p.payment_id) || ids.has(p.payment_id) ||
+                /[,;，；]/.test(p.payment_id) || p.payment_id === "[Redacted]" || !auditAmount(p.available)?.n ||
+                (p.selected !== null && (!auditAmount(p.selected)?.n || offset ||
+                  add(auditAmount(p.available),auditAmount(p.selected),-1n).n < 0n))) invalid();
+            ids.add(p.payment_id);
+            rows.add(p.payment_row);
+          }
+          if (a.entries.filter(p => p.selected !== null).length > 16) invalid();
+          return a;
+        }
+        function evaluate(t) {
+          const a = t.page;
+          let difference = auditAmount(a.refund), error = "";
+          const parts = [], balances = new Map();
+          for (const [row,p] of [...t.selected].sort(([i],[j]) => i-j)) {
+            const amount = p.value.length <= 128 && auditAmount(p.value);
+            const left = amount && add(auditAmount(p.available),amount,-1n);
+            const key = !amount?.n ? "refund_amount" : amount.scale > a.refund_precision ? "refund_precision"
+              : left.n < 0n ? "refund_excess" : null;
+            if (key && !error) error = pick(...businessRules.explanation(key));
+            if (amount) {
+              difference = add(difference,amount,-1n);
+              parts.push(p.payment_id + ":" + showAmount(amount));
+            }
+            balances.set(row,{value:left ? showAmount(left) : "—",invalid:!!key});
+          }
+          for (const p of a.entries) {
+            const row = p.payment_row, balance = balances.get(row);
+            list.querySelector('[data-refund-left="' + row + '"]').textContent = balance?.value ?? p.available;
+            list.querySelector('[data-refund-input="' + row + '"]').setAttribute("aria-invalid",String(!!balance?.invalid));
+          }
+          const value = parts.join(", ");
+          field("Difference").textContent = showAmount(difference);
+          if (!a.total) error = pick("没有可拆分的付款。请检查流水号、入账日期和剩余可退额。",
+            "No eligible payments. Check the IDs, posting dates and remaining balances.");
+          else if (value.length > 2048 || t.selected.size > 16) error = pick("最多 16 笔，退款引用不能超过 2048 个字符。",
+            "Use up to 16 payments and 2048 characters in the reference.");
+          else if (!error && difference.n) error = difference.n > 0n ?
+            pick("请继续分配剩余退款。","Allocate the remaining refund.") : pick("已超出退款总额。","The split exceeds the refund.");
+          notice(error || pick("金额已核对，可写回。","The split balances. Ready to apply."),!!error);
+          field("Apply").disabled = !!error || !!t.request;
+          return error ? null : value;
+        }
+        function draw(t) {
+          const a = t.page;
+          field("Context").textContent = pick("第 " + (t.row+1) + " 行 · 退款 ","Row " + (t.row+1) + " · Refund ") +
+            a.currency + " " + a.refund + pick(" · 小数位上限 "," · Decimal places ") + a.refund_precision;
+          list.innerHTML = a.entries.map(p => {
+            const row = p.payment_row, selected = t.selected.get(row);
+            const label = pick("原付款行 ","Payment row ") + (row+1);
+            return '<div class="refund-item"><label><input type="checkbox" data-refund-check="' + row + '"' +
+              (selected ? ' checked' : '') + '> <bdi>' + escapeHtml(p.payment_id) + '</bdi><br>' + label +
+              ' · ' + pick("可退 ","Available ") + p.available + '</label><label>' + pick("冲减金额","Refund amount") +
+              '<input type="text" inputmode="decimal" autocomplete="off" maxlength="128" data-refund-input="' + row +
+              '" aria-label="' + label + ' · ' + pick("冲减金额","Refund amount") + '" value="' +
+              escapeHtml(selected?.value ?? "") + '"></label><div>' + pick("冲减后","After") +
+              '<br><strong data-refund-left="' + row + '"></strong></div></div>';
+          }).join("");
+          list.scrollTop = 0;
+          field("Pages").classList.toggle("hidden",a.total <= size);
+          field("Range").textContent = (a.offset+1) + "–" + (a.offset+a.entries.length) + " / " + a.total;
+          field("Prev").disabled = a.offset === 0;
+          field("Next").disabled = a.offset + size >= a.total;
+          evaluate(t);
+        }
+        function update(event) {
+          const t = session, {refundCheck,refundInput} = event.target.dataset;
+          if (!t?.page || t.request || (refundCheck === undefined && refundInput === undefined)) return;
+          const row = Number(refundCheck ?? refundInput), p = t.page.entries.find(x => x.payment_row === row);
+          if (!p) return;
+          const check = list.querySelector('[data-refund-check="' + row + '"]');
+          const input = list.querySelector('[data-refund-input="' + row + '"]');
+          if (refundInput !== undefined) check.checked = !!input.value.trim();
+          if (check.checked && !t.selected.has(row) && t.selected.size >= 16) {
+            check.checked = false;
+            input.value = "";
+            notice(pick("最多选择 16 笔，请先取消其他付款。","Select up to 16 payments. Deselect another one first."),true);
+            return;
+          }
+          if (check.checked) t.selected.set(row,{...p,value:input.value.trim()});
+          else t.selected.delete(row);
+          evaluate(t);
+        }
+        async function request(t, offset, value = null) {
+          if (t.request || session !== t) return;
+          const s = t.s, saving = value !== null;
+          const rule = t.basis.rules[0], name = rule.refund_ref;
+          const changes = saving ? t.basis.changes.filter(x => x.row !== t.row || x.field !== name) : t.basis.changes;
+          if (saving) changes.push({row:t.row,field:name,value});
+          const body = {...t.basis, changes, offset, limit:size, audit:{...t.basis.audit, row:t.row, view:"refunds"}};
+          const req = t.request = controller();
+          const current = () => session === t && active(s) && s.basis === t.basis && t.request === req;
+          field("Apply").disabled = field("Prev").disabled = field("Next").disabled = true;
+          list.inert = true;
+          panel.setAttribute("aria-busy","true");
+          notice(saving ? pick("正在复核整份账本…","Rechecking the ledger…") : pick("正在读取可退余额…","Loading balances…"));
+          try {
+            const response = await apiJson(endpoint(s) + "/result/quality",{
+              method:"POST",cache:"no-store",signal:req.signal,headers:{"Content-Type":"application/json"},
+              body:JSON.stringify(body)
+            });
+            if (!current()) return;
+            const a = validatePage(t,response,offset);
+            if (!saving && t.page && t.page.total !== a.total) throw ui.error("付款列表已变化，请重新打开明细。","Payments changed. Reopen the breakdown.");
+            if (saving) {
+              const parts = a.entries.filter(p => p.selected !== null);
+              const issue = businessRules.explanation(a.reason);
+              if (issue) throw ui.error(...issue);
+              // Whole IDs and IDs containing operators take precedence over
+              // parsing. Never apply text that resolved to different receipts.
+              if (!a.explicit || parts.length !== t.selected.size || parts.some(p => {
+                const wanted = t.selected.get(p.payment_row);
+                return wanted?.payment_id !== p.payment_id || showAmount(auditAmount(wanted.value)) !== p.selected;
+              })) throw ui.error("写回文本与已有流水号冲突，请核对流水号。","The reference conflicts with an existing payment ID. Check the IDs.");
+              if (!s.write(s.file.id,t.row,name,value,a.unchanged === true)) throw ui.error(
+                "当前表格无法写回。请先处理草稿或重新打开结果。","Could not apply the split. Resolve drafts or reopen the result.");
+              close();
+              returnFocus(s.toggle,el("Title"));
+              return;
+            }
+            if (!t.page) for (const p of a.entries) {
+              if (p.selected !== null) t.selected.set(p.payment_row,{...p,value:p.selected});
+            }
+            t.request = null;
+            t.page = a;
+            draw(t);
+          } catch (error) {
+            if (!current()) return;
+            t.request = null;
+            if (t.page) draw(t);
+            ui.set(field("Message"),ui.failure("无法核对拆分","Could not verify the split",error));
+            field("Message").dataset.error = "1";
+          } finally {
+            if (session === t) {
+              list.inert = false;
+              panel.setAttribute("aria-busy","false");
+            }
+          }
+        }
+        function start(opener,row) {
+          const s = state;
+          if (!usable(s) || session || s.request || resultRevisions.busy() || !Number.isSafeInteger(row) ||
+              row < 0 || row >= s.file.count) return;
+          session = {s,opener,row,basis:s.basis,selected:new Map()};
+          field("Pages").classList.add("hidden");
+          field("Difference").textContent = "—";
+          panel.classList.remove("hidden");
+          panel.showModal?.();
+          field("Cancel").focus();
+          void request(session,0);
+        }
+        el("Scroll").addEventListener("click", e => {
+          if (e.target.dataset.refundEdit !== undefined) start(e.target,Number(e.target.dataset.refundEdit));
+        });
+        el("Repair").addEventListener("click",e => start(e.target,state?.data?.row));
+        field("Cancel").addEventListener("click",() => dismiss());
+        field("Apply").addEventListener("click",() => {
+          const t = session;
+          if (!t?.page || t.request || field("Apply").disabled || resultRevisions.busy()) return;
+          const value = evaluate(t);
+          if (value) void request(t,0,value);
+        });
+        for (const [key,delta] of [["Prev",-1],["Next",1]]) field(key).addEventListener("click",() => {
+          if (session?.page && !field(key).disabled) void request(session,session.page.offset + delta*size);
+        });
+        list.addEventListener("change", event => { if (event.target.dataset.refundCheck !== undefined) update(event); });
+        ime.onInput(list,event => { if (event.target.dataset.refundInput !== undefined) update(event); });
+        // The native cancel event can follow an IME Escape that should only
+        // dismiss the candidate window. Handle uncomposed keys explicitly.
+        panel.addEventListener("cancel",event => event.preventDefault());
+        onEscape(panel,() => dismiss());
+        onKey(panel,event => {
+          if (!session || event.key !== "Tab" || event.ctrlKey || event.altKey || event.metaKey) return;
+          const items = Array.from(panel.querySelectorAll("button,input")).filter(node =>
+            !node.disabled && !node.closest?.(".hidden,[inert]") && (!node.getClientRects || node.getClientRects().length));
+          const first = items[0], last = items.at(-1);
+          if (!first || (event.shiftKey ? event.target !== first : event.target !== last)) return;
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        });
+        return {dismiss,usable,refresh:() => { if (session?.page && !session.request) draw(session); }};
+      })();
       function close(focus = false) {
         if (!state) return;
         const {opener, toggle} = state;
@@ -13158,6 +13445,8 @@
         if (focus) returnFocus(opener,toggle);
       }
       function clear() {
+        split.dismiss(false);
+        el("Repair").classList.add("hidden");
         closeComparison();
         state.request?.abort?.();
         state.request = state.data = state.basis = null;
@@ -13486,7 +13775,12 @@
           return "<tr" + (selected ? " data-selected" : "") + ">" + values.map((value,i) => {
             if (!i) return '<th scope="row">' + value + "</th>";
             if (i === idColumn || i === idColumn+1) return '<td class="payment-id"><bdi>' + escapeHtml(number(value)) + '</bdi></td>';
-            if (i === 3 && !allocations && a.targeted) return '<td>' + escapeHtml(number(value)) + refundDetails(x.refund_splits) + '</td>';
+            if (i === 3 && !allocations && a.targeted) {
+              const action = split.usable(state) && x.included && x.refund !== "0" && x.refund_ref !== "[Redacted]" ?
+                '<button type="button" class="btn" aria-haspopup="dialog" aria-controls="refundEditor" data-refund-edit="' +
+                x.row + '">' + pick("编辑拆分","Edit split") + '</button>' : "";
+              return '<td>' + escapeHtml(number(value)) + action + refundDetails(x.refund_splits) + '</td>';
+            }
             return "<td>" + (i === 6 ? calendar(x) : escapeHtml(number(value))) + "</td>";
           }).join("") + "</tr>";
         });
@@ -13502,6 +13796,8 @@
         const mode = a.grace_mode === "business" ? pick("工作日","Business days") : pick("自然日","Calendar days");
         const reason = businessRules.explanation(a.reason);
         ui.set(el("Status"),reason ? ui.msg(...reason) : "");
+        el("Repair").classList.toggle("hidden",!(split.usable(state) && a.paid === null && a.reason?.startsWith("refund_")));
+        split.refresh();
         el("Summary").textContent = [
           pick("核对日 ","As of ") + a.as_of, a.currency || pick("币种未知","Currency unknown"),
           a.refund_precision === undefined ? "" : pick("指定金额小数位 ","Refund decimal places ") + a.refund_precision,
@@ -13623,13 +13919,13 @@
           if (current()) { s.request = null; controls(); }
         }
       }
-      function open({files,id,row,rules,read,opener,toggle,column,paged}) {
+      function open({files,id,row,rules,read,write,opener,toggle,column,paged}) {
         if (resultRevisions.busy() || !files.length) return;
         if (state && opener === toggle) return close(true);
         if (!paged && rules.length && !confirm(pick("查看明细时将把所选分期规则和当前文件的修改发送至本服务核对，不保存、不调用模型。继续？",
           "Send the selected installment rule and edits for the selected file to this service for calculation? Nothing is saved and no model is called."))) return;
         close();
-        state = {files,rules,read,opener,toggle,results:currentResults,run:activeRun,
+        state = {files,rules,read,write,opener,toggle,results:currentResults,run:activeRun,
           source:rules.length ? "current" : "snapshot",index:Math.max(0,rules.findIndex(r => r.column === column))};
         const options = values => values.map((v,i) => '<option value="' + i + '">' + escapeHtml(v) + "</option>").join("");
         el("File").innerHTML = options(files.map(f => f.name));
@@ -14244,6 +14540,21 @@
         const rules = activeRules().filter(r => r.type === "installments");
         const column = entry?.reasons.find(i => i.code === "business" && rules.some(r => r.column === i.column))?.column;
         financeAudit.open({files:choices,id:entry?.taskId,row:entry?.row ?? 0,rules,column,opener,toggle:el("Audit"),
+          write(id,row,field,value) {
+            if (!mounted || layoutChanged || template || revisionDrafts.pending() || revisionMerge.active()) return false;
+            const i = source.findIndex(r => r.taskId === id && r.row === row);
+            const column = names.indexOf(field);
+            if (i < 0 || column < 0 || !known.get(source[i].schema)?.has(field)) return false;
+            const tr = reveal(i), cell = tr?.cells[column];
+            if (!cell || !trackedRow(tr)) return false;
+            if (cell.textContent === value) return true;
+            const step = pushDocUndoState("手动编辑",cell) ? docUndoStack.at(-1) : null;
+            cell.textContent = value;
+            changeRow(i,readRow(tr,i),true,step?.origin === i ? step : null);
+            resultRevisions.changed();
+            render();
+            return true;
+          },
           read(id) {
             const draft = payload().find(item => item.task_id === id);
             return {version:taskData.get(id).version,changes:draft?.changes || []};
@@ -16554,9 +16865,12 @@
             typeof value !== "string" || !Number.isSafeInteger(row) || row < v.offset || row >= Math.min(v.total, v.offset + v.limit)) return false;
         const target = v.targets.get(coord(row,field));
         if (!target) return false;
+        return storeEdit(v,row,field,value,decision,target.original === value);
+      }
+      function storeEdit(v,row,field,value,decision,unchanged) {
         const id = v.items[v.index].task_id, changes = v.edits.get(id) || new Map();
         const key = coord(row,field);
-        if (target.original === value) changes.delete(key);
+        if (unchanged) changes.delete(key);
         else changes.set(key,{row, field, value});
         if (changes.size) v.edits.set(id,changes);
         else v.edits.delete(id);
@@ -16881,6 +17195,17 @@
           const column = entry?.issues.find(i => i.code === "business" && rules.some(r => r.column === i.column))?.column;
           financeAudit.open({files:[{id,name:task.result.source_file || id,count:v.total,version:revisionOf(v.first[v.index])}],
             id,row:entry?.row ?? v.offset,rules,column,opener,toggle:field("Audit"),paged:true,
+            write(taskId,row,name,value,unchanged) {
+              if (!valid(v,s) || taskId !== id || v.items[v.index] !== task || v.stale ||
+                  v.loadingAll || v.request || resultRevisions.busy() || revisionMerge.active()) return false;
+              if (!v.editing) activate();
+              if (!v.editing || revisionDrafts.pending()) return false;
+              // The candidate request already verified this off-page coordinate
+              // and compared it with its saved value in the same read snapshot.
+              storeEdit(v,row,name,value,"pending",unchanged);
+              draw(v);
+              return true;
+            },
             read:() => taskDraft(v,id)});
         }
         field("Audit").addEventListener("click",event => audit(event.target));

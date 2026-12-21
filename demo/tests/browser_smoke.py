@@ -53,7 +53,7 @@ def run_browser(binary, root, origin, downloads, case):
                    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
                    f'--proxy-server=http://127.0.0.1:{sink.getsockname()[1]}', '--proxy-bypass-list=<-loopback>;' + origin]
         if case in ('usability', 'keyboard', 'ime', 'dpi', 'finance', 'finance-pages', 'finance-audit',
-                    'finance-reversal', *REFUND_DRAFTS):
+                    'finance-reversal', 'finance-editor', *REFUND_DRAFTS):
             from tests.browser_keys import run_with_keys
             html = run_with_keys(command + ['--window-size=1024,768'], root, env, origin)
         else:
@@ -80,6 +80,7 @@ SCRIPTS = {'export': '', 'draft': 'browser_revisions.js', 'conflict': 'browser_r
            'finance-pages': 'browser_finance_pages.js', 'template': 'browser_template.js',
            'finance-audit': 'browser_finance_audit.js', 'finance-reversal': 'browser_finance_reversal.js',
            **dict.fromkeys(REFUND_DRAFTS, 'browser_finance_targeted.js'),
+           'finance-editor': 'browser_finance_editor.js',
            'usability': 'browser_usability.js', 'keyboard': 'browser_keyboard.js', 'ime': 'browser_ime.js',
            'dpi': 'browser_dpi.js'}
 
@@ -134,7 +135,7 @@ def check_requests(case, responses, tasks, reads, protected):
              '/llm/parse/batch': int(batch), '/export/excel': int(case == 'export'),
              '/results/revisions': {'export': 1, 'conflict': 2, 'quality': 1, 'usability': 1,
                                     'keyboard': 2, 'ime': 2, 'finance-pages': 3, 'finance-audit': 2,
-                                    'finance-reversal': 3}.get(case, 0),
+                                    'finance-reversal': 3, 'finance-editor': 1}.get(case, 0),
              '/results/revisions/plan': int(conflict), '/task/*/cancel': int(case == 'batch'),
              '/batches/*/retry': 2 if case == 'batch' else 0}
     if case == 'duplicates':
@@ -147,6 +148,9 @@ def check_requests(case, responses, tasks, reads, protected):
         exact.update({'/task/*/result/quality': 10, '/task/*/versions': 1})
     if case in REFUND_DRAFTS:
         exact.update({'/task/*/result/quality': 4 + REFUND_DRAFTS[case], '/task/*/versions': 0})
+    if case == 'finance-editor':
+        # Two editor opens, one checked write-back, v0/v1 entries, v1 allocations and snapshot.
+        exact.update({'/task/*/result/quality': 7, '/task/*/versions': 1})
     if case == 'finance-reversal':
         # Two views per ledger, v0–v4 plus the restored snapshot and its predecessor.
         exact.update({'/task/*/result/quality': 14, '/task/*/versions': 5, '/task/*/diff': 1,
@@ -171,7 +175,7 @@ def check_requests(case, responses, tasks, reads, protected):
         return
     pages = {'conflict': 2, 'quality': 2, 'template': 0, 'duplicates': 0, 'finance': 0,
              'usability': 1, 'keyboard': 0, 'ime': 0, 'finance-audit': 0, 'finance-reversal': 0,
-             **dict.fromkeys(REFUND_DRAFTS, 0)}.get(case, 3)
+             'finance-editor': 0, **dict.fromkeys(REFUND_DRAFTS, 0)}.get(case, 3)
     count = 1 if single else 2
     if (len(tasks) != count or responses['/task/*/result', 200] < loads * count
             or responses['/task/*/result/page', 200] < pages):
@@ -187,6 +191,16 @@ def check_requests(case, responses, tasks, reads, protected):
                     or [str(row['Payment']) for row in rows] != [payments.get(i, '100') for i in range(305)]
                     or json.loads(revision.metadata_json)['pending'] != [0, 10, 20]):
                 raise RuntimeError('Incorrect installment reviews, saved amounts or version after merge')
+    if case == 'finance-editor':
+        from backend.database import ParseTask, ResultRevision, SessionLocal
+        with SessionLocal() as db:
+            task = next(iter(tasks))
+            revision = db.get(ResultRevision, task)
+            rows = json.loads(db.get(ParseTask, task).result_json)['rows']
+            if (not revision or revision.version != 1 or
+                    [(i, row['Original']) for i, row in enumerate(rows) if row.get('Original')] !=
+                    [(5, 'B-02:20.50, =A-01:50.25'), (6, '=A-01:15.25, B-02:25')]):
+                raise RuntimeError('Expected one saved refund split and an unchanged earlier refund')
     if case in ('usability', 'keyboard', 'ime'):
         from backend.database import ParseTask, ResultRevision, SessionLocal
         with SessionLocal() as db:
