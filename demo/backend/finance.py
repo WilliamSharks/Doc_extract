@@ -12,7 +12,7 @@ import unicodedata
 # Increment when a change can alter the outcome for the same ledger and rules.
 # Mirror businessRules.engineVersion and append the reviewed golden results
 # to test_quality_rules._ENGINE_PINS when making a calculation change.
-ENGINE_VERSION = '1.2.0'
+ENGINE_VERSION = '1.3.0'
 
 
 AMOUNT = re.compile(
@@ -102,7 +102,8 @@ def rule_changes(snapshot, current, review_date):
             record('bindings', False, True, kind, i, j)
         defaults = {'tolerance': 0}
         if kind == 'installments':
-            defaults.update(as_of=None, grace_days=0, grace_mode='calendar', holidays=[], workdays=[], allocation='direct')
+            defaults.update(as_of=None, grace_days=0, grace_mode='calendar', holidays=[], workdays=[],
+                            allocation='direct', precision={})
         elif kind in ('tax', 'discount'):
             defaults.update(rounding='HALF_UP', precision={})
         for field, default in defaults.items():
@@ -179,6 +180,14 @@ MESSAGES = {
                          'The same refund references a payment more than once. Remove duplicate IDs.'),
     'refund_total': ('退款超过所列付款的剩余可退总额，本笔未扣减。',
                      'The refund exceeds the combined available balance of the listed payments. Nothing was deducted.'),
+    'refund_amount': ('指定冲减金额须为正数，最多 128 个字符。请用数字和小数点填写。',
+                      'Use a positive amount of up to 128 characters with digits and an optional decimal point.'),
+    'refund_precision': ('指定冲减金额的小数位超过当前币种精度，请核对金额和币种设置。',
+                         'A specified refund amount has too many decimal places for this currency. Check the amount and currency settings.'),
+    'refund_mixed': ('同一笔退款须全部指定冲减金额，或仅填写流水号，不能混用。',
+                     'Specify an amount for every payment ID or use IDs only. Do not mix both modes in one refund.'),
+    'refund_sum': ('指定冲减金额之和必须等于本笔退款总额，本笔未扣减。',
+                   'The specified amounts must add up exactly to this refund. Nothing was deducted.'),
     'refund_scope': ('未找到唯一的已入账原付款。请核对流水号、入账顺序，禁止跨文件、合同或币种冲减。',
                      'No unique posted payment matches. Check the ID and posting order. Refunds must use the same file, contract and currency.'),
     'refund_excess': ('定向冲减超过所引付款的剩余金额，不能抵扣其他付款。',
@@ -241,7 +250,8 @@ REASONS = {
     'installments': ('payment', 'currency', 'total', 'installments', 'overdue', 'schedule', 'coverage', 'overpaid',
                      'grace', 'allocation', 'payment_date', 'double_refund', 'over_refund', 'refund_record',
                      'payment_id', 'duplicate_id', 'refund_ref', 'refund_scope', 'refund_excess',
-                     'refund_list', 'refund_duplicate', 'refund_total'),
+                     'refund_list', 'refund_duplicate', 'refund_total', 'refund_amount', 'refund_precision',
+                     'refund_mixed', 'refund_sum'),
 }
 ROUNDING = {'HALF_UP': ROUND_HALF_UP, 'HALF_EVEN': ROUND_HALF_EVEN}
 _PLACES = {'JPY': 0, 'KRW': 0, 'KWD': 3, 'BHD': 3}
@@ -277,6 +287,10 @@ def common_unit(row_unit, amounts):
     return unit if re.fullmatch('[A-Z]{3}', unit) else ''
 
 
+def currency_places(rule, unit):
+    return rule.get('precision', {}).get(unit, _PLACES.get(unit, 2))
+
+
 def line_issue(rule, read, number, row_unit, *, evidence=None):
     kind, column = rule['type'], rule['column']
     base, operand = (rule[key] for key in OPERANDS[kind])
@@ -298,7 +312,7 @@ def line_issue(rule, read, number, row_unit, *, evidence=None):
     unit = common_unit(row_unit, amounts)
     if not unit:
         return 'currency'
-    places = rule.get('precision', {}).get(unit, _PLACES.get(unit, 2))
+    places = currency_places(rule, unit)
     quantum = _QUANTA[places]
     rounding = ROUNDING[rule.get('rounding', 'HALF_UP')]
     if kind == 'tax':
@@ -452,6 +466,7 @@ class Posting:
 
 
 _REF_SEPARATOR = re.compile('[,;，；]')
+_REF_AMOUNT = re.compile(r'[0-9]+(?:\.[0-9]+)?')
 MAX_REFERENCES = 16
 # Match String.trim() in the editor, including the byte order mark.
 TEXT_SPACE = ' \t\n\r\f\v\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'
@@ -459,6 +474,14 @@ TEXT_SPACE = ' \t\n\r\f\v\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2
 
 def reference_parts(text):
     return [part.strip(TEXT_SPACE) for part in _REF_SEPARATOR.split(text, maxsplit=MAX_REFERENCES)]
+
+
+def reference_assignment(part):
+    """Split at the final operator so IDs like '=A-01' remain usable."""
+    at = max(part.rfind(':'), part.rfind('='))
+    if at <= 0:
+        return part, None
+    return part[:at].rstrip(TEXT_SPACE), part[at + 1:].lstrip(TEXT_SPACE)
 
 
 class TargetedLedger:
@@ -488,38 +511,67 @@ class TargetedLedger:
         elif posting.credit or ref != '':
             self.errors.setdefault(row, 'refund_ref')
 
-    def _apply(self, day, row, ref, amount, record):
+    def _targets(self, ref, places):
         # Existing identifiers may themselves contain punctuation. Exact
-        # matches, including ambiguous or later receipts, never fall through.
+        # matches at both levels, including ambiguous or later receipts, win.
         refs = [ref] if ref in self.receipts else reference_parts(ref)
-        if len(refs) > MAX_REFERENCES or any(not key or len(key.encode('utf-16-le')) > 256 for key in refs):
-            return 'refund_list' if len(refs) > 1 else 'refund_ref'
-        if len(set(refs)) != len(refs):
-            return 'refund_duplicate'
+        if len(refs) > MAX_REFERENCES:
+            return None, 'refund_list'
+        targets = []
+        for part in refs:
+            key, raw = (part, None) if part in self.receipts else reference_assignment(part)
+            if not key or len(key.encode('utf-16-le')) > 256:
+                return None, 'refund_list' if len(refs) > 1 else 'refund_ref'
+            requested = None
+            if raw is not None:
+                if len(raw) > 128 or not _REF_AMOUNT.fullmatch(raw):
+                    return None, 'refund_amount'
+                requested = Decimal(raw)
+                if not requested:
+                    return None, 'refund_amount'
+                # Check textual scale before normalization. Never round to fit.
+                if len(raw.partition('.')[2]) > places:
+                    return None, 'refund_precision'
+            targets.append((key, requested))
+        if len({value is None for _, value in targets}) > 1:
+            return None, 'refund_mixed'
+        if len({key for key, _ in targets}) != len(targets):
+            return None, 'refund_duplicate'
+        return targets, None
+
+    def _apply(self, day, row, ref, amount, places, record):
+        targets, error = self._targets(ref, places)
+        if error:
+            return error
+        explicit = targets[0][1] is not None
         # Validate even unused tail references. Stage up to 16 deductions
         # locally so a bad target or shortfall cannot affect later refunds.
         deductions = []
-        for key in refs:
+        for key, requested in targets:
             source = self.receipts.get(key)
             if not source or source[:2] > (day, row):
                 return 'refund_scope'
-            if amount and source[2]:
-                debit = min(amount, source[2])
+            debit = requested if explicit else min(amount, source[2])
+            if debit > source[2]:
+                return 'refund_excess'
+            if debit:
                 deductions.append((key, source, debit))
                 amount -= debit
         if amount:
-            return 'refund_total' if len(refs) > 1 else 'refund_excess'
+            if explicit:
+                return 'refund_sum'
+            return 'refund_total' if len(targets) > 1 else 'refund_excess'
         for key, (posted, index, before), debit in deductions:
             self.receipts[key] = posted, index, before - debit
         if record:
-            record(row, len(refs) == 1, deductions)
+            record(row, len(targets) == 1, deductions, explicit)
         return None
 
-    def reconcile(self, record=None):
+    def reconcile(self, *, places, record=None):
         """Resolve each credit once. Tolerance cannot authorize an overdraft."""
         self.credits.sort()
         for day, row, ref, amount in self.credits:
-            error = self._apply(day, row, ref, amount, record)
+            error = self._apply(day, row, ref, amount, places, record)
             if error:
                 self.errors.setdefault(row, error)
         self.credits.clear()
@@ -891,7 +943,7 @@ class InstallmentAudit:
                 left -= part
                 applied -= part
 
-    def _refund(self, row, single, deductions):
+    def _refund(self, row, single, deductions, explicit):
         # Paged views retain the visible entries only. Export stages each
         # refund independently since posting order may differ from row order.
         if self.report is None and row not in self.rows:
@@ -899,6 +951,9 @@ class InstallmentAudit:
         parts = [dict(payment_id=self._id(key), payment_row=index, amount=_money(debit),
                       before=_money(before), after=_money(before - debit))
                  for key, (_, index, before), debit in deductions]
+        if explicit:
+            for part in parts:
+                part['requested'] = part['amount']
         values = dict(refund_payment_row=parts[0]['payment_row'] if single else None, refund_splits=parts)
         if self.report is not None:
             self.report.refund(row, values)
@@ -907,10 +962,13 @@ class InstallmentAudit:
 
     def result(self, currency, scheduled):
         if self.targeted:
-            errors = self.targeted.reconcile(self._refund if self.rows or self.report is not None else None)
+            places = currency_places(self.rule, currency)
+            errors = self.targeted.reconcile(places=places,
+                                             record=self._refund if self.rows or self.report is not None else None)
             if errors:
                 row = self.header['row']
                 return self.invalid(errors[row if row in errors else min(errors)], currency)
+            self.header['refund_precision'] = places
             if self.links:
                 for key, receipt in self.targeted.receipts.items():
                     if receipt[2]:

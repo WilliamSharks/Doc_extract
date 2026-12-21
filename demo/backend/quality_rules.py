@@ -23,7 +23,7 @@ _EXTRA = {
 for _kind in ('tax', 'discount'):
     _EXTRA[_kind].update(('rounding', 'precision'))
 _EXTRA['installments'].update(finance.SCHEDULE_FIELDS,
-                              ['as_of', 'grace_days', 'grace_mode', 'holidays', 'workdays', 'allocation'])
+                              ['as_of', 'grace_days', 'grace_mode', 'holidays', 'workdays', 'allocation', 'precision'])
 _INSTALLMENT_LIMIT = 'Too many installment groups or invalid entries. Split the file or use fewer rules.'
 _MAX_INSTALLMENT_GROUPS = 100_000
 _MAX_FIFO_PLANS = 100_000
@@ -255,6 +255,8 @@ def _installment_options(item, rule, fields):
         if ('payment_id' in rule) != ('refund_ref' in rule):
             _invalid()
     elif {'payment_date', 'refund', 'payment_id', 'refund_ref'} & rule.keys():
+        _invalid()
+    if 'precision' in item and 'payment_id' not in rule:
         _invalid()
 
 
@@ -656,7 +658,8 @@ class RuleSet:
             # Resolve after the stream ends. A later page may contain an earlier
             # receipt or expose a duplicate, invalidating a previously unique ID.
             for key, ledger in targeted.items():
-                for row, reason in ledger.reconcile().items():
+                places = finance.currency_places(active[key[0]], key[2])
+                for row, reason in ledger.reconcile(places=places).items():
                     issues[row, key[0]] = finance.REASONS['installments'].index(reason)
                 if ledger.errors:
                     incomplete.add(key)

@@ -201,7 +201,7 @@ class BatchResult(Base):
 
 
 class StorageCleanupAudit(Base):
-    """Aggregate counts only. No filenames, paths, credentials or preview tokens."""
+    """Aggregates plus a transient, hashed manifest of the in-flight unlink segment."""
 
     __tablename__ = "storage_cleanup_audit"
 
@@ -212,6 +212,8 @@ class StorageCleanupAudit(Base):
     skipped = Column(Integer, nullable=False)
     failed = Column(Integer, nullable=False)
     bytes = Column(BigInteger, nullable=False)
+    status = Column(String(16))
+    pending = Column(LargeBinary)
 
 
 _REVIEW_INDEXES = (
@@ -249,11 +251,14 @@ def initialize_schema(bind):
         Base.metadata.create_all(conn)
         if 'retry_of' not in {c['name'] for c in inspect(conn).get_columns('task_model_usage')}:
             conn.exec_driver_sql('ALTER TABLE task_model_usage ADD COLUMN retry_of VARCHAR(64)')
-        columns = {col['name'] for col in inspect(conn).get_columns('duplicate_reviews')}
-        for col in (DuplicateReview.selection_hash, DuplicateReview.tasks_json, DuplicateReview.superseded_at):
-            if col.name not in columns:
-                kind = col.type.compile(dialect=conn.dialect)
-                conn.exec_driver_sql(f'ALTER TABLE duplicate_reviews ADD COLUMN {col.name} {kind}')
+        for table, additions in (
+                (DuplicateReview, (DuplicateReview.selection_hash, DuplicateReview.tasks_json, DuplicateReview.superseded_at)),
+                (StorageCleanupAudit, (StorageCleanupAudit.status, StorageCleanupAudit.pending))):
+            columns = {col['name'] for col in inspect(conn).get_columns(table.__tablename__)}
+            for col in additions:
+                if col.name not in columns:
+                    kind = col.type.compile(dialect=conn.dialect)
+                    conn.exec_driver_sql(f'ALTER TABLE {table.__tablename__} ADD COLUMN {col.name} {kind}')
         for index in (*_METRIC_INDEXES, *_REVIEW_INDEXES):
             index.create(conn, checkfirst=True)
 

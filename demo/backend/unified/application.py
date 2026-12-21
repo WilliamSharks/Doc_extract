@@ -131,6 +131,7 @@ from backend.excel_template import MAX_ROW, ROW_LIMIT, write_value
 
 
 def _maintain_records():
+    storage_cleanup.recover_interrupted()
     duplicate_retention.maintain()
     usage_reports.maintain()
 

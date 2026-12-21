@@ -3638,10 +3638,6 @@
                       <option value="HALF_EVEN" data-zh="中点取偶（银行家舍入）">Half even (ties to even)</option>
                     </select>
                   </label>
-                  <label><span id="businessPrecisionLabel" data-zh="自定义币种小数位（可选）">Currency precision overrides (optional)</span>
-                    <input id="businessPrecision" maxlength="512" spellcheck="false" placeholder="USD=4, JPY=1" data-zh-placeholder="USD=4，JPY=1" aria-describedby="businessPrecisionHint businessRoundingHint"></label>
-                  <p id="businessPrecisionHint" data-zh="用逗号分隔，最多填写 32 个不重复的三字母币种代码。小数位为 0–4 的整数，未填写的币种使用默认值。">Enter up to 32 unique three-letter currency codes and 0–4 decimal places, separated by commas. Other currencies keep their defaults.</p>
-                  <p id="businessRoundingHint" data-zh="按币种自动确定小数位。JPY 和 KRW 为 0 位，KWD 和 BHD 为 3 位，其他币种默认为 2 位。">Precision follows the currency. JPY and KRW use 0 decimal places, KWD and BHD use 3, and other currencies default to 2.</p>
                 </div>
                 <div class="quality-line hidden" id="businessInstallmentFields">
                   <label><span id="businessDueLabel" data-zh="到期日列（可选）">Due date column (optional)</span>
@@ -3680,11 +3676,18 @@
                     <label><span id="businessPaymentIdLabel" data-zh="付款流水号列（可选）">Payment ID column (optional)</span>
                       <input id="businessPaymentId" list="businessColumns" maxlength="128" aria-describedby="businessReferenceHint"></label>
                     <label><span id="businessRefundRefLabel" data-zh="退款引用列（可选）">Refund reference column (optional)</span>
-                      <input id="businessRefundRef" list="businessColumns" maxlength="128" aria-describedby="businessReferenceHint"></label>
-                    <p id="businessReferenceHint" data-zh="同时指定两列可启用定向退款。每笔付款的流水号须在同一文件、合同和币种内唯一，区分大小写。退款或红冲可按顺序引用最多 16 笔已入账的付款，用逗号或分号分隔（如 A01，B02）。若整串与一个流水号相同，优先按单笔处理。同日按原行序核对。两列均留空时沿用原分摊方式。">Set both columns for targeted refunds. Payment IDs are case-sensitive and must be unique within each file, contract and currency. List up to 16 posted IDs in refund order, separated by commas or semicolons (for example A01, B02). An exact match for the entire cell takes priority as a single ID. File order breaks same-day ties. Leave both columns blank for automatic matching.</p>
+                      <input id="businessRefundRef" list="businessColumns" maxlength="128" aria-describedby="businessReferenceHint businessExactHint"></label>
+                    <p id="businessReferenceHint" data-zh="同时指定两列可启用定向退款。流水号须在同一文件、合同和币种内唯一，区分大小写。同日按原行序核对。用逗号或分号按顺序列出最多 16 笔已入账付款。整格或单项与已有流水号完全匹配时，优先按流水号处理。两列均留空时沿用原分摊方式。">Set both columns for targeted refunds. Payment IDs are case-sensitive and must be unique within each file, contract and currency. File order breaks same-day ties. List up to 16 posted IDs in refund order, separated by commas or semicolons. An exact ID match takes priority for the entire cell or an individual item. Leave both columns blank for automatic matching.</p>
+                    <p id="businessExactHint" data-zh="只填流水号（如 A01，B02）将依次扣减。若指定金额，每项都要填写正数，如 A01:100, B02:50 或 A01=100; B02=50。小数位不能超过币种精度，合计须与退款额完全相等，逐笔不得超出可退余额。">IDs alone (A01, B02) use the available balances in order. To specify amounts, enter a positive amount for every ID, such as A01:100, B02:50 or A01=100; B02=50. Each amount must fit the currency precision and available balance. The amounts must add up exactly to the refund.</p>
                     <p id="businessLedgerHint" data-zh="指定日期列后，每笔交易须填实际日期，只计入核对日及之前的收付。指定日期列、退款金额列或启用定向退款后按净额核对。退款可填负数付款，或在退款列填金额（取绝对值），同一笔请勿重复登记。">With a date column, enter the actual date for each transaction. Only payments and refunds through the review date count. The date column, refund amount column or targeted refunds enable net payment checks. Record each refund once as a negative payment or in the refund column, where its absolute value is deducted.</p>
                   </div>
                   <p id="businessInstallmentHint" data-zh="未填列名时自动识别常见列。有计划额列时，付款列填写实付金额，未到期差额不计欠付。没有计划额列时，待付或未来到期的金额视为计划，已付状态优先。没有状态和日期时按实付金额核对。">Leave column names blank to detect common headings. With a planned amount column, enter actual payments in the payment column. Future balances are not overdue. Without a plan column, pending or future payments count as planned unless marked paid. With no status or date, amounts count as paid.</p>
+                </div>
+                <div class="quality-line hidden" id="businessPrecisionFields">
+                  <label><span id="businessPrecisionLabel" data-zh="自定义币种小数位（可选）">Currency precision overrides (optional)</span>
+                    <input id="businessPrecision" maxlength="512" spellcheck="false" placeholder="USD=4, JPY=1" data-zh-placeholder="USD=4，JPY=1" aria-describedby="businessPrecisionHint businessRoundingHint"></label>
+                  <p id="businessPrecisionHint" data-zh="用逗号分隔，最多填写 32 个不重复的三字母币种代码。小数位为 0–4 的整数，未填写的币种使用默认值。">Enter up to 32 unique three-letter currency codes and 0–4 decimal places, separated by commas. Other currencies keep their defaults.</p>
+                  <p id="businessRoundingHint" data-zh="按币种自动确定小数位。JPY 和 KRW 为 0 位，KWD 和 BHD 为 3 位，其他币种默认为 2 位。">Precision follows the currency. JPY and KRW use 0 decimal places, KWD and BHD use 3, and other currencies default to 2.</p>
                 </div>
                 <div class="quality-line hidden" id="businessToleranceFields">
                   <label><span data-zh="允许的绝对误差，默认为 0">Absolute tolerance, default 0</span><input id="businessTolerance" inputmode="decimal"></label>
@@ -4151,7 +4154,7 @@
 
     // Only declarative rules. No document values, storage or DOM dependencies.
     const businessRules = (() => {
-      const engineVersion = "1.2.0"; // Keep in sync with backend/finance.py and the reviewed golden vectors.
+      const engineVersion = "1.3.0"; // Keep in sync with backend/finance.py and the reviewed golden vectors.
       const formats = ["YYYY-MM-DD", "YYYY/MM/DD", "YYYY.MM.DD", "YYYYMMDD", "YYYY年MM月DD日", "DD/MM/YYYY", "MM/DD/YYYY"];
       function reject(zh, en) {
         throw Object.assign(new Error(en), { uiMessage: { zh, en } });
@@ -4292,7 +4295,7 @@
         extra.tax.push("rounding","precision");
         extra.discount.push("rounding","precision");
         extra.installments.push("due","status","planned","as_of","grace_days","grace_mode","holidays","workdays",
-          "allocation","payment_date","refund","payment_id","refund_ref");
+          "allocation","payment_date","refund","payment_id","refund_ref","precision");
         if (typeof type !== "string" || !Object.hasOwn(extra, type)) reject("不支持此规则类型。", "Unsupported rule type.");
         keys(input, ["type","column",...extra[type]]);
         const rule = {type, column: name(input.column)};
@@ -4363,7 +4366,8 @@
             if (Object.hasOwn(input,"allocation") && !["direct","fifo"].includes(input.allocation)) {
               reject("付款分摊方式无效。","Invalid payment allocation mode.");
             }
-            if ((rule.payment_id || rule.refund_ref) && !(rule.payment_id && rule.refund_ref && input.allocation === "fifo")) {
+            if ((rule.payment_id || rule.refund_ref || Object.hasOwn(input,"precision")) &&
+                !(rule.payment_id && rule.refund_ref && input.allocation === "fifo")) {
               reject("定向退款须选择按到期日分摊，并同时指定付款流水号列和退款引用列。",
                 "For targeted refunds choose earliest due first and specify both the payment ID and refund reference columns.");
             }
@@ -4475,6 +4479,10 @@
         refund_list: ["请用逗号或分号分隔 1 至 16 个原付款流水号，每个最多 128 个字符，不能有空项。","Separate 1 to 16 original payment IDs with commas or semicolons. Each ID must be nonempty and at most 128 characters."],
         refund_duplicate: ["同一笔退款不能重复引用同一原付款，请删除重复流水号。","The same refund references a payment more than once. Remove duplicate IDs."],
         refund_total: ["退款超过所列付款的剩余可退总额，本笔未扣减。","The refund exceeds the combined available balance of the listed payments. Nothing was deducted."],
+        refund_amount: ["指定冲减金额须为正数，最多 128 个字符。请用数字和小数点填写。","Use a positive amount of up to 128 characters with digits and an optional decimal point."],
+        refund_precision: ["指定冲减金额的小数位超过当前币种精度，请核对金额和币种设置。","A specified refund amount has too many decimal places for this currency. Check the amount and currency settings."],
+        refund_mixed: ["同一笔退款须全部指定冲减金额，或仅填写流水号，不能混用。","Specify an amount for every payment ID or use IDs only. Do not mix both modes in one refund."],
+        refund_sum: ["指定冲减金额之和必须等于本笔退款总额，本笔未扣减。","The specified amounts must add up exactly to this refund. Nothing was deducted."],
         refund_scope: ["未找到唯一的已入账原付款。请核对流水号、入账顺序，禁止跨文件、合同或币种冲减。","No unique posted payment matches. Check the ID and posting order. Refunds must use the same file, contract and currency."],
         refund_excess: ["定向冲减超过所引付款的剩余金额，不能抵扣其他付款。","The refund exceeds the referenced payment balance. Other payments cannot cover it."],
         payment_date: ["付款或退款日期缺失或无效，请填写实际交易日期。","Missing or invalid payment or refund date. Enter the actual transaction date."],
@@ -4524,6 +4532,10 @@
         }
         return /^[A-Z]{3}$/.test(code) ? code : "";
       }
+      function currencyPlaces(rule, currency) {
+        return rule.precision?.[currency] ??
+          (["JPY","KRW"].includes(currency) ? 0 : ["KWD","BHD"].includes(currency) ? 3 : 2);
+      }
       function lineIssue(rule, read, unit, evidence) {
         const {type, column, base} = rule, operand = rule[operands[type][1]];
         const raw = [column, base, operand].map(read);
@@ -4539,8 +4551,7 @@
         else amounts.push([operand, change]);
         const currency = commonUnit(unit, amounts);
         if (!currency) return "currency";
-        const places = rule.precision?.[currency] ??
-          (["JPY","KRW"].includes(currency) ? 0 : ["KWD","BHD"].includes(currency) ? 3 : 2);
+        const places = currencyPlaces(rule,currency);
         let expected;
         if (type === "tax") expected = roundedProduct(original, change, places, rule.rounding);
         else {
@@ -4654,15 +4665,30 @@
         return {paid, outstanding:remaining, unknown, overdue:overdue && (grace ? "grace" : "overdue")};
       }
 
-      function refundTargets(ref, exact) {
+      function refundTargets(ref, {receipts, places, single = false, literal = false}) {
         if (!validPaymentId(ref,2048)) return {error:"refund_ref"};
-        // A legacy ID can itself contain delimiters. Even a duplicate whole ID
-        // must report ambiguity instead of silently changing the refund target.
-        if (exact || !/[,;，；]/.test(ref)) return validPaymentId(ref) ? {ids:[ref]} : {error:"refund_ref"};
-        const ids = ref.split(/[,;，；]/,17).map(id => id.trim());
-        if (ids.length > 16 || !ids.every(id => validPaymentId(id))) return {error:"refund_list"};
+        // An existing ID wins even if it is ambiguous or posted too late.
+        // A paged audit supplies the resolved mode instead of a receipt map.
+        const items = single || receipts?.has(ref) ? [ref] : ref.split(/[,;，；]/,17);
+        if (items.length > 16) return {error:"refund_list"};
+        const ids = [], amounts = [];
+        for (const raw of items) {
+          const item = raw.trim();
+          const at = literal || receipts?.has(item) ? -1 : Math.max(item.lastIndexOf(":"),item.lastIndexOf("="));
+          const id = at > 0 ? item.slice(0,at).trim() : item;
+          if (!validPaymentId(id)) return {error:items.length > 1 ? "refund_list" : "refund_ref"};
+          ids.push(id);
+          if (at > 0) {
+            const value = item.slice(at+1).trim();
+            const amount = value.length <= 128 && auditAmount(value);
+            if (!amount?.n) return {error:"refund_amount"};
+            if (amount.scale > places) return {error:"refund_precision"};
+            amounts.push(amount);
+          }
+        }
+        if (amounts.length && amounts.length !== ids.length) return {error:"refund_mixed"};
         if (new Set(ids).size !== ids.length) return {error:"refund_duplicate"};
-        return {ids};
+        return {ids,amounts};
       }
 
       function debit(balance, remaining) {
@@ -4671,21 +4697,24 @@
           {amount:remaining, after:delta, remaining:zero};
       }
 
-      function applyRefund({row,posted,ref,credit}, receipts) {
-        const {ids,error} = refundTargets(ref,receipts.has(ref));
+      function applyRefund({row,posted,ref,credit,places}, receipts) {
+        const {ids,amounts,error} = refundTargets(ref,{receipts,places});
         if (error) return error;
         let remaining = credit;
         const changes = [];
-        for (const id of ids) {
+        for (const [index,id] of ids.entries()) {
           const target = receipts.get(id);
           // Validate even the unused tail. A later invalid ID or an overdraft
           // rejects the whole transaction without consuming earlier receipts.
           if (!target || target.posted > posted || (target.posted === posted && target.row > row)) return "refund_scope";
-          if (!remaining.n || !target.balance.n) continue;
-          const applied = debit(target.balance,remaining);
+          const requested = amounts[index];
+          if (!requested && (!remaining.n || !target.balance.n)) continue;
+          const applied = debit(target.balance,requested || remaining);
+          if (requested && applied.remaining.n) return "refund_excess";
           changes.push([target,applied.after]);
-          remaining = applied.remaining;
+          remaining = requested ? add(remaining,requested,-1n) : applied.remaining;
         }
+        if (amounts.length && remaining.n) return "refund_sum";
         if (remaining.n) return ids.length === 1 ? "refund_excess" : "refund_total";
         for (const [target,balance] of changes) target.balance = balance;
       }
@@ -4697,7 +4726,7 @@
         const [whole,fraction = ""] = raw.split(".");
         return {n:BigInt(whole+fraction),scale:fraction.length};
       }
-      function validRefundBreakdown(entry, row) {
+      function validRefundBreakdown(entry, row, places) {
         const {refund_splits:parts,refund_payment_row:source,refund_ref:ref} = entry;
         if (!Array.isArray(parts) || parts.length > 16) return false;
         if (ref === null) return source === null && !parts.length && (!entry.included || entry.refund === "0");
@@ -4705,11 +4734,17 @@
             parts[0]?.payment_row !== source))) return false;
         // A masked reference cannot establish ID order. Still check every
         // row number and debit, including the last partial debit.
-        const {ids} = ref === "[Redacted]" ? {} : refundTargets(ref,source !== null);
+        const exact = Object.hasOwn(parts[0] ?? {},"requested");
+        // Every explicit target must have a positive debit, even when the
+        // reference text is redacted and cannot be checked for cardinality.
+        if (exact && (places === undefined || (parts.length === 1) !== (source !== null))) return false;
+        const {ids,amounts} = ref === "[Redacted]" ? {} :
+          refundTargets(ref,{places,single:source !== null,literal:!exact});
         if (ref !== "[Redacted]" && (!ids || (ids.length === 1) !== (source !== null))) return false;
+        if (exact && ids && amounts.length !== parts.length) return false;
         const seen = new Set();
         let remaining = auditAmount(entry.refund), cursor = 0;
-        for (const part of parts) {
+        for (const [index,part] of parts.entries()) {
           if (!row(part?.payment_row) || seen.has(part.payment_row) || !validPaymentId(part.payment_id)) return false;
           seen.add(part.payment_row);
           if (ids) {
@@ -4718,10 +4753,13 @@
             if (!cursor) return false;
           }
           const before = auditAmount(part.before);
-          if (!before?.n || !remaining?.n) return false;
-          const applied = debit(before,remaining);
+          if (!before?.n || !remaining?.n || exact !== Object.hasOwn(part,"requested")) return false;
+          const requested = exact && auditAmount(part.requested);
+          if (exact && (!requested?.n || part.requested.length > 128 || requested.scale > places || part.requested !== part.amount ||
+              (amounts && part.requested !== showAmount(amounts[index])))) return false;
+          const applied = debit(before,requested || remaining);
           if (part.amount !== showAmount(applied.amount) || part.after !== showAmount(applied.after)) return false;
-          remaining = applied.remaining;
+          remaining = exact ? add(remaining,requested,-1n) : applied.remaining;
         }
         return remaining.n === 0n;
       }
@@ -4738,7 +4776,7 @@
         }
         for (const [i, item] of pool) {
           if (!item.transaction) continue;
-          const {posted, id, ref, receipt, credit} = item.transaction;
+          const {posted, id, ref, receipt, credit, places} = item.transaction;
           if (receipt) {
             if (!validPaymentId(id)) flag(i,"payment_id");
             else if (receipts.has(id)) {
@@ -4748,7 +4786,7 @@
               receipts.set(id,null);
             } else receipts.set(id,{row:i,posted,balance:receipt});
           }
-          if (credit) credits.push({row:i,posted,ref,credit});
+          if (credit) credits.push({row:i,posted,ref,credit,places});
           else if (ref) flag(i,"refund_ref");
         }
         credits.sort((a,b) => a.posted === b.posted ? a.row-b.row : a.posted < b.posted ? -1 : 1);
@@ -4873,7 +4911,8 @@
             const date = posted && calendarDay(posted), ref = optional("refund_ref");
             if (date <= asOf && (paid?.n || refund?.n || ref)) {
               const credit = paid?.n < 0n ? paid : refund;
-              split.transaction = {posted:date,id:optional("payment_id"),ref,receipt:paid?.n > 0n ? paid : null,
+              split.transaction = {posted:date,id:optional("payment_id"),ref,places:currencyPlaces(rule,currency),
+                receipt:paid?.n > 0n ? paid : null,
                 credit:credit?.n ? {n:credit.n < 0n ? -credit.n : credit.n,scale:credit.scale} : null};
             }
           }
@@ -5187,7 +5226,7 @@
         }
         return "v1_" + (a >>> 0).toString(36) + "_" + (b >>> 0).toString(36);
       }
-      return {create, validate, validateRule, formats, operands, scheduleFields, engineVersion, validRefundBreakdown, key:rulesKey,
+      return {create, validate, validateRule, formats, operands, scheduleFields, engineVersion, currencyPlaces, validRefundBreakdown, key:rulesKey,
         explanation: reason => Object.hasOwn(financeMessages,reason) ? financeMessages[reason] : null};
     })();
 
@@ -9635,10 +9674,14 @@
       }
     }
 
+    function canApplyCleanup(plan) {
+      return plan?.count > 0 && !plan.recent_cleanups.some(item => item.status === "running");
+    }
+
     function setStorageBusy(busy) {
       storageBusy = busy;
       refreshHistoryBtn.disabled = busy;
-      storageConfirmBtn.disabled = busy || !cleanupPlan?.count;
+      storageConfirmBtn.disabled = busy || !canApplyCleanup(cleanupPlan);
       updateDatabaseReview();
     }
 
@@ -9660,7 +9703,12 @@
         const counts = lang
           ? `${row.deleted} deleted · ${row.skipped} skipped · ${row.failed} failed · ${size} freed`
           : `删除 ${row.deleted} 个 · 跳过 ${row.skipped} 个 · 失败 ${row.failed} 个 · 释放 ${size}`;
-        return date + " · " + action + " · " + counts;
+        const note = row.status === "interrupted"
+          ? ["清理已中断。请核对新预览并确认后续清。", "Cleanup interrupted. Check the new preview and confirm to continue."]
+          : row.status === "running"
+            ? ["清理中，以下为已提交进度。完成后请刷新。", "Cleanup in progress. These counts are provisional. Refresh when finished."]
+            : null;
+        return date + " · " + action + " · " + (note ? note[lang] + " " : "") + counts;
       }).join("\n");
       ui.set(storageField("Audit"), records.length ? ui.msg(lines(0), lines(1)) :
         ui.msg("暂无清理或维护记录。", "No cleanups or maintenance recorded yet."));
@@ -9683,6 +9731,8 @@
         if (!categories.every(([key]) => valid(plan?.usage?.[key]?.bytes) && valid(plan.usage[key].count)) ||
             !Array.isArray(records) || !records.every(row => row && Number.isFinite(Date.parse(row.created_at)) &&
               ["cleanup", "delete", "clear", "retain_success", "vacuum"].includes(row.action) &&
+              (row.status === undefined || (row.action === "cleanup" &&
+                ["running", "interrupted", "completed"].includes(row.status))) &&
               [row.deleted, row.skipped, row.failed, row.bytes].every(valid)) ||
             !Array.isArray(fallbacks) || !valid(plan.protected) ||
             !valid(plan.temporary_hours) || !plan.temporary_hours || !valid(plan.retention_days) || !plan.retention_days ||
@@ -9770,7 +9820,7 @@
 
     async function applyStorageCleanup() {
       const plan = cleanupPlan;
-      if (storageBusy || !plan?.count) return;
+      if (storageBusy || !canApplyCleanup(plan)) return;
       const size = formatHistorySize(plan.bytes);
       if (!confirm(ui.choose(`永久删除上方列出的 ${plan.count} 个文件（${size}）？此操作无法撤销。`,
           `Permanently delete the ${ui.count(plan.count, "file")} listed above (${size})? This cannot be undone.`))) return;
@@ -13346,6 +13396,13 @@
           /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(v));
         const dates = list => Array.isArray(list) && list.length <= 366 && list.every(day);
         const row = i => Number.isSafeInteger(i) && i >= 0 && i < count;
+        function refundPrecision() {
+          if (!a.targeted || ["1.1.0","1.2.0"].includes(a.engine_version)) return a.refund_precision === undefined;
+          if (a.paid === null && a.total === 0 && a.refund_precision === undefined) return true;
+          const places = a.refund_precision;
+          return Number.isInteger(places) && places >= 0 && places <= 4 &&
+            (a.source === "snapshot" || places === businessRules.currencyPlaces(rule,a.currency));
+        }
         function reference(x) {
           if (!a.targeted) return true;
           if (x.payment_id !== null && !validPaymentId(x.payment_id)) return false;
@@ -13353,7 +13410,7 @@
             return x.refund_ref === null ? x.refund_payment_row === null :
               validPaymentId(x.refund_ref) && row(x.refund_payment_row);
           }
-          return businessRules.validRefundBreakdown(x,row);
+          return businessRules.validRefundBreakdown(x,row,a.refund_precision);
         }
         const valid = x => a.view === "allocations" ?
           row(x?.payment_row) && row(x.plan_row) && amount(x.amount) && x.amount !== null &&
@@ -13378,7 +13435,7 @@
             !["fifo","direct"].includes(a.allocation) || !["business","calendar"].includes(a.grace_mode) ||
             !Number.isInteger(a.grace_days) || a.grace_days < 0 || a.grace_days > 365 ||
             (a.reason !== null && !businessRules.explanation(a.reason)) ||
-            !aligned.every(key => amount(a[key])) || !a.entries.every(valid)) {
+            !refundPrecision() || !aligned.every(key => amount(a[key])) || !a.entries.every(valid)) {
           throw ui.error("分期明细不完整，请重新核对。","Incomplete installment breakdown. Check again.");
         }
         return a;
@@ -13392,10 +13449,13 @@
       }
       function refundDetails(parts) {
         if (!parts?.length) return "";
-        const labels = pick(["原付款行","冲减前","本次冲减","冲减后"],["Original payment row","Before","Applied","After"]);
+        const labels = [
+          ["payment_row",pick("原付款行","Original payment row")], ["before",pick("冲减前","Before")],
+          ["requested",pick("指定金额","Requested")], ["amount",pick("本次冲减","Applied")], ["after",pick("冲减后","After")]
+        ];
         const items = parts.map(part => {
-          const fields = ["payment_row","before","amount","after"].map((key,i) =>
-            '<div>' + labels[i] + ' <span data-field="' + key + '">' +
+          const fields = labels.map(([key,label]) => part[key] === undefined ? "" :
+            '<div>' + label + ' <span data-field="' + key + '">' +
             escapeHtml(key === "payment_row" ? part.payment_row+1 : part[key]) + '</span></div>');
           return '<li><bdi>' + escapeHtml(part.payment_id) + '</bdi>' + fields.join("") + '</li>';
         });
@@ -13444,6 +13504,7 @@
         ui.set(el("Status"),reason ? ui.msg(...reason) : "");
         el("Summary").textContent = [
           pick("核对日 ","As of ") + a.as_of, a.currency || pick("币种未知","Currency unknown"),
+          a.refund_precision === undefined ? "" : pick("指定金额小数位 ","Refund decimal places ") + a.refund_precision,
           fifo ? pick("按到期日分摊","Earliest due first") : pick("逐行核对","Check each row"),
           pick("宽限天数 ","Grace period (days) ") + a.grace_days + " · " + mode,
           pick("数据版本 v","Data version v") + state.version,
@@ -13460,8 +13521,8 @@
         el("Totals").innerHTML = aligned.map((key,i) => '<div data-amount="' + key + '"><dt>' +
           labels[i] + '</dt><dd>' + escapeHtml(number(a[key])) + '</dd></div>').join("");
         el("Basis").textContent = pick("净已付 = 累计付款 − 退款与红冲。","Net paid = gross receipts − refunds and credits. ") +
-          (a.targeted ? pick("定向退款按引用顺序逐笔冲减同一合同、同一币种的可退余额。同日按行序核对。剩余款项按入账顺序抵扣最早到期的计划。展开退款冲减明细可查看各笔冲减前后余额。导出报告含付款流水号与退款引用，请妥善保管。",
-            "Targeted refunds use available balances in reference order within one contract and currency. File order breaks same-day ties. Remaining payments cover the earliest plans in posting order. Expand Refund breakdown to see balances before and after each debit. Keep exported payment IDs and refund references private.") :
+          (a.targeted ? pick("定向退款仅冲减同一合同、同一币种的付款。只列流水号时依次扣减可退余额，指定金额时逐笔按指定金额扣减。同日按行序核对。剩余款项按入账顺序抵扣最早到期的计划。展开退款冲减明细可查看每笔金额和前后余额。导出报告含付款流水号与退款引用，请妥善保管。",
+            "Targeted refunds stay within one contract and currency. IDs alone use available balances in order. Specified amounts apply to each receipt individually. File order breaks same-day ties. Remaining payments cover the earliest plans in posting order. Expand Refund breakdown to see each amount and balance change. Keep exported payment IDs and refund references private.") :
           fifo ? pick("退款先抵同笔付款，再抵当时最近入账的可用款项。未抵完的退款结转至后续付款。同日或未指定日期列时按原行序处理。剩余付款按入账顺序抵扣最早到期的计划。分摊仅用于核对，不能证明实际凭证对应关系。",
             "Refunds reduce the same receipt first, then the latest available receipts. Excess credits carry forward to later payments. File order breaks same-day ties or applies when no date column is selected. Remaining payments cover the earliest plans in posting order. This calculation cannot establish actual voucher links.") :
             pick("按原行核对，款项不跨行分摊。","Payments apply to their own rows only."));
@@ -16097,8 +16158,8 @@
         if (rule.tolerance !== undefined) detail += " ± " + rule.tolerance;
         if (usesRounding(rule.type)) {
           detail += " · " + (rule.rounding === "HALF_EVEN" ? ui.choose("中点取偶", "Half even") : ui.choose("中点远离零", "Half up"));
-          if (rule.precision) detail += ui.choose(" · 自定义小数位 ", " · Decimal places ") + precisionText(rule);
         }
+        if (rule.precision) detail += ui.choose(" · 自定义小数位 ", " · Decimal places ") + precisionText(rule);
         if (rule.type === "installments") {
           for (const [, key, label] of installmentFields) {
             const value = rule[key] || (key === "as_of" ? ui.choose("今天", "today") : "");
@@ -16112,7 +16173,14 @@
         }
         return [rule.column, ui.text(labels[rule.type]), detail || rule.format || rule.pattern].filter(Boolean).join(" · ");
       }
+      function updatePrecisionInputs() {
+        const type = el("Type").value;
+        const targeted = type === "installments" && el("Allocation").value === "fifo" &&
+          el("PaymentId").value.trim() && el("RefundRef").value.trim();
+        el("PrecisionFields").classList.toggle("hidden", !usesRounding(type) && !targeted);
+      }
       function updateScheduleInputs() {
+        updatePrecisionInputs();
         el("HolidayFields").classList.toggle("hidden", el("GraceMode").value !== "business");
         el("WorkdayFields").classList.toggle("hidden", el("GraceMode").value !== "business");
         const allocate = el("Allocation").value === "fifo";
@@ -16263,11 +16331,7 @@
         }
         const operands = businessRules.operands[type];
         if (operands) operands.forEach((key, i) => { rule[key] = el("Operand" + (i + 1)).value; });
-        if (usesRounding(type)) {
-          if (el("Rounding").value !== "HALF_UP") rule.rounding = el("Rounding").value;
-          const text = el("Precision").value.trim();
-          if (text) rule.precision = precisionFromText(text);
-        }
+        if (usesRounding(type) && el("Rounding").value !== "HALF_UP") rule.rounding = el("Rounding").value;
         if (type === "installments") {
           if (el("AsOf").validity?.badInput) throw ui.error("请输入有效的核对日。", "Enter a valid date for this check.");
           const days = el("GraceDays").value.trim();
@@ -16289,6 +16353,10 @@
             if (value) rule[key] = value;
           }
         }
+        if (usesRounding(type) || (rule.payment_id && rule.refund_ref)) {
+          const text = el("Precision").value.trim();
+          if (text) rule.precision = precisionFromText(text);
+        }
         if (operands || type === "sum" || type === "subtotal") number("Tolerance");
         return businessRules.validateRule(rule);
       }
@@ -16306,6 +16374,7 @@
       el("Name").addEventListener("input", () => { dirty = true; version++; });
       el("GraceMode").addEventListener("change", updateScheduleInputs);
       el("Allocation").addEventListener("change", updateScheduleInputs);
+      for (const id of ["PaymentId","RefundRef"]) el(id).addEventListener("input",updatePrecisionInputs);
       el("Type").addEventListener("change", () => {
         // The shared inputs represent different fields after a type switch.
         setFinanceInputs();

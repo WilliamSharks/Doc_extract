@@ -239,7 +239,8 @@ class _InstallmentReport:
         if item["refund_payment_row"] is None:
             yield kind, item
         for part in parts:
-            values = dict(refund_amount=part["amount"], balance_before=part["before"], balance_after=part["after"])
+            values = dict(refund_amount=part["amount"], balance_before=part["before"], balance_after=part["after"],
+                          requested_amount=part.get("requested"))
             if item["refund_payment_row"] is not None:
                 yield kind, {**item, **values}
             else:
@@ -256,6 +257,7 @@ class _InstallmentReport:
                       if key in audit}
         if audit.get("targeted"):
             provenance["targeted"] = True
+            provenance["refund_precision"] = audit["refund_precision"]
         summary.update(provenance)
         if output == "csv":
             self.write("\ufeff")
@@ -263,7 +265,7 @@ class _InstallmentReport:
             columns = (*_AUDIT_COLUMNS, *provenance)
             if audit.get("targeted"):
                 columns += ("payment_id", "refund_ref", "refund_payment_row",
-                            "refund_amount", "balance_before", "balance_after")
+                            "refund_amount", "balance_before", "balance_after", "requested_amount")
             writer.writerow(columns)
             common = {k: summary[k] for k in ("currency", "as_of", "allocation", "grace_mode", "grace_days", "rule")}
             common.update(version=version, draft=draft, **provenance)

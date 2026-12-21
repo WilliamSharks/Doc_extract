@@ -60,7 +60,25 @@ def _lock_windows(stream, exclusive, stack):
 
 def _gate(path, *, exclusive):
     """One handle per holder, separate from SQLite's own locks and the worker slots."""
-    lock = Path(str(path) + '-maintenance.lock')
+    return _file_gate(Path(str(path) + '-maintenance.lock'), exclusive)
+
+
+def cleanup_gate(db):
+    """A separate exclusive lease spans cleanup commits and is released by the OS on exit."""
+    connection = db.connection()
+    path = _path(connection)
+    if path:
+        if not durable_journal(connection):
+            raise OSError
+        return _file_gate(Path(str(path) + '-cleanup.lock'), True)
+    # Never mistake an unsupported network file for an ephemeral database.
+    if connection.dialect.name == 'sqlite' and any(
+            name == 'main' and value for _, name, value in connection.exec_driver_sql('PRAGMA database_list')):
+        raise OSError
+    return ExitStack()
+
+
+def _file_gate(lock, exclusive):
     try:
         if not _regular(lock.lstat()):
             raise OSError

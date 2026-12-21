@@ -1,4 +1,4 @@
-// Exercise both single and ordered multi-receipt references over real HTTP.
+// Exercise single, ordered and explicit-amount references over real HTTP.
 const targeted = JSON.parse(atob("__TARGETED__"));
 const targetedSet = {version:1, name:"Payment references", rules:[targeted.rule]};
 localStorage.setItem("a23.business.rules.v1", JSON.stringify({sets:[targetedSet], active:targetedSet}));
@@ -19,6 +19,10 @@ async function financeTargetedFlow() {
   check(ledger.size === targeted.rows.length-2 && !ledger.has(end-2) && !ledger.has(end-1) &&
     ledger.get(end).includes("—") && !grid.textContent.includes("FUTURE"), "targeted-isolation");
   async function breakdown(zh) {
+    check($("#financeAuditEngine").textContent ===
+      (zh ? "本次计算引擎 " : "Calculation engine ") + targeted.engine, "targeted-version");
+    check($("#financeAuditSummary").textContent.includes(zh ? "指定金额小数位 2" : "Refund decimal places 2"),
+      "targeted-precision");
     const labels = zh ? ["退款冲减明细","原付款行","冲减前","本次冲减","冲减后"] :
       ["Refund breakdown","Original payment row","Before","Applied","After"];
     const actual = [];
@@ -38,6 +42,10 @@ async function financeTargetedFlow() {
         const read = key => item.querySelector('[data-field="' + key + '"]').textContent;
         const receipt = Number(read("payment_row"))-1, id = item.querySelector("bdi").textContent;
         check(visible(item) && ledger.get(receipt)?.at(-3) === id, "refund-receipt-" + refund);
+        const requested = item.querySelector('[data-field="requested"]');
+        check(targeted.explicit ? visible(requested) && requested.textContent === read("amount") &&
+          requested.parentElement.textContent.includes(zh ? "指定金额" : "Requested") : !requested,
+          "refund-requested-" + refund);
         sources.push(receipt+1);
         actual.push([refund,receipt,id,read("amount"),read("before"),read("after")]);
       }
@@ -59,16 +67,16 @@ async function financeTargetedFlow() {
     click("#financeAudit" + ext);
     await waitDownload(ext.toLowerCase());
   }
-  for (const [index,reference,zh,en] of targeted.invalid) {
+  for (const [attempt,[index,reference,zh,en]] of targeted.invalid.entries()) {
     language("en", "Smart Document Extraction", "Start extraction");
     click("#financeAuditClose");
     const cell = $('#docEditor tbody tr[data-qorigin="' + index + '"]').cells[referenceColumn];
     cell.focus();
     getSelection().selectAllChildren(cell);
     check(document.execCommand("insertText", false, reference) && cell.textContent === reference, "targeted-edit");
-    await until("targeted-finding", () => $("#qualityIssues").textContent.includes(en));
+    await until("targeted-finding-" + attempt, () => $("#qualityIssues").textContent.includes(en));
     openAudit();
-    await until("targeted-invalid-ref", () => visible($("#financeAuditResult")) &&
+    await until("targeted-invalid-ref-" + attempt, () => visible($("#financeAuditResult")) &&
       $("#financeAuditStatus").textContent === en && !$("#financeAuditCheck").disabled);
     check($("#financeAuditCsv").disabled && $("#financeAuditJson").disabled &&
       !rows().length && $("#financeAuditSummary").textContent.includes("Includes unsaved edits"), "targeted-no-export");

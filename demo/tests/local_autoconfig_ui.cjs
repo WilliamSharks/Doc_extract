@@ -1417,6 +1417,27 @@ test('storage cleanup confirms the visible snapshot, submits only its token and 
   assert.equal(p.requests.length, 0);
 });
 
+test('storage requires a fresh preview after concurrent cleanup and shows bilingual recovery counts', async () => {
+  const p = await extractionPage();
+  const audit = {created_at:'2026-01-02T10:00:00Z',action:'cleanup',deleted:3,skipped:3,failed:0,bytes:18};
+  const preview = status => showCleanup(p, {...cleanupFixture(),recent_cleanups:[{...audit,status}]});
+  await preview('running');
+  assert.match(p.field('storageAudit').textContent, /Cleanup in progress.*3 deleted/);
+  assert.ok(p.field('storageConfirmBtn').disabled);
+  await p.click('storageConfirmBtn');
+  assert.equal(p.requests.length, 0);
+  p.select('languageSelect', 'zh');
+  assert.match(p.field('storageAudit').textContent, /清理中.*已提交进度/);
+  await preview('interrupted');
+  assert.match(p.field('storageAudit').textContent, /清理已中断.*新预览.*删除 3 个.*跳过 3 个/);
+  assert.equal(p.field('storageConfirmBtn').disabled, false);
+  p.select('languageSelect', 'en');
+  assert.match(p.field('storageAudit').textContent, /Cleanup interrupted.*new preview.*3 deleted.*3 skipped/);
+  assert.equal(p.requests.length, 0);
+  await preview('unknown');
+  assert.ok(p.field('storageConfirmBtn').disabled);
+});
+
 test('storage shows retention defaults and localized audit totals, and refuses database candidates', async () => {
   const p = await extractionPage();
   await showCleanup(p, {...cleanupFixture(), retention_fallbacks:['temporary_hours'],recent_cleanups:[
@@ -3303,7 +3324,7 @@ test('targeted audit renders escaped payment IDs, translates reference rows and 
   const {expected} = auditFixture();
   const row = expected.entries[0];
   const receipt = '<img src=x>';
-  const linked = {...expected,targeted:true,reason:null,total:2,entries:[
+  const linked = {...expected,targeted:true,refund_precision:2,reason:null,total:2,entries:[
     {...row,row:2,payment_id:receipt,refund_ref:null,refund_payment_row:null,refund_splits:[]},
     {...row,row:4,payment_id:null,refund_ref:receipt,refund_payment_row:2,refund:'10',
       refund_splits:[{payment_id:receipt,payment_row:2,amount:'10',before:'80',after:'70'}]}
@@ -3313,6 +3334,7 @@ test('targeted audit renders escaped payment IDs, translates reference rows and 
   const missing = {...linked};
   delete missing.targeted;
   const legacy = {...linked,engine_version:'1.1.0',entries:linked.entries.map(({refund_splits,...entry})=>entry)};
+  delete legacy.refund_precision;
   const next = [linked,legacy,{...linked,view:'allocations',total:1,
     entries:[{payment_row:2,plan_row:0,amount:'60',payment_id:receipt}]},invalid,missing];
   revisionPage(p,async(_,opts)=>{
@@ -3343,24 +3365,45 @@ test('targeted audit renders escaped payment IDs, translates reference rows and 
   assert.equal(next.length,0);
 });
 
-test('ordered refund details show exact debits in both languages and reject inconsistent server splits',async()=>{
-  const {rule,columns,rows,splits} = financeCases.split;
+async function splitAuditEditor({rule,columns,rows,splits},exact=false) {
   const active = {version:1,name:'split',rules:[rule]};
   const ledger = rows.map(values => Object.fromEntries(columns.map((key,i) => [key,values[i]])));
   const p = await reviewEditor([{task_id:'one',result:{mode:'rows',rows:ledger}}],
     {savedStorage:storage([[businessStorage,JSON.stringify({sets:[active],active})]])});
   const {expected} = auditFixture();
-  const entries = [5,6].map(row => ({...expected.entries[0],row,payment_id:null,
-    refund:row === 5 ? '70.75' : '40.25',refund_ref:ledger[row].Original,refund_payment_row:null,
+  const entries = [...new Set(splits.map(([row])=>row))].map(row => ({...expected.entries[0],row,payment_id:null,
+    refund:String(ledger[row].Refund || -ledger[row].Paid),refund_ref:ledger[row].Original,refund_payment_row:null,
     refund_splits:splits.filter(([r])=>r===row).map(([,payment_row,payment_id,amount,before,after])=>
-      ({payment_row,payment_id,amount,before,after}))}));
-  const good = {...expected,targeted:true,reason:null,total:entries.length,entries};
+      ({payment_row,payment_id,amount,before,after,...(exact ? {requested:amount} : {})}))}));
+  const good = {...expected,targeted:true,refund_precision:2,reason:null,total:entries.length,entries};
   const masked = structuredClone(good);
   for (const item of masked.entries) {
     item.refund_ref='[Redacted]';
     item.refund_splits.forEach(part => {part.payment_id='[Redacted]';});
   }
   const next = [good,masked];
+  revisionPage(p,async()=>({version:0,audit:next.shift()}));
+  p.evaluate('window').confirm=()=>true;
+  return {p,entries,good,next,grid:p.field('financeAuditScroll')};
+}
+
+async function rejectRefundDetails(p,grid,next) {
+  assert.ok(next.length);
+  const attempts = next.length;
+  for (let i=0;i<attempts;i++) {
+    await p.click('financeAuditCheck');
+    assert.equal(grid.innerHTML,'');
+    assert.match(p.field('financeAuditStatus').textContent,/明细不完整/);
+    assert.ok(p.field('financeAuditJson').disabled && p.field('financeAuditCsv').disabled);
+  }
+  assert.equal(next.length,0);
+}
+
+test('ordered refund details show exact debits in both languages and reject inconsistent server splits',async()=>{
+  const {p,entries,good,next,grid} = await splitAuditEditor(financeCases.split);
+  const legacy = {...good,engine_version:'1.2.0'};
+  delete legacy.refund_precision;
+  next.push(legacy);
   for (const patch of [{amount:'60.500000000000001'},{before:'-60.5'},{after:'1'},{payment_row:2},
                        {payment_id:'=A-01'},{payment_id:'<img src=x>'}]) {
     const broken = structuredClone(good);
@@ -3370,10 +3413,7 @@ test('ordered refund details show exact debits in both languages and reject inco
   for (const refund_splits of [undefined,[],entries[0].refund_splits.slice(0,1)]) {
     next.push({...good,entries:[{...entries[0],refund_splits},entries[1]]});
   }
-  revisionPage(p,async()=>({version:0,audit:next.shift()}));
-  p.evaluate('window').confirm=()=>true;
   await p.click('qualityAudit');
-  const grid = p.field('financeAuditScroll');
   assert.equal(grid.innerHTML.match(/class="refund-parts"/g)?.length,2);
   assert.match(grid.innerHTML,/Refund breakdown · 2.*B-02.*Before .*60.5.*Applied .*60.5.*After .*0.*=A-01.*80.25.*10.25.*>70</);
   assert.match(grid.innerHTML,/>4, 3<\/td>.*>5, 3<\/td>/);
@@ -3383,14 +3423,53 @@ test('ordered refund details show exact debits in both languages and reject inco
   await p.click('financeAuditCheck');
   assert.match(grid.innerHTML,/退款冲减明细 · 2.*\[Redacted\].*30.25/);
   assert.doesNotMatch(grid.innerHTML,/A-01|B-02|C-03/);
-  const attempts = next.length;
-  for (let i=0;i<attempts;i++) {
-    await p.click('financeAuditCheck');
-    assert.equal(grid.innerHTML,'');
-    assert.match(p.field('financeAuditStatus').textContent,/明细不完整/);
-    assert.ok(p.field('financeAuditJson').disabled && p.field('financeAuditCsv').disabled);
+  await p.click('financeAuditCheck');
+  assert.match(grid.innerHTML,/退款冲减明细 · 2.*B-02/);
+  assert.doesNotMatch(grid.innerHTML,/指定金额/);
+  await rejectRefundDetails(p,grid,next);
+});
+
+test('explicit refund audit checks every requested amount and blocks inconsistent reports including masked entries',async()=>{
+  const {p,good,next,grid} = await splitAuditEditor(financeCases.exact,true);
+  const single = structuredClone(good);
+  const item = single.entries[0];
+  const first = item.refund_splits[0];
+  Object.assign(item,{refund:first.amount,refund_ref:first.payment_id+'='+first.amount,
+    refund_payment_row:first.payment_row,refund_splits:[first]});
+  next.push(single);
+  const missingSource = structuredClone(single);
+  Object.assign(missingSource.entries[0],{refund_ref:'[Redacted]',refund_payment_row:null});
+  next.push(missingSource);
+  for (const refund_precision of [undefined,1,3,-1,5,'2']) next.push({...good,refund_precision});
+  for (const change of [
+    x=>{delete x.refund_splits[0].requested;},
+    x=>{delete x.refund_splits[1].requested;},
+    x=>{x.refund_splits[1].requested='50.250';},
+    x=>{x.refund_splits[0].requested='20.51';},
+    x=>{x.refund_ref='B-02=20.49, =A-01=50.26';},
+    x=>{x.refund_ref='B-02=20.500, =A-01=50.25';},
+    x=>{x.refund_ref='B-02:20.50; =A-01';},
+    x=>{x.refund_ref='[Redacted]'; x.refund_splits[1].after='0';},
+    x=>{x.refund='70.74999999999999999';}
+  ]) {
+    const broken = structuredClone(good);
+    change(broken.entries[0]);
+    next.push(broken);
   }
-  assert.equal(next.length,0);
+  await p.click('qualityAudit');
+  assert.match(grid.innerHTML,/Refund breakdown · 2.*B-02.*Before .*60.5.*Requested .*20.5.*Applied .*20.5.*After .*40/);
+  assert.match(p.field('financeAuditSummary').textContent,/Refund decimal places 2/);
+  assert.match(p.field('financeAuditBasis').textContent,/Specified amounts/);
+  p.select('languageSelect','zh');
+  assert.match(grid.innerHTML,/指定金额 .*50.25.*本次冲减 .*50.25.*冲减后 .*30/);
+  assert.match(p.field('financeAuditSummary').textContent,/指定金额小数位 2/);
+  await p.click('financeAuditCheck');
+  assert.match(grid.innerHTML,/\[Redacted\].*指定金额 .*20.5/);
+  assert.doesNotMatch(grid.innerHTML,/A-01|B-02|C-03/);
+  await p.click('financeAuditCheck');
+  assert.match(grid.innerHTML,/退款冲减明细 · 1.*B-02.*指定金额 .*20.5/);
+  assert.ok(!p.field('financeAuditJson').disabled && !p.field('financeAuditCsv').disabled);
+  await rejectRefundDetails(p,grid,next);
 });
 
 test('paged installment audit fetches bounded details and ignores closed or mismatched responses',async()=>{
@@ -3801,6 +3880,55 @@ test('targeted refunds share the Python golden fingerprint across independent ed
 test('ordered refund splits share the Python golden fingerprint across independent edits and incremental repair', async () => {
   const p = await openPage('http://localhost/');
   verifyTargetedRefunds(p.evaluate('businessRules'),financeCases.split);
+});
+
+test('specified refund amounts share the Python golden fingerprint across edits to either of two refunds', async () => {
+  const p = await openPage('http://localhost/');
+  verifyTargetedRefunds(p.evaluate('businessRules'),financeCases.exact);
+});
+
+test('specified refund amounts honor precision and literal IDs and reject a whole debit without rounding or spill',async()=>{
+  const p = await openPage('http://localhost/');
+  const rules = p.evaluate('businessRules');
+  function check(Original, reason, {currency='CNY',precision,first='A',amount='10',refund='10',next}={}) {
+    const rule = {...financeCases.exact.rule,tolerance:1};
+    if (precision) rule.precision = precision;
+    const entries = [{Planned:10,Total:10,Due:'2026-07-02'},{Receipt:first,Paid:amount},{Receipt:'B',Paid:10},
+      {Original,Refund:refund}];
+    if (next) entries.push({Original:next,Refund:10});
+    const rows = entries.map(data=>({taskId:'one',data:{ID:'X',CCY:currency,Date:'2026-07-01',...data}}));
+    const engine = rules.create(rows,[rule]);
+    const findings = rows.flatMap((_,i)=>Array.from(engine.issues(i),x=>[i,x.zh,x.en]));
+    assert.deepEqual(findings,reason ? [[3,...financeCases.messages[reason]]] : [],Original);
+  }
+  check('A:2.100,B=7.90','refund_precision');
+  check('A:2.100,B=7.90',null,{currency:'KWD'});
+  check('A:2.1000,B=7.90','refund_precision',{currency:'KWD'});
+  check('A=10.0','refund_precision',{currency:'JPY'});
+  check('A=10',null,{currency:'JPY'});
+  check('A:2.0001；B=7.9999',null,{precision:{CNY:4}});
+  check('A:10.00','refund_precision',{precision:{CNY:0}});
+  check('A=10.00',null);
+  check('A:0.10,B=0.20',null,{amount:'0.3',refund:'0.3'});
+  check('A:9007199254740993.23',null,{amount:'9007199254740993.23',refund:'9007199254740993.23'});
+  check('A:9007199254740993.22','refund_sum',{amount:'9007199254740993.23',refund:'9007199254740993.23'});
+  for (const value of ['0','+5','-5','5e0','5.','50%','５','0'.repeat(128)+'5']) {
+    check('A:5;B='+value,'refund_amount',{next:'A'});
+  }
+  check('A:4, B:6.01','refund_sum',{next:'A'});
+  check('A:4;B:5.99','refund_sum',{next:'A'});
+  check('A=10,B:0.01','refund_sum',{next:'A'});
+  check('A=4;B=10.01','refund_excess',{next:'A'});
+  check('A:4,A=6','refund_duplicate',{next:'A'});
+  check('A:4,B','refund_mixed',{next:'A'});
+  check('A:4,Unknown:6','refund_scope',{next:'A'});
+  check('A:4,B:6',null,{first:'A:4,B:6'});
+  check('A:4,B',null,{first:'A:4'});
+  check('A:4,B:6','refund_mixed',{first:'A:4'});
+  check('A:4=6,B:4',null,{first:'A:4'});
+  check('=A:10',null,{first:'=A'});
+  check('001=10',null,{first:'001'});
+  check('1=10','refund_scope',{first:'001'});
 });
 
 test('ordered refunds preserve literal IDs, validate all targets and never debit a rejected list',async()=>{
@@ -7595,14 +7723,23 @@ test('the installment form preserves make-up workdays and dated credits through 
   p.type('businessPaymentDate',' Date <posted> ');
   p.type('businessRefund','Credit');
   assert.match(p.field('businessReferenceHint').textContent,/targeted refunds.*contract and currency/);
+  assert.match(p.field('businessExactHint').textContent,/A01:100, B02:50.*A01=100; B02=50.*add up exactly/);
   p.type('businessPaymentId',' Ref <ID> ');
+  assert.ok(p.field('businessPrecisionFields').classes.has('hidden'));
   await p.click('businessAdd');
   assert.match(p.field('businessStatus').textContent,/both the payment ID and refund reference/);
   p.select('languageSelect','zh');
   assert.match(p.field('businessStatus').textContent,/同时指定付款流水号列和退款引用列/);
   assert.match(p.field('businessReferenceHint').textContent,/定向退款.*区分大小写/);
+  assert.match(p.field('businessExactHint').textContent,/指定金额.*币种精度.*完全相等/);
   p.select('languageSelect','en');
   p.type('businessRefundRef',' Original ');
+  assert.ok(!p.field('businessPrecisionFields').classes.has('hidden'));
+  assert.ok(p.field('businessRoundingFields').classes.has('hidden'));
+  p.type('businessPrecision','CNY=5');
+  await p.click('businessAdd');
+  assert.match(p.field('businessStatus').textContent,/0–4 decimal places/);
+  p.type('businessPrecision','jpy=2, EUR=4');
   p.type('businessHolidays','2026-07-06');
   p.type('businessWorkdays','2026-07-06');
   await p.click('businessAdd');
@@ -7621,11 +7758,12 @@ test('the installment form preserves make-up workdays and dated credits through 
   p.type('businessRefund','Credit');
   await p.click('businessAdd');
   assert.match(p.field('businessList').innerHTML,/Date &lt;posted&gt;.*退款金额列.*Credit.*补班日 3/);
+  assert.match(p.field('businessList').innerHTML,/自定义小数位 EUR=4, JPY=2/);
   await p.click('businessSave');
   await p.click('businessApply');
   const expected = structuredClone(legacyFinancialSet);
   Object.assign(expected.rules[3],{grace_mode:'business',allocation:'fifo',payment_date:'Date <posted>',refund:'Credit',
-    payment_id:'Ref <ID>',refund_ref:'Original',
+    payment_id:'Ref <ID>',refund_ref:'Original',precision:{EUR:4,JPY:2},
     holidays:['2026-07-06'],workdays:['2026-02-14','2026-07-04','2026-09-27']});
   assert.deepEqual(JSON.parse(p.local.getItem(businessStorage)).active,expected);
   const restored = await openPage('http://localhost/',{savedStorage:p.local});
@@ -7638,11 +7776,14 @@ test('the installment form preserves make-up workdays and dated credits through 
   assert.match(other.field('businessList').innerHTML,/Payment ID column.*Ref &lt;ID&gt;.*Refund reference column.*Original/);
   assert.equal(other.field('businessPaymentId').value,'Ref <ID>');
   assert.equal(other.field('businessRefundRef').value,'Original');
+  assert.equal(other.field('businessPrecision').value,'EUR=4, JPY=2');
+  assert.ok(!other.field('businessPrecisionFields').classes.has('hidden'));
   assert.equal(other.field('businessPaymentDate').value,'Date <posted>');
   assert.equal(other.field('businessRefund').value,'Credit');
   assert.equal(other.field('businessWorkdays').value,expected.rules[3].workdays.join(', '));
   other.select('businessGraceMode','calendar');
   other.select('businessAllocation','direct');
+  assert.ok(other.field('businessPrecisionFields').classes.has('hidden'));
   await other.click('businessAdd');
   assert.deepEqual(JSON.parse(await exportFinancialSet(other)),legacyFinancialSet);
 });
@@ -7671,6 +7812,9 @@ test('financial imports enforce precision and grace bounds and do not overwrite 
     {...fifo,payment_id:'Receipt'},{...fifo,refund_ref:'Original'},
     {...schedule,payment_id:'Receipt',refund_ref:'Original'},{...fifo,payment_id:'Paid',refund_ref:'Original'},
     {...fifo,payment_id:'Receipt',refund_ref:' Receipt '},{...tax,refund_ref:'Reference'},
+    {...fifo,precision:{}},{...fifo,precision:{CNY:2}},
+    {...fifo,payment_id:'Receipt',refund_ref:'Original',precision:{CNY:5}},
+    {...fifo,payment_id:'Receipt',refund_ref:'Original',rounding:'HALF_EVEN'},
     {...schedule,workdays:['2026-07-04']},{...business,holidays:['2026-07-04'],workdays:['2026-07-04']},
     ...[null,'2026-07-04',[false],['2026-07-04','2026-07-04'],['2026-02-29'],['2026/07/04'],
       Array.from({length:367},(_,i)=>(2000+i)+'-01-01')].map(workdays=>({...business,workdays})),

@@ -1,8 +1,9 @@
 """Conservative cleanup of files in the application history and its private temp directory."""
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import logging
 import ntpath
@@ -32,6 +33,7 @@ _TTL = 300
 _PREVIEW_LIMIT = 32
 _CHECKPOINT_FILES = 512
 _MAX_CHECKPOINTS = 8
+_MAX_SEGMENT = 4096
 _BUSY = "This file is still in use or referenced by saved results."
 _EXPIRED = "The cleanup preview expired or is invalid. Preview the files again."
 _UNSAFE = "The storage directory cannot be checked safely."
@@ -97,7 +99,7 @@ def database_files(db=None):
         paths = [Path(path) for _, kind, path in db.connection().exec_driver_sql("PRAGMA database_list")
                  if kind != "temp" and path]
     return {Path(str(base) + suffix) for path in paths for base in (path.absolute(), path.resolve())
-            for suffix in ("", "-wal", "-shm", "-journal", "-workers.lock", "-maintenance.lock")}
+            for suffix in ("", "-wal", "-shm", "-journal", "-workers.lock", "-maintenance.lock", "-cleanup.lock")}
 
 
 def is_database_file(path, reserved=None):
@@ -456,32 +458,40 @@ def _count(stats, outcome, item):
 def trim_audit(connection):
     table = StorageCleanupAudit.__table__
     expired = select(table.c.id).order_by(table.c.id.desc()).offset(_AUDIT_LIMIT).limit(1)
-    connection.execute(delete(table).where(table.c.id <= expired.scalar_subquery()))
+    connection.execute(delete(table).where(table.c.id <= expired.scalar_subquery(),
+                                           table.c.status.is_distinct_from("running")))
 
 
 @dataclass
 class _CleanupProgress:
-    """Only aggregate progress is durable. A new preview must authorize every retry."""
+    """One cumulative row, including unvisited candidates as skipped until processed."""
     count: int
     audit_id: int | None = None
     deleted: int = 0
-    skipped: int = 0
     failed: int = 0
     bytes: int = 0
 
-    def checkpoint(self, stats):
-        self.deleted += stats["deleted"]
-        self.skipped += stats["skipped"]
-        self.failed += stats["failed"]
-        self.bytes += stats["bytes"]
-        # Unvisited items count as skipped until a later checkpoint replaces
-        # this row. A hard stop cannot leave a false all-files-deleted record.
+    @property
+    def counts(self):
         return dict(deleted=self.deleted, bytes=self.bytes, failed=self.failed,
                     skipped=self.count - self.deleted - self.failed)
 
+    def save(self, connection, status, pending=None):
+        table = StorageCleanupAudit.__table__
+        values = dict(status=status, pending=pending, **self.counts)
+        if self.audit_id is None:
+            row = connection.execute(insert(table).values(action="cleanup", **values))
+            self.audit_id = row.inserted_primary_key[0]
+        else:
+            active = update(table).where(table.c.id == self.audit_id, table.c.action == "cleanup",
+                                         table.c.status == "running")
+            if connection.execute(active.values(**values)).rowcount != 1:
+                raise HTTPException(503, _AUDIT_ERROR)
+        trim_audit(connection)
+
 
 @contextmanager
-def _deleting(db, action=None, *, progress=None):
+def _reserved(db, *, audit=True):
     """Reserve the SQLite writer before rechecking references and preparing a manual audit."""
     outer = db.get_transaction()
     connection = db.connection()
@@ -491,49 +501,48 @@ def _deleting(db, action=None, *, progress=None):
         # Do not commit or roll back an explicit caller transaction or unrelated writes.
         own = ((reserved or not sqlite) and (not outer or outer.origin.name == "AUTOBEGIN")
                and not (db.new or db.dirty or db.deleted))
-        stats = {"deleted": 0, "bytes": 0, "skipped": 0, "failed": 0}
         try:
             if reserved:
                 connection.exec_driver_sql("BEGIN IMMEDIATE")
             # Pending task references in an outer session must also protect their files.
             if not own:
                 db.flush()
-            if action:
-                # Check the audit table before removing anything. A multi-part
-                # cleanup keeps one cumulative record across writer reservations.
-                table = StorageCleanupAudit.__table__
-                if progress is not None and progress.audit_id is not None:
-                    audit_id = progress.audit_id
-                    if connection.scalar(select(table.c.action).where(table.c.id == audit_id)) != action:
-                        raise HTTPException(503, _AUDIT_ERROR)
-                else:
-                    row = connection.execute(insert(table).values(action=action, **stats))
-                    audit_id = row.inserted_primary_key[0]
-                    if progress is not None:
-                        progress.audit_id = audit_id
-            yield stats
-            if action:
-                counts = progress.checkpoint(stats) if progress is not None else stats
-                connection.execute(update(table).where(table.c.id == audit_id).values(**counts))
-                trim_audit(connection)
+            yield connection, own
             if own:
                 db.commit()
         except BaseException as exc:
             if own:
                 db.rollback()
-            if action and isinstance(exc, SQLAlchemyError):
+            if audit and isinstance(exc, SQLAlchemyError):
                 raise HTTPException(503, _AUDIT_ERROR) from exc
             raise
 
 
+@contextmanager
+def _deleting(db, action=None):
+    with _reserved(db, audit=bool(action)) as (connection, _):
+        stats = {"deleted": 0, "bytes": 0, "skipped": 0, "failed": 0}
+        if action:
+            table = StorageCleanupAudit.__table__
+            row = connection.execute(insert(table).values(action=action, **stats))
+        yield stats
+        if action:
+            connection.execute(update(table).where(table.c.id == row.inserted_primary_key[0]).values(**stats))
+            trim_audit(connection)
+
+
 def _recent_cleanups(db):
-    rows = db.scalars(select(StorageCleanupAudit).where(
-        StorageCleanupAudit.action.in_(("cleanup", "clear", "delete", "retain_success", "vacuum"))
-    ).order_by(StorageCleanupAudit.id.desc()).limit(5))
+    table = StorageCleanupAudit.__table__.c
+    rows = db.execute(select(table.created_at, table.action, table.status, table.deleted,
+                             table.bytes, table.skipped, table.failed).where(
+        table.action.in_(("cleanup", "clear", "delete", "retain_success", "vacuum"))
+    ).order_by(table.id.desc()).limit(5))
     recent = []
     for item in rows:
         counts = {"deleted": item.deleted, "bytes": item.bytes, "skipped": item.skipped, "failed": item.failed}
         if all(isinstance(value, int) and value >= 0 for value in counts.values()):
+            if item.action == "cleanup" and item.status in {"running", "interrupted"}:
+                counts["status"] = item.status
             recent.append({"created_at": item.created_at.replace(tzinfo=timezone.utc).isoformat(),
                            "action": item.action, **counts})
     return recent
@@ -548,8 +557,103 @@ class _Preview:
     candidates: list[_File]
 
 
+def _mark(salt, path):
+    return hashlib.sha256(salt + os.fsencode(os.path.normcase(path))).hexdigest()
+
+
+def _directory_mark(salt, folder):
+    # A different configuration or replaced directory is not evidence of deletion.
+    if not _directory_ok(folder):
+        raise OSError
+    info = folder.lstat()
+    return _mark(salt + f"{info.st_dev}:{info.st_ino}:".encode(), folder)
+
+
+def _manifest(root, candidates):
+    """Commit names as salted digests only. Recovery never takes a path from the DB."""
+    salt = secrets.token_bytes(16)
+    groups = {}
+    for kind, folder in (("main", root), ("temp", root / ".a23-temp")):
+        sizes = {_mark(salt, item.path): item.size for item in candidates if item.path.parent == folder}
+        if sizes:
+            groups[kind] = [_directory_mark(salt, folder), sizes]
+    if not groups:
+        return None
+    body = json.dumps([salt.hex(), groups], separators=(",", ":")).encode()
+    return hashlib.sha256(body).digest() + body
+
+
+def _missing(pending, skipped):
+    """Count missing segment members only if the original directory is still readable."""
+    if (not isinstance(pending, bytes) or len(pending) > 512 * 1024
+            or pending[:32] != hashlib.sha256(pending[32:]).digest()):
+        return 0, 0
+    try:
+        nonce, groups = json.loads(pending[32:])
+        salt = bytes.fromhex(nonce)
+        root = _root()
+        missing = []
+        for kind, folder in (("main", root), ("temp", root / ".a23-temp")):
+            if kind not in groups:
+                continue
+            identity, sizes = groups[kind]
+            if _directory_mark(salt, folder) != identity:
+                continue
+            # Keep replaced names, linked files and newly protected files out
+            # of the freed totals. Do not use the candidate or expiry filters.
+            for path in folder.iterdir():
+                sizes.pop(_mark(salt, path), None)
+            if _directory_mark(salt, folder) == identity:
+                missing.extend(sizes.values())
+        if (len(missing) <= min(skipped, _MAX_SEGMENT)
+                and all(type(size) is int and size >= 0 for size in missing) and sum(missing) < 2**63):
+            return len(missing), sum(missing)
+    except (OSError, HTTPException, TypeError, ValueError, KeyError, AttributeError, RecursionError):
+        pass  # An unsafe or unreadable inventory cannot justify additional deletion counts.
+    return 0, 0
+
+
+def _recover(db, *, gate_held=False):
+    from backend.database_maintenance import cleanup_gate
+
+    table = StorageCleanupAudit.__table__
+    query = select(table).where(table.c.action == "cleanup", table.c.status == "running")
+    if db.connection().scalar(query.with_only_columns(table.c.id).limit(1)) is None:
+        return
+    try:
+        gate = nullcontext() if gate_held else cleanup_gate(db)
+    except BlockingIOError:
+        return  # A live owner can be between checkpoints. Never infer a crash from age.
+    with gate, _reserved(db) as (connection, own):
+        if not own:
+            return
+        rows = connection.execute(query).all()
+        for row in rows:
+            deleted, freed = _missing(row.pending, row.skipped)
+            if row.bytes + freed >= 2**63:
+                deleted = freed = 0
+            connection.execute(update(table).where(table.c.id == row.id).values(
+                status="interrupted", pending=None, deleted=row.deleted + deleted,
+                bytes=row.bytes + freed, skipped=row.skipped - deleted))
+        trim_audit(connection)
+        return bool(rows)
+
+
+def recover_interrupted():
+    """Startup and daily maintenance. Only the audit may change, never the files."""
+    try:
+        with SessionLocal() as db:
+            _recover(db)
+    except (HTTPException, OSError, SQLAlchemyError):
+        logging.getLogger(__name__).warning("Cleanup audit recovery deferred until the next preview.")
+
+
 def preview(db):
     from backend.database_maintenance import health
+    try:
+        _recover(db)
+    except (OSError, SQLAlchemyError):
+        raise HTTPException(503, _AUDIT_ERROR) from None
     root = _root()
     policy = _retention()
     reserved = database_files(db)
@@ -583,19 +687,52 @@ def preview(db):
 
 
 def cleanup(db, token):
+    from backend.database_maintenance import cleanup_gate
+
     with _LOCK:
         plan = _previews.pop(token, None) if isinstance(token, str) else None
     if (not plan or plan.expires <= time.monotonic() or plan.root != _root()
             or plan.policy != _retention() or plan.database != database_files(db)):
         raise HTTPException(409, _EXPIRED)
+    try:
+        gate = cleanup_gate(db)
+    except BlockingIOError:
+        raise HTTPException(409, _EXPIRED) from None
+    except (OSError, SQLAlchemyError):
+        raise HTTPException(503, _AUDIT_ERROR) from None
+    with gate:
+        # A peer may still have an unused token from before another process
+        # died. Reconcile before a second pass can change the evidence.
+        if _recover(db, gate_held=True):
+            raise HTTPException(409, _EXPIRED)
+        return _confirmed_cleanup(db, plan)
+
+
+def _confirmed_cleanup(db, plan):
     count = len(plan.candidates)
     progress = _CleanupProgress(count)
-    # Bound both the uncommitted work and the number of full reference scans.
-    size = max(_CHECKPOINT_FILES, (count + _MAX_CHECKPOINTS - 1) // _MAX_CHECKPOINTS)
+    # Prefer at most eight reference scans, but bound every recovery manifest.
+    size = min(_MAX_SEGMENT, max(_CHECKPOINT_FILES, (count + _MAX_CHECKPOINTS - 1) // _MAX_CHECKPOINTS))
     for start in range(0, max(count, 1), size):
-        candidates = plan.candidates[start:start + size]
+        with _reserved(db) as (connection, own):
+            # Exclude files already missing or replaced before this segment.
+            candidates = [item for item in plan.candidates[start:start + size]
+                          if _inspect(item.path, item.path.parent != plan.root) == item]
+            if not own:
+                # Never unlink when a caller transaction prevents the journal
+                # from being committed. Respect any uncommitted references.
+                protected = _protected(db, candidates, expiry=True, policy=plan.policy)
+                if any(item.path not in protected for item in candidates):
+                    raise HTTPException(503, _AUDIT_ERROR)
+                candidates = []
+            try:
+                pending = _manifest(plan.root, candidates)
+            except OSError:
+                raise HTTPException(409, _UNSAFE) from None
+            progress.save(connection, "running", pending)
         interrupted = None
-        with _deleting(db, "cleanup", progress=progress) as result:
+        with _reserved(db) as (connection, _):
+            # A task may have registered after the durable intent was written.
             protected = _protected(db, candidates, expiry=True, policy=plan.policy)
             if (plan.expires <= time.monotonic() or plan.policy != _retention()
                     or plan.root != _root() or plan.database != database_files(db)):
@@ -606,14 +743,20 @@ def cleanup(db, token):
                     outcome = "skipped"
                     if item.path not in protected and _old_enough(item, now, plan.policy):
                         outcome = _remove(item, plan.root)
-                    _count(result, outcome, item)
+                    if outcome == "deleted":
+                        progress.deleted += 1
+                        progress.bytes += item.size
+                    elif outcome == "failed":
+                        progress.failed += 1
             except BaseException as exc:
                 # Unlinks cannot be rolled back. Save the completed counts
                 # before propagating an interruption from the file loop.
                 interrupted = exc
+            status = "completed" if start + size >= count else "running"
+            progress.save(connection, "interrupted" if interrupted is not None else status)
         if interrupted is not None:
             raise interrupted
-    return dict(deleted=progress.deleted, bytes=progress.bytes, skipped=progress.skipped, failed=progress.failed)
+    return progress.counts
 
 
 def delete_history(db, filename=None):

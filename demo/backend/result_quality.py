@@ -199,8 +199,11 @@ def _public_reference(rule, value):
         return '[Redacted]'
     # Check components too: a path or token may follow a separator and
     # would otherwise be exposed by the original multi-reference cell.
-    if any(revision_diffs._display(part) != part for part in finance.reference_parts(value)):
-        return '[Redacted]'
+    for part in finance.reference_parts(value):
+        identifier, _ = finance.reference_assignment(part)
+        if (revision_diffs._display(part) != part or
+                (identifier != part and revision_diffs._display(identifier) != identifier)):
+            return '[Redacted]'
     return revision_diffs._display(value)
 
 

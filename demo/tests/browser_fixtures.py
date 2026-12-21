@@ -53,6 +53,25 @@ def refund_splits(data):
             for part, (before, after) in zip(data["refunds"], [("80", "70"), ("70", "60")], strict=True)]
 
 
+_REFUND_CASES = ("finance-targeted", "finance-split", "finance-exact")
+
+
+def refund_drafts(case, data, messages):
+    if case == "finance-exact":
+        # Every invalid single-cell edit of the last refund replaces the
+        # previous draft. Other edits have independent unit test coverage.
+        row = data["splits"][-1][0]
+        column = data["rule"]["refund_ref"]
+        edits = [(row, change[column], findings[0][1]) for i, change, findings in data["edits"]
+                 if i == row and list(change) == [column] and len(findings) == 1 and findings[0][0] == row]
+    elif case == "finance-split":
+        edits = [(6, "C-03,FX", "refund_scope"), (6, "C-03;C-03", "refund_duplicate"),
+                 (6, "C-03,B-02", "refund_total"), (6, "=A-01;;C-03", "refund_list")]
+    else:
+        edits = [(5, "FX", "refund_scope")]
+    return [[i, ref, *messages[reason]] for i, ref, reason in edits]
+
+
 def inputs(case):
     if case == "dpi":
         return {"FIXTURE": b""}
@@ -61,7 +80,7 @@ def inputs(case):
                 "SECOND": duplicate_sheet("B", "right-note", 21)}
     if case == "finance":
         return {"FIXTURE": finance_sheet(False), "SECOND": finance_sheet(True)}
-    if case in ("finance-audit", "finance-reversal", "finance-targeted", "finance-split"):
+    if case in ("finance-audit", "finance-reversal", *_REFUND_CASES):
         # Keep the browser's expected version and results independent of the
         # server under test, including when a stale page is served.
         fixture = json.loads(Path(__file__).with_name("finance_cases.json").read_text(encoding="utf-8"))
@@ -70,17 +89,15 @@ def inputs(case):
         book.active.append(data["columns"])
         for row in data["rows"]:
             book.active.append(row)
-        if case in ("finance-targeted", "finance-split"):
+        if case in _REFUND_CASES:
             # The source IDs start with "=". They are literal text in the workbook.
             for cells in book.active:
                 for cell in cells:
                     if cell.data_type == "f":
                         cell.data_type = "s"
-            edits = [(5, "FX", "refund_scope")] if case == "finance-targeted" else [
-                (6, "C-03,FX", "refund_scope"), (6, "C-03;C-03", "refund_duplicate"),
-                (6, "C-03,B-02", "refund_total"), (6, "=A-01;;C-03", "refund_list")]
             golden = dict(data, engine=fixture["engine_version"], splits=refund_splits(data),
-                          invalid=[[i, ref, *fixture["messages"][reason]] for i, ref, reason in edits])
+                          explicit=case == "finance-exact",
+                          invalid=refund_drafts(case, data, fixture["messages"]))
             return {"FIXTURE": office_bytes(book), "TARGETED": json.dumps(golden).encode("ascii")}
         if case == "finance-reversal":
             golden = dict(data, engine=fixture["engine_version"], message=fixture["messages"]["overdue"])
@@ -180,6 +197,7 @@ def check_targeted(files, scenario):
     case = fixture[scenario.removeprefix("finance-")]
     report = json.loads(files["json"].read_text(encoding="utf-8"))
     audit = report["audit"]
+    explicit = scenario == "finance-exact"
     links = [[r["payment_row"], r["plan_row"], r["amount"], r["payment_id"]] for r in audit["allocations"]]
     splits = refund_splits(case)
     parts = [[r["row"], p["payment_row"], p["payment_id"], p["amount"], p["before"], p["after"]]
@@ -191,6 +209,11 @@ def check_targeted(files, scenario):
             or audit["engine_version"] != fixture["engine_version"] or audit["paid"] != case["paid"]
             or links != case["links"] or refs != refunds or parts != splits):
         raise RuntimeError("Targeted JSON has incorrect payment IDs, allocations or referenced rows")
+    if audit["refund_precision"] != 2:
+        raise RuntimeError("Unexpected currency precision in refund JSON")
+    if any(part.get("requested") != (part["amount"] if explicit else None)
+           for entry in audit["entries"] for part in entry["refund_splits"]):
+        raise RuntimeError("Incorrect requested amounts in refund JSON")
     with files["csv"].open(encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
     parts = [[int(r["row"]), int(r["refund_payment_row"]), r["refund_ref"], r["refund_amount"],
@@ -199,12 +222,16 @@ def check_targeted(files, scenario):
                       for row, payment, key, amount, before, after in splits]
     if parts != expected_parts or any(row["targeted"] != "true" for row in rows):
         raise RuntimeError("Incorrect CSV refund order, balance or escaped ID")
-    if scenario == "finance-split":
+    if any(row["refund_precision"] != "2" or row["requested_amount"] != (row["refund_amount"] if explicit else "")
+           for row in rows):
+        raise RuntimeError("Incorrect requested amounts or precision in refund CSV")
+    if "splits" in case:
         for row, (reference, _) in refunds.items():
             pos = next(i for i, r in enumerate(rows) if r["record"] == "entry" and r["row"] == str(row))
             original = rows[pos]
             # Each pair of debit lines belongs directly under its refund.
-            if (original["refund_ref"] != reference or original["refund_payment_row"] or original["refund_amount"]
+            escaped = "'" + reference if reference.startswith("=") else reference
+            if (original["refund_ref"] != escaped or original["refund_payment_row"] or original["refund_amount"]
                     or [(r["record"], r["row"]) for r in rows[pos+1:pos+3]] != [("refund_split", str(row))] * 2):
                 raise RuntimeError("Split CSV lost its original references or individual debit records")
         return
@@ -220,13 +247,13 @@ def check_downloads(case, downloads):
     paths = list(downloads.iterdir())
     files = {path.suffix.lower().lstrip("."): path for path in paths}
     expected = {"duplicates": {"csv", "json"}, "finance-audit": {"csv", "json"},
-                "finance-targeted": {"csv", "json"}, "finance-split": {"csv", "json"},
+                **dict.fromkeys(_REFUND_CASES, {"csv", "json"}),
                 "template": {"xlsx"}, "export": {"xlsx"}}.get(case, set())
     if len(paths) != len(expected) or set(files) != expected:
         raise RuntimeError(f"{case}: missing, unexpected or incomplete download")
     if case == "duplicates":
         check_reports(files)
-    elif case in ("finance-targeted", "finance-split"):
+    elif case in _REFUND_CASES:
         check_targeted(files, case)
     elif case == "finance-audit":
         check_audits(files)

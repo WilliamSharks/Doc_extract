@@ -1,8 +1,51 @@
 {
-  "engine_version": "1.2.0",
-  "results_sha256": "7a41b729709ba82b61dae77be9876dc3be9b903751b8ceb43427a0994f707fc3",
+  "engine_version": "1.3.0",
+  "results_sha256": "ce77cf4899650af3ccc25caab1c65e503491a59305f6d9d923835b083c2d8d9f",
+  "exact": {
+    "results_sha256": "6fa1562c1c3b4d26b54c61d03fb8a8749a36573fd863386551fafa3c3ba3b09c",
+    "columns": ["ID","CCY","Paid","Total","Planned","Due","Status","Date","Refund","Receipt","Original"],
+    "rule": {"type":"installments","column":"Total","contract":"ID","payment":"Paid","planned":"Planned","due":"Due",
+      "payment_date":"Date","refund":"Refund","allocation":"fifo","as_of":"2026-07-10","payment_id":"Receipt","refund_ref":"Original"},
+    "rows": [
+      ["TA","CNY","",60,50,"2026-07-04","Unpaid","","","",""],
+      ["TA","CNY","","",10,"2026-07-05","","","","",""],
+      ["TA","CNY",80.25,"","","","Paid","2026-07-01","","=A-01",""],
+      ["TA","CNY",60.5,"","","","Paid","2026-07-01","","B-02",""],
+      ["TA","CNY",30.25,"","","","Paid","2026-07-01","","C-03",""],
+      ["TA","CNY","","","","","退款","2026-07-01",70.75,"","B-02:20.50, =A-01:50.25"],
+      ["TA","CNY",-40.25,"","","","Reversal","2026-07-06","","","C-03=10.25; B-02=30"],
+      ["TB","CNY",15,15,15,"2026-07-03","Paid","2026-07-01","","OTHER",""],
+      ["TA","USD",30,30,30,"2026-07-03","Paid","2026-07-01","","FX",""],
+      ["TA","CNY",90,"","","","Paid","2026-07-11","","FUTURE",""]
+    ],
+    "gross":"171","refund":"111","paid":"60",
+    "links":[[2,0,"30","=A-01"],[3,0,"10","B-02"],[4,0,"10","C-03"],[4,1,"10","C-03"]],
+    "splits":[[5,3,"B-02","20.5","60.5","40"],[5,2,"=A-01","50.25","80.25","30"],
+              [6,4,"C-03","10.25","30.25","20"],[6,3,"B-02","30","40","10"]],
+    "edits":[
+      [6,{"Original":"C-03:10.24, B-02:30"},[[6,"refund_sum"]]],
+      [6,{"Original":"C-03:10.26, B-02:30"},[[6,"refund_sum"]]],
+      [6,{"Original":"C-03:10.25; B-02"},[[6,"refund_mixed"]]],
+      [6,{"Original":"C-03=10.250, B-02=30"},[[6,"refund_precision"]]],
+      [6,{"Original":"C-03=0.24; B-02=40.01"},[[6,"refund_excess"]]],
+      [6,{"Original":"C-03=10.25; C-03:30"},[[6,"refund_duplicate"]]],
+      [6,{"Original":"B-02=10.25; OTHER=30"},[[6,"refund_scope"]]],
+      [6,{"Original":"B-02=10.25; FX=30"},[[6,"refund_scope"]]],
+      [6,{"Original":"B-02=10.25; FUTURE=30"},[[6,"refund_scope"]]],
+      [6,{"Original":"B-02=10.25; missing=30"},[[6,"refund_scope"]]],
+      [6,{"Original":"C-03=0; B-02=40.25"},[[6,"refund_amount"]]],
+      [6,{"Original":"C-03:-1; B-02:41.25"},[[6,"refund_amount"]]],
+      [6,{"Original":"C-03:1e1; B-02:30.25"},[[6,"refund_amount"]]],
+      [6,{"Original":"C-03:10.25; B-02:"},[[6,"refund_amount"]]],
+      [6,{"Original":"=A-01 = 10.25， B-02:30.00"},[]],
+      [6,{"Original":"B-02:40；C-03:0.25"},[]],
+      [6,{"Original":"=A-01,B-02"},[]],
+      [5,{"Original":"B-02:30, =A-01:40.75"},[]],
+      [5,{"Original":"B-02:31, =A-01:39.75"},[[6,"refund_excess"]]]
+    ]
+  },
   "split": {
-    "results_sha256": "b52b80c575eb96f12752bdaf39f4dd38eec56cecc62def4533028a756e6017f8",
+    "results_sha256": "f8242a180451fa690dea3f556709951d0fd94ee907907cadbec2daa67d145903",
     "columns": ["ID","CCY","Paid","Total","Planned","Due","Status","Date","Refund","Receipt","Original"],
     "rule": {"type":"installments","column":"Total","contract":"ID","payment":"Paid","planned":"Planned","due":"Due",
       "payment_date":"Date","refund":"Refund","allocation":"fifo","as_of":"2026-07-10","payment_id":"Receipt","refund_ref":"Original"},
@@ -41,7 +84,7 @@
     ]
   },
   "targeted": {
-    "results_sha256": "695551b84d5d01f05841468dc14d8518708b3e4372d5d2828aabecef90a91557",
+    "results_sha256": "e3d94932282b0f8816e3bc87bbc8010f015fed606573401131b9489c54da1f3d",
     "columns": ["ID","CCY","Paid","Total","Planned","Due","Status","Date","Refund","Receipt","Original"],
     "rule": {"type":"installments","column":"Total","contract":"ID","payment":"Paid","planned":"Planned","due":"Due",
       "payment_date":"Date","refund":"Refund","allocation":"fifo","as_of":"2026-07-10","payment_id":"Receipt","refund_ref":"Original"},
@@ -77,7 +120,7 @@
     ]
   },
   "reversal": {
-    "results_sha256": "212b11407e152830bb691b0f052870b90752ac4c22469a14e2163d3ac0d89de5",
+    "results_sha256": "d6ac0038424cb57f69a5ebf8fddb4be510f74ecb7ae4dbd4fdad6a592a5c4bbf",
     "columns": ["ID","CCY","Paid","Total","Planned","Due","Status","Date","Refund"],
     "rule": {"type":"installments","column":"Total","contract":"ID","payment":"Paid","planned":"Planned","due":"Due",
       "payment_date":"Date","refund":"Refund","allocation":"fifo","as_of":"2026-07-10"},
@@ -106,7 +149,7 @@
     ]
   },
   "mixed": {
-    "results_sha256": "93447da9f0c401c8386b563b2b99aeef93dd92b5b66f02f01b196152daaab00f",
+    "results_sha256": "f132c55ac747b185561d59f73f5a4df8d5e8b56c9b7c8369f9f62af01548a42a",
     "expected_amounts": {
       "boundaries": [
         "JPY 0", "KWD 0", "JPY -1", "KWD -0.001", "JPY 2", "KWD 1.5",
@@ -209,6 +252,10 @@
     "refund_ref": ["仅退款或红冲行须填写有效的原付款引用。单个流水号最多 128 个字符，单格引用文本最多 2048 个字符。","Only refunds and reversals require a valid reference. Use up to 128 characters per payment ID and 2048 per cell."],
     "refund_list": ["请用逗号或分号分隔 1 至 16 个原付款流水号，每个最多 128 个字符，不能有空项。","Separate 1 to 16 original payment IDs with commas or semicolons. Each ID must be nonempty and at most 128 characters."],
     "refund_duplicate": ["同一笔退款不能重复引用同一原付款，请删除重复流水号。","The same refund references a payment more than once. Remove duplicate IDs."],
+    "refund_amount": ["指定冲减金额须为正数，最多 128 个字符。请用数字和小数点填写。","Use a positive amount of up to 128 characters with digits and an optional decimal point."],
+    "refund_mixed": ["同一笔退款须全部指定冲减金额，或仅填写流水号，不能混用。","Specify an amount for every payment ID or use IDs only. Do not mix both modes in one refund."],
+    "refund_precision": ["指定冲减金额的小数位超过当前币种精度，请核对金额和币种设置。","A specified refund amount has too many decimal places for this currency. Check the amount and currency settings."],
+    "refund_sum": ["指定冲减金额之和必须等于本笔退款总额，本笔未扣减。","The specified amounts must add up exactly to this refund. Nothing was deducted."],
     "refund_total": ["退款超过所列付款的剩余可退总额，本笔未扣减。","The refund exceeds the combined available balance of the listed payments. Nothing was deducted."],
     "refund_scope": ["未找到唯一的已入账原付款。请核对流水号、入账顺序，禁止跨文件、合同或币种冲减。","No unique posted payment matches. Check the ID and posting order. Refunds must use the same file, contract and currency."],
     "refund_excess": ["定向冲减超过所引付款的剩余金额，不能抵扣其他付款。","The refund exceeds the referenced payment balance. Other payments cannot cover it."],

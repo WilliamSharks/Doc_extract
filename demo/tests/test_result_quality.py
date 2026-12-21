@@ -751,6 +751,80 @@ class ResultQualityTests(unittest.TestCase):
         self.put(dict(mode='rows', rows=rows))
         return case['rule'], case
 
+    def test_exact_refund_pages_exports_and_historical_precision(self):
+        rule, case = self.targeted_ledger('exact')
+        report = self._report(rule).json()['audit']
+        self.assertEqual(report['refund_precision'], 2)
+        observed = []
+        for i in (5, 6):
+            page = self.check(rules=[rule], audit=dict(row=i, rule=0), offset=i, limit=1)['audit']
+            self.assertEqual(page['entries'], [report['entries'][i]])
+            for part in page['entries'][0]['refund_splits']:
+                self.assertEqual(part['requested'], part['amount'])
+                observed.append([i, part['payment_row'], part['payment_id'], part['requested'], part['before'], part['after']])
+        self.assertEqual(observed, case['splits'])
+        records = csv.DictReader(StringIO(self._report(rule, 'csv').content.decode('utf-8-sig')))
+        splits = [r for r in records if r['record'] == 'refund_split']
+        self.assertEqual([r['requested_amount'] for r in splits], [s[3] for s in case['splits']])
+        self.assertTrue(all(r['requested_amount'] == r['refund_amount'] and r['refund_precision'] == '2'
+                            for r in splits))
+        self.assertEqual(splits[1]['refund_ref'], "'=A-01")
+        high_precision = dict(rule, precision={'rmb': 3})
+        edit = [dict(row=6, field='Original', value='C-03:10.251; B-02=29.999')]
+        self._report(rule, changes=edit, status=409)
+        self.revise(changes=edit, finance_rules=[high_precision])
+        self.revise(version=1, changes=[dict(row=6, field='Original', value='C-03,B-02')], finance_rules=[rule])
+        saved = self._report(None, head=2, audit=dict(source='snapshot', version=1)).json()['audit']
+        self.assertEqual(saved['refund_precision'], 3)
+        self.assertEqual([p['requested'] for p in saved['entries'][6]['refund_splits']], ['10.251', '29.999'])
+        self._report(rule, head=2, audit=dict(version=1), status=409)
+        current = self._report(rule, head=2).json()['audit']
+        self.assertTrue(all('requested' not in p for p in current['entries'][6]['refund_splits']))
+        self.assertEqual(self.engine.pool.checkedout(), 0)
+
+    def test_exact_refund_legacy_literal_precedence_and_safe_exports(self):
+        rule, _ = self.targeted_ledger('exact')
+        def edit(identifier, refs):
+            return [dict(row=4, field='Receipt', value=identifier),
+                    dict(row=6, field='Original', value=refs), dict(row=6, field='Paid', value='-10')]
+
+        # A literal ID keeps its meaning even when it resembles a valid expression.
+        for key in ('B-02:1', 'B-02=5,=A-01=5', 'A=B:C', 'C:03'):
+            entry = self._report(rule, changes=edit(key, key)).json()['audit']['entries'][6]
+            self.assertEqual(entry['refund_payment_row'], 4)
+            self.assertNotIn('requested', entry['refund_splits'][0])
+        refs = 'B-02:1, B-02'
+        parts = self._report(rule, changes=edit('B-02:1', refs)).json()['audit']['entries'][6]['refund_splits']
+        self.assertEqual([p['payment_row'] for p in parts], [4])
+        edits = edit('A=B:C', 'A=B:C=10')
+        entry = self._report(rule, changes=edits).json()['audit']['entries'][6]
+        self.assertEqual((entry['refund_payment_row'], entry['refund_splits'][0]['requested']), (4, '10'))
+        records = csv.DictReader(StringIO(self._report(rule, 'csv', changes=edits).content.decode('utf-8-sig')))
+        row = next(r for r in records if r['record'] == 'entry' and r['row'] == '6')
+        self.assertEqual((row['refund_payment_row'], row['requested_amount'], row['refund_amount']), ('4', '10', '10'))
+        for secret in ('sk-private-sample-key', 'C:\\private\\item'):
+            edits = edit(secret, 'B-02=1; ' + secret + ':9')
+            for fmt in ('csv', 'json'):
+                self.assertNotIn(secret, self._report(rule, fmt, changes=edits).text)
+        self.assertFalse(list(storage_cleanup.temp_dir().iterdir()))
+
+    def test_exact_rejections_block_whole_refund_and_never_spend_the_first_balance(self):
+        rule, _ = self.targeted_ledger('exact')
+        # The next refund can still draw the entire 60.50 from B.
+        for value, reason in [('B-02:50; C-03:20.74', 'refund_sum'), ('B-02:50; FX:20.75', 'refund_scope'),
+                              ('B-02:50; OTHER:20.75', 'refund_scope'), ('B-02:50; C-03', 'refund_mixed'),
+                              ('B-02:40; C-03=30.75', 'refund_excess'), ('B-02:50; B-02=20.75', 'refund_duplicate'),
+                              ('B-02:50; C-03=20.750', 'refund_precision'), ('B-02:50; C-03=+20.75', 'refund_amount'),
+                              ('B-02=' + '1'*129, 'refund_amount')]:
+            with self.subTest(value=value):
+                changes = [dict(row=5, field='Original', value=value), dict(row=6, field='Paid', value='-60.5'),
+                           dict(row=6, field='Original', value='B-02:60.50')]
+                items = self.check(code='business', rules=[rule], changes=changes)['rows']
+                self.assertEqual([item['row'] for item in items], [5])
+                detail = self.check(audit=dict(row=5, rule=0), rules=[rule], changes=changes)['audit']
+                self.assertEqual((detail['reason'], detail['paid'], detail['entries']), (reason, None, []))
+                self._report(rule, changes=changes, status=409)
+
     def test_split_pages_exports_original_order_and_snapshot_replay(self):
         rule, case = self.targeted_ledger('split')
         def trace(entries):

@@ -497,6 +497,9 @@ class OfflineGateTests(unittest.TestCase):
                            'test_every_registered_api_requires_authentication', 'test_csv_prefixes_preserve_json',
                            'test_audit_snapshot_replay_and_current_exports', 'test_audit_snapshot_rejects_untrusted',
                            'test_financial_snapshot_engine_diff_and_legacy_replay',
+                           'test_exact_refund_pages_exports_and_historical_precision',
+                           'test_kill_before_first_checkpoint_is_reconciled_once_at_startup',
+                           'test_kill_mid_segment_reconciles_disk_then_retry_protects_new_references',
                            'test_finance_engine_golden_fingerprint',
                            'test_audit_export_combines_both_views', 'test_multisheet_source_labels_preserve_user_headers'):
             self.assertTrue(any(must_cover in case for case in cases), must_cover)

@@ -20,6 +20,8 @@ import uvicorn
 
 
 DEMO = Path(__file__).resolve().parents[1]
+# Expected invalid drafts in addition to the two ledger views and two downloads.
+REFUND_DRAFTS = {'finance-targeted': 1, 'finance-split': 4, 'finance-exact': 14}
 
 
 def browser_path():
@@ -51,7 +53,7 @@ def run_browser(binary, root, origin, downloads, case):
                    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
                    f'--proxy-server=http://127.0.0.1:{sink.getsockname()[1]}', '--proxy-bypass-list=<-loopback>;' + origin]
         if case in ('usability', 'keyboard', 'ime', 'dpi', 'finance', 'finance-pages', 'finance-audit',
-                    'finance-reversal', 'finance-targeted', 'finance-split'):
+                    'finance-reversal', *REFUND_DRAFTS):
             from tests.browser_keys import run_with_keys
             html = run_with_keys(command + ['--window-size=1024,768'], root, env, origin)
         else:
@@ -77,7 +79,7 @@ SCRIPTS = {'export': '', 'draft': 'browser_revisions.js', 'conflict': 'browser_r
            'duplicates': 'browser_duplicates.js', 'finance': 'browser_finance.js',
            'finance-pages': 'browser_finance_pages.js', 'template': 'browser_template.js',
            'finance-audit': 'browser_finance_audit.js', 'finance-reversal': 'browser_finance_reversal.js',
-           'finance-targeted': 'browser_finance_targeted.js', 'finance-split': 'browser_finance_targeted.js',
+           **dict.fromkeys(REFUND_DRAFTS, 'browser_finance_targeted.js'),
            'usability': 'browser_usability.js', 'keyboard': 'browser_keyboard.js', 'ime': 'browser_ime.js',
            'dpi': 'browser_dpi.js'}
 
@@ -143,10 +145,8 @@ def check_requests(case, responses, tasks, reads, protected):
                       '/results/duplicates/decide': 0, '/results/duplicates/export': 0})
     if case == 'finance-audit':
         exact.update({'/task/*/result/quality': 10, '/task/*/versions': 1})
-    if case in ('finance-targeted', 'finance-split'):
-        # Both views and both exports. Drafts test cross-currency references,
-        # plus a duplicate ID, combined overdraft and malformed list for split refunds.
-        exact.update({'/task/*/result/quality': 5 if case == 'finance-targeted' else 8, '/task/*/versions': 0})
+    if case in REFUND_DRAFTS:
+        exact.update({'/task/*/result/quality': 4 + REFUND_DRAFTS[case], '/task/*/versions': 0})
     if case == 'finance-reversal':
         # Two views per ledger, v0–v4 plus the restored snapshot and its predecessor.
         exact.update({'/task/*/result/quality': 14, '/task/*/versions': 5, '/task/*/diff': 1,
@@ -159,7 +159,7 @@ def check_requests(case, responses, tasks, reads, protected):
         if responses[path, 200] != expected:
             raise RuntimeError(f'{case}: expected {expected} successful requests for {path}, got {responses[path, 200]}')
     files = {'export': 1, 'template': 1, 'duplicates': 2, 'finance-audit': 2,
-             'finance-targeted': 2, 'finance-split': 2}.get(case, 0)
+             **dict.fromkeys(REFUND_DRAFTS, 2)}.get(case, 0)
     if len(protected) != files or not all(protected):
         raise RuntimeError(f'{case}: expected {files} protected attachments without private URL parameters')
     if case == 'dpi':
@@ -171,7 +171,7 @@ def check_requests(case, responses, tasks, reads, protected):
         return
     pages = {'conflict': 2, 'quality': 2, 'template': 0, 'duplicates': 0, 'finance': 0,
              'usability': 1, 'keyboard': 0, 'ime': 0, 'finance-audit': 0, 'finance-reversal': 0,
-             'finance-targeted': 0, 'finance-split': 0}.get(case, 3)
+             **dict.fromkeys(REFUND_DRAFTS, 0)}.get(case, 3)
     count = 1 if single else 2
     if (len(tasks) != count or responses['/task/*/result', 200] < loads * count
             or responses['/task/*/result/page', 200] < pages):

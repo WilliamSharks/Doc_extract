@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
+import sys
 import tempfile
 import time
 from types import SimpleNamespace
@@ -19,6 +21,34 @@ from sqlalchemy.orm import sessionmaker
 from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app, offline_network
 from backend import database, file_storage as storage, storage_cleanup as cleanup
 from backend.database import BatchResult, ParseBatch, ParseTask, ParseTaskOwner, StorageCleanupAudit
+
+
+_KILL_AFTER_UNLINK = """
+from pathlib import Path
+import os, sys, time
+from backend import local_config
+root = Path(os.environ["HISTORY_FILE_DIR"]).parent
+local_config.CONFIG_PATH = root / "models.json"
+local_config.TOKEN_PATH = root / ".a23_token"
+from backend import database, storage_cleanup as cleanup
+from backend.embedded import docx_backend
+docx_backend.docx_BATCH_SUMMARY_DIR = root / "batch_summaries"
+cleanup._CHECKPOINT_FILES = 2
+remove = cleanup._remove
+def pause(item, base):
+    outcome = remove(item, base)
+    if item.name == sys.argv[1]:
+        assert outcome == "deleted"
+        (root / "ready").touch()
+        # Pause after the physical unlink and before even the in-memory
+        # counters change. The parent kills this process, without unwinding.
+        time.sleep(60)
+    return outcome
+cleanup._remove = pause
+with database.SessionLocal() as db:
+    plan = cleanup.preview(db)
+    cleanup.cleanup(db, plan["token"])
+"""
 
 
 class StorageCleanupTests(unittest.TestCase):
@@ -467,6 +497,7 @@ class StorageCleanupTests(unittest.TestCase):
             self.assertEqual([item["name"] for item in retry["candidates"]], [p.name for p in files[4:]])
             self.assertEqual(len(retry["recent_cleanups"]), 1)
             partial = retry["recent_cleanups"][0]
+            self.assertEqual(partial["status"], "interrupted")
             self.assertEqual((partial["deleted"], partial["skipped"], partial["failed"], partial["bytes"]),
                              (3, 5, 0, 12))
             fresh.add(BatchResult(batch_id="also-held", task_ids_json='["00000004"]', result_json="{}"))
@@ -478,6 +509,128 @@ class StorageCleanupTests(unittest.TestCase):
             recent = cleanup.preview(fresh)["recent_cleanups"]
             self.assertEqual([entry["deleted"] for entry in recent], [3, 3])
             self.assertEqual(recent[1], partial)
+
+    def _kill_cleanup(self, target, completed):
+        env = {**os.environ, "A23_DATABASE_URL": "sqlite:///" + self.database_path.as_posix(),
+               "PYTHONIOENCODING": "utf-8"}
+        ready = self.root / "ready"
+        with subprocess.Popen([sys.executable, "-B", "-W", "default", "-c", _KILL_AFTER_UNLINK, target.name],
+                              cwd=Path(__file__).resolve().parents[1], env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, encoding="utf-8") as child:
+            try:
+                limit = time.monotonic() + 30
+                while not ready.exists():
+                    if child.poll() is not None:
+                        self.fail(child.communicate()[1])
+                    self.assertLess(time.monotonic(), limit, "Timed out waiting for the child unlink")
+                    time.sleep(0.02)
+                self.assertFalse(target.exists())
+                # Peers see only committed counts. Their recovery probes cannot
+                # mistake an active OS lease for a crash, even between commits.
+                with self.factory() as peer:
+                    snapshot = cleanup.preview(peer)
+                    audit, = snapshot["recent_cleanups"]
+                    self.assertEqual((audit["status"], audit["deleted"]), ("running", completed))
+                    row = peer.scalars(select(StorageCleanupAudit)).one()
+                    self.assertTrue(row.pending)
+                    for private in (str(self.history), target.name, snapshot["token"]):
+                        self.assertNotIn(private.encode(), row.pending)
+                    with self.assertRaises(HTTPException) as busy:
+                        cleanup.cleanup(peer, snapshot["token"])
+                    self.assertEqual(busy.exception.status_code, 409)
+            finally:
+                if child.poll() is None:
+                    child.kill()  # TerminateProcess on Windows, SIGKILL on POSIX
+                _, error = child.communicate(timeout=15)
+            self.assertNotEqual(child.returncode, 0)
+            self.assertEqual(error, "")
+
+    def test_kill_before_first_checkpoint_is_reconciled_once_at_startup(self):
+        first = self.file("a23_learning_abcdefgh.csv", directory=cleanup.temp_dir())
+        rest = self.file("01234567_keep.txt")
+        self._kill_cleanup(first, completed=0)
+        # Exercise the real service lifespan before any storage endpoint is read.
+        with api_client(self.app), self.factory() as check:
+            audit, = check.scalars(select(StorageCleanupAudit))
+            self.assertEqual((audit.status, audit.pending, audit.deleted, audit.bytes, audit.skipped),
+                             ("interrupted", None, 1, 4, 1))
+        cleanup.recover_interrupted()
+        plan = cleanup.preview(self.db)
+        self.assertEqual(plan["recent_cleanups"][0]["deleted"], 1)
+        self.assertEqual([item["name"] for item in plan["candidates"]], [rest.name])
+        self.assertTrue(rest.exists())
+
+    def test_kill_mid_segment_reconciles_disk_then_retry_protects_new_references(self):
+        held = self.task("abcdef01", "processing")
+        self.db.commit()
+        files = [self.file(f"{i:08x}_报告.txt") for i in range(6)]
+        files[2].write_bytes(b"third file")
+        stamp = time.time() - 40 * 86400
+        os.utime(files[2], (stamp, stamp))
+        self._kill_cleanup(files[2], completed=2)
+        self.assertEqual([f for f in files if f.exists()], files[3:])
+        self.db.add(BatchResult(batch_id="saved", task_ids_json='["00000003"]', result_json="{}"))
+        self.db.commit()
+        retry = cleanup.preview(self.db)
+        interrupted, = retry["recent_cleanups"]
+        self.assertEqual((interrupted["status"], interrupted["deleted"], interrupted["bytes"],
+                          interrupted["failed"], interrupted["skipped"]), ("interrupted", 3, 18, 0, 3))
+        self.assertEqual([item["name"] for item in retry["candidates"]], [f.name for f in files[4:]])
+        self.task("00000004", "queued", files[4])
+        self.db.commit()
+        self.assertEqual(cleanup.cleanup(self.db, retry["token"]),
+                         dict(deleted=1, skipped=1, failed=0, bytes=4))
+        final = cleanup.preview(self.db)
+        self.assertEqual(final["count"], 0)
+        self.assertEqual(final["recent_cleanups"][1], interrupted)
+        self.assertEqual({p for p in self.history.iterdir()}, {held, files[3], files[4]})
+        self.assertEqual(self.db.connection().exec_driver_sql("PRAGMA quick_check").scalar_one(), "ok")
+
+    def test_recovery_cannot_infer_deletions_from_a_changed_root_or_damaged_manifest(self):
+        item = self.file("11112222_held.txt")
+        journal = cleanup._manifest(self.history, [cleanup._inspect(item)])
+        for raw in (journal, b"broken"):
+            self.db.add(StorageCleanupAudit(action="cleanup", status="running", pending=raw,
+                                            deleted=2, skipped=1, failed=0, bytes=8))
+        self.db.commit()
+        with patch.dict(os.environ, {"HISTORY_FILE_DIR": str(self.root / "other")}):
+            cleanup.recover_interrupted()
+        records = self.db.scalars(select(StorageCleanupAudit)).all()
+        self.assertEqual([(r.status, r.pending, r.deleted, r.skipped, r.bytes) for r in records],
+                         [("interrupted", None, 2, 1, 8)] * 2)
+        self.assertTrue(item.exists())
+
+    def test_pre_crash_peer_preview_cannot_delete_files_before_reconciliation(self):
+        a, b = (self.file(f"{n:08x}_file.txt") for n in (1, 2))
+        old = cleanup.preview(self.db)
+        pending = cleanup._manifest(self.history, [cleanup._inspect(a), cleanup._inspect(b)])
+        self.db.add(StorageCleanupAudit(action="cleanup", status="running", pending=pending,
+                                        deleted=0, skipped=2, failed=0, bytes=0))
+        self.db.commit()
+        a.unlink()
+        with self.assertRaises(HTTPException) as expired:
+            cleanup.cleanup(self.db, old["token"])
+        self.assertEqual(expired.exception.status_code, 409)
+        self.assertTrue(b.exists())
+        fresh = cleanup.preview(self.db)
+        audit, = fresh["recent_cleanups"]
+        self.assertEqual((audit["status"], audit["deleted"], audit["skipped"]), ("interrupted", 1, 1))
+        self.assertEqual(cleanup.cleanup(self.db, fresh["token"])["deleted"], 1)
+
+    def test_old_cleanup_audit_upgrades_without_replaying_completed_deletions(self):
+        engine = create_engine(f"sqlite:///{self.root / 'legacy.db'}")
+        self.addCleanup(engine.dispose)
+        with engine.begin() as conn:
+            conn.exec_driver_sql("CREATE TABLE storage_cleanup_audit (id INTEGER PRIMARY KEY, created_at DATETIME, "
+                                 "action TEXT, deleted INTEGER, skipped INTEGER, failed INTEGER, bytes BIGINT)")
+            conn.exec_driver_sql("INSERT INTO storage_cleanup_audit VALUES "
+                                 "(1,'2026-01-01 00:00:00','cleanup',3,2,1,24)")
+        for _ in range(2):
+            database.initialize_schema(engine)
+            with sessionmaker(bind=engine)() as db:
+                audit, = cleanup.preview(db)["recent_cleanups"]
+                self.assertEqual(audit, dict(action="cleanup", created_at="2026-01-01T00:00:00+00:00",
+                                             deleted=3, skipped=2, failed=1, bytes=24))
 
     def test_new_batch_between_checkpoints_protects_remaining_file(self):
         files = [self.file(f"{i:08x}_doc.txt") for i in range(4)]
