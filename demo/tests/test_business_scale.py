@@ -6,12 +6,14 @@ Use --trace-10k instead for the separate 10,000-row XLSX tracing benchmark.
 Use --trace-50k to measure extraction, random jumps, all segments and concurrent readers.
 Use --trace-lru to alternate among 40 worksheets of 50,000 rows across ten files.
 Use --trace-complex for twelve rounds with formula caches, formats and merged cells.
+Use --trace-history for 3,000 retained batches and 6,000 revised tasks in a private WAL database.
 """
 import argparse
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import csv
+from datetime import datetime, timedelta
 from decimal import Decimal
 from functools import partial
 import gc
@@ -20,6 +22,8 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
+from statistics import median
 import sys
 import tempfile
 from threading import Barrier, Event, Lock
@@ -32,9 +36,11 @@ from docx import Document
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from openpyxl import Workbook, load_workbook
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import sessionmaker
 
 from tests import test_offline_acceptance as acceptance
-from tests.isolated_runtime import load_test_app, offline_network
+from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app, offline_network
 from tests.test_batch_soak import excessive_growth, open_files, process_probe
 from tests.test_business_benchmark import LEDGER, PAYMENTS
 from backend import quality_index
@@ -45,6 +51,7 @@ _TRACE_10K = False
 _TRACE_50K = False
 _TRACE_LRU = False
 _TRACE_COMPLEX = False
+_TRACE_HISTORY = False
 _MIB = 1024 * 1024
 _MASK = "#,##0.00;(#,##0.00)"
 _CURRENCIES = ("CNY", "USD", "EUR")
@@ -1099,6 +1106,154 @@ class BusinessScaleUnitTests(unittest.TestCase):
             self.assertTrue(all(not r["source_selector"] and not r["source_row_selector"] for r in group[3:]))
 
 
+class HistoryScaleTests(unittest.TestCase):
+    """Only synthetic records and files in the isolated test runtime may be modified."""
+
+    def setUp(self):
+        from backend import batch_history, database, storage_cleanup
+        self.enterContext(offline_network())
+        app = load_test_app().app
+        from backend.embedded import docx_backend
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=TEST_ROOT)))
+        self.path = self.root / "history.db"
+        self.files = self.root / "files"
+        self.files.mkdir()
+        self.batches = 3000 if _TRACE_HISTORY else 24
+        self.enterContext(patch.dict(os.environ, HISTORY_FILE_DIR=str(self.files),
+                                     A23_BATCH_HISTORY_LIMIT=str(self.batches)))
+        self.enterContext(patch.object(docx_backend, "docx_BATCH_SUMMARY_DIR", self.root / "legacy"))
+        self.engine = create_engine(f"sqlite:///{self.path}", connect_args={"check_same_thread": False})
+        self.addCleanup(self.engine.dispose)
+        with self.engine.connect() as conn:
+            self.assertEqual(conn.exec_driver_sql("PRAGMA journal_mode=WAL").scalar(), "wal")
+        database.initialize_schema(self.engine)
+        factory = sessionmaker(bind=self.engine)
+        for module in (batch_history, database, storage_cleanup):
+            self.enterContext(patch.object(module, "SessionLocal", factory))
+        self.enterContext(patch.object(database, "_local_worker", return_value=7))
+        self.enterContext(patch.object(storage_cleanup, "_previews", {}))
+        self.client = self.enterContext(api_client(app))
+
+    def seed(self):
+        from backend.database import ParseBatch, ParseTask, ParseTaskMetrics, ResultRevision, TaskModelUsage
+        start = datetime(2025, 1, 1)
+        entry = dict(at="2025-03-01T00:00:00+00:00", action="save", changed=1, confirmed=1)
+        metadata = json.dumps(dict(confirmed=[0], pending=[], rules_key="", history=[entry]))
+        result = json.dumps(dict(mode="rows", rows=[{"Amount": 20}], note="x" * 4096))
+        original = '{"mode":"rows","rows":[{"Amount":10}]}'
+        with self.engine.begin() as conn:
+            # Bounded input buffers keep the fixture out of measured RSS.
+            for first in range(0, self.batches, 100):
+                batches, tasks, usage = [], [], []
+                for i in range(first, min(first + 100, self.batches)):
+                    batch = f"{i:012x}"
+                    stamp = start + timedelta(seconds=i // 2)  # ties across page boundaries
+                    jobs = []
+                    for n in (2 * i, 2 * i + 1):
+                        key = f"{n:08x}"
+                        name = "ledger.xlsx"
+                        jobs.append(dict(task_id=key, source_id=key, filename=name))
+                        path = self.files / f"{key}_{name}"
+                        tasks.append(dict(task_id=key, file_name=name, file_path=str(path), created_at=stamp,
+                                          status="parsed", result_json=result))
+                        usage.append(dict(task_id=key, batch_id=batch))
+                    batches.append(dict(batch_id=batch, jobs_json=json.dumps(jobs), mode="pro", template_name="",
+                                        created_at=stamp))
+                conn.execute(ParseBatch.__table__.insert(), batches)
+                conn.execute(ParseTask.__table__.insert(), tasks)
+                conn.execute(TaskModelUsage.__table__.insert(), usage)
+                conn.execute(ParseTaskMetrics.__table__.insert(), [dict(task_id=t["task_id"]) for t in tasks])
+                conn.execute(ResultRevision.__table__.insert(), [
+                    dict(task_id=t["task_id"], version=1, original_json=original, metadata_json=metadata)
+                    for t in tasks])
+            conn.exec_driver_sql("CREATE TABLE reclaim (payload BLOB)")
+            conn.exec_driver_sql("INSERT INTO reclaim VALUES (zeroblob(1048576))")
+            conn.exec_driver_sql("DROP TABLE reclaim")
+        self.retained = {f"{n:08x}_ledger.xlsx" for n in range(12)}
+        self.stale = {f"f{n:07x}_expired.xlsx" for n in range(24)}
+        stamp = time.time() - 40 * 86400
+        for name in sorted(self.retained | self.stale):
+            path = self.files / name
+            path.write_bytes(b"item")
+            os.utime(path, (stamp, stamp))
+        with self.engine.connect() as conn:
+            self.assertEqual(conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)").first(), (0, 0, 0))
+
+    def test_retained_history_queries_cleanup_and_compaction(self):
+        locks = []
+
+        @event.listens_for(self.engine, "handle_error")
+        def track(context):
+            code = getattr(context.original_exception, "sqlite_errorcode", 0)
+            if code & 255 in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                locks.append(code)
+
+        self.seed()
+        get = self.client.get
+        get("/tasks?limit=1").raise_for_status()
+        get("/batches?limit=1").raise_for_status()
+        gc.collect()
+        monitor = ProcessWindow()
+        timings = {}
+
+        def measured(label, request, repeats=1):
+            runs = []
+            for _ in range(repeats):
+                start = time.perf_counter()
+                data = request().raise_for_status().json()
+                runs.append(time.perf_counter() - start)
+                monitor.sample()
+            timings[label] = round(median(runs) * 1000, 3)
+            return data
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            sampler = pool.submit(monitor.poll)
+            try:
+                for endpoint, count in [("batches", self.batches), ("tasks", self.batches * 2)]:
+                    size = 17
+                    url = f"/{endpoint}?limit={size}&offset={count-size}"
+                    page = measured(endpoint, lambda: get(url), 7 if _TRACE_HISTORY else 1)
+                    self.assertEqual(page["total"], count)
+                    keys = [r["batch_id" if endpoint == "batches" else "task_id"] for r in page[endpoint]]
+                    self.assertEqual(keys, [f"{n:012x}" if endpoint == "batches" else f"{n:08x}"
+                                            for n in reversed(range(size))])
+                versions = measured("versions", lambda: get("/task/00000000/versions"), 7 if _TRACE_HISTORY else 1)
+                self.assertEqual([v["version"] for v in versions["versions"]], [1, 0])
+                preview = measured("preview", lambda: get("/storage/preview"), 3 if _TRACE_HISTORY else 1)
+                self.assertEqual({c["name"] for c in preview["candidates"]}, self.stale)
+                cleaned = measured("cleanup", lambda: self.client.post("/storage/cleanup", json={"token": preview["token"]}))
+                self.assertEqual(cleaned, dict(deleted=24, bytes=96, skipped=0, failed=0))
+                after = measured("vacuum", lambda: self.client.post("/storage/vacuum"))
+            finally:
+                monitor.stop.set()
+                sampler.result(timeout=5)
+        self.assertEqual(locks, [])
+        self.assertEqual(self.engine.pool.checkedout(), 0)
+        vacuum = after["vacuum"]
+        self.assertGreater(vacuum["reclaimed_bytes"], 512 * 1024)
+        self.assertEqual(vacuum["after_bytes"], self.path.stat().st_size)
+        self.assertEqual(after["database_health"]["freelist_count"], 0)
+        self.assertEqual(after["count"], 0)
+        self.assertEqual({f.name for f in self.files.iterdir()}, self.retained)
+        wal = Path(str(self.path) + "-wal")
+        self.assertFalse(wal.exists() and wal.stat().st_size)
+        with self.engine.connect() as conn:
+            self.assertEqual(conn.exec_driver_sql("PRAGMA quick_check").scalar(), "ok")
+            for table, n in (("parse_batches", 1), ("parse_tasks", 2), ("result_revisions", 2)):
+                self.assertEqual(conn.exec_driver_sql(f"SELECT count(*) FROM {table}").scalar(), self.batches * n)
+        self.assertLess(sum(timings.values()), 15000, timings)
+        rss, handles = zip(monitor.baseline, monitor.peak)
+        if sys.platform == "win32":
+            self.assertNotIn(None, rss)
+            self.assertNotIn(None, handles)
+        if None not in rss:
+            self.assertLess(rss[1] - rss[0], 64 * _MIB)
+        if _TRACE_HISTORY:
+            print("Batches", self.batches, "Tasks and revisions each", self.batches * 2, "ms", timings)
+            print("RSS MiB", [round(v/_MIB, 3) if v is not None else None for v in rss],
+                  "Windows handles", handles, "lock conflicts", len(locks), "vacuum bytes", vacuum)
+
+
 class BusinessScaleTests(unittest.TestCase):
     api = acceptance.OfflineAcceptanceTests.api
     settle = acceptance.OfflineAcceptanceTests.settle
@@ -1291,6 +1446,7 @@ if __name__ == "__main__":
     modes.add_argument("--trace-50k", action="store_true")
     modes.add_argument("--trace-lru", action="store_true")
     modes.add_argument("--trace-complex", action="store_true")
+    modes.add_argument("--trace-history", action="store_true")
     options, rest = parser.parse_known_args(sys.argv[1:])
     if options.large:
         _ROWS = 1200
@@ -1298,6 +1454,7 @@ if __name__ == "__main__":
     _TRACE_50K = options.trace_50k
     _TRACE_LRU = options.trace_lru
     _TRACE_COMPLEX = options.trace_complex
+    _TRACE_HISTORY = options.trace_history
     target = "BusinessScaleUnitTests.test_multisheet_source_index_after_filtering" if _TRACE_10K else None
     if _TRACE_50K:
         target = "BusinessScaleUnitTests.test_segmented_source_preview"
@@ -1305,4 +1462,6 @@ if __name__ == "__main__":
         target = "BusinessScaleUnitTests.test_source_offsets_under_concurrent_lru_eviction"
     if _TRACE_COMPLEX:
         target = "BusinessScaleUnitTests.test_complex_source_offsets_under_concurrent_lru_eviction"
+    if _TRACE_HISTORY:
+        target = "HistoryScaleTests.test_retained_history_queries_cleanup_and_compaction"
     unittest.main(argv=[sys.argv[0], *rest], defaultTest=target)

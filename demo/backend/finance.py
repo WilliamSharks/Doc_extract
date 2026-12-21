@@ -12,7 +12,7 @@ import unicodedata
 # Increment when a change can alter the outcome for the same ledger and rules.
 # Mirror businessRules.engineVersion and append the reviewed golden results
 # to test_quality_rules._ENGINE_PINS when making a calculation change.
-ENGINE_VERSION = '1.0.1'
+ENGINE_VERSION = '1.1.0'
 
 
 AMOUNT = re.compile(
@@ -167,6 +167,16 @@ def amount_currency(raw, *, row_unit=''):
 OPERANDS = {'tax': ('base', 'rate'), 'discount': ('base', 'discount'),
             'refund': ('base', 'refund'), 'installments': ('contract', 'payment')}
 MESSAGES = {
+    'payment_id': ('请填写有效的付款流水号，最多 128 个字符。',
+                   'Enter a valid payment ID of up to 128 characters.'),
+    'duplicate_id': ('同一合同和币种内有重复的付款流水号，请逐笔核对。',
+                     'Duplicate payment ID within this contract and currency. Check the receipts.'),
+    'refund_ref': ('仅退款或红冲行须引用原付款流水号，最多 128 个字符。',
+                   'Only refunds and reversals require an original payment ID of up to 128 characters.'),
+    'refund_scope': ('未找到唯一的已入账原付款。请核对流水号、入账顺序，禁止跨文件、合同或币种冲减。',
+                     'No unique posted payment matches. Check the ID and posting order. Refunds must use the same file, contract and currency.'),
+    'refund_excess': ('定向冲减超过所引付款的剩余金额，不能抵扣其他付款。',
+                      'The refund exceeds the referenced payment balance. Other payments cannot cover it.'),
     'rounding1': ('税额相差不超过 0.1 个货币单位，请核对一位小数的舍入方式。',
                    'Tax differs by up to 0.1 currency units. Check one-decimal rounding.'),
     'rounding4': ('税额相差不超过 0.0001 个货币单位，请核对四位小数的舍入方式。',
@@ -223,7 +233,8 @@ REASONS = {
     'discount': ('values', 'currency', 'excess', 'discount'),
     'refund': ('values', 'currency', 'excess', 'refund'),
     'installments': ('payment', 'currency', 'total', 'installments', 'overdue', 'schedule', 'coverage', 'overpaid',
-                     'grace', 'allocation', 'payment_date', 'double_refund', 'over_refund', 'refund_record'),
+                     'grace', 'allocation', 'payment_date', 'double_refund', 'over_refund', 'refund_record',
+                     'payment_id', 'duplicate_id', 'refund_ref', 'refund_scope', 'refund_excess'),
 }
 ROUNDING = {'HALF_UP': ROUND_HALF_UP, 'HALF_EVEN': ROUND_HALF_EVEN}
 _PLACES = {'JPY': 0, 'KRW': 0, 'KWD': 3, 'BHD': 3}
@@ -311,6 +322,8 @@ SCHEDULE_FIELDS = {
     # date columns unrelated to a previously configured installment rule.
     'payment_date': frozenset(),
     'refund': frozenset(),
+    'payment_id': frozenset(),
+    'refund_ref': frozenset(),
 }
 _STATES = {
     'paid': set('已付 已支付 已付款 已结清 已完成 结清 paid settled completed fullypaid '
@@ -423,6 +436,60 @@ def grace_deadline(due, rule):
 
 
 @dataclass(frozen=True, slots=True)
+class Posting:
+    day: int
+    payment_id: str | None
+    gross: Decimal
+    refund_ref: str | None
+    credit: Decimal
+
+
+class TargetedLedger:
+    """One file, rule, contract and currency. Never fall back to another receipt."""
+
+    def __init__(self):
+        self.receipts = {}
+        self.credits = []
+        self.errors = {}
+
+    def add(self, row, posting):
+        key, ref = posting.payment_id, posting.refund_ref
+        if posting.gross:
+            if not key:
+                self.errors[row] = 'payment_id'
+            elif key in self.receipts:
+                # All occurrences are ambiguous, even if a refund sorts before
+                # the second occurrence. Exclude future receipts before this pass.
+                if first := self.receipts[key]:
+                    self.errors[first[1]] = 'duplicate_id'
+                self.errors[row] = 'duplicate_id'
+                self.receipts[key] = None
+            else:
+                self.receipts[key] = posting.day, row, posting.gross
+        if posting.credit and ref:
+            self.credits.append((posting.day, row, ref, posting.credit))
+        elif posting.credit or ref != '':
+            self.errors.setdefault(row, 'refund_ref')
+
+    def reconcile(self, links=None):
+        """Consume each credit once in posting order. Keep the pre-refund balance on error."""
+        self.credits.sort()
+        for day, row, ref, amount in self.credits:
+            source = self.receipts.get(ref)
+            if not source or source[:2] > (day, row):
+                self.errors.setdefault(row, 'refund_scope')
+            elif amount > source[2]:
+                # The reconciliation tolerance never authorizes an overdraft.
+                self.errors.setdefault(row, 'refund_excess')
+            else:
+                self.receipts[ref] = source[0], source[1], source[2] - amount
+                if links is not None:
+                    links[row] = source[1]
+        self.credits.clear()
+        return self.errors
+
+
+@dataclass(frozen=True, slots=True)
 class Payment:
     paid: Decimal
     due: Decimal = Decimal(0)
@@ -430,6 +497,7 @@ class Payment:
     unknown_balance: bool = False
     overdue: bool = False
     plan: tuple[int, Decimal, bool] | None = None
+    posting: Posting | None = None
 
 
 def _schedule(status, due, as_of, *, allow_refund=False):
@@ -443,13 +511,13 @@ def _schedule(status, due, as_of, *, allow_refund=False):
     return state, day
 
 
-def fifo_payment(actual, planned, status, due, as_of, *, payment_date=None, refund=None):
+def fifo_payment(actual, planned, status, due, as_of, *, payment_date=None, refund=None, identifiers=None):
     """Return a plan and/or net receipt. None for a binding means it was omitted.
 
     A separate future transaction has no effect on this statement, including
     the location of its final finding. A plan on the same row is still due.
     """
-    ledger = payment_date is not None or refund is not None
+    ledger = identifiers is not None or payment_date is not None or refund is not None
     state, day = _schedule(status, due, as_of, allow_refund=ledger)
     if state is None:
         return None, 'schedule'
@@ -468,14 +536,19 @@ def fifo_payment(actual, planned, status, due, as_of, *, payment_date=None, refu
             return None, 'payment_date'
     future = posted is not None and posted > as_of
     net = Decimal(0) if future else paid - abs(refund) if refund else paid
+    posting = None
+    if identifiers is not None and not future and (transaction or identifiers[1] != ''):
+        payment_id, ref = identifiers
+        posting = Posting(posted.toordinal() if posted else 0, payment_id if paid > 0 else '',
+                          max(paid, Decimal(0)), ref, abs(refund or min(paid, Decimal(0))))
     if not planned:
         # A separate receipt does not add another installment to the plan.
         if not transaction or day or state not in ('', 'paid', 'partial', 'refund'):
             return None, 'allocation'
-        return (None if future else Payment(net)), None
+        return (None if future else Payment(net, posting=posting)), None
     if not day:
         return None, 'allocation'
-    return Payment(net, plan=(day.toordinal(), planned, state == 'paid' and not future)), None
+    return Payment(net, plan=(day.toordinal(), planned, state == 'paid' and not future), posting=posting), None
 
 
 def classify_payment(actual, planned, status, due, as_of, tolerance, grace_days=0, *, cutoff=None):
@@ -599,9 +672,9 @@ def _money(value):
 
 
 class InstallmentAudit:
-    """An on-demand page for just one contract and currency. No source text is returned."""
+    """An on-demand page for one ledger. Only explicitly selected payment references are displayed."""
 
-    def __init__(self, request, rule, as_of, cutoff, offset, limit, *, report=None):
+    def __init__(self, request, rule, as_of, cutoff, offset, limit, *, report=None, display_id=None):
         self.rule, self.as_of, self.cutoff = rule, as_of, cutoff
         self.fifo = rule.get('allocation') == 'fifo'
         self.report = report
@@ -614,6 +687,9 @@ class InstallmentAudit:
         self.count = self.total = 0
         self.rows = {}
         self.transactions = []
+        self.targeted = TargetedLedger() if 'payment_id' in rule else None
+        self.display_id = display_id
+        self.payment_ids = {}
         self.gross = self.refund = self.due = self.unpaid = self.overdue = Decimal(0)
         self.has_plan = self.unknown = self.included = False
         self.finding = None
@@ -621,6 +697,8 @@ class InstallmentAudit:
                            allocation=rule.get('allocation', 'direct'), as_of=as_of.isoformat(),
                            grace_mode=rule.get('grace_mode', 'calendar'), grace_days=rule.get('grace_days', 0),
                            offset=offset, limit=limit)
+        if self.targeted:
+            self.header['targeted'] = True
 
     def invalid(self, reason, currency=None):
         # A malformed receipt can alter every installment. Never display a partial sum as definitive.
@@ -628,11 +706,20 @@ class InstallmentAudit:
                     unpaid=None, overdue=None, reason=reason, entries=[], total=0)
 
     def _link(self, payment, plan, amount):
-        if self.report is not None:
-            self.report.link(dict(payment_row=payment, plan_row=plan, amount=_money(amount)))
-        elif self.total in self.window:
-            self.rows[self.total] = dict(payment_row=payment, plan_row=plan, amount=_money(amount))
+        if self.report is not None or self.total in self.window:
+            item = dict(payment_row=payment, plan_row=plan, amount=_money(amount))
+            if self.targeted:
+                item['payment_id'] = self._id(self.payment_ids[payment])
+            if self.report is not None:
+                self.report.link(item)
+            else:
+                self.rows[self.total] = item
         self.total += 1
+
+    def _id(self, value):
+        if not value:
+            return None
+        return self.display_id(self.rule, value) if self.display_id else value
 
     def _plan(self, row, day, amount, applied, balance, state=''):
         self.has_plan = True
@@ -675,7 +762,10 @@ class InstallmentAudit:
             self.included = True
         if self.fifo:
             planned = target or None
-            if self.links and net:
+            if self.targeted:
+                if entry and entry.posting:
+                    self.targeted.add(row, entry.posting)
+            elif self.links and net:
                 self.transactions.append((recorded.toordinal() if recorded else 0, row, net))
         else:
             # In a single-column schedule a pending amount can be a plan, not a receipt.
@@ -691,6 +781,11 @@ class InstallmentAudit:
                           due_date=day.isoformat() if day else None, deadline=deadline,
                           planned=_money(planned), allocated=None, balance=None,
                           holidays=holidays, workdays=workdays)
+            if self.targeted:
+                tx = entry.posting if entry else None
+                detail.update(payment_id=self._id(tx.payment_id) if tx else None,
+                              refund_ref=self._id(tx.refund_ref) if tx else None,
+                              refund_payment_row=None)
             if self.report is not None:
                 self.report.entry(detail)
             else:
@@ -724,6 +819,8 @@ class InstallmentAudit:
         # most one balance, so the pass after sorting stays linear.
         ledger = self.transactions
         ledger.sort()
+        if self.targeted:
+            return iter(ledger)  # Only reconciled, nonzero balances enter this stream.
         size = 0
         credit = Decimal(0)
         for day, row, amount in ledger:
@@ -758,6 +855,23 @@ class InstallmentAudit:
                 applied -= part
 
     def result(self, currency, scheduled):
+        if self.targeted:
+            # Only row numbers need to survive until the spooled report is encoded.
+            links = {}
+            errors = self.targeted.reconcile(links)
+            if errors:
+                row = self.header['row']
+                return self.invalid(errors[row if row in errors else min(errors)], currency)
+            if self.report is not None:
+                self.report.refund_rows = links
+            else:
+                for row, item in self.rows.items():
+                    item['refund_payment_row'] = links.get(row)
+            if self.links:
+                for key, receipt in self.targeted.receipts.items():
+                    if receipt[2]:
+                        self.transactions.append(receipt)
+                        self.payment_ids[receipt[1]] = key
         if self.fifo:
             self._distribute()
         if self.included:

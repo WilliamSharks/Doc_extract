@@ -3294,6 +3294,50 @@ test('installment breakdown isolates the selected file, requires consent and exp
   assert.doesNotMatch(JSON.stringify(sent),/private|local only/);
 });
 
+test('targeted audit renders escaped payment IDs, translates reference rows and blocks incomplete downloads',async()=>{
+  const {rule,columns,rows} = financeCases.targeted;
+  const active = {version:1,name:'receipts',rules:[rule]};
+  const ledger = rows.map(values => Object.fromEntries(columns.map((key,i) => [key,values[i]])));
+  const p = await reviewEditor([{task_id:'one',result:{mode:'rows',rows:ledger}}],
+    {savedStorage:storage([[businessStorage,JSON.stringify({sets:[active],active})]])});
+  const {expected} = auditFixture();
+  const row = expected.entries[0];
+  const receipt = '<img src=x>';
+  const linked = {...expected,targeted:true,reason:null,total:2,entries:[
+    {...row,row:2,payment_id:receipt,refund_ref:null,refund_payment_row:null},
+    {...row,row:4,payment_id:null,refund_ref:receipt,refund_payment_row:2}
+  ]};
+  const invalid = structuredClone(linked);
+  invalid.entries[1].refund_payment_row = 999;
+  const missing = {...linked};
+  delete missing.targeted;
+  const next = [linked,{...linked,view:'allocations',total:1,
+    entries:[{payment_row:2,plan_row:0,amount:'60',payment_id:receipt}]},invalid,missing];
+  revisionPage(p,async(_,opts)=>{
+    const body = JSON.parse(opts.body);
+    assert.equal(body.rules[0].refund_ref,'Original');
+    return {version:0,audit:next.shift()};
+  });
+  p.evaluate('window').confirm=()=>true;
+  await p.click('qualityAudit');
+  const grid=p.field('financeAuditScroll');
+  assert.match(grid.innerHTML,/Payment ID.*Refund reference.*Original payment row.*&lt;img src=x&gt;.*>3<\/td>/);
+  assert.doesNotMatch(grid.innerHTML,/<img/);
+  assert.match(p.field('financeAuditBasis').textContent,/Targeted refunds.*private/);
+  p.select('languageSelect','zh');
+  assert.match(grid.innerHTML,/付款流水号.*退款引用.*原付款行/);
+  assert.match(p.field('financeAuditBasis').textContent,/定向退款.*妥善保管/);
+  await p.click('financeAuditAllocations');
+  assert.match(grid.innerHTML,/分摊金额.*付款流水号.*&lt;img src=x&gt;/);
+  for (let i=0;i<2;i++) {
+    await p.click('financeAuditCheck');
+    assert.equal(grid.innerHTML,'');
+    assert.match(p.field('financeAuditStatus').textContent,/明细不完整/);
+    assert.ok(p.field('financeAuditJson').disabled && p.field('financeAuditCsv').disabled);
+  }
+  assert.equal(next.length,0);
+});
+
 test('paged installment audit fetches bounded details and ignores closed or mismatched responses',async()=>{
   const {rule,expected}=auditFixture();
   const p=await serverPreview();
@@ -3663,6 +3707,73 @@ test('finance engine reproduces the shared SHA256 for exact line amounts and eve
 test('interleaved JPY and KWD contracts preserve the shared hash across partial refunds and credit edits', async () => {
   const p = await openPage('http://localhost/');
   verifyFinanceVectors(p.evaluate('businessRules'), financeCases.mixed);
+});
+
+test('targeted refunds share the Python golden fingerprint across independent edits and incremental repair', async () => {
+  const p = await openPage('http://localhost/');
+  const rules = p.evaluate('businessRules');
+  const {columns, rows:source, rule, edits, results_sha256} = financeCases.targeted;
+  const rows = source.map(row => ({taskId:'one',data:Object.fromEntries(columns.map((key,i) => [key,row[i]]))}));
+  const engine = rules.create(rows,[rule]);
+  const findings = index => rows.flatMap((_,i) => Array.from(index.issues(i), ({zh,en}) => {
+    const reason = Object.keys(financeCases.messages).find(key => {
+      const messages = financeCases.messages[key];
+      return messages[0] === zh && messages[1] === en;
+    });
+    assert.ok(reason,'unexpected bilingual targeted refund finding');
+    return [i,reason];
+  }));
+  const actual = {engine_version:rules.engineVersion,steps:[findings(engine)]};
+  assert.deepEqual(actual.steps[0],[]);
+  for (const [i, patch, expected] of edits) {
+    const next = {...rows[i],data:{...rows[i].data,...patch}};
+    const changed = rows.slice();
+    changed[i] = next;
+    const touched = engine.update(i,next);
+    const found = findings(engine);
+    actual.steps.push(found);
+    assert.deepEqual(found,expected,JSON.stringify([i,patch]));
+    assert.deepEqual(found,findings(rules.create(changed,[rule])));
+    const restored = engine.update(i,rows[i]);
+    for (const [row] of expected) assert.ok(touched.has(row) && restored.has(row),'refresh linked finding');
+    assert.deepEqual(findings(engine),[]);
+  }
+  assert.equal(require('node:crypto').createHash('sha256').update(JSON.stringify(actual)).digest('hex'),results_sha256);
+});
+
+test('targeted refunds isolate files, respect posting order and never spill beyond the chosen receipt', async () => {
+  const p = await openPage('http://localhost/');
+  const rules = p.evaluate('businessRules');
+  const rule = {...financeCases.targeted.rule, tolerance:10};
+  const findings = (entries, definition=rule) => {
+    const index = rules.create(entries.map(({taskId='x',...fields}) =>
+      ({taskId,data:{ID:'A',CCY:'CNY',Date:'2026-07-01',Paid:'',Refund:'',Receipt:'',Original:'',...fields}})),[definition]);
+    return entries.map((_,i) => Array.from(index.issues(i),issue=>issue.en));
+  };
+  const msg = reason => financeCases.messages[reason][1];
+  const plan = {Planned:50,Total:50,Due:'2026-07-03'};
+  const a = {Paid:60,Receipt:'A'}, b = {Paid:30,Receipt:'B'};
+  const refund = {Paid:-10,Original:'A'};
+  assert.deepEqual(findings([{...plan,...a,Original:'A',Refund:10}]),[[]]);
+  assert.deepEqual(findings([plan,a,refund,{taskId:'y',...plan}, {taskId:'y',...a}, {taskId:'y',...refund}]),
+    [[],[],[],[],[],[]]);
+  assert.deepEqual(findings([plan,a,refund,{taskId:'y',...plan},{taskId:'y',...refund}]),
+    [[],[],[],[],[msg('refund_scope')]]);
+  assert.deepEqual(findings([plan,refund,a]),[[],[msg('refund_scope')],[]]);
+  assert.deepEqual(findings([plan,refund,{...a,Date:'2026-06-30'}]),[[],[],[]]);
+  const halfPair = [{taskId:'x',data:{...plan,...a,CCY:'CNY',ID:'A',Refund:10,Date:'2026-07-01'}}];
+  const repair = rules.create(halfPair,[rule]);
+  assert.equal(repair.issues(0)[0].en,msg('schedule'));
+  repair.update(0,{taskId:'x',data:{...halfPair[0].data, Original:'A'}});
+  assert.equal(repair.issues(0).length,0);
+  const byRow = {...rule};
+  delete byRow.payment_date;
+  delete byRow.refund;
+  assert.deepEqual(findings([plan,a,b,refund,{...refund,Paid:'-50.01'}],byRow),
+    [[],[],[],[],[msg('refund_excess')]]);
+  for (const id of ['x'.repeat(129),'🧾'.repeat(65),'a\nb','\ud800']) {
+    assert.deepEqual(findings([plan,{...a,Receipt:id},{...refund,Original:id}]),[[],[msg('payment_id')],[msg('refund_ref')]]);
+  }
 });
 
 test('fully reversed receipts, later refunds, repayments and rollback match the cumulative Python ledger', async () => {
@@ -7387,6 +7498,15 @@ test('the installment form preserves make-up workdays and dated credits through 
   assert.match(p.field('businessLedgerHint').textContent,/payments and refunds through the review date.*absolute value/);
   p.type('businessPaymentDate',' Date <posted> ');
   p.type('businessRefund','Credit');
+  assert.match(p.field('businessReferenceHint').textContent,/targeted refunds.*contract and currency/);
+  p.type('businessPaymentId',' Ref <ID> ');
+  await p.click('businessAdd');
+  assert.match(p.field('businessStatus').textContent,/both the payment ID and refund reference/);
+  p.select('languageSelect','zh');
+  assert.match(p.field('businessStatus').textContent,/同时指定付款流水号列和退款引用列/);
+  assert.match(p.field('businessReferenceHint').textContent,/定向退款.*区分大小写/);
+  p.select('languageSelect','en');
+  p.type('businessRefundRef',' Original ');
   p.type('businessHolidays','2026-07-06');
   p.type('businessWorkdays','2026-07-06');
   await p.click('businessAdd');
@@ -7409,6 +7529,7 @@ test('the installment form preserves make-up workdays and dated credits through 
   await p.click('businessApply');
   const expected = structuredClone(legacyFinancialSet);
   Object.assign(expected.rules[3],{grace_mode:'business',allocation:'fifo',payment_date:'Date <posted>',refund:'Credit',
+    payment_id:'Ref <ID>',refund_ref:'Original',
     holidays:['2026-07-06'],workdays:['2026-02-14','2026-07-04','2026-09-27']});
   assert.deepEqual(JSON.parse(p.local.getItem(businessStorage)).active,expected);
   const restored = await openPage('http://localhost/',{savedStorage:p.local});
@@ -7418,6 +7539,9 @@ test('the installment form preserves make-up workdays and dated credits through 
   await importBusiness(other,exported);
   assert.match(other.field('businessList').innerHTML,/Payment or refund date.*Refund amount column.*Make-up workdays 3/);
   editBusinessList(other,{edit:'3'});
+  assert.match(other.field('businessList').innerHTML,/Payment ID column.*Ref &lt;ID&gt;.*Refund reference column.*Original/);
+  assert.equal(other.field('businessPaymentId').value,'Ref <ID>');
+  assert.equal(other.field('businessRefundRef').value,'Original');
   assert.equal(other.field('businessPaymentDate').value,'Date <posted>');
   assert.equal(other.field('businessRefund').value,'Credit');
   assert.equal(other.field('businessWorkdays').value,expected.rules[3].workdays.join(', '));
@@ -7448,6 +7572,9 @@ test('financial imports enforce precision and grace bounds and do not overwrite 
     {...schedule,payment_date:'Posted'},{...schedule,refund:'Credit'},
     {...fifo,payment_date:'Due',refund:' Due '},{...fifo,refund:'Planned'},
     {...fifo,payment_date:null},{...fifo,refund:''},{...fifo,refund:12},
+    {...fifo,payment_id:'Receipt'},{...fifo,refund_ref:'Original'},
+    {...schedule,payment_id:'Receipt',refund_ref:'Original'},{...fifo,payment_id:'Paid',refund_ref:'Original'},
+    {...fifo,payment_id:'Receipt',refund_ref:' Receipt '},{...tax,refund_ref:'Reference'},
     {...schedule,workdays:['2026-07-04']},{...business,holidays:['2026-07-04'],workdays:['2026-07-04']},
     ...[null,'2026-07-04',[false],['2026-07-04','2026-07-04'],['2026-02-29'],['2026/07/04'],
       Array.from({length:367},(_,i)=>(2000+i)+'-01-01')].map(workdays=>({...business,workdays})),

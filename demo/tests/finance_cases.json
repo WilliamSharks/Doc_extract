@@ -1,8 +1,44 @@
 {
-  "engine_version": "1.0.1",
-  "results_sha256": "b4b45fa91cccaa2cb79ff76fd531631ef023f1e94388050687969792acd31fd1",
+  "engine_version": "1.1.0",
+  "results_sha256": "6260f315bfc5bf27086149db688649aeacb837bf246adc3ecdf7a2f49c8b7ff3",
+  "targeted": {
+    "results_sha256": "85b67c60054037a33670dd80b4bc9ab25e27d6e93c83e99c83a0bb03bd56f5cd",
+    "columns": ["ID","CCY","Paid","Total","Planned","Due","Status","Date","Refund","Receipt","Original"],
+    "rule": {"type":"installments","column":"Total","contract":"ID","payment":"Paid","planned":"Planned","due":"Due",
+      "payment_date":"Date","refund":"Refund","allocation":"fifo","as_of":"2026-07-10","payment_id":"Receipt","refund_ref":"Original"},
+    "rows": [
+      ["TA","CNY","",120,70,"2026-07-04","Unpaid","","","",""],
+      ["TA","CNY","","",50,"2026-07-05","","","","",""],
+      ["TA","CNY",80,"","","","Paid","2026-07-01","","=A-01",""],
+      ["TA","CNY",60,"","","","Paid","2026-07-01","","B-02",""],
+      ["TA","CNY","","","","","退款","2026-07-01",10,"","=A-01"],
+      ["TA","CNY",-10,"","","","Reversal","2026-07-06","","","=A-01"],
+      ["TB","CNY",15,15,15,"2026-07-03","Paid","2026-07-01","","OTHER",""],
+      ["TA","USD",30,30,30,"2026-07-03","Paid","2026-07-01","","FX",""],
+      ["TA","CNY",90,"","","","Paid","2026-07-11","","FUTURE",""]
+    ],
+    "gross":"140","refund":"20","paid":"120",
+    "links":[[2,0,"60","=A-01"],[3,0,"10","B-02"],[3,1,"50","B-02"]],
+    "refunds":[[4,2,"=A-01"],[5,2,"=A-01"]],
+    "edits":[
+      [4,{"Original":""},[[4,"refund_ref"]]],
+      [5,{"Original":"OTHER"},[[5,"refund_scope"]]],
+      [5,{"Original":"FX"},[[5,"refund_scope"]]],
+      [5,{"Original":"FUTURE"},[[5,"refund_scope"]]],
+      [5,{"Original":"=a-01"},[[5,"refund_scope"]]],
+      [5,{"Paid":"-70.01"},[[5,"refund_excess"]]],
+      [5,{"Date":"2026-06-30"},[[5,"refund_scope"]]],
+      [3,{"Receipt":"=A-01"},[[2,"duplicate_id"],[3,"duplicate_id"],[4,"refund_scope"],[5,"refund_scope"]]],
+      [3,{"Receipt":""},[[3,"payment_id"]]],
+      [3,{"Original":"=A-01"},[[3,"refund_ref"]]],
+      [6,{"Receipt":"=A-01"},[]],
+      [7,{"Receipt":"=A-01"},[]],
+      [4,{"Original":" B-02 "},[]],
+      [8,{"Receipt":"=A-01"},[]]
+    ]
+  },
   "reversal": {
-    "results_sha256": "5ddfc0fa341787f88cf975125807c3affd8eedf4df39d06d7979048281e36e4b",
+    "results_sha256": "0fb539ac2680131a3b13da6f8bf93410fd10e0a27a776e15a245492443717575",
     "columns": ["ID","CCY","Paid","Total","Planned","Due","Status","Date","Refund"],
     "rule": {"type":"installments","column":"Total","contract":"ID","payment":"Paid","planned":"Planned","due":"Due",
       "payment_date":"Date","refund":"Refund","allocation":"fifo","as_of":"2026-07-10"},
@@ -31,7 +67,7 @@
     ]
   },
   "mixed": {
-    "results_sha256": "119bff6f16896ba4a62d177d719ed1b4059b06a38476b0cab72447351df58b04",
+    "results_sha256": "2ac76142bcd271c1e03db9c55f7b443c1dfa9f85d63b75449e42101bdca24b54",
     "expected_amounts": {
       "boundaries": [
         "JPY 0", "KWD 0", "JPY -1", "KWD -0.001", "JPY 2", "KWD 1.5",
@@ -129,6 +165,12 @@
       "workdays":["2026-07-04"],"allocation":"fifo","due":"Due","planned":"Planned","payment_date":"Date","refund":"Refund"}
   },
   "messages": {
+    "payment_id": ["请填写有效的付款流水号，最多 128 个字符。","Enter a valid payment ID of up to 128 characters."],
+    "duplicate_id": ["同一合同和币种内有重复的付款流水号，请逐笔核对。","Duplicate payment ID within this contract and currency. Check the receipts."],
+    "refund_ref": ["仅退款或红冲行须引用原付款流水号，最多 128 个字符。","Only refunds and reversals require an original payment ID of up to 128 characters."],
+    "refund_scope": ["未找到唯一的已入账原付款。请核对流水号、入账顺序，禁止跨文件、合同或币种冲减。","No unique posted payment matches. Check the ID and posting order. Refunds must use the same file, contract and currency."],
+    "refund_excess": ["定向冲减超过所引付款的剩余金额，不能抵扣其他付款。","The refund exceeds the referenced payment balance. Other payments cannot cover it."],
+
     "rounding1": ["税额相差不超过 0.1 个货币单位，请核对一位小数的舍入方式。","Tax differs by up to 0.1 currency units. Check one-decimal rounding."],
     "rounding4": ["税额相差不超过 0.0001 个货币单位，请核对四位小数的舍入方式。","Tax differs by up to 0.0001 currency units. Check four-decimal rounding."],
     "grace": ["付款宽限期已满，本期仍有欠付金额。请核对实付额及付款状态。","The grace period has ended with an unpaid balance. Check the payment and status."],

@@ -36,15 +36,22 @@ def _regex(pattern):
 _ENGINE_PINS = {
     '1.0.0': '26e7ac4eecef79fe6e36de8f0d8a5cbdd4639ba1997e8b4e7247017c4edd6756',
     '1.0.1': '53d2992dd12ce6ab34ff6dca5426c85eb103d5f53a95edc4219aad694e89acbd',
+    '1.1.0': '6281b492032ac153f529da73d08c24fa1e48ddc0ff15eab2f6fd0332dfa2bd94',
 }
 # Pin additional coverage separately so expanding the ledger cannot silently
 # replace the original amounts, schedule or audit for this same engine.
 _MIXED_PINS = {
     '1.0.0': '8acc4b27fbe713f46e796cbfce7c216c4f3dce9308ea385d68f065cc0db82cea',
     '1.0.1': '6b4aedcc0a962a2114cde0084cecfc32a0dbf629665028c308c5dc734d8531f2',
+    '1.1.0': '305a2d618080ec09e7de3620c8c4af43c14286095913228f3191e884669ef63b',
 }
 _REVERSAL_PINS = {
     '1.0.1': 'b6562f91193f7ca3cec720b0ee8959816287de2424285f152c02b086fdea4309',
+    '1.1.0': '41c28ea516885193dadd5071b0e856e18f2b21300d5c253ad811723b90aa24e8',
+}
+
+_TARGETED_PINS = {
+    '1.1.0': 'd8a05b91c28f1235a16cf03d6c576e4b5bc14a41b73ff31e0521cbaf770ba0b0',
 }
 
 
@@ -169,6 +176,42 @@ def _reversal_vectors(cases):
     return expected, actual
 
 
+def _targeted_vectors(cases):
+    case = cases['targeted']
+    rows = [dict(zip(case['columns'], values, strict=True)) for values in case['rows']]
+    messages = {tuple(pair): key for key, pair in cases['messages'].items()}
+    expected = dict(engine_version=cases['engine_version'], steps=[])
+    actual = dict(engine_version=finance.ENGINE_VERSION, steps=[])
+    for row, edit, findings in [(0, {}, []), *case['edits']]:
+        edited = rows.copy()
+        edited[row] = {**rows[row], **edit}
+        rules = compile_rules([case['rule']])
+        rules.prepare_installments(edited, set(edited[0]))
+        expected['steps'].append(findings)
+        actual['steps'].append([[i, messages.get((issue['zh'], issue['en']), issue)]
+                                for i, data in enumerate(edited) for issue in rules.row(data)])
+    expected['results_sha256'], actual['results_sha256'] = case['results_sha256'], _sha256(actual)
+    # The file-level oracle pins each receipt and original refund coordinate,
+    # even if the contract total is unchanged by switching the refund target.
+    rules = compile_rules([case['rule']])
+    for view in ('entries', 'allocations'):
+        detail = quality_rules.installment_audit(dict(rule=0, row=0, view=view), rules, set(rows[0]),
+                                                  rows[0], rows, 0, 10)
+        for key in ('gross', 'refund', 'paid'):
+            expected[key], actual[key] = case[key], detail[key]
+        if view == 'entries':
+            expected['refunds'] = case['refunds']
+            actual['refunds'] = [[r['row'], r['refund_payment_row'], r['refund_ref']]
+                                 for r in detail['entries'] if r.get('refund_ref')]
+        else:
+            expected['links'] = case['links']
+            actual['links'] = [[r['payment_row'], r['plan_row'], r['amount'], r.get('payment_id')]
+                               for r in detail['entries']]
+    expected['pin'] = _TARGETED_PINS.get(finance.ENGINE_VERSION, '<unregistered engine_version>')
+    actual['pin'] = _sha256(dict(engine_version=cases['engine_version'], targeted=case))
+    return expected, actual
+
+
 def _differences(before, after, path=''):
     if isinstance(before, dict) and isinstance(after, dict):
         for key in sorted(before.keys() | after.keys()):
@@ -197,7 +240,7 @@ def _verify_engine(cases):
 
     expected['pin'] = _ENGINE_PINS.get(finance.ENGINE_VERSION, '<unregistered engine_version>')
     actual['pin'] = _sha256({key: value for key, value in cases.items()
-                             if key not in ('messages', 'legacy_review', 'mixed', 'reversal')})
+                             if key not in ('messages', 'legacy_review', 'mixed', 'reversal', 'targeted')})
     mixed = cases['mixed']
     before, after = _financial_vectors(cases, mixed)
     before['results_sha256'], after['results_sha256'] = mixed['results_sha256'], _sha256(after)
@@ -206,6 +249,7 @@ def _verify_engine(cases):
     after['pin'] = _sha256(dict(engine_version=cases['engine_version'], mixed=mixed))
     expected['mixed'], actual['mixed'] = before, after
     expected['reversal'], actual['reversal'] = _reversal_vectors(cases)
+    expected['targeted'], actual['targeted'] = _targeted_vectors(cases)
     changes = list(_differences(expected, actual, 'golden'))
     if changes:
         raise AssertionError('Finance engine drift. Review differences, bump ENGINE_VERSION and append a new '
@@ -274,6 +318,21 @@ class QualityRuleTests(unittest.TestCase):
         self.assertIn('reversal.audits[4].allocations[0][0]: 2 -> 4', diff)
         self.assertIn('reversal.pin', diff)
         self.assertEqual(diff.count('golden.'), 2)
+
+    def test_targeted_reference_drift_and_unsafe_rule_bindings(self):
+        cases = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))
+        cases['targeted']['refunds'][0][1] = 3
+        with self.assertRaises(AssertionError) as error:
+            _verify_engine(cases)
+        self.assertIn('targeted.refunds[0][1]: 3 -> 2', str(error.exception))
+        self.assertIn('targeted.pin', str(error.exception))
+        rule = cases['targeted']['rule']
+        for bad in (dict(rule, allocation='direct'), dict(rule, refund_ref='Receipt'),
+                    dict(rule, refund_ref='Paid'), dict(rule, payment_id='  '),
+                    *(dict((k, v) for k, v in rule.items() if k != key) for key in ('payment_id', 'refund_ref'))):
+            with self.subTest(bad=bad), self.assertRaises(HTTPException) as exc:
+                compile_rules([bad])
+            self.assertEqual(exc.exception.status_code, 400)
 
     def test_financial_golden_rows_and_bilingual_messages_match_vertical_results(self):
         cases = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))

@@ -744,6 +744,112 @@ class ResultQualityTests(unittest.TestCase):
         self.assertEqual(self.check(**lookup)['audit'], case['expected'])
         self.assertEqual(self.engine.pool.checkedout(), 0)
 
+    def targeted_ledger(self):
+        fixture = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))
+        case = fixture['targeted']
+        rows = [dict(zip(case['columns'], row, strict=True)) for row in case['rows']]
+        self.put(dict(mode='rows', rows=rows))
+        return case['rule'], case
+
+    def test_targeted_same_day_ids_paged_drafts_replay_and_reports(self):
+        rule, case = self.targeted_ledger()
+        audit = dict(row=4, rule=0)
+        # A refund and its payment are on different pages. The original row
+        # number remains absolute even if the referenced receipt is not visible.
+        def page(**kw):
+            return self.check(rules=[rule], offset=4, limit=1, audit=audit, **kw)['audit']
+        item = page()
+        self.assertTrue(item['targeted'])
+        self.assertEqual((item['paid'], item['entries'][0]['refund_payment_row']), ('120', 2))
+        self.assertEqual(self.check(code='business', rules=[rule])['total'], 0)
+        data = self._report(rule).json()['audit']
+        self.assertTrue(data['targeted'])
+        self.assertEqual([[r['payment_row'], r['plan_row'], r['amount'], r['payment_id']]
+                          for r in data['allocations']], case['links'])
+        self.assertEqual([[e['row'], e['refund_payment_row'], e['refund_ref']] for e in data['entries']
+                          if e['refund_ref']], case['refunds'])
+        self.assertFalse(data['entries'][-1]['included'])
+        self.assertIsNone(data['entries'][-1]['payment_id'])
+        raw = self._report(rule, 'csv').content.decode('utf-8-sig')
+        records = list(csv.DictReader(StringIO(raw)))
+        self.assertEqual((records[0]['targeted'], records[3]['payment_id'], records[5]['refund_ref'],
+                          records[5]['refund_payment_row'], records[-3]['payment_id']),
+                         ('true', "'=A-01", "'=A-01", '2', "'=A-01"))
+        changes = [dict(row=4, field='Original', value='B-02')]
+        self.assertEqual(page(changes=changes)['entries'][0]['refund_payment_row'], 3)
+        self.assertEqual(page()['entries'][0]['refund_payment_row'], 2)
+        self.revise(changes=changes, finance_rules=[rule])
+        self.revise(version=1, changes=[dict(row=4, field='Original', value='=A-01')], finance_rules=[rule])
+        v1 = self._report(None, head=2, audit=dict(source='snapshot', version=1)).json()['audit']
+        self.assertEqual(v1['entries'][4]['refund_payment_row'], 3)
+        self.assertEqual([r['amount'] for r in v1['allocations']], ['70', '50'])
+        self.assertEqual(v1['paid'], data['paid'])
+        self.assertEqual(page(version=2)['entries'][0]['refund_payment_row'], 2)
+        self.assertEqual(self.engine.pool.checkedout(), 0)
+
+    def test_targeted_errors_are_scoped_block_export_and_never_charge_another_receipt(self):
+        rule, case = self.targeted_ledger()
+        for row, edit, reasons in case['edits']:
+            if not reasons:
+                continue
+            with self.subTest(edit=edit, row=row):
+                changes = [dict(row=row, field=k, value=v) for k, v in edit.items()]
+                check = self.check(rules=[rule], changes=changes, code='business')
+                self.assertEqual([r['row'] for r in check['rows']], [i for i, _ in reasons])
+                audit = self.check(rules=[rule], changes=changes, audit=dict(row=row, rule=0))['audit']
+                self.assertEqual((audit['reason'], audit['paid'], audit['entries']), (dict(reasons)[row], None, []))
+                self._report(rule, changes=changes, status=409)
+        changes = [dict(row=5, field='Original', value='FX')]
+        self.revise(changes=changes, finance_rules=[rule])
+        # Check a cached error, then select the other currency in the same contract.
+        for _ in range(2):
+            result = self.check(rules=[rule], version=1, code='business', limit=1)
+            self.assertEqual((result['total'], result['rows'][0]['row']), (1, 5))
+        other = self._report(rule, head=1, audit=dict(row=7)).json()['audit']
+        self.assertEqual((other['currency'], other['paid']), ('USD', '30'))
+        self._report(rule, 'csv', head=1, status=409)
+        self.assertEqual(self.engine.pool.checkedout(), 0)
+
+    def test_targeted_missing_columns_private_labels_and_projection_budget(self):
+        rows = [dict(ID='D', CCY='CNY', Paid='90', Due='2026-04-04', Plan=70, Total=70,
+                     APIKey='opaque-value-908', Ref=''),
+                dict(ID='D', CCY='CNY', Paid='-20', Ref='opaque-value-908')]
+        self.put(dict(mode='rows', rows=rows))
+        rule = dict(type='installments', column='Total', contract='ID', payment='Paid', allocation='fifo',
+                    due='Due', planned='Plan', payment_id='APIKey', refund_ref='Ref', as_of='2026-05-04')
+        audit = dict(row=0, rule=0)
+        missing = self.check(rules=[dict(rule, refund_ref='Absent')], audit=audit)['audit']
+        self.assertEqual(missing['reason'], 'schedule')
+        report = self._report(rule)
+        self.assertNotIn('opaque-value', report.text)
+        self.assertEqual(report.json()['audit']['entries'][1]['refund_payment_row'], 0)
+        with patch('backend.quality_rules._MAX_INSTALLMENT_GROUPS', 1):
+            self.check(rules=[rule], status=413, changes=[dict(row=0, field='Paid', value='90.0')])
+        self.assertEqual(self.engine.pool.checkedout(), 0)
+
+    def test_targeted_file_order_same_row_partial_credit_and_redaction(self):
+        secret = 'sk-private-example-reference'
+        rows = [dict(ID='C', CCY='CNY', Paid=50, Planned=70, Total=70, Due='2026-07-01',
+                     Receipt=secret, Original=secret, Refund='10'),
+                dict(ID='C', CCY='CNY', Paid=50, Receipt='002'),
+                dict(ID='C', CCY='CNY', Paid=-20, Original=secret)]
+        rule = dict(type='installments', column='Total', contract='ID', payment='Paid', refund='Refund',
+                    planned='Planned', due='Due', payment_id='Receipt', refund_ref='Original',
+                    as_of='2026-07-10', allocation='fifo', tolerance=1)
+        self.put(dict(mode='rows', rows=rows))
+        for fmt in ('csv', 'json'):
+            report = self._report(rule, fmt)
+            self.assertNotIn(secret, report.text)
+            self.assertIn('[Redacted]', report.text)
+        detail = self.check(rules=[rule], audit=dict(rule=0, row=2))['audit']
+        self.assertNotIn(secret, str(detail))
+        self.assertEqual([r['refund_payment_row'] for r in detail['entries']], [0, None, 0])
+        self.assertEqual([r['amount'] for r in report.json()['audit']['allocations']], ['20', '50'])
+        for field, value, reason in [('Paid', '-40.01', 'refund_excess'), ('Original', 'A'*129, 'refund_ref')]:
+            changes = [dict(row=2, field=field, value=value)]
+            audit = self.check(rules=[rule], changes=changes, audit=dict(row=2, rule=0))['audit']
+            self.assertEqual(audit['reason'], reason)
+
     def test_reversal_repayment_edits_rollback_and_historical_exports_recompute_every_link(self):
         fixture = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))
         case = fixture['reversal']

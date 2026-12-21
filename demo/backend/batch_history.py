@@ -272,6 +272,16 @@ def _task_rows(db, limit, offset, status, category, q=''):
                 rows.append(task)
             total += 1
         return rows, total
+    if not category:
+        # Use the covering status/created_at/task_id index for both the
+        # count and the page boundary. Only the selected IDs need the
+        # metrics join, source metadata or a bounded legacy error. Keep
+        # selection and hydration in one statement across status changes.
+        keys = select(ParseTask.task_id).where(ParseTask.status.in_(statuses))
+        total = db.scalar(keys.with_only_columns(func.count(ParseTask.task_id)))
+        page = keys.order_by(*order).offset(offset).limit(limit).subquery()
+        rows = stmt.join(page, page.c.task_id == ParseTask.task_id).order_by(*order)
+        return db.execute(rows).all(), total
     total = db.scalar(stmt.with_only_columns(func.count(ParseTask.task_id)))
     return db.execute(stmt.order_by(*order).offset(offset).limit(limit)).all(), total
 

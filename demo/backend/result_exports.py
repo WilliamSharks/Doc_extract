@@ -187,6 +187,7 @@ class _InstallmentReport:
         # FIFO balances become known only after the last receipt. Keep these
         # pairs for at most the ledger's bounded plan count, never whole rows.
         self.balances = {}
+        self.refund_rows = {}
 
     def _append(self, spool, item):
         line = _json(item) + "\n"
@@ -217,6 +218,8 @@ class _InstallmentReport:
             item = json.loads(line)
             if stream is self.entries and item["row"] in self.balances:
                 item["allocated"], item["balance"] = self.balances.pop(item["row"])
+            if "refund_payment_row" in item:
+                item["refund_payment_row"] = self.refund_rows.get(item["row"])
             yield item
 
     def finish(self, output, version, draft, audit):
@@ -227,11 +230,15 @@ class _InstallmentReport:
         provenance = {key: audit[key] for key in ("source", "sha256", "snapshot_sha256", "snapshot_review_date",
                                                  "engine_version", "snapshot_engine_version")
                       if key in audit}
+        if audit.get("targeted"):
+            provenance["targeted"] = True
         summary.update(provenance)
         if output == "csv":
             self.write("\ufeff")
             writer = csv.writer(self, quoting=csv.QUOTE_ALL)
             columns = (*_AUDIT_COLUMNS, *provenance)
+            if audit.get("targeted"):
+                columns += ("payment_id", "refund_ref", "refund_payment_row")
             writer.writerow(columns)
             common = {k: summary[k] for k in ("currency", "as_of", "allocation", "grace_mode", "grace_days", "rule")}
             common.update(version=version, draft=draft, **provenance)

@@ -24,6 +24,7 @@ for _kind in ('tax', 'discount'):
     _EXTRA[_kind].update(('rounding', 'precision'))
 _EXTRA['installments'].update(finance.SCHEDULE_FIELDS,
                               ['as_of', 'grace_days', 'grace_mode', 'holidays', 'workdays', 'allocation'])
+_INSTALLMENT_LIMIT = 'Too many installment groups or invalid entries. Split the file or use fewer rules.'
 _MAX_INSTALLMENT_GROUPS = 100_000
 _MAX_FIFO_PLANS = 100_000
 _FORMATS = ('YYYY-MM-DD', 'YYYY/MM/DD', 'YYYY.MM.DD', 'YYYYMMDD', 'YYYY年MM月DD日',
@@ -251,7 +252,9 @@ def _installment_options(item, rule, fields):
         if 'planned' not in rule or 'due' not in rule:
             _invalid()
         rule['allocation'] = allocation
-    elif 'payment_date' in rule or 'refund' in rule:
+        if ('payment_id' in rule) != ('refund_ref' in rule):
+            _invalid()
+    elif {'payment_date', 'refund', 'payment_id', 'refund_ref'} & rule.keys():
         _invalid()
 
 
@@ -405,6 +408,14 @@ def _amount(raw: str) -> Decimal | None:
     return number.value if number else None
 
 
+def _identifier(value):
+    # Distinguish a blank optional cell from an invalid or oversized ID.
+    text = _text(value)
+    if not text or (_short(text) and '\x7f' not in text):
+        return text
+    return None
+
+
 def _payment_entry(data, rule, fields, day, cutoff, unit, raw, declared, *, evidence=None):
     if fields is None:
         return None, '', None, 'schedule'
@@ -429,8 +440,11 @@ def _payment_entry(data, rule, fields, day, cutoff, unit, raw, declared, *, evid
     if rule.get('allocation') == 'fifo':
         payment_date = _text(data.get(fields['payment_date'])) if 'payment_date' in fields else None
         refund = values.get(fields['refund'], Decimal(0)) if 'refund' in fields else None
-        entry, reason = finance.fifo_payment(actual, target, status, due, day,
-                                             payment_date=payment_date, refund=refund)
+        identifiers = None
+        if 'payment_id' in fields:
+            identifiers = (_identifier(data.get(fields['payment_id'])), _identifier(data.get(fields['refund_ref'])))
+        entry, reason = finance.fifo_payment(actual, target, status, due, day, payment_date=payment_date,
+                                             refund=refund, identifiers=identifiers)
     else:
         entry = finance.classify_payment(actual, target, status, due, day, rule['tolerance'], cutoff=cutoff)
         reason = 'schedule' if entry is None else None
@@ -439,12 +453,12 @@ def _payment_entry(data, rule, fields, day, cutoff, unit, raw, declared, *, evid
     return entry, currency, values.get(rule['column']), reason
 
 
-def installment_audit(request, rules, columns, anchor, records, offset, limit, *, report=None):
+def installment_audit(request, rules, columns, anchor, records, offset, limit, *, report=None, display_id=None):
     """Read one requested ledger with exactly the same binding and parsing as the quality pass."""
     rule = rules.installments[request['rule']]
     day = date.fromisoformat(rule['as_of']) if 'as_of' in rule else rules.today
     cutoff = finance.warning_cutoff(day, rule)
-    audit = finance.InstallmentAudit(request, rule, day, cutoff, offset, limit, report=report)
+    audit = finance.InstallmentAudit(request, rule, day, cutoff, offset, limit, report=report, display_id=display_id)
     contract = _text(anchor.get(rule['contract']))
     if not contract or len(contract) > 128 or len(contract.encode('utf-16-le')) > 256:
         return audit.invalid('payment')
@@ -474,7 +488,7 @@ def installment_audit(request, rules, columns, anchor, records, offset, limit, *
             if ccy != currency:
                 continue
             if audit.count >= _MAX_INSTALLMENT_GROUPS:
-                raise HTTPException(413, 'Too many installment groups or invalid entries. Split the file or use fewer rules.')
+                raise HTTPException(413, _INSTALLMENT_LIMIT)
             if entry and entry.plan and len(audit.group.plans) >= _MAX_FIFO_PLANS:
                 raise HTTPException(413, 'Too many planned installments for payment allocation. '
                                          'Split the file or use fewer rules.')
@@ -581,8 +595,8 @@ class RuleSet:
                 optional.update(fields.values())
                 optional.add(active[i]['payment'])
         names = finance.currency_columns(columns)
-        groups, incomplete = {}, set()
-        plan_count = 0
+        groups, incomplete, targeted = {}, set(), {}
+        plan_count = posting_count = 0
         # Store a small integer per finding instead of the names, text or amounts.
         issues = self._installment_issues
         with localcontext() as context:
@@ -594,9 +608,10 @@ class RuleSet:
                     contract = _text(data.get(rule['contract']))
                     raw, declared = _text(data.get(payment)), _text(data.get(column))
                     fields = bindings[index]
-                    if not (contract or raw or declared or (fields and (
-                            _text(data.get(fields.get('planned'))) or _text(data.get(fields.get('refund')))))):
-                        continue
+                    if not (contract or raw or declared):
+                        keys = ('planned', 'refund', 'payment_id', 'refund_ref')
+                        if not fields or not any(_text(data.get(fields[k])) for k in keys if k in fields):
+                            continue
                     valid_id = contract and len(contract) <= 128 and len(contract.encode('utf-16-le')) <= 256
                     entry, currency, total, reason = _payment_entry(
                         data, rule, fields, dates[index], cutoffs[index], unit, raw, declared) if valid_id else (
@@ -611,6 +626,13 @@ class RuleSet:
                             if plan_count > _MAX_FIFO_PLANS:
                                 raise HTTPException(413, 'Too many planned installments for payment allocation. '
                                                          'Split the file or use fewer rules.')
+                        if entry.posting:
+                            posting_count += 1
+                            if posting_count > _MAX_INSTALLMENT_GROUPS:
+                                raise HTTPException(413, _INSTALLMENT_LIMIT)
+                            if key not in targeted:
+                                targeted[key] = finance.TargetedLedger()
+                            targeted[key].add(row, entry.posting)
                         groups[key].add(row, entry, total)
                         if entry.overdue:
                             reason = 'grace' if rule.get('grace_days') and _text(data.get(fields.get('due'))) else 'overdue'
@@ -625,7 +647,17 @@ class RuleSet:
                         if scope:
                             incomplete.add((index, contract, scope))
                     if len(groups) + len(issues) > _MAX_INSTALLMENT_GROUPS:
-                        raise HTTPException(413, 'Too many installment groups or invalid entries. Split the file or use fewer rules.')
+                        raise HTTPException(413, _INSTALLMENT_LIMIT)
+            # Resolve after the stream ends. A later page may contain an earlier
+            # receipt or expose a duplicate, invalidating a previously unique ID.
+            for key, ledger in targeted.items():
+                for row, reason in ledger.reconcile().items():
+                    issues[row, key[0]] = finance.REASONS['installments'].index(reason)
+                if ledger.errors:
+                    incomplete.add(key)
+            if len(groups) + len(issues) > _MAX_INSTALLMENT_GROUPS:
+                raise HTTPException(413, _INSTALLMENT_LIMIT)
+            targeted.clear()
             for key, group in groups.items():
                 if key in incomplete:
                     continue

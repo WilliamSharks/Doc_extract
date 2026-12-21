@@ -4,13 +4,16 @@ Run 'python -B -W default -m tests.test_batch_soak -v' to see the samples.
 Append '--long' for twelve measured rounds, or '--rounds N' for 3 to 100.
 Use '--mixed --rounds 12' or '--mixed --minutes 60' for the mixed workload.
 Add '--report-json trend.json' to save a mixed run's metrics to a new file.
+Use matching --mixed-minutes or --mixed-rounds on the offline acceptance report.
 Use '--mixed --profile' in a separate diagnostic run. Tracing affects throughput and RSS.
 """
 import argparse
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, redirect_stderr
+from functools import lru_cache
 import gc
+import importlib.util
 from io import BytesIO, FileIO, StringIO
 import json
 import os
@@ -61,6 +64,34 @@ class SoakPlan(NamedTuple):
 _PLAN = SoakPlan()
 
 
+@lru_cache(maxsize=1)
+def _source_verifier():
+    """Load the repository verifier once without altering sys.path or starting a suite."""
+    path = Path(__file__).resolve().parents[2] / "windows-pack" / "verify.py"
+    if path.resolve(strict=True) != path:
+        raise ValueError("Expected an unlinked source verifier")
+    spec = importlib.util.spec_from_file_location("soak_verifier", path)
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+    return verifier
+
+
+def _mixed_binding(plan):
+    if not plan.mixed or plan.profile or tracemalloc.is_tracing():
+        raise ValueError("Only uninstrumented mixed runs produce bound evidence")
+    verifier = _source_verifier()
+    settings = verifier.mixed_settings(minutes=plan.minutes, rounds=plan.rounds)
+    return dict(baseline_sha256=verifier.mixed_baseline(), **settings)
+
+
+def _bind_summary(summary, plan, initial):
+    # Recheck after measurement. Publishing results under a changed source
+    # fingerprint would make them indistinguishable from a clean run.
+    if _mixed_binding(plan) != initial:
+        raise ValueError("Mixed workload inputs changed during measurement. Repeat on unchanged sources.")
+    return dict(summary, schema_version=3, **initial)
+
+
 def trend_target(value):
     """Check before a long run and again when publishing. Never overwrite a report."""
     path = Path(value).absolute()
@@ -75,6 +106,8 @@ def trend_target(value):
 
 def write_trend(path, summary):
     path = trend_target(path)
+    if summary.get("schema_version") != 3:
+        raise ValueError("Expected mixed measurements with source and workload bindings")
     with tempfile.TemporaryDirectory(dir=path.parent, prefix=".a23-trend-") as staging:
         staged = Path(staging) / "trend.json"
         with staged.open("x", encoding="utf-8", newline="\n") as output:
@@ -391,6 +424,25 @@ class ProcessProbeTests(unittest.TestCase):
         self.assertIs(observe(spike=4), True)
         self.assertIs(observe(spike=4.01), False)
 
+    def test_mixed_binding_uses_the_effective_plan_and_rechecks_source_after_measurement(self):
+        fixed = SoakPlan(mixed=True)
+        with patch.object(tracemalloc, "is_tracing", return_value=False):
+            initial = _mixed_binding(fixed)
+            again = _mixed_binding(fixed._replace(report_json=Path("private-test.json")))
+            timed = _mixed_binding(fixed._replace(minutes=3))
+            bound = _bind_summary({"schema_version": 2}, fixed, initial)
+            self.assertEqual(bound, dict(initial, schema_version=3))
+            self.assertEqual(initial, again)
+            self.assertNotIn("private-test", json.dumps(again))
+            self.assertEqual(timed["baseline_sha256"], initial["baseline_sha256"])
+            self.assertNotEqual(timed["workload_sha256"], initial["workload_sha256"])
+            with self.assertRaisesRegex(ValueError, "changed"):
+                _bind_summary({}, fixed, dict(initial, baseline_sha256="0" * 64))
+            with self.assertRaisesRegex(ValueError, "changed"):
+                _bind_summary({}, fixed, timed)
+        with patch.object(tracemalloc, "is_tracing", return_value=True), self.assertRaises(ValueError):
+            _mixed_binding(fixed)
+
     def test_mixed_report_is_optional_anonymous_and_refuses_to_replace_data(self):
         summary = mixed_summary([0, 1, 2, 3], [None] * 4, [None] * 4, [(550, 440, 0, 0)] * 4,
                                 [0] * 4, 30, (None, None), 32)
@@ -402,6 +454,10 @@ class ProcessProbeTests(unittest.TestCase):
             plan, flags = soak_options([*args, "-v"])
             self.assertEqual((plan.report_json, plan.minutes, flags), (target, 5, ["-v"]))
             self.assertFalse(target.exists())
+            with self.assertRaisesRegex(ValueError, "bindings"):
+                write_trend(target, summary)
+            with patch.object(tracemalloc, "is_tracing", return_value=False):
+                summary.update(_mixed_binding(SoakPlan(mixed=True)), schema_version=3)
             with patch("os.fsync", side_effect=OSError), self.assertRaises(OSError):
                 write_trend(target, summary)
             self.assertEqual(list(target.parent.iterdir()), [])
@@ -713,6 +769,7 @@ class BatchSoakTests(unittest.TestCase):
         from tests.test_business_benchmark import word_table
         from tests.test_business_scale import OffsetCacheProbe, ProcessWindow, checked_segment, complex_trace_books
 
+        binding = _mixed_binding(_PLAN) if _PLAN.mixed and not _PLAN.profile else None
         self.model = self.mixed_model
         self.api("/llm/config/save", json={"provider": "lmstudio", "model": "fixture",
                                            "base_url": "http://127.0.0.1:1234/v1"})
@@ -727,8 +784,20 @@ class BatchSoakTests(unittest.TestCase):
         self.enterContext(patch.object(excel.excel_segments, "_cache", cache))
         folder = self.root / "trace"
         folder.mkdir()
-        books, sheets, rows, workers = (10, 4, 2048, 8) if _PLAN.mixed else (2, 2, 160, 2)
-        if not _PLAN.mixed:
+        if _PLAN.mixed:
+            workload = _source_verifier().mixed_settings(minutes=_PLAN.minutes, rounds=_PLAN.rounds)["workload"]
+            books, sheets = workload["books"], workload["sheets_per_book"]
+            rows, workers = workload["rows_per_sheet"], workload["workers"]
+            window = workload["window_rows"]
+            # The remaining protocol settings are also used by the quick
+            # and diagnostic variants. Guard against diverging declarations.
+            self.assertEqual(workload["history_limit"], _HISTORY_LIMIT)
+            self.assertEqual(workload["reclaim_bytes"], _RECLAIM_FIXTURE)
+            self.assertEqual(workload["parse_slots"], int(os.environ["A23_MAX_CONCURRENT_TASKS"]))
+            self.assertEqual(workload["quality_cache_mib"], int(os.environ["A23_QUALITY_CACHE_MIB"]))
+            self.assertEqual((workload["cache_sheets"], workload["warmup"]), (32, 1))
+        else:
+            books, sheets, rows, workers, window = 2, 2, 160, 2, 16
             self.enterContext(patch.object(excel.excel_segments, "_BUILD_FROM", 128))
         paths = [folder / f"账本-{i}.xlsx" for i in range(books)]
         complex_trace_books(paths, sheets, rows)
@@ -738,7 +807,7 @@ class BatchSoakTests(unittest.TestCase):
             # checked_segment also returns the HTML for the separate LRU
             # rebuild test. Avoid retaining 40 verified pages in Futures
             # throughout the rest of the batch and database maintenance.
-            checked_segment(self, excel, paths, rows, 16, slot, index)
+            checked_segment(self, excel, paths, rows, window, slot, index)
 
         def cycle(index):
             before = cache.writes
@@ -815,7 +884,9 @@ class BatchSoakTests(unittest.TestCase):
         if None not in handles:
             self.assertLessEqual(monitor.peak[1] - handles[0], 80)
         summary = mixed_summary(elapsed, rss, handles, disks, temporary, monitor.samples, monitor.peak, cache.peak)
-        print("Mixed trend", json.dumps(summary, allow_nan=False), flush=True)
+        if binding:
+            summary = _bind_summary(summary, _PLAN, binding)
+        print("Mixed trend" if binding else "Mixed diagnostic summary", json.dumps(summary, allow_nan=False), flush=True)
         if _PLAN.report_json:
             write_trend(_PLAN.report_json, summary)
 

@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend import (finance, quality_index, quality_rules, result_exports, result_pages,
-                     result_revisions as revisions, revision_history, revision_windows)
+                     result_revisions as revisions, revision_diffs, revision_history, revision_windows)
 from backend.database import ParseTask, ResultRevision
 from backend.storage_errors import storage_error
 
@@ -191,6 +191,15 @@ def _historical_rows(db, task_id, rows):
             yield row or {}
 
 
+def _public_reference(rule, value):
+    # Resolve the exact ID first. Mask only at the display / export boundary,
+    # never before matching where masked identifiers would collide.
+    # The same ID can appear on either side of the link.
+    if not all(revision_diffs._business_field(rule[key]) for key in ('payment_id', 'refund_ref')):
+        return '[Redacted]'
+    return revision_diffs._display(value)
+
+
 def _historical_audit(db, item, audit, rules, offset, limit, report):
     """Read a retained intermediate snapshot. Original and head stream directly instead."""
     task_id, version = item['task_id'], audit['version']
@@ -212,7 +221,7 @@ def _historical_audit(db, item, audit, rules, offset, limit, report):
         raise HTTPException(400, _INVALID)
     with closing(_historical_rows(db, task_id, rows)) as records:
         details = quality_rules.installment_audit(audit, rules, columns, rows[index] or {}, records,
-                                                  offset, limit, report=report)
+                                                  offset, limit, report=report, display_id=_public_reference)
     return dict(version=version, row_count=len(rows), audit=details)
 
 
@@ -288,7 +297,7 @@ def _check(db, item, offset, limit, rules, code, pending_only, builder=None, aud
             anchor = overlay(audit['row'], page['rows'][0])
             with closing(projected()) as records:
                 details = quality_rules.installment_audit(audit, rules, columns, anchor, records, offset, limit,
-                                                          report=report)
+                                                          report=report, display_id=_public_reference)
             result = dict(version=target, audit=details)
             if 'version' in audit:
                 result['row_count'] = count

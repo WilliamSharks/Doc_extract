@@ -58,6 +58,7 @@ class WindowsPackConsistencyTests(unittest.TestCase):
         self.assertTrue({'tests/browser_smoke.py', 'tests/local_http_smoke.cjs', 'tests/test_pack_consistency.py',
                          'tests/browser_finance.js', 'tests/browser_finance_pages.js',
                          'tests/browser_finance_audit.js', 'tests/browser_finance_reversal.js',
+                         'tests/browser_finance_targeted.js',
                          'tests/test_business_scale.py', 'tests/finance_cases.json',
                          'tests/test_data_snapshot.py', 'tests/test_snapshot_archive.py',
                          'tests/test_duplicate_upgrade.py', 'tests/test_schema_upgrade.py',
@@ -443,6 +444,7 @@ class WindowsPackConsistencyTests(unittest.TestCase):
             documentation = self.files[name].decode('utf-8')
             for term in ('python -B -W default windows-pack/verify.py --offline', '--report-json', '--compare-reports',
                          '--compare-trends', '--verify-evidence', 'qa-a23/', '--mixed --minutes 15', 'rss_plateau',
+                         '--mixed-minutes', '--mixed-rounds', 'baseline_sha256', 'workload_sha256',
                          '500 ms', '50%', '0.25 MiB/min', '4 MiB', f'1–{verify._MAX_BASELINES}',
                          f'{len(verify._STAGES)} stages', f'{len(verify.OFFLINE_CASES)} named tests'):
                 self.assertIn(term, documentation, name)
@@ -561,9 +563,9 @@ class OfflineGateTests(unittest.TestCase):
             self.audit.assert_called_with(directory / verify.TITLE, directory / verify.ZIP_NAME, require_frozen=frozen)
         self.run.assert_not_called()
 
-    def report(self, name, failed=False):
+    def report(self, name, failed=False, plan=()):
         path = self.folder / (name + '.json')
-        args = ['--offline', '--report-json', str(path)]
+        args = ['--offline', '--report-json', str(path), *plan]
         if failed:
             with self.assertRaises(verify.Invalid) as ctx:
                 verify.main(args)
@@ -574,7 +576,9 @@ class OfflineGateTests(unittest.TestCase):
         text = path.read_text(encoding='utf-8')
         self.assertNotRegex(text, r'[/\\]|private-test|Bearer|Traceback|OPENAI_API_KEY')
         data = json.loads(text)
-        self.assertEqual(data['schema_version'], 2)
+        self.assertEqual(data['schema_version'], 3)
+        self.assertEqual(data['workload_sha256'], verify.digest(json.dumps(
+            data['workload'], sort_keys=True, separators=(',', ':')).encode()))
         self.assertEqual(data['status'], 'failed' if failed else 'passed')
         self.assertRegex(data['baseline_sha256'], '^[0-9a-f]{64}$')
         self.assertGreaterEqual(data['duration_ms'], 0)
@@ -654,8 +658,7 @@ class OfflineGateTests(unittest.TestCase):
                     deepcopy(good), deepcopy(good), deepcopy(good)]
         variants[3]['manifest']['dependencies']['private-test'] = 'a' * 64
         variants[4]['checks']['suite'].update(status='failed', reason='private-test')
-        variants[5]['schema_version'] = 1
-        del variants[5]['manifest']
+        variants[5] = self.legacy_report(good)
         for i, bad in enumerate(variants):
             with self.subTest(index=i):
                 self.assertIn('基准', self.compare_groups([good, bad, good], blocked=True))
@@ -677,7 +680,7 @@ class OfflineGateTests(unittest.TestCase):
         self.audit.assert_not_called()
 
     @staticmethod
-    def trend(slope=1.25):
+    def legacy_trend(slope=1.25):
         mib = 1024 * 1024
         return dict(schema_version=1, measured_rounds=100, elapsed_seconds=300, poll_samples=15000,
                     tail_rss_samples=50, tail_rss_slope_mib_per_min=slope,
@@ -691,7 +694,8 @@ class OfflineGateTests(unittest.TestCase):
     def test_compare_trends_combines_numeric_medians_and_normalizes_database_growth(self):
         old = [self.trend(v) for v in (0.5, 2, 1)]
         current = self.trend(-0.078912)
-        current.update(elapsed_seconds=640, measured_rounds=200, poll_samples=32000)
+        current.update(elapsed_seconds=1200, measured_rounds=200, poll_samples=32000, rss_plateau=None)
+        current['rss_segments']['early']['samples'] += 100
         current['sqlite_bytes'].update(final_before=16331072, final_after=16200000)
         text = self.compare_groups(trends=[*old, current])
         self.assertIn('时长、轮数或采样次数不同', text)
@@ -700,6 +704,9 @@ class OfflineGateTests(unittest.TestCase):
         self.assertIn('Win32 句柄净增 -9 -> -9', text)
         self.assertIn('峰值回落 43.000', text)
         missing = dict(current, rss_bytes=None, win32_handles=None, tail_rss_samples=0, tail_rss_slope_mib_per_min=None)
+        missing['rss_segments'] = {
+            key: dict(samples=0, span_seconds=0, slope_mib_per_min=None, range_bytes=None)
+            for key in verify._SEGMENTS}
         text = self.compare_groups(trends=[old[0], missing, current])
         self.assertIn('斜率（MiB 每分钟） 不可比，基准有效 1 份，本次可用', text)
         self.assertIn('Win32 句柄峰值 不可比', text)
@@ -721,6 +728,7 @@ class OfflineGateTests(unittest.TestCase):
             self.assertIn('资源基准', self.compare_groups(trends=[bad, good], blocked=True))
         self.assertIn('缓存超限', self.compare_groups(trends=[good, dict(good, peak_cached_sheets=33)], blocked=True))
         old = self.report('ok')
+        good['baseline_sha256'] = old['baseline_sha256']
         bad = dict(good, max_temporary_entries=1)
         self.assertIn('资源趋势', self.compare_groups([old, old], [good, good]))
         self.assertIn('临时目录', self.compare_groups([old, old], [good, bad], blocked=True))
@@ -745,16 +753,21 @@ class OfflineGateTests(unittest.TestCase):
         self.run.assert_not_called()
 
     @classmethod
+    def trend(cls, slope=1.25):
+        return dict(cls.segmented_trend(), tail_rss_slope_mib_per_min=slope)
+
+    @classmethod
     def segmented_trend(cls, slope=0.25, plateau=True):
-        data = cls.trend()
-        data.update(schema_version=2, elapsed_seconds=900, rss_plateau=plateau, rss_segments={
+        data = cls.legacy_trend()
+        data.update(verify.mixed_settings(minutes=15, rounds=3))
+        data.update(schema_version=3, baseline_sha256='a' * 64, elapsed_seconds=900, rss_plateau=plateau, rss_segments={
             'early': dict(samples=35, span_seconds=288, slope_mib_per_min=2.5, range_bytes=15 * verify._MIB),
             'middle': dict(samples=35, span_seconds=270, slope_mib_per_min=-0.5, range_bytes=5 * verify._MIB),
             'late': dict(samples=30, span_seconds=240, slope_mib_per_min=slope, range_bytes=4 * verify._MIB),
         })
         return data
 
-    def test_compare_segments_uses_medians_handles_partial_samples_and_reads_old_trends(self):
+    def test_compare_segments_uses_medians_and_handles_partial_samples(self):
         old = [self.segmented_trend(value, flag) for value, flag in ((1.2, False), (-.25, True), (.125, True))]
         new = self.segmented_trend(-.250001, False)
         text = self.compare_groups(trends=[*old, new])
@@ -769,11 +782,6 @@ class OfflineGateTests(unittest.TestCase):
         text = self.compare_groups(trends=[new, missing])
         self.assertIn('中段 RSS 斜率（MiB 每分钟） 不可比', text)
         self.assertIn('本次不可判定', text)
-        text = self.compare_groups(trends=[self.trend(), new, old[0]])
-        self.assertIn('后段 RSS 斜率（MiB 每分钟） 不可比，基准有效 1 份，本次可用 1.200000', text)
-        self.assertIn('后半程 RSS 斜率（MiB 每分钟） 1.250000', text)
-        self.assertIn('后段 RSS 样本数 不可比', self.compare_groups(trends=[new, self.trend()]))
-
     def test_compare_rejects_inconsistent_or_private_segment_fields_and_incorrect_plateau_flags(self):
         good = self.segmented_trend()
         current = deepcopy(good)
@@ -872,10 +880,14 @@ class OfflineGateTests(unittest.TestCase):
         current = dict(baseline, duration_ms=6000)
         self.assertIn('耗时回归 总计', self.compare(baseline, current, blocked=True))
 
+    @staticmethod
+    def legacy_report(current):
+        return {k: (1 if k == 'schema_version' else v) for k, v in current.items()
+                if k not in ('manifest', 'workload', 'workload_sha256')}
+
     def test_compare_legacy_reports_and_reject_manifest_downgrade(self):
         current = self.report('current')
-        legacy = dict(current, schema_version=1)
-        del legacy['manifest']
+        legacy = self.legacy_report(current)
         for other in (legacy, current):
             self.assertIn('旧版报告', self.compare(legacy, other))
         self.assertIn('丢失逐项清单', self.compare(current, legacy, blocked=True))
@@ -887,7 +899,7 @@ class OfflineGateTests(unittest.TestCase):
         baseline = self.report('baseline')
         malformed = [b'private-test', b'\xff', b'[' * 1500 + b']' * 1500, b' ' * verify._MAX_REPORT + b'{}',
                      b'{"checks": {}, "checks": []}', None, [], {}, dict(baseline, schema_version=True),
-                     dict(baseline, schema_version=3), dict(baseline, baseline_sha256='private-test'),
+                     dict(baseline, schema_version=4), dict(baseline, baseline_sha256='private-test'),
                      dict(baseline, checks={}), dict(baseline, checks={'case': 1}),
                      dict(baseline, duration_ms=True), dict(baseline, duration_ms=-1),
                      dict(baseline, duration_ms=float('inf')), dict(baseline, duration_ms=float('nan')),
@@ -897,7 +909,7 @@ class OfflineGateTests(unittest.TestCase):
             invalid = deepcopy(baseline)
             invalid['checks']['suite'].update(bad)
             malformed.append(invalid)
-        duplicate = json.dumps(baseline).replace('"schema_version": 2', '"schema_version": 1, "schema_version": 2')
+        duplicate = json.dumps(baseline).replace('"schema_version": 3', '"schema_version": 1, "schema_version": 3')
         malformed.append(duplicate.encode())
         for i, invalid in enumerate(malformed):
             with self.subTest(index=i):
@@ -954,18 +966,129 @@ class OfflineGateTests(unittest.TestCase):
         self.audit.assert_not_called()
         return output
 
-    def test_read_only_evidence_check_hashes_exact_bytes_and_accepts_both_trend_schemas(self):
+    def test_read_only_evidence_check_hashes_exact_bytes_and_requires_bound_trend(self):
         good = self.report('passed')
         self.assertNotIn('归档资源趋势', self.evidence(good))
         for trend in (self.trend(), self.segmented_trend(0.9, False)):
+            trend['baseline_sha256'] = good['baseline_sha256']
             self.assertIn('归档资源趋势 SHA256', self.evidence(good, trend))
-        self.assertIn('临时目录', self.evidence(good, dict(self.trend(), max_temporary_entries=1), blocked=True))
+        self.assertIn('临时目录', self.evidence(good, dict(trend, max_temporary_entries=1), blocked=True))
         self.assertIn('格式无效', self.evidence(good, dict(self.trend(), host='private-test'), blocked=True))
+
+    def test_expected_plan_only_changes_workload_fingerprint_and_sampler_uses_same_inputs(self):
+        from tests.test_batch_soak import SoakPlan, _mixed_binding
+        default = self.report('default')
+        self.assertEqual(default['workload']['minutes'], 15)
+        self.assertEqual(default['baseline_sha256'], verify.mixed_baseline())
+        for module in verify._MIXED_MODULES:
+            path = verify.SOURCE / 'tests' / f'{module}.py'
+            self.assertEqual(default['manifest']['sources'][path.name], verify.digest(path.read_bytes()))
+        timed = self.report('timed', plan=['--mixed-minutes', '3'])
+        fixed = self.report('fixed', plan=['--mixed-rounds', '3'])
+        self.assertEqual({r['baseline_sha256'] for r in (default, timed, fixed)}, {default['baseline_sha256']})
+        self.assertEqual(len({r['workload_sha256'] for r in (default, timed, fixed)}), 3)
+        with patch('tracemalloc.is_tracing', return_value=False):
+            for report, minutes in [(timed, 3), (fixed, 0)]:
+                binding = _mixed_binding(SoakPlan(mixed=True, minutes=minutes))
+                self.assertEqual({k: report[k] for k in binding}, binding)
+        # Presence of an expected plan must never trigger a real soak in preflight.
+        self.assertEqual(self.run.call_count, 3)
+        self.assertEqual(tuple(self.run.call_args.args[0][-len(verify.OFFLINE_CASES):]), verify.OFFLINE_CASES)
+
+    def test_mixed_plan_flags_are_bounded_and_exclusive_before_any_file_write(self):
+        target = self.folder / 'not-created.json'
+        flags = ['--offline', '--report-json', str(target)]
+        timed, fixed = '--mixed-minutes', '--mixed-rounds'
+        for args in ([timed, '3'], ['--offline', fixed, '3'], [*flags, fixed, '3', timed, '4'],
+                     [*flags, timed, '3', timed, '3'], [*flags, fixed, '3', fixed, '3'],
+                     [*flags, timed, '0'], [*flags, timed, '61'], [*flags, fixed, '2'], [*flags, fixed, '101'],
+                     [*flags, fixed, '３'], [*flags, timed, '01'], [*flags, fixed, '1e1']):
+            with self.subTest(args=args), patch.object(sys, 'stderr'), self.assertRaises(SystemExit) as rejected:
+                verify.main(args)
+            self.assertEqual(rejected.exception.code, 2)
+        self.assertFalse(target.exists())
+        self.run.assert_not_called()
+        self.audit.assert_not_called()
+        self.assertEqual(self.report('max-time', plan=[timed, '60'])['workload']['minutes'], 60)
+        self.assertEqual(self.report('max-count', plan=[fixed, '100'])['workload']['rounds'], 100)
+
+    def test_combined_commands_bind_every_input_before_comparing_even_with_different_sample_counts(self):
+        report = self.report('current')
+        current = dict(self.trend(), baseline_sha256=report['baseline_sha256'])
+        alternate = dict(current, **verify.mixed_settings(minutes=0, rounds=100))
+        other = dict(current, baseline_sha256='b' * 64)
+        good = self.compare_groups([report, report], [current, current, current])
+        self.assertIn('资源趋势摘要核对完成', good)
+        # A source change alone is still informational for report-only comparisons.
+        self.assertIn('输入指纹已变更', self.compare(report, dict(report, baseline_sha256='b' * 64)))
+        for wrong, label in [(other, '源码输入基线'), (alternate, '负载配置')]:
+            self.assertIn(label, self.evidence(report, wrong, blocked=True))
+            for reports, trends in [([], [wrong, current]), ([], [current, wrong, current]),
+                                    ([], [current, wrong]), ([report, report], [wrong, wrong])]:
+                result = self.compare_groups(reports, trends, blocked=True)
+                self.assertIn(label, result)
+                self.assertNotIn('资源趋势（', result)
+            keys = ('baseline_sha256', 'workload', 'workload_sha256')
+            mismatched_report = dict(report, **{k: wrong[k] for k in keys})
+            result = self.compare_groups([report, mismatched_report], [current, current], blocked=True)
+            self.assertIn(label, result)
+        forged = deepcopy(report)
+        forged['manifest']['sources']['test_batch_soak.py'] = 'c' * 64
+        self.assertIn('指纹不一致', self.compare_groups([report, forged], [current, current], blocked=True))
+
+    def test_tampered_mixed_settings_and_impossible_stop_conditions_are_not_evidence(self):
+        good = self.report('bound')
+        current = dict(self.trend(), baseline_sha256=good['baseline_sha256'])
+        for change in [dict(workload=None), dict(workload_sha256='1' * 64), dict(workload_sha256=True),
+                       dict(baseline_sha256='private-test'), dict(baseline_sha256=None),
+                       dict(workload=dict(current['workload'], workers=4))]:
+            bad = dict(current, **change)
+            self.assertIn('格式无效', self.compare_groups(trends=[bad, current], blocked=True))
+            self.assertIn('格式无效', self.evidence(good, bad, blocked=True))
+            self.assertIn('格式无效', self.evidence(dict(good, **change), current, blocked=True))
+        # A recomputed digest cannot authorize extra fields, float/bool
+        # stand-ins for integer settings, or a different test protocol.
+        for change in [dict(mode='private-test'), dict(workers=8.0), dict(warmup=True), dict(minutes=61),
+                       dict(minutes=-1), dict(minutes=3, rounds=4), dict(minutes=0, rounds=101),
+                       dict(minutes=0, rounds=2), dict(cache_sheets=31), dict(profile=0), dict(path='private-test')]:
+            config = dict(current['workload'], **change)
+            fields = dict(workload=config, workload_sha256=verify._fingerprint(config))
+            bad = dict(current, **fields)
+            self.assertIn('格式无效', self.compare_groups(trends=[bad, bad], blocked=True))
+            self.assertIn('格式无效', self.evidence(dict(good, **fields), bad, blocked=True))
+        for minutes, rounds in [(16, 3), (0, 99)]:
+            short = dict(current, **verify.mixed_settings(minutes=minutes, rounds=rounds))
+            self.assertIn('格式无效', self.compare_groups(trends=[short, short], blocked=True))
+        for key in ('workload', 'workload_sha256', 'baseline_sha256'):
+            bad = dict(current)
+            del bad[key]
+            self.assertIn('格式无效', self.compare_groups(trends=[current, bad], blocked=True))
+
+    def test_unbound_archives_cannot_be_combined_or_compared_as_resources(self):
+        # Reproduce the original v2 input list, before mixed modules were pinned.
+        with patch.object(verify, '_MIXED_MODULES', set()):
+            v2 = self.report('old')
+        v2['schema_version'] = 2
+        for key in ('workload', 'workload_sha256'):
+            del v2[key]
+        self.assertIn('归档验收报告 SHA256', self.evidence(v2))
+        current = self.report('current')
+        current.update(duration_ms=v2['duration_ms'], checks=v2['checks'])
+        self.assertIn('输入指纹已变更', self.compare(v2, current))
+        self.assertIn('丢失负载配置', self.compare(current, v2, blocked=True))
+        latest = dict(self.trend(), baseline_sha256=current['baseline_sha256'])
+        old = {k: v for k, v in latest.items() if k not in ('baseline_sha256', 'workload', 'workload_sha256')}
+        old['schema_version'] = 2
+        self.assertIn('旧版证据', self.evidence(v2, latest, blocked=True))
+        for legacy in (self.legacy_trend(), old):
+            for reports in ([legacy, legacy], [legacy, latest], [latest, legacy]):
+                self.assertIn('旧版证据', self.compare_groups(trends=reports, blocked=True))
+            self.assertIn('旧版证据', self.evidence(current, legacy, blocked=True))
+            self.assertIn('旧版证据', self.evidence(v2, legacy, blocked=True))
 
     def test_evidence_requires_complete_known_cases_and_matching_source_dependency_fingerprints(self):
         good = self.report('good')
-        legacy = dict(good, schema_version=1)
-        del legacy['manifest']
+        legacy = self.legacy_report(good)
         bad = [legacy, dict(good, status='failed'), dict(good, baseline_complete=False, manifest=None),
                dict(good, baseline_sha256='a'*64)]
         for section, key in [('sources', 'verify.py'), ('dependencies', 'wheel.' + verify.digest(b'fastapi'))]:

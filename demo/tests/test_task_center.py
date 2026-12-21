@@ -153,6 +153,33 @@ class TaskCenterTests(unittest.TestCase):
             self.assertLessEqual(len(statements), 8)
             self.assertNotIn('batch_results', ' '.join(statements))
 
+    def test_deep_page_reads_source_metadata_only_for_selected_ids(self):
+        with self.session() as db:
+            db.add_all(ParseTask(task_id=f't{i:03d}', file_name='ledger.xlsx', file_path='private',
+                                 status='error' if i % 2 else 'parsed', created_at=datetime(2025, 1, 1))
+                       for i in range(200))
+            db.commit()
+            # Count actual evaluations of the non-indexed source field. A
+            # LIMIT outside the metrics join and global sort reads every row.
+            seen = []
+            connection = db.connection()
+            raw = connection.connection.driver_connection
+            raw.create_function('probe_path', 1, lambda key: seen.append(key) or 'private')
+            connection.exec_driver_sql('CREATE TEMP VIEW parse_tasks AS SELECT task_id, file_name, '
+                                       'probe_path(task_id) AS file_path, status, result_json, created_at '
+                                       'FROM main.parse_tasks')
+            try:
+                for status, count, keys in [(None, 200, ['t002', 't001', 't000']),
+                                            ('failed', 100, ['t005', 't003', 't001'])]:
+                    seen.clear()
+                    rows, total = batch_history._task_rows(db, 3, count - 3, status, None)
+                    self.assertEqual(total, count)
+                    self.assertEqual([row.task_id for row in rows], keys)
+                    self.assertCountEqual(seen, keys)
+            finally:
+                connection.exec_driver_sql('DROP VIEW temp.parse_tasks')
+                raw.create_function('probe_path', 1, None)
+
     def test_batch_metadata_filter_and_unavailable_or_legacy_sources(self):
         batch = self.batch(template='guide.xlsx', sheet='Data')
         waiting = self.tasks(status='queued')['aabbcc02']

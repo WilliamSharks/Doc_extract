@@ -40,6 +40,7 @@ _previews = {}
 # Keep recognition narrow. An extension alone does not establish ownership.
 _ID = r"(?:[0-9a-f]{8}|[0-9a-f]{12}|[0-9a-f]{32})"
 _IDS = re.compile(rf"(?<![0-9a-f]){_ID}(?![0-9a-f])")
+_PATH_MARKERS = re.compile(r"[/\\%#?]")
 _UPLOAD = re.compile(rf"({_ID})_(.+)")
 _TEMPLATE = re.compile(rf"(?:(?:batch_template|batch)_[0-9a-f]{{8}}|(?:template|temp)_{_ID}_[0-9a-f]{{8}})_.+")
 _WORD_TEMP = re.compile(r"\.(?:word|a23-write)-[a-z0-9_]{8}")
@@ -282,14 +283,21 @@ def _references(raw, known, protected, *, index=False):
                 protected.add(text)
             # Both # and % are legitimate characters in a local filename. Also
             # handle escaped download URLs with a query string or fragment.
-            if any(ch in text for ch in ("/", "\\", "%", "#", "?")):
+            if _PATH_MARKERS.search(text):
                 literal = ntpath.basename(text.partition("?")[0])
                 for name in (literal, literal.partition("#")[0]):
                     decoded = unquote(name).casefold()
                     protected.update({name, decoded} & known)
                 text = unquote(text).casefold()
+            elif len(text) <= 8:
+                # A bare eight-character ID was already matched above.
+                # Shorter strings cannot contain an embedded ID. Always
+                # decode escaped references before scanning for their IDs.
+                continue
             if index or "/" in text or "\\" in text or "." in text or "," in text:
-                protected.update(id_ for id_ in _IDS.findall(text) if id_ in known)
+                for id_ in _IDS.findall(text):
+                    if id_ in known:
+                        protected.add(id_)
 
 
 def _legacy_summaries(known, protected):
@@ -346,11 +354,11 @@ def _protected(db, files, *, explicit=None, success_id=None, expiry=False, polic
                    else_=False) if expiry else literal(False)
     tasks = select(ParseTask.task_id, ParseTask.file_path, ParseTask.file_name, ParseTask.status,
                    expired.label("expired"))
-    for task in db.execute(tasks.execution_options(yield_per=128)):
-        identity = task.task_id.casefold()
-        source = ntpath.basename(task.file_path or "").casefold()
-        expected = f"{identity}_{task.file_name or ''}".casefold()
-        status = (task.status or "").casefold()
+    for task_id, path, name, task_status, expired_task in db.execute(tasks.execution_options(yield_per=128)):
+        identity = task_id.casefold()
+        source = ntpath.basename(path or "").casefold()
+        expected = f"{identity}_{name or ''}".casefold()
+        status = (task_status or "").casefold()
         running |= status in {"queued", "processing"}
         registered.add(source)
         # A retry has a fresh task ID but shares the source_id and the old file.
@@ -375,7 +383,7 @@ def _protected(db, files, *, explicit=None, success_id=None, expiry=False, polic
         # Failed sources otherwise require both the task and file to be old,
         # and may only expire through the preview flow after all references are gone.
         discard = status == "uploaded" and explicit and source == explicit.casefold()
-        stale = expiry and task.expired and status in _EXPIRABLE
+        stale = expiry and expired_task and status in _EXPIRABLE
         if status not in {"parsed", "completed"} and not discard and not stale:
             marked.add(identity)
 

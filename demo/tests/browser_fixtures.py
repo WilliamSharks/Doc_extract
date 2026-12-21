@@ -52,15 +52,23 @@ def inputs(case):
                 "SECOND": duplicate_sheet("B", "right-note", 21)}
     if case == "finance":
         return {"FIXTURE": finance_sheet(False), "SECOND": finance_sheet(True)}
-    if case in ("finance-audit", "finance-reversal"):
+    if case in ("finance-audit", "finance-reversal", "finance-targeted"):
         # Keep the browser's expected version and results independent of the
         # server under test, including when a stale page is served.
         fixture = json.loads(Path(__file__).with_name("finance_cases.json").read_text(encoding="utf-8"))
-        data = fixture["audit" if case == "finance-audit" else "reversal"]
+        data = fixture[case.removeprefix("finance-")]
         book = Workbook()
         book.active.append(data["columns"])
         for row in data["rows"]:
             book.active.append(row)
+        if case == "finance-targeted":
+            # The source IDs start with "=". They are literal text in the workbook.
+            for cells in book.active:
+                for cell in cells:
+                    if cell.data_type == "f":
+                        cell.data_type = "s"
+            golden = dict(data, engine=fixture["engine_version"], message=fixture["messages"]["refund_scope"])
+            return {"FIXTURE": office_bytes(book), "TARGETED": json.dumps(golden).encode("ascii")}
         if case == "finance-reversal":
             golden = dict(data, engine=fixture["engine_version"], message=fixture["messages"]["overdue"])
             return {"FIXTURE": office_bytes(book), "REVERSAL": json.dumps(golden).encode("ascii")}
@@ -154,15 +162,38 @@ def check_audits(files):
         raise RuntimeError("Original audit CSV did not preserve credit, grace period or allocations")
 
 
+def check_targeted(files):
+    fixture = json.loads(Path(__file__).with_name("finance_cases.json").read_text(encoding="utf-8"))
+    case = fixture["targeted"]
+    report = json.loads(files["json"].read_text(encoding="utf-8"))
+    audit = report["audit"]
+    links = [[r["payment_row"], r["plan_row"], r["amount"], r["payment_id"]] for r in audit["allocations"]]
+    refunds = [[r["row"], r["refund_payment_row"], r["refund_ref"]] for r in audit["entries"] if r["refund_ref"]]
+    if (report["version"] or report["draft"] or audit["targeted"] is not True
+            or audit["engine_version"] != fixture["engine_version"] or audit["paid"] != case["paid"]
+            or links != case["links"] or refunds != case["refunds"]):
+        raise RuntimeError("Targeted JSON has incorrect payment IDs, allocations or referenced rows")
+    with files["csv"].open(encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    identifiers = [(row["payment_id"], row["refund_ref"], row["refund_payment_row"]) for row in rows
+                   if row["payment_id"] or row["refund_ref"]]
+    expected = [("'=A-01", "", ""), ("B-02", "", ""), ("", "'=A-01", "2"), ("", "'=A-01", "2"),
+                ("'=A-01", "", ""), ("B-02", "", ""), ("B-02", "", "")]
+    if identifiers != expected or any(row["targeted"] != "true" for row in rows):
+        raise RuntimeError("Targeted CSV lost original rows or formula prefix protection")
+
+
 def check_downloads(case, downloads):
     paths = list(downloads.iterdir())
     files = {path.suffix.lower().lstrip("."): path for path in paths}
-    expected = {"duplicates": {"csv", "json"}, "finance-audit": {"csv", "json"},
+    expected = {"duplicates": {"csv", "json"}, "finance-audit": {"csv", "json"}, "finance-targeted": {"csv", "json"},
                 "template": {"xlsx"}, "export": {"xlsx"}}.get(case, set())
     if len(paths) != len(expected) or set(files) != expected:
         raise RuntimeError(f"{case}: missing, unexpected or incomplete download")
     if case == "duplicates":
         check_reports(files)
+    elif case == "finance-targeted":
+        check_targeted(files)
     elif case == "finance-audit":
         check_audits(files)
     elif "xlsx" in files:
