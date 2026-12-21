@@ -744,6 +744,78 @@ class ResultQualityTests(unittest.TestCase):
         self.assertEqual(self.check(**lookup)['audit'], case['expected'])
         self.assertEqual(self.engine.pool.checkedout(), 0)
 
+    def test_reversal_repayment_edits_rollback_and_historical_exports_recompute_every_link(self):
+        fixture = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))
+        case = fixture['reversal']
+        rows = [dict(zip(case['columns'], row, strict=True)) for row in case['rows']]
+        self.put(dict(mode='rows', rows=rows))
+        rule = case['rule']
+        totals = ('gross', 'refund', 'paid', 'due', 'unpaid', 'overdue', 'reason')
+
+        def verify(detail, step):
+            self.assertEqual(detail['engine_version'], fixture['engine_version'])
+            self.assertEqual({k: detail[k] for k in totals}, {k: step[k] for k in totals})
+            self.assertEqual(detail['allocations'], [dict(payment_row=r, plan_row=p, amount=a)
+                                                      for r, p, a in step['allocations']])
+            self.assertEqual(detail['entries'][8]['included'], step['version'] != 3)
+
+        for step in case['steps']:
+            version = step['version']
+            with self.subTest(version=version):
+                if 'change' in step:
+                    row, key, value = step['change']
+                    changes = [dict(row=row, field=key, value=value)]
+                    draft = self._report(rule, head=version - 1, changes=changes).json()
+                    self.assertTrue(draft['draft'])
+                    verify(draft['audit'], step)
+                    self.revise(version=version - 1, changes=changes, finance_rules=[rule])
+                elif 'rollback' in step:
+                    target = dict(task_id='sample', version=version - 1, target_version=step['rollback'])
+                    self.client.post('/results/rollback', json={'items': [target]}).raise_for_status()
+                report = self._report(rule, head=version).json()
+                self.assertFalse(report['draft'])
+                verify(report['audit'], step)
+                pending = self.check(version=version, code='business', rules=[rule])
+                self.assertEqual([r['row'] for r in pending['rows']], [row for row, _ in step['issues']])
+                for offset in range(0, len(step['allocations']), 2):
+                    page = self.check(version=version, rules=[rule], offset=offset, limit=2,
+                                      audit=dict(row=0, rule=0, view='allocations'))['audit']
+                    self.assertEqual(page['entries'], report['audit']['allocations'][offset:offset + 2])
+                    self.assertEqual(page['total'], len(step['allocations']))
+
+        head = case['steps'][-1]['version']
+        for step in case['steps'][1:]:
+            request = dict(source='snapshot', version=step['version'])
+            frozen = self._report(None, head=head, audit=request).json()
+            self.assertEqual(frozen['version'], step['version'])
+            verify(frozen['audit'], step)
+            raw = self._report(None, 'csv', head=head, audit=request).content.decode('utf-8-sig')
+            csv_links = [[int(row['payment_row']), int(row['plan_row']), row['amount']]
+                         for row in csv.DictReader(StringIO(raw)) if row['record'] == 'allocation']
+            self.assertEqual(csv_links, step['allocations'])
+        self.assertEqual(self.engine.pool.checkedout(), 0)
+
+    def test_fifo_credits_use_posting_date_then_row_with_unapplied_credits_carried_forward(self):
+        rows = [dict(ID='C', CCY='USD', Planned=100, Due='2026-07-03', Total=100),
+                dict(ID='C', CCY='USD', Paid=70, Date='2026-07-02'),
+                dict(ID='C', CCY='USD', Refund=55, Date='2026-07-01'),
+                dict(ID='C', CCY='USD', Paid=40, Date='2026-07-01'),
+                dict(ID='C', CCY='USD', Paid=-20, Date='2026-07-02'),
+                dict(ID='C', CCY='USD', Paid=65, Date='2026-07-02')]
+        self.put(dict(mode='rows', rows=rows))
+        rule = dict(type='installments', column='Total', contract='ID', payment='Paid', as_of='2026-07-03',
+                    planned='Planned', due='Due', refund='Refund', allocation='fifo')
+        audit = dict(row=0, rule=0, view='allocations')
+        # With dates, the first two July 1 entries produce a 15 credit
+        # against July 2. Without a date binding, file order is authoritative.
+        for definition, links in [(dict(rule, payment_date='Date'), [(1, '35'), (5, '65')]),
+                                  (rule, [(1, '15'), (3, '20'), (5, '65')])]:
+            result = self.check(rules=[definition], audit=audit)['audit']
+            self.assertEqual((result['paid'], result['refund'], result['reason']), ('100', '75', None))
+            self.assertEqual(result['entries'], [dict(payment_row=i, plan_row=0, amount=a) for i, a in links])
+        early = self.check(rules=[dict(rule, payment_date='Date', as_of='2026-07-01')], audit=audit)['audit']
+        self.assertEqual((early['paid'], early['reason'], early['entries']), ('-15', 'over_refund', []))
+
     def test_fifo_credits_offset_their_receipt_before_later_funds_then_cap_the_net_pool(self):
         rows = [dict(ID='C', CCY='USD', Planned=100, Due='2026-06-28', Total=100),
                 dict(ID='C', CCY='USD', Paid=50, Refund=-20, Date='2026-06-30'),

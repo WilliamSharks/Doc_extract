@@ -52,17 +52,20 @@ def inputs(case):
                 "SECOND": duplicate_sheet("B", "right-note", 21)}
     if case == "finance":
         return {"FIXTURE": finance_sheet(False), "SECOND": finance_sheet(True)}
-    if case == "finance-audit":
+    if case in ("finance-audit", "finance-reversal"):
         # Keep the browser's expected version and results independent of the
         # server under test, including when a stale page is served.
         fixture = json.loads(Path(__file__).with_name("finance_cases.json").read_text(encoding="utf-8"))
-        data = fixture["audit"]
-        golden = dict(engine=fixture["engine_version"], expected=data["expected"], allocations=data["allocations"],
-                      message=fixture["messages"][data["expected"]["reason"]])
+        data = fixture["audit" if case == "finance-audit" else "reversal"]
         book = Workbook()
         book.active.append(data["columns"])
         for row in data["rows"]:
             book.active.append(row)
+        if case == "finance-reversal":
+            golden = dict(data, engine=fixture["engine_version"], message=fixture["messages"]["overdue"])
+            return {"FIXTURE": office_bytes(book), "REVERSAL": json.dumps(golden).encode("ascii")}
+        golden = dict(engine=fixture["engine_version"], expected=data["expected"], allocations=data["allocations"],
+                      message=fixture["messages"][data["expected"]["reason"]])
         return {"FIXTURE": office_bytes(book), "AUDIT_RULE": json.dumps(data["rule"]).encode("ascii"),
                 "AUDIT_GOLDEN": json.dumps(golden).encode("ascii")}
     if case == "finance-pages":
@@ -138,12 +141,16 @@ def check_audits(files):
         raise RuntimeError("Intermediate audit report differs from the expected ledger")
     with files["csv"].open(encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
-    if ([row["record"] for row in rows] != ["summary"] + ["entry"] * 7 + ["allocation"] * 4 or
+    # On July 7 the credit reduced the July 2 receipt. The July 8 receipt
+    # must fund the remaining 20 on the first plan and 20 on the third.
+    links = [("4", "1", "30"), ("3", "1", "10"), ("3", "0", "40"), ("6", "0", "20"), ("6", "2", "20")]
+    if ([row["record"] for row in rows] != ["summary"] + ["entry"] * 7 + ["allocation"] * len(links) or
             {(r["source"], r["as_of"], r["sha256"]) for r in rows} != {("current", "2026-07-08", digest(current))} or
             {r["engine_version"] for r in rows} != {finance.ENGINE_VERSION} or
             any((row["version"], row["draft"], row["currency"]) != ("0", "false", "CNY") for row in rows) or
             (rows[0]["paid"], rows[0]["unpaid"], rows[1]["deadline"]) != ("140", "0", "2026-07-07") or
-            rows[6]["net"] != "'-20" or [r["amount"] for r in rows[-4:]] != ["30", "10", "60", "20"]):
+            rows[6]["net"] != "'-20" or
+            [(r["payment_row"], r["plan_row"], r["amount"]) for r in rows[8:]] != links):
         raise RuntimeError("Original audit CSV did not preserve credit, grace period or allocations")
 
 

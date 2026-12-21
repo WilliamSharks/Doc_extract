@@ -1,6 +1,7 @@
 """Source-only Windows release checks. Never import the builder or open dist/."""
 import ast
 import base64
+from collections import Counter
 from copy import deepcopy
 from email.message import Message
 import importlib.util
@@ -56,7 +57,7 @@ class WindowsPackConsistencyTests(unittest.TestCase):
                    if path.suffix.casefold() in {'.py', '.js', '.cjs', '.mjs', '.json'} and path.is_file()}
         self.assertTrue({'tests/browser_smoke.py', 'tests/local_http_smoke.cjs', 'tests/test_pack_consistency.py',
                          'tests/browser_finance.js', 'tests/browser_finance_pages.js',
-                         'tests/browser_finance_audit.js',
+                         'tests/browser_finance_audit.js', 'tests/browser_finance_reversal.js',
                          'tests/test_business_scale.py', 'tests/finance_cases.json',
                          'tests/test_data_snapshot.py', 'tests/test_snapshot_archive.py',
                          'tests/test_duplicate_upgrade.py', 'tests/test_schema_upgrade.py',
@@ -439,6 +440,17 @@ class WindowsPackConsistencyTests(unittest.TestCase):
         for name in ('README.md', 'ARCHITECTURE.md'):
             documented = set(re.findall(r'\b[A-Z][A-Z_0-9]+\b', self.files[name].decode('utf-8')))
             self.assertEqual(verify.PUBLIC_SETTINGS - documented, set(), name)
+            documentation = self.files[name].decode('utf-8')
+            for term in ('python -B -W default windows-pack/verify.py --offline', '--report-json', '--compare-reports',
+                         '--compare-trends', '--verify-evidence', 'qa-a23/', '--mixed --minutes 15', 'rss_plateau',
+                         '500 ms', '50%', '0.25 MiB/min', '4 MiB', f'1–{verify._MAX_BASELINES}',
+                         f'{len(verify._STAGES)} stages', f'{len(verify.OFFLINE_CASES)} named tests'):
+                self.assertIn(term, documentation, name)
+        architecture = self.files['ARCHITECTURE.md'].decode('utf-8')
+        self.assertIn(', '.join(f'`{stage}`' for stage in verify._STAGES), architecture)
+        matrix = re.findall(r'^\| `(test_\w+)` \| (\d+) \|', architecture, re.M)
+        counts = Counter(case.split('.')[1] for case in verify.OFFLINE_CASES)
+        self.assertEqual(sorted(matrix), sorted((key, str(n)) for key, n in counts.items()))
         for name in ('README.md', 'ARCHITECTURE.md', 'OPTIMIZATION_NOTES.md'):
             for path in re.findall(r'\x60(backend/[^\s\x60]+\.py)\x60', self.files[name].decode('utf-8')):
                 self.assertIn(path, self.files, name)
@@ -649,8 +661,10 @@ class OfflineGateTests(unittest.TestCase):
                 self.assertIn('基准', self.compare_groups([good, bad, good], blocked=True))
         path = str(self.folder / 'baseline.json')
         for option in ('--compare-reports', '--compare-trends'):
-            with self.assertRaisesRegex(verify.Invalid, '重复'):
-                verify.main([option, path, path, path])
+            for repeated in ([path, path], [path, path, str(self.folder / 'current.json')],
+                             [path, str(self.folder / 'extra.json'), path]):
+                with self.assertRaisesRegex(verify.Invalid, '重复'):
+                    verify.main([option, *repeated])
             for arguments in ([path], [path] * 18, [path, path, option, path, path]):
                 with patch.object(sys, 'stderr'), self.assertRaises(SystemExit) as error:
                     verify.main([option, *arguments])
@@ -729,6 +743,58 @@ class OfflineGateTests(unittest.TestCase):
                 self.assertIn('格式无效', self.compare_groups(trends=[bad, good], blocked=True))
                 self.assertIn('格式无效', self.compare_groups(trends=[good, bad], blocked=True))
         self.run.assert_not_called()
+
+    @classmethod
+    def segmented_trend(cls, slope=0.25, plateau=True):
+        data = cls.trend()
+        data.update(schema_version=2, elapsed_seconds=900, rss_plateau=plateau, rss_segments={
+            'early': dict(samples=35, span_seconds=288, slope_mib_per_min=2.5, range_bytes=15 * verify._MIB),
+            'middle': dict(samples=35, span_seconds=270, slope_mib_per_min=-0.5, range_bytes=5 * verify._MIB),
+            'late': dict(samples=30, span_seconds=240, slope_mib_per_min=slope, range_bytes=4 * verify._MIB),
+        })
+        return data
+
+    def test_compare_segments_uses_medians_handles_partial_samples_and_reads_old_trends(self):
+        old = [self.segmented_trend(value, flag) for value, flag in ((1.2, False), (-.25, True), (.125, True))]
+        new = self.segmented_trend(-.250001, False)
+        text = self.compare_groups(trends=[*old, new])
+        self.assertIn('后段 RSS 斜率（MiB 每分钟） 0.125000 -> -0.250001 (-0.375001)', text)
+        self.assertIn('后段 RSS 极差（MiB） 4.000', text)
+        self.assertIn('基准达到 2 份，未达到 1 份，不可判定 0 份，本次未达到', text)
+        missing = self.segmented_trend(plateau=None)
+        missing['rss_segments']['early'] = dict(samples=0, span_seconds=0, slope_mib_per_min=None, range_bytes=None)
+        missing['rss_segments']['middle'] = dict(samples=1, span_seconds=0, slope_mib_per_min=None, range_bytes=0)
+        missing.update(rss_bytes=None, tail_rss_samples=31)
+        missing['rss_segments']['late']['span_seconds'] = 239.999
+        text = self.compare_groups(trends=[new, missing])
+        self.assertIn('中段 RSS 斜率（MiB 每分钟） 不可比', text)
+        self.assertIn('本次不可判定', text)
+        text = self.compare_groups(trends=[self.trend(), new, old[0]])
+        self.assertIn('后段 RSS 斜率（MiB 每分钟） 不可比，基准有效 1 份，本次可用 1.200000', text)
+        self.assertIn('后半程 RSS 斜率（MiB 每分钟） 1.250000', text)
+        self.assertIn('后段 RSS 样本数 不可比', self.compare_groups(trends=[new, self.trend()]))
+
+    def test_compare_rejects_inconsistent_or_private_segment_fields_and_incorrect_plateau_flags(self):
+        good = self.segmented_trend()
+        current = deepcopy(good)
+        current['rss_segments']['late']['range_bytes'] += 1
+        current['rss_plateau'] = False
+        self.assertIn('本次未达到', self.compare_groups(trends=[good, current]))
+        bad = [dict(good, rss_plateau=f) for f in (None, False, 1, 'private-test')]
+        bad.extend([dict(good, schema_version=1), dict(good, measured_rounds=99), dict(good, tail_rss_samples=29),
+                    dict(good, tail_rss_samples=66), dict(good, rss_segments={'private-test': 'Bearer private-test'})])
+        for patch_ in (dict(samples=False), dict(samples=0), dict(samples=-1), dict(span_seconds=300.002),
+                       dict(span_seconds=0), dict(span_seconds=239), dict(span_seconds=240.0001),
+                       dict(slope_mib_per_min=None), dict(slope_mib_per_min=float('inf')),
+                       dict(slope_mib_per_min=0.2500001), dict(range_bytes='private-test'),
+                       dict(range_bytes=0), dict(range_bytes=4*verify._MIB + 1), dict(private='private-test')):
+            entry = deepcopy(good)
+            entry['rss_segments']['late'].update(patch_)
+            bad.append(entry)
+        for i, entry in enumerate(bad):
+            with self.subTest(index=i):
+                self.assertIn('格式无效', self.compare_groups(trends=[entry, good], blocked=True))
+                self.assertIn('格式无效', self.compare_groups(trends=[good, entry], blocked=True))
 
     def test_compare_uses_verified_manifest_and_detects_wheel_changes_at_same_version(self):
         baseline = self.report('baseline')
@@ -856,10 +922,86 @@ class OfflineGateTests(unittest.TestCase):
             info = Mock(st_mode=stat.S_IFREG, st_nlink=count, st_file_attributes=attrs)
             with patch.object(Path, 'lstat', return_value=info), patch.object(Path, 'open') as opened, \
                     self.assertRaises(verify.Invalid):
-                verify.compare_reports(report, report)
+                verify.compare_reports(report, self.folder / 'current.json')
             opened.assert_not_called()
         self.run.assert_not_called()
         self.audit.assert_not_called()
+
+    def evidence(self, report, trend=None, blocked=False):
+        paths = []
+        for i, data in enumerate([report] if trend is None else [report, trend]):
+            path = self.folder / f'证据-private-test-{i}.json'
+            path.write_bytes(json.dumps(data, indent=2).encode('utf-8-sig'))
+            paths.append(path)
+        originals = [path.read_bytes() for path in paths]
+        args = ['--verify-evidence', *map(str, paths)]
+        self.run.reset_mock()
+        self.output.reset_mock()
+        with patch.object(verify, 'read_product', side_effect=AssertionError):
+            if blocked:
+                with self.assertRaises(verify.Invalid) as error:
+                    verify.main(args)
+                self.output.assert_not_called()  # Do not attest only the first of two files.
+                output = str(error.exception)
+            else:
+                verify.main(args)
+                output = '\n'.join(call.args[0] for call in self.output.call_args_list)
+                for data in originals:
+                    self.assertIn(verify.digest(data), output)
+        self.assertNotRegex(output, r'[/\\]|private-test|Bearer|Traceback|OPENAI_API_KEY')
+        self.assertEqual(originals, [path.read_bytes() for path in paths])
+        self.run.assert_not_called()
+        self.audit.assert_not_called()
+        return output
+
+    def test_read_only_evidence_check_hashes_exact_bytes_and_accepts_both_trend_schemas(self):
+        good = self.report('passed')
+        self.assertNotIn('归档资源趋势', self.evidence(good))
+        for trend in (self.trend(), self.segmented_trend(0.9, False)):
+            self.assertIn('归档资源趋势 SHA256', self.evidence(good, trend))
+        self.assertIn('临时目录', self.evidence(good, dict(self.trend(), max_temporary_entries=1), blocked=True))
+        self.assertIn('格式无效', self.evidence(good, dict(self.trend(), host='private-test'), blocked=True))
+
+    def test_evidence_requires_complete_known_cases_and_matching_source_dependency_fingerprints(self):
+        good = self.report('good')
+        legacy = dict(good, schema_version=1)
+        del legacy['manifest']
+        bad = [legacy, dict(good, status='failed'), dict(good, baseline_complete=False, manifest=None),
+               dict(good, baseline_sha256='a'*64)]
+        for section, key in [('sources', 'verify.py'), ('dependencies', 'wheel.' + verify.digest(b'fastapi'))]:
+            for action in ('remove', 'extra', 'change'):
+                changed = deepcopy(good)
+                group = changed['manifest'][section]
+                if action == 'remove':
+                    del group[key]
+                elif action == 'extra':
+                    group['private-test'] = 'a'*64
+                else:
+                    group[key] = 'f'*64
+                bad.append(changed)
+        missing, extra, regressed = (deepcopy(good) for _ in range(3))
+        del missing['checks'][verify.OFFLINE_CASES[-1]]
+        extra['checks']['private-test'] = good['checks']['suite']
+        regressed['checks'][verify.OFFLINE_CASES[0]].update(status='failed', reason='Bearer private-test')
+        for i, data in enumerate([*bad, missing, extra, regressed]):
+            with self.subTest(index=i):
+                self.evidence(data, blocked=True)
+        with patch.object(verify, 'REQUIREMENTS_LOCK', self.folder / 'private-test.lock'):
+            self.assertIn('归档报告清单', self.evidence(good, blocked=True))
+
+    def test_evidence_mode_is_exclusive_and_duplicate_report_paths_block_writes(self):
+        report, trend = str(self.folder / 'acceptance.json'), str(self.folder / 'trend.json')
+        evidence = ['--verify-evidence', report]
+        for args in (evidence*2, [*evidence, trend, trend], [*evidence, '--report-json', report],
+                     [*evidence, '--offline'], [*evidence, '--dist', 'unused'],
+                     [*evidence, '--compare-trends', report, trend], [*evidence, '--compare-reports', report, trend],
+                     ['--offline', '--report-json', report, '--report-json', trend]):
+            with self.subTest(args=args), patch.object(sys, 'stderr'), self.assertRaises(SystemExit) as error:
+                verify.main(args)
+            self.assertEqual(error.exception.code, 2)
+        self.run.assert_not_called()
+        self.audit.assert_not_called()
+        self.assertEqual(list(self.folder.iterdir()), [])
 
     def test_report_binds_inputs_not_paths_times_or_output(self):
         self.run.return_value.stdout += 'Bearer private-test C:\\Users\\private-test\n'

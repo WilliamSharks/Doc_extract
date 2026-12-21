@@ -4136,7 +4136,7 @@
 
     // Only declarative rules. No document values, storage or DOM dependencies.
     const businessRules = (() => {
-      const engineVersion = "1.0.0"; // Keep in sync with backend/finance.py and the reviewed golden vectors.
+      const engineVersion = "1.0.1"; // Keep in sync with backend/finance.py and the reviewed golden vectors.
       const formats = ["YYYY-MM-DD", "YYYY/MM/DD", "YYYY.MM.DD", "YYYYMMDD", "YYYY年MM月DD日", "DD/MM/YYYY", "MM/DD/YYYY"];
       function reject(zh, en) {
         throw Object.assign(new Error(en), { uiMessage: { zh, en } });
@@ -13278,8 +13278,8 @@
         el("Totals").innerHTML = aligned.map((key,i) => '<div data-amount="' + key + '"><dt>' +
           labels[i] + '</dt><dd>' + escapeHtml(number(a[key])) + '</dd></div>').join("");
         el("Basis").textContent = pick("净已付 = 累计付款 − 退款与红冲。","Net paid = gross receipts − refunds and credits. ") +
-          (fifo ? pick("退款先抵同笔付款，余款从最后入账的付款开始扣减。净付款按入账顺序抵扣最早到期的计划。分摊仅用于核对，不能证明实际凭证对应关系。",
-            "Refunds reduce the same receipt first, then the latest receipts. Remaining payments cover the earliest plans in posting order. This calculation cannot establish actual voucher links.") :
+          (fifo ? pick("退款先抵同笔付款，再抵当时最近入账的可用款项。未抵完的退款结转至后续付款。同日或未指定日期列时按原行序处理。剩余付款按入账顺序抵扣最早到期的计划。分摊仅用于核对，不能证明实际凭证对应关系。",
+            "Refunds reduce the same receipt first, then the latest available receipts. Excess credits carry forward to later payments. File order breaks same-day ties or applies when no date column is selected. Remaining payments cover the earliest plans in posting order. This calculation cannot establish actual voucher links.") :
             pick("按原行核对，款项不跨行分摊。","Payments apply to their own rows only."));
         for (const id of ["Entries","Allocations"]) el(id).setAttribute("aria-pressed",String(id.toLowerCase() === a.view));
         el("Prev").disabled = !a.offset;

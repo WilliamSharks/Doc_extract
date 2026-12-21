@@ -35,11 +35,16 @@ def _regex(pattern):
 # results digest together cannot silently bless new math under the old ID.
 _ENGINE_PINS = {
     '1.0.0': '26e7ac4eecef79fe6e36de8f0d8a5cbdd4639ba1997e8b4e7247017c4edd6756',
+    '1.0.1': '53d2992dd12ce6ab34ff6dca5426c85eb103d5f53a95edc4219aad694e89acbd',
 }
 # Pin additional coverage separately so expanding the ledger cannot silently
 # replace the original amounts, schedule or audit for this same engine.
 _MIXED_PINS = {
     '1.0.0': '8acc4b27fbe713f46e796cbfce7c216c4f3dce9308ea385d68f065cc0db82cea',
+    '1.0.1': '6b4aedcc0a962a2114cde0084cecfc32a0dbf629665028c308c5dc734d8531f2',
+}
+_REVERSAL_PINS = {
+    '1.0.1': 'b6562f91193f7ca3cec720b0ee8959816287de2424285f152c02b086fdea4309',
 }
 
 
@@ -127,6 +132,43 @@ def _mixed_audits(cases):
         yield result
 
 
+def _reversal_vectors(cases):
+    """Replay cumulative edits and a rollback, rechecking every payment link."""
+    case = cases['reversal']
+    rows = [dict(zip(case['columns'], values, strict=True)) for values in case['rows']]
+    history = []
+    messages = {tuple(pair): key for key, pair in cases['messages'].items()}
+    expected = dict(engine_version=cases['engine_version'], steps=[])
+    actual = dict(engine_version=finance.ENGINE_VERSION, steps=[])
+    audits, results = [], []
+    for step in case['steps']:
+        if 'change' in step:
+            row, key, value = step['change']
+            rows = rows.copy()
+            rows[row] = {**rows[row], key: value}
+        elif 'rollback' in step:
+            rows = history[step['rollback']]
+        history.append(rows)
+        check = compile_rules([case['rule']])
+        check.prepare_installments(rows, set(case['columns']))
+        expected['steps'].append(step['issues'])
+        actual['steps'].append([[i, messages.get((issue['zh'], issue['en']), issue)]
+                                for i, row in enumerate(rows) for issue in check.row(row)])
+        report = quality_rules.installment_audit(dict(rule=0, row=0, view='allocations'), check,
+                                                  set(case['columns']), rows[0], rows, 0, 10)
+        totals = ('gross', 'refund', 'paid', 'due', 'unpaid', 'overdue', 'reason')
+        audits.append({k: step[k] for k in (*totals, 'allocations')})
+        links = [[item['payment_row'], item['plan_row'], item['amount']] for item in report['entries']]
+        results.append(dict({k: report[k] for k in totals}, allocations=links))
+    # The UI computes installment findings locally. Receipt links come from
+    # the server and are checked separately against the same fixture by Edge.
+    expected['results_sha256'], actual['results_sha256'] = case['results_sha256'], _sha256(actual)
+    expected['audits'], actual['audits'] = audits, results
+    expected['pin'] = _REVERSAL_PINS.get(finance.ENGINE_VERSION, '<unregistered engine_version>')
+    actual['pin'] = _sha256(dict(engine_version=cases['engine_version'], reversal=case))
+    return expected, actual
+
+
 def _differences(before, after, path=''):
     if isinstance(before, dict) and isinstance(after, dict):
         for key in sorted(before.keys() | after.keys()):
@@ -155,7 +197,7 @@ def _verify_engine(cases):
 
     expected['pin'] = _ENGINE_PINS.get(finance.ENGINE_VERSION, '<unregistered engine_version>')
     actual['pin'] = _sha256({key: value for key, value in cases.items()
-                             if key not in ('messages', 'legacy_review', 'mixed')})
+                             if key not in ('messages', 'legacy_review', 'mixed', 'reversal')})
     mixed = cases['mixed']
     before, after = _financial_vectors(cases, mixed)
     before['results_sha256'], after['results_sha256'] = mixed['results_sha256'], _sha256(after)
@@ -163,6 +205,7 @@ def _verify_engine(cases):
     before['pin'] = _MIXED_PINS.get(finance.ENGINE_VERSION, '<unregistered engine_version>')
     after['pin'] = _sha256(dict(engine_version=cases['engine_version'], mixed=mixed))
     expected['mixed'], actual['mixed'] = before, after
+    expected['reversal'], actual['reversal'] = _reversal_vectors(cases)
     changes = list(_differences(expected, actual, 'golden'))
     if changes:
         raise AssertionError('Finance engine drift. Review differences, bump ENGINE_VERSION and append a new '
@@ -221,6 +264,16 @@ class QualityRuleTests(unittest.TestCase):
         self.assertNotIn('golden.pin', diff)
         for i in (0, 1, 3):
             self.assertNotIn(f'mixed.audits[{i}]', diff)
+
+    def test_reversal_drift_reports_wrong_receipt_even_with_unchanged_totals_and_findings(self):
+        cases = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))
+        cases['reversal']['steps'][4]['allocations'][0][0] = 2  # This payment was fully reversed.
+        with self.assertRaises(AssertionError) as error:
+            _verify_engine(cases)
+        diff = str(error.exception)
+        self.assertIn('reversal.audits[4].allocations[0][0]: 2 -> 4', diff)
+        self.assertIn('reversal.pin', diff)
+        self.assertEqual(diff.count('golden.'), 2)
 
     def test_financial_golden_rows_and_bilingual_messages_match_vertical_results(self):
         cases = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))

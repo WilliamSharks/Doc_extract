@@ -12,7 +12,7 @@ import unicodedata
 # Increment when a change can alter the outcome for the same ledger and rules.
 # Mirror businessRules.engineVersion and append the reviewed golden results
 # to test_quality_rules._ENGINE_PINS when making a calculation change.
-ENGINE_VERSION = '1.0.0'
+ENGINE_VERSION = '1.0.1'
 
 
 AMOUNT = re.compile(
@@ -613,7 +613,7 @@ class InstallmentAudit:
         self.group = Installments(plans=[] if self.fifo else None)
         self.count = self.total = 0
         self.rows = {}
-        self.receipts = []
+        self.transactions = []
         self.gross = self.refund = self.due = self.unpaid = self.overdue = Decimal(0)
         self.has_plan = self.unknown = self.included = False
         self.finding = None
@@ -658,7 +658,7 @@ class InstallmentAudit:
             self.finding = row, reason
 
     def add(self, row, entry, total, *, actual, target, status, due, posted, refund):
-        """Retain only visible entries, FIFO plans and (for the links view) positive receipt coordinates."""
+        """Retain only visible entries, FIFO plans and (for the links view) nonzero receipts and credits."""
         day = calendar_day(due) if due else None
         recorded = calendar_day(posted) if posted else None
         included = recorded is None or recorded <= self.as_of
@@ -675,8 +675,8 @@ class InstallmentAudit:
             self.included = True
         if self.fifo:
             planned = target or None
-            if self.links and net > 0:
-                self.receipts.append((recorded.toordinal() if recorded else 0, row, net))
+            if self.links and net:
+                self.transactions.append((recorded.toordinal() if recorded else 0, row, net))
         else:
             # In a single-column schedule a pending amount can be a plan, not a receipt.
             planned = target if target is not None else (entry.due or entry.future or None)
@@ -715,12 +715,34 @@ class InstallmentAudit:
             if self.links and applied:
                 self._link(row, row, applied)
 
+    def _remaining_receipts(self):
+        """Reconcile credits in posting order before allocating the surviving receipts."""
+        # Each transaction is already net of its same-row refund. A separate
+        # credit consumes the most recent available receipts first. Carry any
+        # excess credit forward. This cannot establish actual bank references.
+        # The consumed prefix doubles as a stack. Each transaction pushes at
+        # most one balance, so the pass after sorting stays linear.
+        ledger = self.transactions
+        ledger.sort()
+        size = 0
+        credit = Decimal(0)
+        for day, row, amount in ledger:
+            balance = amount - credit
+            while balance < 0 and size:
+                size -= 1
+                day, row, previous = ledger[size]
+                balance += previous
+            if balance > 0:
+                ledger[size] = day, row, balance
+                size += 1
+                credit = Decimal(0)
+            else:
+                credit = -balance
+        del ledger[size:]
+        return iter(ledger)
+
     def _distribute(self):
-        # Same-row credits reduce their own receipt. The existing net pool caps
-        # the total applied, so remaining credits reduce the latest receipts first.
-        # This is a deterministic reconciliation, not an inferred bank reference.
-        self.receipts.sort()
-        stream = iter(self.receipts)
+        stream = self._remaining_receipts()
         left = Decimal(0)
         overdue = 'grace' if self.header['grace_days'] else 'overdue'
         plans = self.group.distribution(self.cutoff, self.rule['tolerance'], overdue)

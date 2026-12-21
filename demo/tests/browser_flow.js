@@ -156,6 +156,41 @@
       .map(k => JSON.parse(localStorage.getItem(k)).item);
   }
 
+  async function openAuditEditor() {
+    const files = new DataTransfer();
+    files.items.add(new File([bytes], "receipts.xlsx",
+      {type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}));
+    const input = $("#sourceInputPro");
+    input.files = files.files;
+    input.dispatchEvent(new Event("change", {bubbles:true}));
+    click("#sourceFileListPro [data-load-sheets]");
+    const sheet = "#sourceFileListPro [data-source-sheet]";
+    await until("audit-sheet", () => visible($(sheet)));
+    select(sheet, "0");
+    click("#startBtn");
+    await waitForParse("audit-parse");
+    await until("audit-preview", () => visible($("#qualityOpen")));
+    click("#qualityOpen");
+    await until("audit-rules", () => visible($("#qualityAudit")));
+  }
+  function clickConfirmed(selector, expected) {
+    const original = window.confirm;
+    const prompts = [];
+    try {
+      window.confirm = message => {
+        prompts.push(message);
+        return message.includes(expected);
+      };
+      click(selector);
+    } finally {
+      window.confirm = original;
+    }
+    check(prompts.length === 1 && prompts[0].includes(expected), "consent-" + $(selector).id);
+  }
+  function openAudit() {
+    clickConfirmed("#qualityAudit", "Nothing is saved");
+  }
+
   /*__SCENARIO__*/
   async function run() {
     await until("session", () => $("#a23AccessToken:disabled") && $("#llmGatewayStatus.ok") &&
@@ -170,7 +205,8 @@
       case "duplicates": return duplicatesFlow(bytes);
       case "finance": return financeFlow(bytes);
       case "finance-pages": return financePagesFlow(bytes);
-      case "finance-audit": return financeAuditFlow(bytes);
+      case "finance-audit": return financeAuditFlow();
+      case "finance-reversal": return financeReversalFlow();
       case "template": return templateFlow(bytes);
       case "draft": return draftFlow();
       case "conflict": return conflictFlow();

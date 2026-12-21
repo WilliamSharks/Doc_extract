@@ -127,6 +127,34 @@ def soak_options(argv):
     return SoakPlan(rounds=rounds, mixed=options.mixed, report_json=report, profile=options.profile), rest
 
 
+def _rss_slope(points):
+    if len(points) < 2 or points[0][0] == points[-1][0]:
+        return None
+    return round(linear_regression(*zip(*points)).slope * 60 / _MIB, 6)
+
+
+def _rss_segments(points, duration):
+    """Split post-GC samples by time, not throughput. Include each boundary in the earlier third."""
+    segments = {}
+    low = 0
+    for name, high in (("early", duration / 3), ("middle", 2 * duration / 3), ("late", duration)):
+        samples = [(t, b) for t, b in points if low < t <= high]
+        low = high
+        values = [b for _, b in samples]
+        segments[name] = dict(samples=len(samples),
+                              span_seconds=round(samples[-1][0] - samples[0][0], 3) if samples else 0,
+                              slope_mib_per_min=_rss_slope(samples),
+                              range_bytes=max(values) - min(values) if values else None)
+    # An observation, not a pass/fail gate. Evaluate the reported precision
+    # so the standalone offline reader can reproduce it without the raw log.
+    last = segments["late"]
+    plateau = None
+    if (last["samples"] >= 12 and last["span_seconds"] >= 180
+            and last["span_seconds"] >= 0.8 * round(duration, 3) / 3):
+        plateau = abs(last["slope_mib_per_min"]) <= 0.25 and last["range_bytes"] <= 4 * _MIB
+    return segments, plateau
+
+
 def mixed_summary(elapsed, rss, handles, disks, temporary, samples, peak, cached):
     """Only counters and timings. Index zero is the post-warm-up baseline."""
     def resource(values, polled_peak):
@@ -139,16 +167,16 @@ def mixed_summary(elapsed, rss, handles, disks, temporary, samples, peak, cached
 
     # Fit comparable post-GC samples, excluding transient worker peaks. Use
     # elapsed seconds, not round numbers, because maintenance cost can vary.
-    tail = [(t, b) for t, b in zip(elapsed[1:], rss[1:]) if t >= elapsed[-1] / 2 and b is not None]
-    slope = None
-    if len(tail) >= 2 and tail[-1][0] > tail[0][0]:
-        slope = round(linear_regression(*zip(*tail)).slope * 60 / _MIB, 6)
+    points = [(t, b) for t, b in zip(elapsed[1:], rss[1:], strict=True) if b is not None]
+    tail = [(t, b) for t, b in points if t >= elapsed[-1] / 2]
+    segments, plateau = _rss_segments(points, elapsed[-1])
     before, after, wal, shm = disks[-1]
     return dict(
-        schema_version=1, measured_rounds=len(elapsed) - 1, elapsed_seconds=round(elapsed[-1], 3),
+        schema_version=2, measured_rounds=len(elapsed) - 1, elapsed_seconds=round(elapsed[-1], 3),
         poll_samples=samples, peak_cached_sheets=cached, rss_bytes=resource(rss, peak[0]),
         win32_handles=resource(handles, peak[1]), tail_rss_samples=len(tail),
-        tail_rss_slope_mib_per_min=slope, max_temporary_entries=max(temporary),
+        tail_rss_slope_mib_per_min=_rss_slope(tail), rss_segments=segments, rss_plateau=plateau,
+        max_temporary_entries=max(temporary),
         sqlite_bytes=dict(baseline_after=disks[0][1], final_before=before, final_after=after,
                           final_reclaimed=before - after, final_wal=wal, final_shm=shm,
                           max_wal_after=max(d[2] for d in disks)),
@@ -323,6 +351,45 @@ class ProcessProbeTests(unittest.TestCase):
         self.assertEqual(summary["win32_handles"], dict(baseline=301, peak=311, final=298,
                                                       drop_from_peak=13, change_from_baseline=-3))
         self.assertEqual(summary["sqlite_bytes"]["final_reclaimed"], 200)
+
+    def test_time_thirds_count_boundaries_once_without_warmup_or_missing_samples(self):
+        elapsed = [0, 30, 60, 300, 320, 330, 600, 660, 900]
+        rss = [999*_MIB, 2*_MIB, None, 11*_MIB, None, None, 9*_MIB, 6*_MIB, 2*_MIB]
+        result = mixed_summary(elapsed, rss, [None]*9, [(1, 1, 0, 0)]*9, [0]*9, 70, (None, None), 4)
+        self.assertEqual(result["schema_version"], 2)
+        self.assertEqual(result["rss_segments"], {
+            "early": dict(samples=2, span_seconds=270, slope_mib_per_min=2, range_bytes=9*_MIB),
+            "middle": dict(samples=1, span_seconds=0, slope_mib_per_min=None, range_bytes=0),
+            "late": dict(samples=2, span_seconds=240, slope_mib_per_min=-1, range_bytes=4*_MIB),
+        })
+        self.assertIsNone(result["rss_plateau"])
+        self.assertEqual(result["tail_rss_samples"], 3)
+        fractional, _ = _rss_segments([(0.7, _MIB)], 0.7)
+        self.assertEqual(fractional["late"]["samples"], 1)
+        empty, plateau = _rss_segments([], 900)
+        self.assertIsNone(plateau)
+        for window in empty.values():
+            self.assertEqual(window, dict(samples=0, span_seconds=0, slope_mib_per_min=None, range_bytes=None))
+
+    def test_plateau_requires_late_coverage_and_bounds_both_trend_and_spikes(self):
+        def observe(*, rate=0, duration=900, span=240, count=13, spike=0):
+            points = []
+            for i in range(count):
+                dt = span * i / (count - 1)
+                bump = spike if i == count // 2 else 0
+                points.append((duration - span + dt, round((100 + rate * dt / 60 + bump) * _MIB)))
+            return _rss_segments(points, duration)[1]
+
+        self.assertIsNone(observe(count=11))
+        self.assertIsNone(observe(span=239))
+        self.assertIsNone(observe(duration=600, span=179))
+        self.assertIs(observe(duration=600, span=180, count=12), True)
+        self.assertIs(observe(rate=.25), True)
+        self.assertIs(observe(rate=-.25), True)
+        self.assertIs(observe(rate=.26), False)
+        self.assertIs(observe(rate=-.26), False)
+        self.assertIs(observe(spike=4), True)
+        self.assertIs(observe(spike=4.01), False)
 
     def test_mixed_report_is_optional_anonymous_and_refuses_to_replace_data(self):
         summary = mixed_summary([0, 1, 2, 3], [None] * 4, [None] * 4, [(550, 440, 0, 0)] * 4,

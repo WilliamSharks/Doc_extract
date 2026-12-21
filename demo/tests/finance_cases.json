@@ -1,8 +1,37 @@
 {
-  "engine_version": "1.0.0",
-  "results_sha256": "bbe33195d7c62b36abde9eb561827c23634fad3664869a9bd430ff1d808997e5",
+  "engine_version": "1.0.1",
+  "results_sha256": "b4b45fa91cccaa2cb79ff76fd531631ef023f1e94388050687969792acd31fd1",
+  "reversal": {
+    "results_sha256": "5ddfc0fa341787f88cf975125807c3affd8eedf4df39d06d7979048281e36e4b",
+    "columns": ["ID","CCY","Paid","Total","Planned","Due","Status","Date","Refund"],
+    "rule": {"type":"installments","column":"Total","contract":"ID","payment":"Paid","planned":"Planned","due":"Due",
+      "payment_date":"Date","refund":"Refund","allocation":"fifo","as_of":"2026-07-10"},
+    "rows": [
+      ["RE", "CNY", "", 120, 70, "2026-07-04", "Unpaid", "", ""],
+      ["RE", "CNY", "", "", 50, "2026-07-05", "", "", ""],
+      ["RE", "CNY", 120, "", "", "", "Paid", "2026-06-29", ""],
+      ["RE", "CNY", -120, "", "", "", "冲销", "2026-06-30", ""],
+      ["RE", "CNY", 100, "", "", "", "Paid", "2026-07-01", ""],
+      ["RE", "CNY", "", "", "", "", "退款", "2026-07-02", 10],
+      ["RE", "CNY", 30, "", "", "", "Paid", "2026-07-03", ""],
+      ["RE", "CNY", "", "", "", "", "Refund", "2026-07-06", 25],
+      ["RE", "CNY", 20, "", "", "", "Paid", "2026-07-10", ""]
+    ],
+    "steps": [
+      {"version":0, "gross":"270","refund":"155","paid":"115","due":"120","unpaid":"5","overdue":"5",
+       "reason":"overdue","issues":[[1,"overdue"]],"allocations":[[4,0,"70"],[4,1,"20"],[6,1,"5"],[8,1,"20"]]},
+      {"version":1,"change":[8,"Paid","25"], "gross":"275","refund":"155","paid":"120","due":"120","unpaid":"0","overdue":"0",
+       "reason":null,"issues":[],"allocations":[[4,0,"70"],[4,1,"20"],[6,1,"5"],[8,1,"25"]]},
+      {"version":2,"change":[7,"Refund","40"], "gross":"275","refund":"170","paid":"105","due":"120","unpaid":"15","overdue":"15",
+       "reason":"overdue","issues":[[1,"overdue"]],"allocations":[[4,0,"70"],[4,1,"10"],[8,1,"25"]]},
+      {"version":3,"change":[8,"Date","2026-07-11"], "gross":"250","refund":"170","paid":"80","due":"120","unpaid":"40","overdue":"40",
+       "reason":"overdue","issues":[[1,"overdue"]],"allocations":[[4,0,"70"],[4,1,"10"]]},
+      {"version":4,"rollback":1, "gross":"275","refund":"155","paid":"120","due":"120","unpaid":"0","overdue":"0",
+       "reason":null,"issues":[],"allocations":[[4,0,"70"],[4,1,"20"],[6,1,"5"],[8,1,"25"]]}
+    ]
+  },
   "mixed": {
-    "results_sha256": "7f9772f13e5519f611a7b6d6f54b9d9021fa38c599788518096bbb43c12958a9",
+    "results_sha256": "119bff6f16896ba4a62d177d719ed1b4059b06a38476b0cab72447351df58b04",
     "expected_amounts": {
       "boundaries": [
         "JPY 0", "KWD 0", "JPY -1", "KWD -0.001", "JPY 2", "KWD 1.5",

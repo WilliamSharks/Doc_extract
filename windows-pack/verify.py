@@ -1,4 +1,4 @@
-"""Audit a Windows release, run the source preflight or compare offline reports and soak trends."""
+"""Audit a Windows release, run the source preflight, validate evidence or compare local reports."""
 import argparse
 import base64
 import csv
@@ -661,12 +661,20 @@ def _report_manifest(inputs, lock, runtime):
     return {'sources': sources, 'dependencies': dependencies}
 
 
+def _baseline_inputs():
+    return {'target': VERSION, 'product': PRODUCT_FILES, 'tests': OFFLINE_CASES}
+
+
+def _fingerprint(inputs):
+    return digest(json.dumps(inputs, sort_keys=True, separators=(',', ':')).encode())
+
+
 def offline_preflight(report_json=None):
     """Validate source inputs and selected in-process ASGI checks, never dist/."""
     started = time.perf_counter_ns()
     checks = {name: dict(status='not_run', duration_ms=None, reason=None) for name in (*_STAGES, *OFFLINE_CASES)}
     report = dict(schema_version=2, status='failed', baseline_complete=False, checks=checks, manifest=None)
-    inputs = {'target': VERSION, 'product': PRODUCT_FILES, 'tests': OFFLINE_CASES}
+    inputs = _baseline_inputs()
     if report_json is not None:
         try:
             report_json = _report_target(report_json)
@@ -724,7 +732,7 @@ def offline_preflight(report_json=None):
     finally:
         if report_json is not None:
             report['duration_ms'] = _elapsed(started)
-            report['baseline_sha256'] = digest(json.dumps(inputs, sort_keys=True, separators=(',', ':')).encode())
+            report['baseline_sha256'] = _fingerprint(inputs)
             try:
                 _write_report(report_json, report)
             except OSError:
@@ -743,7 +751,7 @@ def _unique_object(pairs):
     return obj
 
 
-def _read_json(target):
+def _read_json(target, *, hashes=None):
     """Both types of local evidence use the same path and payload protections."""
     try:
         path = _report_path(target)
@@ -757,19 +765,22 @@ def _read_json(target):
         need(len(raw) <= _MAX_REPORT, _REPORT_ERROR)
         data = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_unique_object)
         need(isinstance(data, dict), _REPORT_ERROR)
+        if hashes is not None:
+            # Hash the exact bytes validated through the original descriptor.
+            hashes.append(digest(raw))
         return data
     except (TypeError, ValueError, RuntimeError, OSError):
         raise Invalid(_REPORT_ERROR) from None
 
 
-def _read_report(target):
+def _read_report(target, *, hashes=None):
     def checksum(value):
         return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value)
 
     def duration(value):
         return type(value) in (int, float) and 0 <= value <= 86_400_000
 
-    data = _read_json(target)
+    data = _read_json(target, hashes=hashes)
     try:
         version, complete, checks = data['schema_version'], data['baseline_complete'], data['checks']
         fields = {'schema_version', 'baseline_complete', 'baseline_sha256', 'status', 'duration_ms', 'checks'}
@@ -809,18 +820,22 @@ def _public_label(name):
     return '#' + digest(name.encode('utf-8', 'surrogatepass'))[:16]
 
 
+_AUXILIARY_NAMES = {
+    'README.md', 'verify.py', 'finance_cases.json', 'launcher.go', TITLE + '.nsi',
+    *(name + '.py' for name in _offline_modules()),
+}
 _PUBLIC_LABELS = {
-    *_STAGES, *OFFLINE_CASES, 'README.md', 'verify.py', 'finance_cases.json', 'launcher.go', TITLE + '.nsi',
+    *_STAGES, *OFFLINE_CASES, *_AUXILIARY_NAMES,
     'target', 'requirements.txt', REQUIREMENTS_LOCK.name, 'runtime-win312.sha256',
-    *(_product_label(name) for name in PRODUCT_FILES), *(name + '.py' for name in _offline_modules()),
+    *(_product_label(name) for name in PRODUCT_FILES),
     *('runtime.' + name for name in ORIGINAL_RUNTIME),
 }
 
 
 def _baseline_paths(paths):
     need(2 <= len(paths) <= _MAX_BASELINES + 1, '请指定 1–16 份基准报告和 1 份当前报告')
-    need(len({Path(path).absolute() for path in paths[:-1]}) == len(paths) - 1,
-         '请勿重复指定同一份基准报告')
+    need(len({Path(path).absolute() for path in paths}) == len(paths),
+         '基准与当前报告路径不能重复')
     return paths[:-1]
 
 
@@ -900,31 +915,72 @@ _MIB = 1024 * 1024
 _TREND_ERROR = '混合负载趋势摘要格式无效，请使用 --mixed 生成的脱敏 JSON'
 
 
-def _read_trend(path):
+_SEGMENTS = {'early': '前段', 'middle': '中段', 'late': '后段'}
+
+
+def _counter(value, minimum=0):
+    return type(value) is int and minimum <= value <= 2**53 - 1
+
+
+def _valid_slope(value, samples):
+    if samples < 2:
+        return value is None
+    return type(value) in (float, int) and abs(value) <= 2**53 - 1 and round(value, 6) == value
+
+
+def _check_segments(data):
+    parts = data['rss_segments']
+    elapsed = data['elapsed_seconds']
+    need(isinstance(parts, dict) and parts.keys() == _SEGMENTS.keys(), _TREND_ERROR)
+    for part in parts.values():
+        need(isinstance(part, dict) and part.keys() == {
+            'samples', 'span_seconds', 'slope_mib_per_min', 'range_bytes'}, _TREND_ERROR)
+        n, span = part['samples'], part['span_seconds']
+        spread, slope = part['range_bytes'], part['slope_mib_per_min']
+        need(_counter(n) and _valid_slope(slope, n)
+             and type(span) in (int, float) and 0 <= span <= elapsed / 3 + 0.001
+             and round(span, 3) == span and (span > 0 if n >= 2 else span == 0)
+             and (spread is None if not n else _counter(spread)), _TREND_ERROR)
+        if n:
+            need((n > 1 or spread == 0) and (spread or not slope)
+                 and (data['rss_bytes'] is None or spread <= data['rss_bytes']['peak']), _TREND_ERROR)
+    total = sum(part['samples'] for part in parts.values())
+    late = parts['late']
+    # The second half contains the last third and a subset of the middle third.
+    # A partial native probe can leave individual samples even if totals are null.
+    need(total <= data['measured_rounds'] and (data['rss_bytes'] is None or total == data['measured_rounds'])
+         and late['samples'] <= data['tail_rss_samples'] <= late['samples'] + parts['middle']['samples'],
+         _TREND_ERROR)
+    plateau = None
+    if late['samples'] >= 12 and late['span_seconds'] >= 180 and late['span_seconds'] >= 0.8 * elapsed / 3:
+        plateau = abs(late['slope_mib_per_min']) <= 0.25 and late['range_bytes'] <= 4 * _MIB
+    need(data['rss_plateau'] is plateau, _TREND_ERROR)
+
+
+def _read_trend(path, *, hashes=None):
     """Accept precisely the numeric summary written by test_batch_soak.mixed_summary."""
-    data = _read_json(path)
-
-    def count(value, minimum=0):
-        return type(value) is int and minimum <= value <= 2**53 - 1
-
-    need(data.keys() == {'schema_version', 'measured_rounds', 'elapsed_seconds', 'poll_samples',
-                         'peak_cached_sheets', 'rss_bytes', 'win32_handles', 'tail_rss_samples',
-                         'tail_rss_slope_mib_per_min', 'max_temporary_entries', 'sqlite_bytes'}, _TREND_ERROR)
+    data = _read_json(path, hashes=hashes)
+    fields = {'schema_version', 'measured_rounds', 'elapsed_seconds', 'poll_samples',
+              'peak_cached_sheets', 'rss_bytes', 'win32_handles', 'tail_rss_samples',
+              'tail_rss_slope_mib_per_min', 'max_temporary_entries', 'sqlite_bytes'}
+    version = data.get('schema_version')
+    need(type(version) is int and version in (1, 2), _TREND_ERROR)
+    if version == 2:
+        fields.update(('rss_segments', 'rss_plateau'))
+    need(data.keys() == fields, _TREND_ERROR)
     elapsed, rounds = data['elapsed_seconds'], data['measured_rounds']
     tail, slope = data['tail_rss_samples'], data['tail_rss_slope_mib_per_min']
-    need(count(data['schema_version']) and data['schema_version'] == 1 and count(rounds, 3)
-         and type(elapsed) in (float, int) and 0 < elapsed <= 86_400
-         and count(data['poll_samples'], rounds + 1) and count(data['peak_cached_sheets'])
-         and count(data['max_temporary_entries']) and count(tail) and tail <= rounds
-         and (slope is None if tail < 2 else type(slope) in (float, int) and abs(slope) <= 2**53 - 1),
-         _TREND_ERROR)
+    need(_counter(rounds, 3) and type(elapsed) in (float, int) and 0 < elapsed <= 86_400
+         and _counter(data['poll_samples'], rounds + 1) and _counter(data['peak_cached_sheets'])
+         and _counter(data['max_temporary_entries']) and _counter(tail) and tail <= rounds
+         and _valid_slope(slope, tail), _TREND_ERROR)
     for key in ('rss_bytes', 'win32_handles'):
         counter = data[key]
         if counter is None:
             continue  # No native probe on this host. Never substitute a zero.
         need(isinstance(counter, dict)
              and counter.keys() == {'baseline', 'peak', 'final', 'change_from_baseline', 'drop_from_peak'}
-             and all(count(counter[k]) for k in ('baseline', 'peak', 'final', 'drop_from_peak'))
+             and all(_counter(counter[k]) for k in ('baseline', 'peak', 'final', 'drop_from_peak'))
              and type(counter['change_from_baseline']) is int
              and counter['peak'] >= counter['baseline']
              and counter['peak'] - counter['final'] == counter['drop_from_peak']
@@ -932,8 +988,10 @@ def _read_trend(path):
     db = data['sqlite_bytes']
     need(isinstance(db, dict) and db.keys() == {'baseline_after', 'final_before', 'final_after',
                                                 'final_reclaimed', 'final_wal', 'final_shm', 'max_wal_after'}
-         and all(count(v) for v in db.values()) and db['final_wal'] <= db['max_wal_after']
+         and all(_counter(v) for v in db.values()) and db['final_wal'] <= db['max_wal_after']
          and db['final_before'] - db['final_after'] == db['final_reclaimed'], _TREND_ERROR)
+    if version == 2:
+        _check_segments(data)
     return data
 
 
@@ -961,6 +1019,8 @@ def compare_trends(*paths):
 
     def show(label, key, group=None, scale=1):
         def read(row):
+            if group in _SEGMENTS:
+                return row['rss_segments'][group][key] if 'rss_segments' in row else None
             if key == 'growth':
                 db = row['sqlite_bytes']
                 return (db['final_after'] - db['baseline_after']) / row['measured_rounds']
@@ -969,12 +1029,12 @@ def compare_trends(*paths):
 
         previous = [read(row) for row in samples]
         value = read(current)
+        digits = 6 if key.endswith('slope_mib_per_min') else 3 if scale != 1 or key.endswith('_seconds') else 1
         if None in previous or value is None:
-            print(f'{label} 不可比，基准有效 {len(previous) - previous.count(None)} 份，'
-                  f'本次{"缺失" if value is None else "可用"}')
+            observation = '缺失' if value is None else f'可用 {value / scale:.{digits}f}'
+            print(f'{label} 不可比，基准有效 {len(previous) - previous.count(None)} 份，本次{observation}')
             return
         first, last = median(previous) / scale, value / scale
-        digits = 6 if key == 'tail_rss_slope_mib_per_min' else 3 if scale != 1 or key == 'elapsed_seconds' else 1
         if digits == 1 and first.is_integer() and last.is_integer():
             digits = 0
         print(f'{label} {first:.{digits}f} -> {last:.{digits}f} ({last - first:+.{digits}f})')
@@ -986,6 +1046,16 @@ def compare_trends(*paths):
     if any(row[key] != current[key] for row in samples for key in run):
         print('时长、轮数或采样次数不同，资源差值仅供参考。')
     show('后半程 RSS 斜率（MiB 每分钟）', 'tail_rss_slope_mib_per_min')
+    if 'rss_segments' in current or any('rss_segments' in row for row in samples):
+        for group, title in _SEGMENTS.items():
+            show(title + ' RSS 样本数', 'samples', group)
+            show(title + ' 采样跨度（秒）', 'span_seconds', group)
+            show(title + ' RSS 斜率（MiB 每分钟）', 'slope_mib_per_min', group)
+            show(title + ' RSS 极差（MiB）', 'range_bytes', group, _MIB)
+        flags = [row.get('rss_plateau') for row in samples]
+        labels = {True: '达到', False: '未达到', None: '不可判定'}
+        print(f'后段 RSS 平台期仅供观察，基准达到 {flags.count(True)} 份，未达到 {flags.count(False)} 份，'
+              f'不可判定 {flags.count(None)} 份，本次{labels[current.get("rss_plateau")]}。')
     for group, label, scale in [('rss_bytes', 'RSS（MiB）', _MIB), ('win32_handles', 'Win32 句柄', 1)]:
         for key, title in [('baseline', '预热'), ('peak', '峰值'), ('final', '末值'),
                            ('drop_from_peak', '峰值回落'), ('change_from_baseline', '净增')]:
@@ -1002,21 +1072,80 @@ def compare_trends(*paths):
     print('资源趋势摘要核对完成，可用计数未超出混合负载限额。')
 
 
+def _verify_manifest(report):
+    """Check names and reconstruct the input fingerprint without trusting unlisted labels.
+
+    Historical product hashes come from the evidence. Read the paired dependency
+    pins to check the separate wheel and runtime entries, which are not part of
+    the original aggregate checksum. No directory scan or child tests.
+    """
+    error = '归档报告清单、依赖锁或输入指纹不一致，请使用对应版本的检查工具和依赖清单'
+    try:
+        src = report['manifest']['sources']
+        inputs = _baseline_inputs()
+        inputs.update({name: src[name] for name in _AUXILIARY_NAMES})
+        files = inputs['files'] = {name: src[_product_label(name)] for name in PRODUCT_FILES
+                                   if name != 'requirements.txt'}
+        need(inputs['README.md'] == files['README.md'], error)
+
+        def local(path):
+            need(path.resolve(strict=True) == path and path.is_file(), error)
+            return path.read_bytes()
+
+        requirements = local(SOURCE / 'requirements.txt')
+        lock = local(REQUIREMENTS_LOCK)
+        runtime = local(BASE / 'runtime-win312.sha256')
+        files['requirements.txt'] = digest(requirements)
+        inputs[REQUIREMENTS_LOCK.name] = digest(lock)
+        inputs['runtime-win312.sha256'] = digest(runtime)
+        check_requirements_lock(requirements, lock.decode('utf-8'))
+        pins = original_runtime(runtime.decode('ascii'))
+        need(report['manifest'] == _report_manifest(inputs, lock.decode('utf-8'), pins)
+             and report['baseline_sha256'] == _fingerprint(inputs), error)
+    except (KeyError, OSError, RuntimeError, ValueError):
+        raise Invalid(error) from None
+
+
+def verify_evidence(report_path, trend_path=None):
+    """Read-only archive check. A file hash needs an independent trusted record."""
+    hashes = []
+    report = _read_report(report_path, hashes=hashes)
+    need(report['schema_version'] == 2 and report['baseline_complete'] and report['status'] == 'passed'
+         and report['checks'].keys() == set(_STAGES) | set(OFFLINE_CASES)
+         and all(item['status'] == 'passed' for item in report['checks'].values()),
+         '归档需要第 2 版完整通过的脱敏报告和全部指定检查项')
+    _verify_manifest(report)
+    if trend_path is not None:
+        trend = _read_trend(trend_path, hashes=hashes)
+        failures = _trend_limits(trend)
+        need(not failures, '归档趋势检查未通过，' + '、'.join(failures))
+    print('归档验收报告 SHA256 ' + hashes[0])
+    if trend_path is not None:
+        print('归档资源趋势 SHA256 ' + hashes[1])
+    print('归档结构检查通过，请与独立保存的可信摘要核对。')
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--dist', type=Path)
     mode.add_argument('--offline', action='store_true', help='仅检查源码、依赖元数据和离线回归，不读取或构建发行包')
+    mode.add_argument('--verify-evidence', nargs='+', action='append', type=Path, metavar='JSON',
+                      help='只读核验一份通过的第 2 版离线报告及可选的一份资源趋势，显示原始文件 SHA256')
     mode.add_argument('--compare-reports', nargs='+', action='append', type=Path, metavar='JSON',
                       help='1–16 份基准及最后 1 份当前报告，缺项、失败或较中位数增长至少 50%% 且增加至少 500 ms 时阻断')
     parser.add_argument('--compare-trends', nargs='+', action='append', type=Path, metavar='JSON',
                         help='1–16 份基准及最后 1 份当前混合负载趋势，可单独使用或追加到 --compare-reports')
-    parser.add_argument('--report-json', type=Path, metavar='PATH', help='将离线检查结果写入新建的脱敏 JSON 文件')
+    parser.add_argument('--report-json', action='append', type=Path, metavar='PATH', help='将离线检查结果写入新建的脱敏 JSON 文件')
     args = parser.parse_args(argv)
-    if args.report_json is not None and not args.offline:
-        parser.error('--report-json 仅可与 --offline 一起使用')
-    if args.compare_trends and (args.offline or args.dist is not None):
-        parser.error('--compare-trends 不能用于 --offline 或 --dist')
+    if args.report_json is not None and (not args.offline or len(args.report_json) != 1):
+        parser.error('--report-json 仅可与 --offline 一起使用一次')
+    if args.compare_trends and (args.offline or args.dist is not None or args.verify_evidence):
+        parser.error('--compare-trends 不能用于 --offline、--verify-evidence 或 --dist')
+    if args.verify_evidence:
+        if len(args.verify_evidence) != 1 or len(args.verify_evidence[0]) not in (1, 2):
+            parser.error('--verify-evidence 需要一份验收报告和可选的一份资源趋势')
+        return verify_evidence(*args.verify_evidence[0])
     comparisons = [(fn, group) for fn, group in ((compare_reports, args.compare_reports),
                                                   (compare_trends, args.compare_trends)) if group]
     if comparisons:
@@ -1031,7 +1160,7 @@ def main(argv=None):
                 errors.append(str(error))
         need(not errors, '\n'.join(errors))
     elif args.offline:
-        offline_preflight(args.report_json)
+        offline_preflight(args.report_json[0] if args.report_json else None)
     else:
         dist = args.dist or BASE/'dist'
         audit(dist/TITLE, dist/ZIP_NAME, require_frozen=dist.resolve() == BASE/'dist')

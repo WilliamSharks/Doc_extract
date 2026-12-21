@@ -10,37 +10,9 @@ const laterSet = {version:1, name:"Next day", rules:[
 ]};
 localStorage.setItem("a23.business.rules.v1", JSON.stringify({sets:[auditSet,laterSet], active:auditSet}));
 
-async function financeAuditFlow(bytes) {
+async function financeAuditFlow() {
   check(businessRules.engineVersion === auditEngine, "audit-client-version");
-  const files = new DataTransfer();
-  files.items.add(new File([bytes], "receipts.xlsx",
-    {type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}));
-  const input = $("#sourceInputPro");
-  input.files = files.files;
-  input.dispatchEvent(new Event("change", {bubbles:true}));
-  click("#sourceFileListPro [data-load-sheets]");
-  const sheet = "#sourceFileListPro [data-source-sheet]";
-  await until("audit-sheet", () => visible($(sheet)));
-  select(sheet, "0");
-  click("#startBtn");
-  await waitForParse("audit-parse");
-  await until("audit-preview", () => visible($("#qualityOpen")));
-  click("#qualityOpen");
-  await until("audit-rules", () => visible($("#qualityAudit")));
-  function openAudit() {
-    const confirm = window.confirm;
-    let prompts = 0;
-    try {
-      window.confirm = message => {
-        prompts++;
-        return message.includes("Nothing is saved");
-      };
-      click("#qualityAudit");
-    } finally {
-      window.confirm = confirm;
-    }
-    check(prompts === 1, "audit-consent");
-  }
+  await openAuditEditor();
   openAudit();
   const grid = $("#financeAuditScroll");
   const amounts = () => Array.from($("#financeAuditTotals").querySelectorAll("dd"), n => n.textContent).join("/");

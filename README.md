@@ -321,7 +321,7 @@ Open **Installment breakdown** in full or paged row review. With a rule active y
 - **Compare financial rules** sends the active financial definitions to compare with the selected saved snapshot. It excludes record values and draft edits. Review the before and after columns for engine, cutoff, grace period, calendar exceptions, rounding and currency precision. Rule numbers start at 1 within each financial subset. A changed binding is flagged without displaying the column names. Ambiguous matches appear as removed and added rules. Comparing does not change the audit selected for download.
 
 - **Transactions and plans** shows gross receipts, refunds, net paid, the amount due and balances before and after the grace deadline. Expand **Calendar details** to see holidays and make-up workdays that affected counting. A dash means the amount or date could not be established. A future transaction is marked as excluded.
-- **Payment allocations** shows payment and plan rows and the amount applied. With **Earliest due first**, refunds reduce the same receipt first, then the latest remaining receipts. Net receipts apply in posting order, with file row order breaking ties or replacing missing date bindings. Use these links to check the arithmetic. They cannot establish actual bank references.
+- **Payment allocations** shows payment and plan rows and the amount applied. With **Earliest due first**, engine `1.0.1` processes receipts and refunds in posting order, using file order for ties or when no date column is selected. Each refund reduces its own receipt first, then the newest funds available at that time. Any excess carries forward. The surviving receipts cover plans in due-date order. For example, after a payment of 120 is fully reversed, a replacement payment of 120 supplies the new allocation. The reversed receipt has no remaining allocation. Use these links to check the arithmetic. They cannot establish actual bank references.
 - **Export audit JSON** and **Export audit CSV** download the complete group across both views. Reports include the version, draft flag, rule source, cutoff, effective rule SHA256 and `engine_version` used to calculate the report. Replay also includes the full snapshot digest, default review date and `snapshot_engine_version` (JSON `null` or a blank CSV cell for older snapshots). Reports omit contract IDs, file names and unrelated cells. Keep amounts private. Row and rule indexes start at 0. CSV includes a summary, transactions and allocations. Potential formula prefixes, including negative amount strings, receive a leading apostrophe. Use JSON for exact decimal strings.
 - An incomplete ledger can block export. The group limit is 100,000 rows. Intermediate data and the finished report each have a 64 MiB limit. If the saved version changes, refresh before exporting again.
 
@@ -423,11 +423,11 @@ python tools/benchmark_core.py
 
 With Node.js installed, the suite also starts a temporary HTTP server on a random loopback port and runs the served page's scripts to check uploads, queueing, cancellation, result checks, cleanup records and database compaction. This test uses an isolated database and temporary files. It does not render a browser or call a live model. The suite also checks the Windows file list, pinned dependencies and runtime checksum list offline without creating a package. To exercise the full model workflow, install the dependencies in `requirements.txt` and configure a cloud API or a local model service.
 
-The Python and Node suites run the same versioned financial cases in `tests/finance_cases.json`. The 263 inputs include interleaved contracts, consecutive partial refunds and JPY/KWD rounding boundaries. The suites check the calculation engine version, exact monetary results and findings against reviewed SHA256 fingerprints. Changes to the calculation policy require a new engine version and a reviewed baseline. The Edge audit scenario also checks the displayed amounts, language switch and downloaded reports.
+The Python and Node suites run the same versioned financial cases in `tests/finance_cases.json`. The fixtures include interleaved contracts, consecutive partial refunds and JPY/KWD rounding boundaries. A nine-row ledger tracks a full reversal, replacement receipts and partial refunds across dates, then checks three edits and a rollback. The suites check the calculation engine version, exact monetary results and findings against reviewed SHA256 fingerprints. Changes to the calculation policy require a new engine version and a reviewed baseline. The Edge audit scenario also checks the displayed amounts, language switch and downloaded reports.
 
-From the repository root, run `python -B -W default windows-pack/verify.py --offline` to check the source allowlist, matching README bytes, Windows dependency metadata, runtime pins and selected tests for authentication, safe exports, financial calculations, snapshots and parsers. This check runs locally without building or inspecting release artifacts. Run the full suites separately.
+From the repository root, run `python -B -W default windows-pack/verify.py --offline` to check the source allowlist, matching README bytes, Windows dependency metadata, runtime pins and selected tests for authentication, safe exports, financial calculations, snapshots and parsers. This one-command check covers 6 stages and 23 named tests without building or inspecting release artifacts. See the offline test matrix in `demo/ARCHITECTURE.md` for coverage. Run the full suites separately.
 
-To save a local acceptance report, choose a new JSON file in an existing directory.
+To save a local acceptance report, choose a new JSON file in an existing directory. Keep each run in its own folder under `qa-a23/`, which Git ignores.
 
 ```powershell
 python -B -W default windows-pack/verify.py --offline --report-json acceptance.json
@@ -449,7 +449,27 @@ python -B -W default windows-pack/verify.py --compare-reports base1.json base2.j
 python -B -W default windows-pack/verify.py --compare-trends trend1.json trend2.json latest-trend.json
 ```
 
-The comparison only reads local reports. It lists source and dependency changes, added or missing checks, status changes and significant slowdowns. A changed file or a new passing check is informational. A missing check, unsuccessful run or slowdown of at least 50% **and** at least 500 ms overall or on the same check returns a nonzero exit code. Use comparable machines and workloads when interpreting timings. Older schema 1 reports support aggregate fingerprints and check comparisons only. They have no per-file manifest.
+Use different files for baseline and current. The comparison only reads local reports. It lists source and dependency changes, added or missing checks, status changes and significant slowdowns. A changed file or a new passing check is informational. A missing check, unsuccessful run or slowdown of at least 50% **and** at least 500 ms overall or on the same check returns a nonzero exit code. Use comparable machines and workloads when interpreting timings. Older schema 1 reports support aggregate fingerprints and check comparisons only. They have no per-file manifest.
+
+**Reproduce and check a local evidence set** from the repository root in PowerShell. The following block stops on failure. Allow an uninterrupted 15 minutes after warm-up for the optional endurance step. Keep the output directory outside the application data tree.
+
+```powershell
+$parent = New-Item -ItemType Directory -Force -Path qa-a23
+$run = (New-Item -ItemType Directory -Path (Join-Path $parent.FullName ([guid]::NewGuid().ToString('N')))).FullName
+$acceptance = Join-Path $run 'acceptance.json'
+$trend = Join-Path $run 'trend.json'
+python -B -W default windows-pack/verify.py --offline --report-json $acceptance
+if ($LASTEXITCODE) { throw 'Offline checks failed' }
+Push-Location demo
+try {
+    python -B -W default -m tests.test_batch_soak -v --mixed --minutes 15 --report-json $trend
+    if ($LASTEXITCODE) { throw 'Mixed workload failed' }
+} finally { Pop-Location }
+python -B -W default windows-pack/verify.py --verify-evidence $acceptance $trend
+if ($LASTEXITCODE) { throw 'Evidence check failed' }
+```
+
+Use `--verify-evidence acceptance.json` for the fast check alone. Use the matching verifier, `demo/requirements.txt`, Windows dependency lock and runtime manifest. Archive only the verified JSON files. Record the printed file SHA256 values independently in a trusted location and compare them on retrieval. Validation checks consistency and limits. It cannot authenticate the author or ensure that two files came from the same run. Exclude raw logs, databases, uploads, credentials and local configuration.
 
 The `tests.test_offline_acceptance` and `tests.test_business_benchmark` command reruns the generated-document tests included in discovery. They start a real loopback server and replace the model transport with fixed responses. They cover mixed uploads and retry, budget enforcement, paged review, conflict resolution, rollback, duplicate decisions, downloads, cleanup and SQLite maintenance. The business benchmark follows six lines from a synthetic XLSX purchase order, DOCX contract and PDF invoice. It verifies the fields after a correction in CSV, JSON, Excel and both template formats.
 
@@ -477,6 +497,8 @@ Choose 1–60 minutes or use `--mixed --rounds 12` for a fixed count. The timer 
 
 The summary shows baseline, peak and final RSS and Windows handles, the drop from peak, second-half RSS slope in MiB/min, SQLite sizes before and after compaction, WAL and temporary file counts. Unavailable measurements appear as `null`. Choose a new local JSON filename in an existing directory. Compare these files with `--compare-trends` alone or alongside `--compare-reports`. Each option takes its own list of files, with the newest last. Resource comparisons show medians and deltas. A residual WAL or temporary entry, excess sheet cache, or RSS or handle limit violation blocks the check. Slope and retained database growth are informational. Compare runs with similar duration and load.
 
+Trend schema 2 also reports RSS for the early, middle and late thirds of measured time. Each section uses round-end samples after garbage collection. The late section needs at least 12 valid samples spanning at least 180 seconds and 80% of that third. `rss_plateau` is `true` when the absolute slope is at most 0.25 MiB/min and the range is at most 4 MiB. It is `false` outside those limits and `null` for insufficient coverage. This observation does not change the existing resource checks. Schema 1 reports remain usable for shared metrics.
+
 For diagnostics, run `python -B -W default -m tests.test_batch_soak -v --mixed --minutes 5 --profile` separately. It starts `tracemalloc` before warm-up and prints per-round Python allocations, tracked object counts, cache sizes and SQLite allocator usage where available. Tracing changes RSS and throughput, so this mode cannot write timing reports.
 
 Discovery includes golden tests with explicit expected values for nested Word tables with merges and revisions, Excel sheets with hidden tabs, grouped headers and missing formula caches, and PDF tables spanning pages. They check missing, repeated and reordered PDF headers, ambiguous grids, source locations, repeated margins, identical body text, page counters and page-specific warnings for scans, blank pages, split rows and borderless layouts.
@@ -488,6 +510,7 @@ On Windows, run `python -B -W default tests/browser_smoke.py` from `demo/` separ
 - `duplicates` compares two fields across files, saves keep and ignore decisions, reloads and reads both reports from disk. Checks cover CSV formula protection and the exact public fields in JSON.
 - `finance` applies financial rules to two workbooks, checks bilingual findings for currency conflicts, installment balances, tax rounding and refunds, then verifies that only the intended same-currency payment matches across files.
 - `finance-pages` checks an unsaved payment in the breakdown, restores a draft, resolves a concurrent revision and checks that the remaining future installment reconciles after saving and reloading.
+- `finance-reversal` checks the replacement payment after a full reversal, two later refunds, a top-up, moving a receipt past the cutoff and rolling back. It compares the displayed amounts and exact payment-to-plan links for the saved and replayed versions.
 - `finance-audit` checks the bilingual ledger, calendars, refunds, allocations and currency isolation. It simulates an earlier engine identifier on the first save and changes financial settings on the second. The browser compares rules on v1, checks replay and recalculation, verifies the v0 missing-snapshot notice and reads back JSON and CSV including engine labels and fingerprints. The current v2 stays unchanged.
 - `template` selects the target sheet, corrects a mapping, saves and reapplies a named rule, then verifies the downloaded workbook's values and cross-sheet formula.
 - `usability` checks uploads and result controls at 1024 × 768 and 390 × 844 CSS pixels, including long filenames and horizontal scrolling inside the table. It uses real browser key events to navigate, edit and cancel changes, then verifies the saved values in the test database. It requires an installed browser that supports the Chromium debugging pipe. No debugging port is opened.

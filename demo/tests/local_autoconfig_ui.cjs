@@ -3270,10 +3270,11 @@ test('installment breakdown isolates the selected file, requires consent and exp
   assert.deepEqual(sent,[['/task/one/result/quality',{version:0,changes:[],rules:[{...rule,tolerance:0}],offset:0,limit:10,
     audit:{row:0,rule:0,view:'entries',source:'current'}}]]);
   assert.match(p.field('financeAuditTotals').innerHTML,/Net paid.*80.*Due to date.*100.*Unpaid after grace.*20/);
+  assert.match(p.field('financeAuditBasis').textContent,/latest available receipts.*carry forward.*same-day ties/);
   assert.match(grid.innerHTML,/2026-07-07.*Holidays.*2026-07-06.*Make-up workdays.*2026-07-04.*After review date/);
   p.select('languageSelect','zh');
   assert.match(grid.innerHTML,/宽限截止日.*计日依据.*补班日/);
-  assert.match(p.field('financeAuditBasis').textContent,/净已付.*退款/);
+  assert.match(p.field('financeAuditBasis').textContent,/净已付.*退款.*最近入账.*结转至后续付款.*原行序/);
   assert.match(p.field('financeAuditTotals').innerHTML,/到期应付.*100.*剩余欠付.*20/);
   await p.click('financeAuditAllocations');
   assert.match(grid.innerHTML,/付款行.*计划行.*分摊金额.*>5<.*>2<.*>30<.*>4<.*>1<.*>40</);
@@ -3662,6 +3663,61 @@ test('finance engine reproduces the shared SHA256 for exact line amounts and eve
 test('interleaved JPY and KWD contracts preserve the shared hash across partial refunds and credit edits', async () => {
   const p = await openPage('http://localhost/');
   verifyFinanceVectors(p.evaluate('businessRules'), financeCases.mixed);
+});
+
+test('fully reversed receipts, later refunds, repayments and rollback match the cumulative Python ledger', async () => {
+  const p = await openPage('http://localhost/');
+  const rules = p.evaluate('businessRules');
+  const {columns, rows: source, rule, steps, results_sha256} = financeCases.reversal;
+  const rows = source.map(row => ({taskId:'one', data:Object.fromEntries(columns.map((k,i) => [k,row[i]]))}));
+  const engine = rules.create(rows,[rule]), versions = [];
+  const actual = {engine_version:rules.engineVersion,steps:[]};
+  const findings = index => rows.flatMap((_,i) => Array.from(index.issues(i), ({zh,en}) => {
+    const key = Object.keys(financeCases.messages).find(k => {
+      const pair = financeCases.messages[k];
+      return pair[0] === zh && pair[1] === en;
+    });
+    assert.ok(key, 'unknown bilingual installment finding');
+    return [i,key];
+  }));
+  for (const step of steps) {
+    const touched = new Set();
+    function edit(i, row) {
+      for (const j of engine.update(i, row)) touched.add(j);
+      rows[i] = row;
+    }
+    if (step.change) {
+      const [i, key, value] = step.change;
+      edit(i, {...rows[i],data:{...rows[i].data,[key]:value}});
+    } else if ('rollback' in step) {
+      versions[step.rollback].forEach((row,i) => { if (rows[i] !== row) edit(i,row); });
+    }
+    assert.equal(versions.length,step.version);
+    versions.push(rows.slice());
+    const current = findings(engine);
+    assert.deepEqual(current,step.issues,'saved ledger v' + step.version);
+    assert.deepEqual(current,findings(rules.create(rows,[rule])),'fresh ledger v' + step.version);
+    if (step.version && step.unpaid !== steps[step.version-1].unpaid) {
+      assert.ok(touched.has(1),'refresh the affected installment at v' + step.version);
+    }
+    actual.steps.push(current);
+
+    // The JS checker exposes findings, while the server supplies the audit.
+    // Set both due installments to the expected net at zero tolerance. A
+    // one-cent change in either direction must reopen the correct warning.
+    const atNet = rows.slice();
+    atNet[0] = {...rows[0], data:{...rows[0].data,Total:step.paid}};
+    const due = Number(step.paid) - Number(rows[0].data.Planned);
+    atNet[1] = {...rows[1], data:{...rows[1].data,Planned:String(due)}};
+    const exact = rules.create(atNet,[rule]);
+    assert.deepEqual(findings(exact),[]);
+    for (const [amount, expected] of [[due+0.01,'overdue'],[due-0.01,'overpaid']]) {
+      exact.update(1,{...atNet[1],data:{...atNet[1].data,Planned:amount.toFixed(2)}});
+      exact.update(0,{...atNet[0],data:{...atNet[0].data,Total:(Number(rows[0].data.Planned)+amount).toFixed(2)}});
+      assert.deepEqual(findings(exact).map(([,key]) => key),[expected]);
+    }
+  }
+  assert.equal(require('node:crypto').createHash('sha256').update(JSON.stringify(actual)).digest('hex'),results_sha256);
 });
 
 test('financial golden cases agree across paged and full editors, including half cents and credits', async () => {
