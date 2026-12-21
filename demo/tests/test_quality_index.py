@@ -318,6 +318,43 @@ class QualityIndexTests(unittest.TestCase):
         self.rejected(409, version=3)
         self.assertEqual(self.check(version=4)['total'], 0)
 
+    def test_only_superseded_keys_on_the_same_sqlite_connection_are_released(self):
+        self.put(dict(rows=[{'Amount': 'bad'}]))
+        with self.engine.connect() as physical, self.factory(bind=physical) as session, self.factory() as peer:
+            connection, _ = quality_index.read_snapshot(session)
+            other, _ = quality_index.read_snapshot(peer)
+            stamp = quality_index.snapshot_stamp(connection)
+            token, version, changes = stamp
+            peer_key = ('quality', quality_index.snapshot_stamp(other), b'peer')
+            keys = [('quality', stamp, b'one'), ('duplicates', stamp, b'two'),
+                    ('legacy-duplicates', stamp, b'three', b'scope')]
+            # A duplicate decision may prime the exact post-write key.
+            future = ('duplicates', (token, version, changes + 1), b'two')
+            for key in [*keys, peer_key, future]:
+                self.assertTrue(quality_index.cache_put(key, b'data'))
+            self.assertEqual(quality_index.snapshot_stamp(connection), stamp)
+            self.assertEqual(len(quality_index._entries), 5)
+            peer.rollback()
+            connection.exec_driver_sql("UPDATE parse_tasks SET file_name='changed.xlsx'")
+            session.commit()
+            connection, _ = quality_index.read_snapshot(session)
+            self.assertEqual(quality_index.snapshot_stamp(connection), future[1])
+            self.assertEqual(set(quality_index._entries), {peer_key, future})
+            self.assertEqual(token.keys, {future})
+            self.assertEqual(quality_index._used, sum(cost for _, cost in quality_index._entries.values()))
+            quality_index.clear()
+            self.assertEqual(quality_index._used, 0)
+            self.assertFalse(token.keys)
+
+    def test_repeated_commits_do_not_fill_the_quality_cache_with_unreachable_versions(self):
+        self.put(dict(rows=[{'Amount': 'bad'}]))
+        for i in range(12):
+            with self.factory() as db:
+                db.execute(update(ParseTask).values(result_json=json.dumps({'rows': [{'Amount': f'bad{i}'}]})))
+                db.commit()
+            self.assertEqual(self.check(code='amount')['total'], 1)
+            self.assertEqual(len(quality_index._entries), 1)
+
     def test_capacity_limits_apply_across_index_types_and_lru_eviction(self):
         for raw, size in [('0', 0), ('1', 1), ('128', 128), ('129', 16), ('-1', 16), (' 5', 16), ('01', 16)]:
             with patch.dict(os.environ, A23_QUALITY_CACHE_MIB=raw):
@@ -325,10 +362,14 @@ class QualityIndexTests(unittest.TestCase):
         with patch.dict(os.environ, A23_QUALITY_CACHE_MIB='1'):
             self.assertTrue(quality_index.cache_put('rows', bytes(400000)))
             shared = (3, array('I', [0]) * 100000)
-            self.assertTrue(quality_index.cache_put('batch', shared))
+            token = quality_index._ConnectionKeys()
+            batch = ('duplicates', token.stamp(1, 0), b'batch')
+            self.assertTrue(quality_index.cache_put(batch, shared))
+            self.assertEqual(token.keys, {batch})
             self.assertIsNotNone(quality_index.cache_get('rows'))
             self.assertTrue(quality_index.cache_put('fresh', bytes(400000)))
-            self.assertIsNone(quality_index.cache_get('batch'))
+            self.assertIsNone(quality_index.cache_get(batch))
+            self.assertFalse(token.keys)
             self.assertFalse(quality_index.cache_put('huge', bytes(1024 * 1024)))
             self.assertIsNotNone(quality_index.cache_get('rows'))
             self.assertLessEqual(quality_index._used, 1024 * 1024)

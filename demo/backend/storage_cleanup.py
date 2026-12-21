@@ -1,5 +1,5 @@
 """Conservative cleanup of files in the application history and its private temp directory."""
-from collections import Counter, defaultdict
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -17,7 +17,7 @@ import time
 from urllib.parse import unquote
 
 from fastapi import HTTPException
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import case, delete, func, insert, literal, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend import database, file_storage as storage
@@ -26,6 +26,7 @@ from backend.database import BatchResult, ParseBatch, ParseTask, ParseTaskOwner,
 
 
 _AUDIT_LIMIT = 50
+_EXPIRABLE = ("uploaded", "error", "interrupted", "timed_out", "cancelled")
 _AUDIT_ERROR = "Could not record the cleanup. Refresh storage usage before trying again."
 _TTL = 300
 _PREVIEW_LIMIT = 32
@@ -325,18 +326,27 @@ def _protected(db, files, *, explicit=None, success_id=None, expiry=False, polic
     """Link retries back to original uploads before evaluating all saved references."""
     if not files:
         return set()
-    keys = {item.path: {item.name.casefold(), *_IDS.findall(item.name.casefold())} for item in files}
+    keys = {}
+    for item in files:
+        name = item.name.casefold()
+        keys[item.path] = (name, *_IDS.findall(name))
     known = {key for group in keys.values() for key in group}
     owners = {task_id.casefold() for task_id in db.scalars(select(ParseTaskOwner.task_id))}
     running = bool(owners)
     marked = set(owners)
-    links = defaultdict(set)
+    links = {}
     registered = set()
     policy = policy or _retention()
     cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=policy.days)
+    # created_at follows result_json in the SQLite record. Reading it for
+    # every successful task can walk the overflow pages of every saved result.
+    # SQLite evaluates only the selected CASE branch. Still visit all source
+    # identities so references through a retry cannot be lost.
+    expired = case((func.lower(ParseTask.status).in_(_EXPIRABLE), ParseTask.created_at < cutoff),
+                   else_=False) if expiry else literal(False)
     tasks = select(ParseTask.task_id, ParseTask.file_path, ParseTask.file_name, ParseTask.status,
-                   (ParseTask.created_at < cutoff).label("expired"))
-    for task in db.execute(tasks):
+                   expired.label("expired"))
+    for task in db.execute(tasks.execution_options(yield_per=128)):
         identity = task.task_id.casefold()
         source = ntpath.basename(task.file_path or "").casefold()
         expected = f"{identity}_{task.file_name or ''}".casefold()
@@ -349,27 +359,39 @@ def _protected(db, files, *, explicit=None, success_id=None, expiry=False, polic
             related.add(parsed[1])
         related.discard("")
         known.update(related)
-        for key in related:
-            links[key].update(related)
+        # Most uploads have no retries. Let their aliases share one compact
+        # tuple. Only a key shared by multiple tasks needs a mutable adjacency
+        # set. Keep every direct link for the retry and legacy summary checks.
+        aliases = tuple(related)
+        for key in aliases:
+            previous = links.get(key)
+            if previous is None:
+                links[key] = aliases
+            elif isinstance(previous, tuple):
+                links[key] = related.union(previous)
+            else:
+                previous.update(aliases)
         # The explicit discard of a single, never-submitted upload is supported.
         # Failed sources otherwise require both the task and file to be old,
         # and may only expire through the preview flow after all references are gone.
         discard = status == "uploaded" and explicit and source == explicit.casefold()
-        stale = expiry and task.expired and status in {"uploaded", "error", "interrupted", "timed_out", "cancelled"}
+        stale = expiry and task.expired and status in _EXPIRABLE
         if status not in {"parsed", "completed"} and not discard and not stale:
             marked.add(identity)
 
-    for batch_id, jobs, template in db.execute(select(ParseBatch.batch_id, ParseBatch.jobs_json, ParseBatch.template_name)):
+    batches = select(ParseBatch.batch_id, ParseBatch.jobs_json, ParseBatch.template_name)
+    for batch_id, jobs, template in db.execute(batches.execution_options(yield_per=128)):
         marked.add(batch_id.casefold())
         if template:
             marked.add(ntpath.basename(template).casefold())
         _references(jobs, known, marked, index=True)
-    for batch_id, ids in db.execute(select(BatchResult.batch_id, BatchResult.task_ids_json)):
+    saved = select(BatchResult.batch_id, BatchResult.task_ids_json)
+    for batch_id, ids in db.execute(saved.execution_options(yield_per=128)):
         marked.add(batch_id.casefold())
         _references(ids, known, marked, index=True)
     # Do not load all large result bodies on every successful result poll.
     bodies = select(BatchResult.result_json)
-    if success_id and len(links[success_id]) <= 2:
+    if success_id and len(links.get(success_id, ())) <= 2:
         bodies = bodies.where(BatchResult.result_json.contains(success_id, autoescape=True))
     for body in db.scalars(bodies.execution_options(yield_per=1)):
         _references(body, known, marked)
@@ -384,11 +406,12 @@ def _protected(db, files, *, explicit=None, success_id=None, expiry=False, polic
     blocked = database_files(db).intersection(keys)
     now = time.time_ns()
     for item in files:
-        name = item.name.casefold()
+        aliases = keys[item.path]
+        name = aliases[0]
         # store_sources writes before its transaction is registered. A concurrent
         # clear must not unlink a just-written upload in that interval.
         new_upload = _UPLOAD.fullmatch(name) and name not in registered and not _old_enough(item, now, policy)
-        if (keys[item.path] & marked or item.path in _active or new_upload
+        if (not marked.isdisjoint(aliases) or item.path in _active or new_upload
                 or (running and _TEMPLATE.fullmatch(name))):
             blocked.add(item.path)
     return blocked

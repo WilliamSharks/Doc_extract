@@ -1,6 +1,79 @@
 {
   "engine_version": "1.0.0",
   "results_sha256": "bbe33195d7c62b36abde9eb561827c23634fad3664869a9bd430ff1d808997e5",
+  "mixed": {
+    "results_sha256": "7f9772f13e5519f611a7b6d6f54b9d9021fa38c599788518096bbb43c12958a9",
+    "expected_amounts": {
+      "boundaries": [
+        "JPY 0", "KWD 0", "JPY -1", "KWD -0.001", "JPY 2", "KWD 1.5",
+        "JPY 6", "KWD 0.006", "JPY 1", "KWD 0.001", null, null
+      ]
+    },
+    "boundaries": [
+      ["tax", "JPY", "(¥5)", "10%", 0, 0, null, "HALF_EVEN"],
+      ["tax", "KWD", "(0.005 KWD)", "10%", "0.000", 0, null, "HALF_EVEN"],
+      ["tax", "日元", "-5 日元", "10%", 0, 0, "rounding0", "HALF_UP"],
+      ["tax", "科威特第纳尔", "-0.005", "10%", 0, 0, "rounding3", "HALF_UP"],
+      ["tax", "JPY", 25, "10%", 4, 0, "tax", "HALF_EVEN"],
+      ["tax", "KWD", "15.005", "10%", "1.502", 0, "tax", "HALF_EVEN"],
+      ["discount", "JPY", 11, "50%", 6, 0, null, "HALF_EVEN"],
+      ["discount", "KWD", "0.011", "50%", "0.006", 0, null, "HALF_EVEN"],
+      ["refund", "JPY", "¥1,001", "(¥1,000)", "1 JPY", 0, null],
+      ["refund", "KWD", "1.001", "−1.000 KWD", "0.001", 0, null],
+      ["refund", "JPY", 100, "1 KWD", 99, 0, "currency"],
+      ["refund", "KWD", 100, "1 JPY", 99, 0, "currency"]
+    ],
+    "schedule_rules": {
+      "interleaved": {"as_of":"2026-07-07","allocation":"fifo","due":"Due","planned":"Planned",
+        "payment_date":"Date","refund":"Refund"}
+    },
+    "interleaved": [
+      ["A", "JPY", "", 150, 80, "2026-07-05", "未付", "", "", "overdue"],
+      ["B", "KWD", "", "0.003", "0.003", "2026-07-04", "Pending", "", "", "overdue"],
+      ["A", "KWD", "", "0.150", "0.080", "2026-07-05", "", "", "", null],
+      ["B", "JPY", "", 3, 3, "2026-07-04", "", "", "", null],
+      ["A", "日元", "￥80", "", "", "", "预付", "2026-07-02", "", null],
+      ["A", "科威特第纳尔", "KWD 0.080", "", "", "", "Prepaid", "2026-07-02", "", null],
+      ["B", "JPY", 6, "", "", "", "Paid", "2026-07-04", "", null],
+      ["B", "KWD", "0.006", "", "", "", "已付", "2026-07-04", "", null],
+      ["A", "JPY", "", "", 70, "2026-07-03", "", "", "", null],
+      ["A", "KWD", "", "", "0.070", "2026-07-03", "", "", "", null],
+      ["A", "JPY", 100, "", "", "", "Paid", "2026-07-01", 10, null],
+      ["A", "KWD", "0.100", "", "", "", "Paid", "2026-07-01", "0.010", null],
+      ["B", "JPY", -1, "", "", "", "冲销", "2026-07-05", "", null],
+      ["B", "KWD", "-0.001", "", "", "", "Credit", "2026-07-05", "", null],
+      ["A", "JPY", "", "", "", "", "退款", "2026-07-04", 10, null],
+      ["A", "JPY", "(¥8)", "", "", "", "Reversal", "2026-07-05", "", null],
+      ["A", "JPY", "", "", "", "", "已退款", "2026-07-06", -3, null],
+      ["A", "KWD", "", "", "", "", "Refunded", "2026-07-04", "0.010", null],
+      ["A", "KWD", "KWD (0.008)", "", "", "", "红冲", "2026-07-05", "", null],
+      ["A", "KWD", "", "", "", "", "Refund", "2026-07-06", "-0.002", null],
+      ["B", "JPY", "", "", "", "", "Credit note", "2026-07-07", 1, "overpaid"],
+      ["B", "KWD", "", "", "", "", "已冲销", "2026-07-07", "0.003", null],
+      ["A", "KWD", "", "", "", "", "退款", "2026-07-08", "0.001", null],
+      ["A", "JPY", 1, "", "", "", "Paid", "2026-07-08", "", null],
+      ["B", "KWD", "-0.003", "", "", "", "Reversed", "2026-07-08", "", null],
+      ["B", "JPY", -1, "", "", "", "红冲", "2026-07-08", "", null]
+    ],
+    "edits": [
+      [16, {"ID":"B"}, [[1,"overdue"],[3,"overdue"],[15,"overpaid"]]],
+      [21, {"Date":"2026-07-08"}, [[0,"overdue"],[13,"overpaid"],[20,"overpaid"]]],
+      [12, {"Paid":-2}, [[0,"overdue"],[1,"overdue"]]],
+      [22, {"Date":"2026-07-07"}, [[0,"overdue"],[1,"overdue"],[2,"overdue"],[20,"overpaid"]]],
+      [23, {"Date":"2026-07-07"}, [[1,"overdue"],[20,"overpaid"]]],
+      [24, {"Date":"2026-07-07"}, [[0,"overdue"],[20,"overpaid"],[24,"over_refund"]]]
+    ],
+    "audits": [
+      {"row":0,"currency":"JPY","gross":"180","refund":"31","paid":"149","due":"150","unpaid":"1","overdue":"1",
+        "reason":"overdue","rows":[0,4,8,10,14,15,16,23],"allocations":[[10,8,"70"],[10,0,"20"],[4,0,"59"]]},
+      {"row":1,"currency":"KWD","gross":"0.006","refund":"0.004","paid":"0.002","due":"0.003","unpaid":"0.001","overdue":"0.001",
+        "reason":"overdue","rows":[1,7,13,21,24],"allocations":[[7,1,"0.002"]]},
+      {"row":2,"currency":"KWD","gross":"0.18","refund":"0.03","paid":"0.15","due":"0.15","unpaid":"0","overdue":"0",
+        "reason":null,"rows":[2,5,9,11,17,18,19,22],"allocations":[[11,9,"0.07"],[11,2,"0.02"],[5,2,"0.06"]]},
+      {"row":3,"currency":"JPY","gross":"6","refund":"2","paid":"4","due":"3","unpaid":"0","overdue":"0",
+        "reason":"overpaid","rows":[3,6,12,20,25],"allocations":[[6,3,"3"]]}
+    ]
+  },
   "expected_amounts": {
     "lines": [
       "CNY 0.01", "CNY -0.01", "CNY 0.01", "USD 13", "USD 13", "USD 13", "EUR 0.01",

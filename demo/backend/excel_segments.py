@@ -16,6 +16,10 @@ _BUILD_FROM = 1024
 _MAX_SHEETS = 32
 _MAX_XML = 256 * 1024 * 1024
 _CHUNK = 64 * 1024
+# A segment stops after one lookahead row. ElementTree can retain the rest
+# of its last event queue until cyclic collection. Limit read-ahead for this
+# consumer only. Offset construction and ZIP prefix skipping stay at 64 KiB.
+_PAGE_READ = 1024
 _SHEET, _DATA, _ROW = (SHEET_MAIN_NS + '}' + tag for tag in ('worksheet', 'sheetData', 'row'))
 _cache = OrderedDict()
 _lock = threading.Lock()
@@ -133,6 +137,8 @@ class _Window:
         self.skip = start - prefix
 
     def read(self, size=-1):
+        if size > _PAGE_READ:
+            size = _PAGE_READ
         if self.prefix:
             chunk = self.stream.read(min(_CHUNK if size < 0 else size, self.prefix))
             self.prefix -= len(chunk)
@@ -157,4 +163,4 @@ def source(archive, worksheet, offset):
             if index > 0:
                 yield _Window(stream, anchors[0] & 0xffffffff, anchors[index] & 0xffffffff)
                 return
-        yield stream
+        yield _Window(stream, 0, 0)

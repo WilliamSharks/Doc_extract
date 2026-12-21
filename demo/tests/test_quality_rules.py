@@ -36,6 +36,11 @@ def _regex(pattern):
 _ENGINE_PINS = {
     '1.0.0': '26e7ac4eecef79fe6e36de8f0d8a5cbdd4639ba1997e8b4e7247017c4edd6756',
 }
+# Pin additional coverage separately so expanding the ledger cannot silently
+# replace the original amounts, schedule or audit for this same engine.
+_MIXED_PINS = {
+    '1.0.0': '8acc4b27fbe713f46e796cbfce7c216c4f3dce9308ea385d68f065cc0db82cea',
+}
 
 
 def _sha256(value):
@@ -43,8 +48,10 @@ def _sha256(value):
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()
 
 
-def _financial_vectors(cases):
+def _financial_vectors(cases, vectors=None):
     """Identical vectors are evaluated by the shipped JS in local_autoconfig_ui.cjs."""
+    if vectors is None:
+        vectors = cases
     messages = {tuple(pair): key for key, pair in cases['messages'].items()}
 
     def verdict(findings):
@@ -56,9 +63,9 @@ def _financial_vectors(cases):
         return findings
 
     expected, actual = {'engine_version': cases['engine_version']}, {'engine_version': finance.ENGINE_VERSION}
-    for group, amounts in cases['expected_amounts'].items():
+    for group, amounts in vectors['expected_amounts'].items():
         expected[group], actual[group] = [], []
-        for entry, amount in zip(cases[group], amounts, strict=True):
+        for entry, amount in zip(vectors[group], amounts, strict=True):
             kind, unit, base, operand, value, tolerance, reason, *options = entry
             rule = dict(type=kind, column='Result', base='Base', tolerance=tolerance,
                         **dict(zip(('rounding', 'precision'), options)))
@@ -69,15 +76,55 @@ def _financial_vectors(cases):
             expected[group].append([reason, amount])
             actual[group].append([verdict(issues), evidence[0] if evidence else None])
 
-    for group, options in cases['schedule_rules'].items():
-        rule = dict(type='installments', contract='ID', payment='Paid', column='Total', **options)
-        columns = cases['audit']['columns'][:len(cases[group][0]) - 1]
-        rows = [dict(zip(columns, entry[:-1], strict=True)) for entry in cases[group]]
+    def findings(rule, rows):
         check = compile_rules([rule])
-        check.prepare_installments(rows, set(columns))
-        expected[group] = [entry[-1] for entry in cases[group]]
-        actual[group] = [verdict(check.row(row)) for row in rows]
+        check.prepare_installments(rows, set(rows[0]))
+        return [verdict(check.row(row)) for row in rows]
+
+    for group in vectors['schedule_rules']:
+        rule, rows = _schedule(cases, vectors, group)
+        expected[group] = [entry[-1] for entry in vectors[group]]
+        actual[group] = findings(rule, rows)
+        if group == 'interleaved':
+            # Recompute from scratch for each single change. JS uses its
+            # incremental index, so a stale warning affects the shared hash.
+            expected['edits'], actual['edits'] = [], []
+            for index, patch, issues in vectors['edits']:
+                edited = rows.copy()
+                edited[index] = {**edited[index], **patch}
+                expected['edits'].append(issues)
+                actual['edits'].append([[i, issue] for i, issue in enumerate(findings(rule, edited)) if issue])
     return expected, actual
+
+
+def _schedule(cases, vectors, group):
+    rule = dict(type='installments', contract='ID', payment='Paid', column='Total', **vectors['schedule_rules'][group])
+    columns = cases['audit']['columns'][:len(vectors[group][0]) - 1]
+    return rule, [dict(zip(columns, entry[:-1], strict=True)) for entry in vectors[group]]
+
+
+def _mixed_audits(cases):
+    """Check the exact ledger totals and FIFO coordinates even across page boundaries."""
+    mixed = cases['mixed']
+    rule, rows = _schedule(cases, mixed, 'interleaved')
+    check = compile_rules([rule])
+    totals = ('row', 'currency', 'gross', 'refund', 'paid', 'due', 'unpaid', 'overdue', 'reason')
+    for case in mixed['audits']:
+        anchor = case['row']
+        result = {}
+        for view, field in (('entries', 'rows'), ('allocations', 'allocations')):
+            result[field] = []
+            for offset in range(0, len(case[field]), 2):
+                report = quality_rules.installment_audit(
+                    dict(rule=0, row=anchor, view=view), check, set(rows[0]), rows[anchor], rows, offset, 2)
+                if 'currency' not in result:
+                    result.update({k: report[k] for k in totals})
+                if report['total'] != len(case[field]) or any(report[k] != result[k] for k in totals):
+                    result[f'{view}[{offset}]'] = {k: report[k] for k in (*totals, 'total')}
+                for item in report['entries']:
+                    result[field].append(item['row'] if field == 'rows' else
+                                         [item['payment_row'], item['plan_row'], item['amount']])
+        yield result
 
 
 def _differences(before, after, path=''):
@@ -107,7 +154,15 @@ def _verify_engine(cases):
         actual[key] = report if view == 'entries' else report['entries']
 
     expected['pin'] = _ENGINE_PINS.get(finance.ENGINE_VERSION, '<unregistered engine_version>')
-    actual['pin'] = _sha256({key: value for key, value in cases.items() if key not in ('messages', 'legacy_review')})
+    actual['pin'] = _sha256({key: value for key, value in cases.items()
+                             if key not in ('messages', 'legacy_review', 'mixed')})
+    mixed = cases['mixed']
+    before, after = _financial_vectors(cases, mixed)
+    before['results_sha256'], after['results_sha256'] = mixed['results_sha256'], _sha256(after)
+    before['audits'], after['audits'] = mixed['audits'], list(_mixed_audits(cases))
+    before['pin'] = _MIXED_PINS.get(finance.ENGINE_VERSION, '<unregistered engine_version>')
+    after['pin'] = _sha256(dict(engine_version=cases['engine_version'], mixed=mixed))
+    expected['mixed'], actual['mixed'] = before, after
     changes = list(_differences(expected, actual, 'golden'))
     if changes:
         raise AssertionError('Finance engine drift. Review differences, bump ENGINE_VERSION and append a new '
@@ -149,6 +204,23 @@ class QualityRuleTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, r'golden\.pin') as error:
             _verify_engine(cases)
         self.assertEqual(str(error.exception).count('golden.'), 1)
+
+    def test_interleaved_contract_drift_pin_and_partial_credit_attribution(self):
+        cases = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))
+        mixed = cases['mixed']
+        # Reducing a refund by one fils leaves this contract overpaid.
+        # None of the other contracts or the JPY ledger should move.
+        mixed['interleaved'][19][-2] = '-0.001'
+        with self.assertRaises(AssertionError) as error:
+            _verify_engine(cases)
+        diff = str(error.exception)
+        self.assertIn('mixed.interleaved[19]', diff)
+        self.assertIn('overpaid', diff)
+        self.assertIn('mixed.audits[2].paid', diff)
+        self.assertIn('mixed.pin', diff)
+        self.assertNotIn('golden.pin', diff)
+        for i in (0, 1, 3):
+            self.assertNotIn(f'mixed.audits[{i}]', diff)
 
     def test_financial_golden_rows_and_bilingual_messages_match_vertical_results(self):
         cases = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))

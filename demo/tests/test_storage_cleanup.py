@@ -86,6 +86,34 @@ class StorageCleanupTests(unittest.TestCase):
         self.assertTrue(all(path.exists() for path in keep))
         self.assertFalse(any(path.exists() for path in old))
 
+    def test_only_expirable_tasks_read_the_timestamp_beyond_the_result_body(self):
+        # SQLite evaluates the view expression only if the query reads that
+        # column. Keep large successful result payloads off the cleanup path.
+        for i, state in enumerate(('parsed', 'completed', 'queued', 'processing', 'UPLOADED', 'error')):
+            self.task(f'{i:08x}', state)
+        self.db.commit()
+        connection = self.db.connection()
+        seen = []
+
+        def probe(task):
+            seen.append(task)
+            return '2001-01-01'
+
+        raw = connection.connection.driver_connection
+        raw.create_function('read_stamp', 1, probe)
+        connection.exec_driver_sql('CREATE TEMP VIEW parse_tasks AS SELECT task_id, file_path, file_name, '
+                                   'status, read_stamp(task_id) AS created_at FROM main.parse_tasks')
+        try:
+            files = list(cleanup._files(self.history))
+            cleanup._protected(self.db, files)
+            self.assertEqual(seen, [])
+            blocked = cleanup._protected(self.db, files, expiry=True)
+            self.assertCountEqual(seen, ['00000004', '00000005'])
+            self.assertEqual({path.name[:8] for path in blocked}, {'00000002', '00000003'})
+        finally:
+            connection.exec_driver_sql('DROP VIEW temp.parse_tasks')
+            raw.create_function('read_stamp', 1, None)
+
     def test_replacement_same_size_time_late_references_and_unpreviewed_files_are_kept(self):
         changed = self.file("12345678_old.txt")
         replaced = self.file("12345679_old.txt")
@@ -157,6 +185,20 @@ class StorageCleanupTests(unittest.TestCase):
         self.db.commit()
         self.assertEqual(cleanup.preview(self.db)["count"], 0)
         self.assertTrue(all(path.exists() for path in (original, export, other)))
+
+    def test_shared_source_retries_link_across_scan_chunks_without_marking_other_uploads(self):
+        source = self.task('a1111111', 'parsed')
+        separate = self.task('c1111111', 'parsed')
+        for i in range(140):
+            self.task(f'{i:08x}', 'completed', source)
+        self.db.commit()
+        index = self.legacy / 'retained.json'
+        for retry in ('00000000', '0000008b'):
+            index.write_text(json.dumps({'task_ids': [retry]}), encoding='utf8')
+            plan = cleanup.preview(self.db)
+            self.assertEqual([item['name'] for item in plan['candidates']], [separate.name])
+            self.assertFalse(cleanup.release_source('a1111111', str(source))['deleted'])
+        self.assertTrue(source.exists())
 
     def test_template_selected_from_history_is_protected_even_after_preview(self):
         template = self.file("Edited_Detail_10203040.xlsx")

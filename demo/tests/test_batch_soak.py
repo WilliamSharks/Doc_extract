@@ -4,6 +4,7 @@ Run 'python -B -W default -m tests.test_batch_soak -v' to see the samples.
 Append '--long' for twelve measured rounds, or '--rounds N' for 3 to 100.
 Use '--mixed --rounds 12' or '--mixed --minutes 60' for the mixed workload.
 Add '--report-json trend.json' to save a mixed run's metrics to a new file.
+Use '--mixed --profile' in a separate diagnostic run. Tracing affects throughput and RSS.
 """
 import argparse
 from collections import OrderedDict
@@ -50,6 +51,7 @@ class SoakPlan(NamedTuple):
     minutes: int = 0
     mixed: bool = False
     report_json: Path | None = None
+    profile: bool = False
 
     def pending(self, measured, elapsed):
         # Always run three measured cycles, never interrupt a transaction for time.
@@ -91,6 +93,7 @@ def soak_options(argv):
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--report-json", action="append", metavar="PATH")
+    parser.add_argument("--profile", action="store_true")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--long", action="store_true")
     group.add_argument("--rounds", action="append", metavar="N")
@@ -104,6 +107,8 @@ def soak_options(argv):
             parser.error(f"supply {flag} once with an integer from {low} to {high}")
         return int(raw)
 
+    if options.profile and (not options.mixed or options.report_json):
+        parser.error("--profile requires --mixed and a separate run from --report-json")
     report = None
     if options.report_json:
         if not options.mixed or len(options.report_json) != 1:
@@ -115,11 +120,11 @@ def soak_options(argv):
     if options.minutes:
         if not options.mixed:
             parser.error("--minutes requires --mixed")
-        return SoakPlan(minutes=count(options.minutes, "--minutes", 1, 60), mixed=True, report_json=report), rest
+        return SoakPlan(minutes=count(options.minutes, "--minutes", 1, 60), mixed=True, report_json=report, profile=options.profile), rest
     rounds = 12 if options.long or options.mixed else 3
     if options.rounds:
         rounds = count(options.rounds, "--rounds", 3, 100)
-    return SoakPlan(rounds=rounds, mixed=options.mixed, report_json=report), rest
+    return SoakPlan(rounds=rounds, mixed=options.mixed, report_json=report, profile=options.profile), rest
 
 
 def mixed_summary(elapsed, rss, handles, disks, temporary, samples, peak, cached):
@@ -209,7 +214,51 @@ def excessive_growth(values, budget, step, threads=None):
     return False
 
 
+def sqlite_probe():
+    """Process-wide SQLite allocator, including caches. Only inspect a loaded Windows runtime."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes.wintypes import HMODULE, LPCWSTR
+        try:
+            module = ctypes.WinDLL("kernel32").GetModuleHandleW
+            module.argtypes, module.restype = [LPCWSTR], HMODULE
+            handle = module("sqlite3.dll")
+            if handle:
+                used = ctypes.CDLL(None, handle=handle).sqlite3_memory_used
+                used.argtypes, used.restype = [], ctypes.c_int64
+                if used() > 0:
+                    return used
+        except (OSError, AttributeError):
+            pass
+    return lambda: None
+
+
+def profile_sample(index, sqlite_bytes, cache):
+    """Sample after collection. Keep no snapshots, test documents, paths or model inputs."""
+    live, peak = tracemalloc.get_traced_memory()
+    print("Mixed diagnostic", json.dumps(dict(
+        round=index, python_live=live, python_peak=peak, tracer_bytes=tracemalloc.get_tracemalloc_memory(),
+        gc_objects=len(gc.get_objects()), sqlite_allocated=sqlite_bytes(), quality_entries=len(quality_index._entries),
+        quality_budget_used=quality_index._used, preview_tokens=len(storage_cleanup._previews),
+        offset_indexes=len(cache))), flush=True)
+
+
 class ProcessProbeTests(unittest.TestCase):
+    def test_mixed_profile_is_separate_from_uninstrumented_trend_reports(self):
+        plan, rest = soak_options(["--mixed", "--profile", "--minutes", "5", "-v"])
+        self.assertTrue(plan.profile)
+        self.assertEqual((plan.minutes, rest), (5, ["-v"]))
+        for args in (["--profile"], ["--mixed", "--profile", "--report-json", "profile.json"]):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                soak_options(args)
+        with patch.object(sys, "platform", "other"):
+            self.assertIsNone(sqlite_probe()())
+        with patch("sys.stdout", new_callable=StringIO) as out:
+            profile_sample(1, lambda: 712, [None, None])
+        item = json.loads(out.getvalue().removeprefix("Mixed diagnostic "))
+        self.assertEqual((item["round"], item["offset_indexes"], item["sqlite_allocated"]), (1, 2, 712))
+        self.assertTrue(all(type(v) is int for v in item.values()))
+
     def test_handle_probe_can_inspect_a_file_before_its_name_is_set(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -219,6 +268,21 @@ class ProcessProbeTests(unittest.TestCase):
                 del stream.name
                 info = os.fstat(fd)
                 self.assertEqual(open_files(root), {(fd, info.st_dev, info.st_ino)})
+
+    def test_file_probe_matches_full_gc_inventory_including_live_and_closed_streams(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with FileIO(root / "open", "wb") as raw, (root / "second").open("wb") as buffered:
+                with FileIO(root / "closed", "wb"):
+                    pass
+                expected = {(raw.fileno(), Path("open")), (buffered.fileno(), Path("second"))}
+                current = open_files(root)
+                self.assertEqual({entry for entry in current if len(entry) == 2}, expected)
+                with patch.object(gc, "get_referrers", return_value=[]):
+                    self.assertEqual(current, open_files(root))
+                if FileIO in gc.get_referents(raw):
+                    with patch.object(gc, "get_objects", side_effect=AssertionError("full heap list")):
+                        self.assertEqual(current, open_files(root))
 
     def test_soak_rounds_are_explicit_bounded_and_do_not_consume_unittest_flags(self):
         self.assertEqual(soak_options(["-v"]), (SoakPlan(3), ["-v"]))
@@ -331,8 +395,16 @@ def workbook(rows):
 
 def open_files(root):
     """Inspect Python's raw file handles, including unnamed temporary files."""
+    # Building a list of the whole application heap (~450k objects) once
+    # per sample can itself grow the working set. Ask GC for direct FileIO
+    # referrers. Verify traversal with a closed sentinel on this interpreter
+    # and fall back to the original inventory if type links are unavailable.
+    sentinel = FileIO.__new__(FileIO)
+    candidates = gc.get_referrers(FileIO)
+    if not any(item is sentinel for item in candidates):
+        candidates = gc.get_objects()
     handles = set()
-    for item in gc.get_objects():
+    for item in candidates:
         if type(item) is not FileIO or item.closed:
             continue
         # The server thread can be opening a file (fd set before name) or
@@ -595,11 +667,17 @@ class BatchSoakTests(unittest.TestCase):
         complex_trace_books(paths, sheets, rows)
         readers = self.enterContext(ThreadPoolExecutor(max_workers=workers))
 
+        def read_window(slot, index):
+            # checked_segment also returns the HTML for the separate LRU
+            # rebuild test. Avoid retaining 40 verified pages in Futures
+            # throughout the rest of the batch and database maintenance.
+            checked_segment(self, excel, paths, rows, 16, slot, index)
+
         def cycle(index):
             before = cache.writes
             # Run real segmented reads during HTTP processing, then join
             # them before testing exclusive maintenance and idle resources.
-            windows = [readers.submit(checked_segment, self, excel, paths, rows, 16, slot, index)
+            windows = [readers.submit(read_window, slot, index)
                        for slot in range(books * sheets)]
             self.mixed_batch(files, case["rule"])
             for window in windows:
@@ -611,10 +689,19 @@ class BatchSoakTests(unittest.TestCase):
             disk = self.maintain(expected=1)
             return disk, self.verify_idle(index + 1, files_per_batch=3)
 
+        if _PLAN.profile:
+            # The tracer's own arenas must be present at warm-up. Starting
+            # halfway would count the act of enabling it as product growth.
+            sqlite_bytes = sqlite_probe()
+            if not tracemalloc.is_tracing():
+                tracemalloc.start(1)
+                self.addCleanup(tracemalloc.stop)
         warm, warm_leftovers = cycle(0)
         if not _PLAN.mixed:
             return
         gc.collect()
+        if _PLAN.profile:
+            profile_sample(0, sqlite_bytes, cache)
         monitor = ProcessWindow()
         rss, handles = ([value] for value in monitor.baseline)
         elapsed, disks, temporary = [0.0], [warm], [warm_leftovers]
@@ -628,6 +715,8 @@ class BatchSoakTests(unittest.TestCase):
                 measured += 1
                 disk, leftovers = cycle(measured)
                 gc.collect()
+                if _PLAN.profile:
+                    profile_sample(measured, sqlite_bytes, cache)
                 with monitor.lock:
                     current = monitor.probe()
                 elapsed.append(time.monotonic() - start)

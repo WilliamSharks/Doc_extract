@@ -709,6 +709,47 @@ class BusinessScaleUnitTests(unittest.TestCase):
                 self.assertEqual(build.call_count, 1)
                 self.assertEqual(next(reversed(anchors._cache.values())) is None, implicit)
 
+    def test_segment_read_ahead_is_bounded_without_splitting_cell_values(self):
+        self.enterContext(offline_network())
+        load_test_app()
+        from backend.embedded import excel_backend as excel
+
+        anchors = excel.excel_segments
+        self.enterContext(patch.multiple(anchors, _cache=OrderedDict(), _BUILD_FROM=128))
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / '跨块.xlsx'
+        book = Workbook()
+        text = '合同&' * 449
+        for i in range(1, 132):
+            book.active.append([text if i in (1, 129) else str(i), '=1+2'])
+            book.active[f'B{i}'].number_format = '0.00'
+        with ZipFile(BytesIO(acceptance.office_bytes(book))) as source, ZipFile(path, 'w') as output:
+            for name in source.namelist():
+                data = source.read(name)
+                if name.endswith('sheet1.xml'):
+                    data = data.replace(b'<v></v>', b'<v>3</v>')
+                    data = data.replace(b'&#21512;&#21516;', '合同'.encode())
+                output.writestr(name, data)
+
+        sizes = []
+        original = anchors._Window.read
+
+        def capture(window, size=-1):
+            chunk = original(window, size)
+            sizes.append(len(chunk))
+            return chunk
+
+        for offset in (0, 128):
+            sizes.clear()
+            with patch.object(anchors._Window, 'read', capture):
+                page = excel.excel_source_segment(path, path.name, offset=offset, limit=1)
+            self.assertGreater(len(sizes), 1)
+            self.assertLessEqual(max(sizes), 1024)
+            self.assertIn('合同&amp;' * 449, page['html'])
+            self.assertIn('>3.00</td>' if offset else '>3.00</th>', page['html'])
+            self.assertEqual(page['next_offset'], offset + 1)
+            with patch.object(anchors, '_PAGE_READ', 16384):
+                self.assertEqual(page, excel.excel_source_segment(path, path.name, offset=offset, limit=1))
+
     def test_source_segment_boundaries_and_selection(self):
         self.enterContext(offline_network())
         load_test_app()

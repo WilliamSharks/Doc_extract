@@ -423,7 +423,7 @@ python tools/benchmark_core.py
 
 With Node.js installed, the suite also starts a temporary HTTP server on a random loopback port and runs the served page's scripts to check uploads, queueing, cancellation, result checks, cleanup records and database compaction. This test uses an isolated database and temporary files. It does not render a browser or call a live model. The suite also checks the Windows file list, pinned dependencies and runtime checksum list offline without creating a package. To exercise the full model workflow, install the dependencies in `requirements.txt` and configure a cloud API or a local model service.
 
-The Python and Node suites run the same versioned financial cases in `tests/finance_cases.json`. They check the calculation engine version, exact monetary results and findings against reviewed SHA256 fingerprints. Changes to the calculation policy require a new engine version and a reviewed baseline. The Edge audit scenario also checks the displayed amounts, language switch and downloaded reports.
+The Python and Node suites run the same versioned financial cases in `tests/finance_cases.json`. The 263 inputs include interleaved contracts, consecutive partial refunds and JPY/KWD rounding boundaries. The suites check the calculation engine version, exact monetary results and findings against reviewed SHA256 fingerprints. Changes to the calculation policy require a new engine version and a reviewed baseline. The Edge audit scenario also checks the displayed amounts, language switch and downloaded reports.
 
 From the repository root, run `python -B -W default windows-pack/verify.py --offline` to check the source allowlist, matching README bytes, Windows dependency metadata, runtime pins and selected tests for authentication, safe exports, financial calculations, snapshots and parsers. This check runs locally without building or inspecting release artifacts. Run the full suites separately.
 
@@ -442,7 +442,14 @@ python -B -W default windows-pack/verify.py --offline --report-json current.json
 python -B -W default windows-pack/verify.py --compare-reports acceptance.json current.json
 ```
 
-Comparison reads the two local reports only. It lists source and dependency changes, added or missing checks, status changes and significant slowdowns. A changed file or a new passing check is informational. A missing check, unsuccessful run or slowdown of at least 50% **and** at least 500 ms overall or on the same check returns a nonzero exit code. Use comparable machines and workloads when interpreting timings. Older schema 1 reports support aggregate fingerprints and check comparisons only. They have no per-file manifest.
+To reduce timing noise, supply 1–16 distinct passing baselines with the same input fingerprint, manifest and check set. Place the current report last. The comparison uses a separate median for the total and for each check.
+
+```powershell
+python -B -W default windows-pack/verify.py --compare-reports base1.json base2.json base3.json current.json
+python -B -W default windows-pack/verify.py --compare-trends trend1.json trend2.json latest-trend.json
+```
+
+The comparison only reads local reports. It lists source and dependency changes, added or missing checks, status changes and significant slowdowns. A changed file or a new passing check is informational. A missing check, unsuccessful run or slowdown of at least 50% **and** at least 500 ms overall or on the same check returns a nonzero exit code. Use comparable machines and workloads when interpreting timings. Older schema 1 reports support aggregate fingerprints and check comparisons only. They have no per-file manifest.
 
 The `tests.test_offline_acceptance` and `tests.test_business_benchmark` command reruns the generated-document tests included in discovery. They start a real loopback server and replace the model transport with fixed responses. They cover mixed uploads and retry, budget enforcement, paged review, conflict resolution, rollback, duplicate decisions, downloads, cleanup and SQLite maintenance. The business benchmark follows six lines from a synthetic XLSX purchase order, DOCX contract and PDF invoice. It verifies the fields after a correction in CSV, JSON, Excel and both template formats.
 
@@ -452,7 +459,7 @@ The separate `tests.test_business_scale` command prints stage timings, sampled p
 
 For the separate Excel tracing benchmark, run `python -B -W default -m tests.test_business_scale -v --trace-10k` from `demo/`. It checks 35,000 source links across two sheets after filtering 10,000 rows. Only this fixture raises the preview limits. The command reports native and JSON lookup times and sampled memory separately.
 
-Run `python -B -W default -m tests.test_business_scale -v --trace-50k` separately for a generated 50,000-row workbook. It checks all 251 windows (200 rows each, including the header and a short final window), then 24 jumps across four concurrent readers. It reports cold and warm timings, sampled process memory and Windows handles where available. A bounded offset cache skips earlier cell parsing on eligible sheets. ZIP data before the window still needs decompression. A clipped preview or ambiguous match may leave an automatic source link blank.
+Run `python -B -W default -m tests.test_business_scale -v --trace-50k` separately for a generated 50,000-row workbook. It checks all 251 windows (200 rows each, including the header and a short final window), then 24 jumps across four concurrent readers. It reports cold and warm timings, sampled process memory and Windows handles where available. A bounded offset cache skips earlier cell parsing on eligible sheets. Segmented reads limit XML read-ahead to 1 KiB to reduce queued data when the preview stops early. ZIP data before the window still needs decompression. A clipped preview or ambiguous match may leave an automatic source link blank.
 
 For cache eviction under load run `python -B -W default -m tests.test_business_scale -v --trace-lru` separately. It generates ten local workbooks with four sheets of 50,000 rows each and checks five rounds of concurrent reads. The test verifies the 32-sheet cache limit, one rebuild for concurrent requests for the same evicted sheet, row coordinates, values, memory and handles.
 
@@ -468,7 +475,9 @@ python -B -W default -m tests.test_batch_soak -v --mixed --minutes 5 --report-js
 
 Choose 1–60 minutes or use `--mixed --rounds 12` for a fixed count. The timer excludes warm-up and stops after a complete round, with at least three measured rounds. Generated Excel, Word and PDF inputs pass through a local service with simulated model responses. The run combines financial review, revisions, rollback, concurrent Excel reads, downloads, cleanup and database compaction. Allow space for retained uploads and history in the temporary test directory.
 
-The summary shows baseline, peak and final RSS and Windows handles, the drop from peak, second-half RSS slope in MiB/min, SQLite sizes before and after compaction, WAL and temporary file counts. Unavailable measurements appear as `null`. Choose a new local JSON filename in an existing directory. This metrics file has a separate format from the acceptance reports used by `--compare-reports`.
+The summary shows baseline, peak and final RSS and Windows handles, the drop from peak, second-half RSS slope in MiB/min, SQLite sizes before and after compaction, WAL and temporary file counts. Unavailable measurements appear as `null`. Choose a new local JSON filename in an existing directory. Compare these files with `--compare-trends` alone or alongside `--compare-reports`. Each option takes its own list of files, with the newest last. Resource comparisons show medians and deltas. A residual WAL or temporary entry, excess sheet cache, or RSS or handle limit violation blocks the check. Slope and retained database growth are informational. Compare runs with similar duration and load.
+
+For diagnostics, run `python -B -W default -m tests.test_batch_soak -v --mixed --minutes 5 --profile` separately. It starts `tracemalloc` before warm-up and prints per-round Python allocations, tracked object counts, cache sizes and SQLite allocator usage where available. Tracing changes RSS and throughput, so this mode cannot write timing reports.
 
 Discovery includes golden tests with explicit expected values for nested Word tables with merges and revisions, Excel sheets with hidden tabs, grouped headers and missing formula caches, and PDF tables spanning pages. They check missing, repeated and reordered PDF headers, ambiguous grids, source locations, repeated margins, identical body text, page counters and page-specific warnings for scans, blank pages, split rows and borderless layouts.
 

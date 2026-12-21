@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 from sqlalchemy import create_engine, delete, event, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
 from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app, offline_network
@@ -80,7 +81,8 @@ class DatabaseMaintenanceTests(unittest.TestCase):
             response = self.client.post('/storage/vacuum').raise_for_status()
         finally:
             event.remove(self.engine, 'after_cursor_execute', track)
-        self.assertEqual(operations, ['VACUUM main', 'PRAGMA main.wal_checkpoint(TRUNCATE)', 'PRAGMA shrink_memory'])
+        self.assertEqual(operations, ['VACUUM main', 'PRAGMA main.wal_checkpoint(TRUNCATE)',
+                                      'PRAGMA shrink_memory', 'PRAGMA shrink_memory'])
         self.assertEqual(response.headers['cache-control'], 'private, no-store')
         self.assertNotIn('private', response.text)
         after = response.json()
@@ -101,6 +103,25 @@ class DatabaseMaintenanceTests(unittest.TestCase):
             self.assertEqual(db.get(ParseTask, 'keep').result_json, '{"private":true}')
             self.assertEqual(db.connection().exec_driver_sql('PRAGMA integrity_check').scalar(), 'ok')
             self.assertEqual(db.connection().exec_driver_sql('PRAGMA busy_timeout').scalar(), 5000)
+
+    def test_preview_memory_hint_failure_preserves_committed_vacuum_and_audit(self):
+        hints = []
+
+        def fail_second_hint(connection, cursor, statement, parameters, context, many):
+            if statement == 'PRAGMA shrink_memory':
+                hints.append(statement)
+                if len(hints) == 2:
+                    raise SQLAlchemyError('hint unavailable')
+
+        event.listen(self.engine, 'before_cursor_execute', fail_second_hint)
+        try:
+            result = self.client.post('/storage/vacuum').raise_for_status().json()
+        finally:
+            event.remove(self.engine, 'before_cursor_execute', fail_second_hint)
+        self.assertEqual(len(hints), 2)
+        self.assertTrue(result['token'])
+        self.assertEqual(result['recent_cleanups'][0]['failed'], 0)
+        self.assertEqual(self.preview()['recent_cleanups'], result['recent_cleanups'])
 
     def test_queued_processing_and_owner_only_each_block_maintenance(self):
         for blocker in ('queued', 'processing', 'owner'):

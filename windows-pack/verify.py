@@ -1,4 +1,4 @@
-"""Audit a Windows release, run the source preflight or compare two offline reports."""
+"""Audit a Windows release, run the source preflight or compare offline reports and soak trends."""
 import argparse
 import base64
 import csv
@@ -18,6 +18,7 @@ from collections import deque
 from contextlib import contextmanager
 from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
+from statistics import median
 
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
@@ -732,6 +733,7 @@ def offline_preflight(report_json=None):
 
 
 _MAX_REPORT = 1024 * 1024
+_MAX_BASELINES = 16
 _REPORT_ERROR = '报告不可读取或格式无效，请使用本机未链接且不超过 1 MiB 的离线 JSON 报告'
 
 
@@ -741,13 +743,8 @@ def _unique_object(pairs):
     return obj
 
 
-def _read_report(target):
-    def checksum(value):
-        return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value)
-
-    def duration(value):
-        return type(value) in (int, float) and 0 <= value <= 86_400_000
-
+def _read_json(target):
+    """Both types of local evidence use the same path and payload protections."""
     try:
         path = _report_path(target)
         info = path.lstat()
@@ -759,6 +756,21 @@ def _read_report(target):
             raw = stream.read(_MAX_REPORT + 1)
         need(len(raw) <= _MAX_REPORT, _REPORT_ERROR)
         data = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_unique_object)
+        need(isinstance(data, dict), _REPORT_ERROR)
+        return data
+    except (TypeError, ValueError, RuntimeError, OSError):
+        raise Invalid(_REPORT_ERROR) from None
+
+
+def _read_report(target):
+    def checksum(value):
+        return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value)
+
+    def duration(value):
+        return type(value) in (int, float) and 0 <= value <= 86_400_000
+
+    data = _read_json(target)
+    try:
         version, complete, checks = data['schema_version'], data['baseline_complete'], data['checks']
         fields = {'schema_version', 'baseline_complete', 'baseline_sha256', 'status', 'duration_ms', 'checks'}
         need(type(version) is int and version in (1, 2) and type(complete) is bool
@@ -783,7 +795,7 @@ def _read_report(target):
         else:
             need(data.get('manifest') is None, _REPORT_ERROR)
         return data
-    except (KeyError, TypeError, ValueError, RuntimeError, OSError):
+    except (KeyError, TypeError):
         raise Invalid(_REPORT_ERROR) from None
 
 
@@ -805,12 +817,34 @@ _PUBLIC_LABELS = {
 }
 
 
-def compare_reports(baseline, current):
-    """Read only two reports. Manifest changes alone do not indicate a regression."""
-    old, new = _read_report(baseline), _read_report(current)
+def _baseline_paths(paths):
+    need(2 <= len(paths) <= _MAX_BASELINES + 1, '请指定 1–16 份基准报告和 1 份当前报告')
+    need(len({Path(path).absolute() for path in paths[:-1]}) == len(paths) - 1,
+         '请勿重复指定同一份基准报告')
+    return paths[:-1]
+
+
+def compare_reports(*paths):
+    """Compare one current run to per-check medians for a single known-good input set."""
+    old = None
+    totals, by_case = [], {}
+    for path in _baseline_paths(paths):
+        sample = _read_report(path)
+        checks = sample['checks']
+        need(sample['status'] == 'passed' and sample['baseline_complete'] and _STAGES.keys() < checks.keys()
+             and all(item['status'] == 'passed' for item in checks.values()), '基准报告必须完整且全部通过')
+        if old is None:
+            old = sample
+            by_case = {key: [] for key in checks}
+        else:
+            need(sample['baseline_sha256'] == old['baseline_sha256'] and checks.keys() == by_case.keys()
+                 and sample.get('manifest') == old.get('manifest'), '多份基准报告的输入指纹、清单及检查项必须一致')
+        totals.append(sample['duration_ms'])
+        for key, item in checks.items():
+            by_case[key].append(item['duration_ms'])
+
+    new = _read_report(paths[-1])
     before, after = old['checks'], new['checks']
-    need(old['status'] == 'passed' and old['baseline_complete'] and _STAGES.keys() < before.keys()
-         and all(item['status'] == 'passed' for item in before.values()), '基准报告必须完整且全部通过')
     blocked = new['status'] != 'passed' or not new['baseline_complete']
     if not new['baseline_complete']:
         print('当前报告基线不完整，无法对比输入指纹与清单。')
@@ -830,15 +864,18 @@ def compare_reports(baseline, current):
                     if keys:
                         print(f'{title}{action} ({len(keys)}) ' + ', '.join(map(_public_label, sorted(keys))))
 
-    def slower(label, first, last):
-        # Reports have microsecond resolution. Compare integers so that decimal
-        # millisecond values exactly at either threshold count consistently.
-        first_us, last_us = round(first * 1000), round(last * 1000)
+    def slower(label, samples, last):
+        # Microseconds are integral. An even sample count can produce a
+        # half-microsecond median, which is exactly representable as well.
+        first_us, last_us = median(round(ms * 1000) for ms in samples), round(last * 1000)
         if last_us - first_us >= 500_000 and 2 * last_us >= 3 * first_us:
-            print(f'耗时回归 {label} {first:.3f} ms -> {last:.3f} ms')
+            print(f'耗时回归 {label} {first_us / 1000:.4f} ms -> {last:.3f} ms')
             return True
         return False
 
+    if len(totals) > 1:
+        print(f'耗时按 {len(totals)} 份基准逐项比较，基准总耗时中位数 {median(totals):.4f} ms，'
+              f'当前 {new["duration_ms"]:.3f} ms。')
     for key in sorted(before.keys() | after.keys()):
         label = _public_label(key)
         if key not in after:
@@ -851,31 +888,153 @@ def compare_reports(baseline, current):
         if status != 'passed':
             print(f'检查退化 {label} {status}')
             blocked = True
-        elif key in before and slower(label, before[key]['duration_ms'], after[key]['duration_ms']):
+        elif key in before and slower(label, by_case[key], after[key]['duration_ms']):
             blocked = True
-    if slower('总计', old['duration_ms'], new['duration_ms']):
+    if slower('总计', totals, new['duration_ms']):
         blocked = True
     need(not blocked, '报告对比未通过，请检查当前验收结果和退化项。')
     print('报告对比通过，未发现检查缺失、失败或显著耗时回归。')
 
 
+_MIB = 1024 * 1024
+_TREND_ERROR = '混合负载趋势摘要格式无效，请使用 --mixed 生成的脱敏 JSON'
+
+
+def _read_trend(path):
+    """Accept precisely the numeric summary written by test_batch_soak.mixed_summary."""
+    data = _read_json(path)
+
+    def count(value, minimum=0):
+        return type(value) is int and minimum <= value <= 2**53 - 1
+
+    need(data.keys() == {'schema_version', 'measured_rounds', 'elapsed_seconds', 'poll_samples',
+                         'peak_cached_sheets', 'rss_bytes', 'win32_handles', 'tail_rss_samples',
+                         'tail_rss_slope_mib_per_min', 'max_temporary_entries', 'sqlite_bytes'}, _TREND_ERROR)
+    elapsed, rounds = data['elapsed_seconds'], data['measured_rounds']
+    tail, slope = data['tail_rss_samples'], data['tail_rss_slope_mib_per_min']
+    need(count(data['schema_version']) and data['schema_version'] == 1 and count(rounds, 3)
+         and type(elapsed) in (float, int) and 0 < elapsed <= 86_400
+         and count(data['poll_samples'], rounds + 1) and count(data['peak_cached_sheets'])
+         and count(data['max_temporary_entries']) and count(tail) and tail <= rounds
+         and (slope is None if tail < 2 else type(slope) in (float, int) and abs(slope) <= 2**53 - 1),
+         _TREND_ERROR)
+    for key in ('rss_bytes', 'win32_handles'):
+        counter = data[key]
+        if counter is None:
+            continue  # No native probe on this host. Never substitute a zero.
+        need(isinstance(counter, dict)
+             and counter.keys() == {'baseline', 'peak', 'final', 'change_from_baseline', 'drop_from_peak'}
+             and all(count(counter[k]) for k in ('baseline', 'peak', 'final', 'drop_from_peak'))
+             and type(counter['change_from_baseline']) is int
+             and counter['peak'] >= counter['baseline']
+             and counter['peak'] - counter['final'] == counter['drop_from_peak']
+             and counter['final'] - counter['baseline'] == counter['change_from_baseline'], _TREND_ERROR)
+    db = data['sqlite_bytes']
+    need(isinstance(db, dict) and db.keys() == {'baseline_after', 'final_before', 'final_after',
+                                                'final_reclaimed', 'final_wal', 'final_shm', 'max_wal_after'}
+         and all(count(v) for v in db.values()) and db['final_wal'] <= db['max_wal_after']
+         and db['final_before'] - db['final_after'] == db['final_reclaimed'], _TREND_ERROR)
+    return data
+
+
+def _trend_limits(data):
+    # These absolute limits mirror the sampler. A larger retained database or
+    # a different slope on a shorter run is not on its own evidence of a leak.
+    failures = []
+    if data['max_temporary_entries'] or data['sqlite_bytes']['max_wal_after']:
+        failures.append('临时目录或 WAL 残留')
+    if data['peak_cached_sheets'] > 32:
+        failures.append('工作表缓存超限')
+    rss, handles = data['rss_bytes'], data['win32_handles']
+    if rss and (rss['change_from_baseline'] > 32 * _MIB or rss['peak'] - rss['baseline'] >= 96 * _MIB):
+        failures.append('RSS 增长超限')
+    if handles and (handles['change_from_baseline'] > 16 or handles['peak'] - handles['baseline'] > 80):
+        failures.append('句柄增长超限')
+    return failures
+
+
+def compare_trends(*paths):
+    samples = [_read_trend(path) for path in _baseline_paths(paths)]
+    need(not any(map(_trend_limits, samples)), '资源基准报告含残留或已超出混合负载限额')
+    current = _read_trend(paths[-1])
+    print(f'资源趋势（{len(samples)} 份基准的逐项中位数 -> 本次，括号内为差值）')
+
+    def show(label, key, group=None, scale=1):
+        def read(row):
+            if key == 'growth':
+                db = row['sqlite_bytes']
+                return (db['final_after'] - db['baseline_after']) / row['measured_rounds']
+            section = row[group] if group else row
+            return section[key] if section is not None else None
+
+        previous = [read(row) for row in samples]
+        value = read(current)
+        if None in previous or value is None:
+            print(f'{label} 不可比，基准有效 {len(previous) - previous.count(None)} 份，'
+                  f'本次{"缺失" if value is None else "可用"}')
+            return
+        first, last = median(previous) / scale, value / scale
+        digits = 6 if key == 'tail_rss_slope_mib_per_min' else 3 if scale != 1 or key == 'elapsed_seconds' else 1
+        if digits == 1 and first.is_integer() and last.is_integer():
+            digits = 0
+        print(f'{label} {first:.{digits}f} -> {last:.{digits}f} ({last - first:+.{digits}f})')
+
+    run = {'measured_rounds': '计量轮数', 'elapsed_seconds': '耗时（秒）', 'poll_samples': '轮询次数',
+           'tail_rss_samples': '后半程 RSS 样本数'}
+    for key, title in run.items():
+        show(title, key)
+    if any(row[key] != current[key] for row in samples for key in run):
+        print('时长、轮数或采样次数不同，资源差值仅供参考。')
+    show('后半程 RSS 斜率（MiB 每分钟）', 'tail_rss_slope_mib_per_min')
+    for group, label, scale in [('rss_bytes', 'RSS（MiB）', _MIB), ('win32_handles', 'Win32 句柄', 1)]:
+        for key, title in [('baseline', '预热'), ('peak', '峰值'), ('final', '末值'),
+                           ('drop_from_peak', '峰值回落'), ('change_from_baseline', '净增')]:
+            show(label + title, key, group, scale)
+    for key, title in [('baseline_after', '预热后'), ('final_before', '末轮压缩前'), ('final_after', '末轮压缩后'),
+                       ('final_reclaimed', '末轮回收'), ('final_wal', '末轮 WAL'), ('final_shm', '末轮 SHM'),
+                       ('max_wal_after', '维护后最大 WAL')]:
+        show('SQLite ' + title + '（字节）', key, 'sqlite_bytes')
+    show('SQLite 压缩后每轮平均净增（字节）', 'growth')
+    show('工作表缓存峰值', 'peak_cached_sheets')
+    show('临时目录最多残留项', 'max_temporary_entries')
+    failures = _trend_limits(current)
+    need(not failures, '资源趋势检查未通过，' + '、'.join(failures))
+    print('资源趋势摘要核对完成，可用计数未超出混合负载限额。')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--dist', type=Path, default=BASE/'dist')
+    mode.add_argument('--dist', type=Path)
     mode.add_argument('--offline', action='store_true', help='仅检查源码、依赖元数据和离线回归，不读取或构建发行包')
-    mode.add_argument('--compare-reports', nargs=2, type=Path, metavar=('BASELINE', 'CURRENT'),
-                      help='只读对比两份离线 JSON 报告，检查缺失、失败或耗时增长至少 50%% 且增加至少 500 ms 时阻断')
+    mode.add_argument('--compare-reports', nargs='+', action='append', type=Path, metavar='JSON',
+                      help='1–16 份基准及最后 1 份当前报告，缺项、失败或较中位数增长至少 50%% 且增加至少 500 ms 时阻断')
+    parser.add_argument('--compare-trends', nargs='+', action='append', type=Path, metavar='JSON',
+                        help='1–16 份基准及最后 1 份当前混合负载趋势，可单独使用或追加到 --compare-reports')
     parser.add_argument('--report-json', type=Path, metavar='PATH', help='将离线检查结果写入新建的脱敏 JSON 文件')
     args = parser.parse_args(argv)
     if args.report_json is not None and not args.offline:
         parser.error('--report-json 仅可与 --offline 一起使用')
-    if args.compare_reports:
-        compare_reports(*args.compare_reports)
+    if args.compare_trends and (args.offline or args.dist is not None):
+        parser.error('--compare-trends 不能用于 --offline 或 --dist')
+    comparisons = [(fn, group) for fn, group in ((compare_reports, args.compare_reports),
+                                                  (compare_trends, args.compare_trends)) if group]
+    if comparisons:
+        if any(len(group) != 1 or not 2 <= len(group[0]) <= _MAX_BASELINES + 1 for _, group in comparisons):
+            parser.error('每种对比只可指定一次，须提供 1–16 份基准和 1 份当前报告')
+        # A timing regression must not suppress evidence from the soak, or vice versa.
+        errors = []
+        for compare, group in comparisons:
+            try:
+                compare(*group[0])
+            except Invalid as error:
+                errors.append(str(error))
+        need(not errors, '\n'.join(errors))
     elif args.offline:
         offline_preflight(args.report_json)
     else:
-        audit(args.dist/TITLE, args.dist/ZIP_NAME, require_frozen=args.dist.resolve() == BASE/'dist')
+        dist = args.dist or BASE/'dist'
+        audit(dist/TITLE, dist/ZIP_NAME, require_frozen=dist.resolve() == BASE/'dist')
 
 
 if __name__ == '__main__':

@@ -47,8 +47,10 @@ def snapshot_stamp(connection):
         version = connection.exec_driver_sql('PRAGMA main.data_version').scalar()
         if type(version) is not int:
             return None
-        token = connection.info.setdefault('a23_quality_connection', object())
-        return token, version, raw.total_changes
+        token = connection.info.get('a23_quality_connection')
+        if token is None:
+            token = connection.info['a23_quality_connection'] = _ConnectionKeys()
+        return token.stamp(version, raw.total_changes)
     except (SQLAlchemyError, sqlite3.Error, AttributeError):
         return None
 
@@ -62,10 +64,48 @@ _entries = OrderedDict()
 _used = 0
 
 
+class _ConnectionKeys:
+    """Track only live keys, never the connection or a reference to the pool."""
+    __slots__ = ('keys', 'generation')
+
+    def __init__(self):
+        self.keys = set()
+        self.generation = None
+
+    def stamp(self, version, changes):
+        global _used
+        generation = version, changes
+        stamp = self, version, changes
+        with _lock:
+            if self.generation != generation:
+                self.generation = generation
+                # A marker-only commit may already have published a duplicate
+                # index for this exact new stamp. Keep it and all peer caches.
+                previous, self.keys = self.keys, set()
+                for key in previous:
+                    if key[1] == stamp:
+                        self.keys.add(key)
+                    elif entry := _entries.pop(key, None):
+                        _used -= entry[1]
+        return stamp
+
+
+def _owner(key):
+    if isinstance(key, tuple) and len(key) > 1 and isinstance(key[1], tuple) and len(key[1]) == 3:
+        token = key[1][0]
+        if isinstance(token, _ConnectionKeys):
+            return token
+    return None
+
+
 def _trim(available):
     global _used
     while _used > available:
-        _, (_, cost) = _entries.popitem(last=False)
+        key, (_, cost) = _entries.popitem(last=False)
+        if owner := _owner(key):
+            owner.keys.discard(key)
+            if not owner.keys:
+                owner.keys.clear()
         _used -= cost
     if not _entries:
         _entries.clear()  # also release the dictionary's backing table
@@ -105,6 +145,8 @@ def cache_put(key, value):
             _used -= previous[1]
         _trim(budget - cost)
         _entries[key] = (value, cost)
+        if owner := _owner(key):
+            owner.keys.add(key)
         _used += cost
     return True
 

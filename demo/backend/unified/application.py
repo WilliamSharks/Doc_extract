@@ -847,7 +847,7 @@ def vacuum_storage(request: Request, response: Response, payload: object = Body(
     if request.query_params or payload not in (None, {}):
         raise HTTPException(400, "Database maintenance does not accept parameters.")
     vacuum = database_maintenance.vacuum(db)
-    return {**storage_cleanup.preview(db), "vacuum": vacuum}
+    return {**database_maintenance.preview_after_vacuum(db), "vacuum": vacuum}
 
 
 @app.post("/storage/cleanup")

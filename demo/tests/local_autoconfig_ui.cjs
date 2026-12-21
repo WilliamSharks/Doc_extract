@@ -3600,9 +3600,7 @@ test('audit download rejects expired versions, invalid attachments and late resp
   assert.deepEqual(p.downloads,[]);
 });
 
-test('finance engine reproduces the shared SHA256 for exact line amounts and every ledger verdict', async () => {
-  const p = await openPage('http://localhost/');
-  const rules = p.evaluate('businessRules');
+function verifyFinanceVectors(rules, vectors) {
   const actual = {engine_version:rules.engineVersion}, expected = {engine_version:goldenVersion};
   const reasons = Object.entries(financeCases.messages);
   function verdict(issues) {
@@ -3611,8 +3609,8 @@ test('finance engine reproduces the shared SHA256 for exact line amounts and eve
     if (issues.length === 1) return reasons.find(([, pair]) => pair[0] === zh && pair[1] === en)?.[0] ?? {zh,en};
     return issues;
   }
-  for (const [group, amounts] of Object.entries(financeCases.expected_amounts)) {
-    const entries = financeCases[group];
+  for (const [group, amounts] of Object.entries(vectors.expected_amounts)) {
+    const entries = vectors[group];
     expected[group] = entries.map((row,i) => [row[6],amounts[i]]);
     actual[group] = entries.map(([type,Currency,Base,Delta,Result,tolerance,,rounding,precision]) => {
       const rule = {type, column:'Result', base:'Base', [type === 'tax' ? 'rate' : type]:'Delta', tolerance};
@@ -3623,20 +3621,47 @@ test('finance engine reproduces the shared SHA256 for exact line amounts and eve
       return [verdict(engine.issues(0,evidence)),evidence[0] ?? null];
     });
   }
-  for (const [group, options] of Object.entries(financeCases.schedule_rules)) {
+  for (const [group, options] of Object.entries(vectors.schedule_rules)) {
     const rule = {type:'installments',contract:'ID',payment:'Paid',column:'Total',...options};
-    const entries = financeCases[group], columns = financeCases.audit.columns.slice(0,entries[0].length - 1);
+    const entries = vectors[group], columns = financeCases.audit.columns.slice(0,entries[0].length - 1);
     const rows = entries.map(row => ({taskId:'t',data:Object.fromEntries(columns.map((name,i) => [name,row[i]]))}));
     const engine = rules.create(rows,[rule]);
     expected[group] = entries.map(row => row.at(-1));
     actual[group] = rows.map((_,i) => verdict(engine.issues(i)));
+    if (group === 'interleaved') {
+      // Python rebuilds from each modified ledger. Exercise both directions
+      // through the live editor's incremental index on the same file.
+      expected.edits = vectors.edits.map(([, , findings]) => findings);
+      actual.edits = vectors.edits.map(([i, edits]) => {
+        const affected = new Set(engine.update(i, {...rows[i],data:{...rows[i].data,...edits}}));
+        const after = rows.map((_,j) => verdict(engine.issues(j)));
+        const restored = new Set(engine.update(i,rows[i]));
+        after.forEach((reason,j) => {
+          if (reason !== actual[group][j]) {
+            assert.ok(affected.has(j) && restored.has(j), 'refresh ledger row ' + j + ' after edit ' + i);
+          }
+          assert.equal(verdict(engine.issues(j)),actual[group][j], 'restore ledger row ' + j + ' after edit ' + i);
+        });
+        return after.flatMap((reason,j) => reason ? [[j,reason]] : []);
+      });
+    }
   }
   // Same sorted UTF-8 payload as test_quality_rules._financial_vectors. Leaf
   // values are canonical decimal strings, reason identifiers or null.
   const canonical = JSON.stringify(Object.fromEntries(Object.keys(actual).sort().map(k => [k,actual[k]])));
   actual.results_sha256 = require('node:crypto').createHash('sha256').update(canonical).digest('hex');
-  expected.results_sha256 = financeCases.results_sha256;
+  expected.results_sha256 = vectors.results_sha256;
   assert.deepEqual(actual,expected);
+}
+
+test('finance engine reproduces the shared SHA256 for exact line amounts and every ledger verdict', async () => {
+  const p = await openPage('http://localhost/');
+  verifyFinanceVectors(p.evaluate('businessRules'), financeCases);
+});
+
+test('interleaved JPY and KWD contracts preserve the shared hash across partial refunds and credit edits', async () => {
+  const p = await openPage('http://localhost/');
+  verifyFinanceVectors(p.evaluate('businessRules'), financeCases.mixed);
 });
 
 test('financial golden cases agree across paged and full editors, including half cents and credits', async () => {

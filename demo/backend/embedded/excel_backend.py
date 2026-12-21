@@ -194,10 +194,10 @@ _INVALID_SEGMENT = 'Invalid worksheet or source preview range.'
 
 
 class _StreamingSheet(ReadOnlyWorksheet):
-    segment_offset = 0
+    segment_offset = None
 
     def _get_source(self):
-        if self.segment_offset:
+        if self.segment_offset is not None:
             return excel_segments.source(self.parent._archive, self._worksheet_path, self.segment_offset)
         return super()._get_source()
 

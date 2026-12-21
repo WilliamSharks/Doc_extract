@@ -184,6 +184,22 @@ def _compact(connection):
     connection.exec_driver_sql('VACUUM main')
 
 
+def preview_after_vacuum(db):
+    """A history scan can refill a connection after the VACUUM checkpoint."""
+    from backend.storage_cleanup import preview
+
+    result = preview(db)
+    try:
+        # The session may borrow a different physical connection. Release
+        # only its unused pages, without changing cache_size or the pool.
+        if db.get_bind().dialect.name == 'sqlite' and db.in_transaction():
+            db.connection().exec_driver_sql('PRAGMA shrink_memory').close()
+    except SQLAlchemyError:
+        # A best-effort cache hint cannot undo the committed maintenance.
+        pass
+    return result
+
+
 def _run(connection):
     audit_id = None
     audit_allowed = True

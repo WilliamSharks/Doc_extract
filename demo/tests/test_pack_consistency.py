@@ -585,11 +585,19 @@ class OfflineGateTests(unittest.TestCase):
         return data
 
     def compare(self, baseline, current, blocked=False):
-        paths = [self.folder / '已验收.json', self.folder / '当前.json']
-        for path, data in zip(paths, [baseline, current]):
-            path.write_bytes(data if isinstance(data, bytes) else json.dumps(data).encode())
+        return self.compare_groups([baseline, current], blocked=blocked)
+
+    def compare_groups(self, reports=(), trends=(), blocked=False):
+        args, paths = [], []
+        for option, items in (('--compare-reports', reports), ('--compare-trends', trends)):
+            if items:
+                args.append(option)
+                for data in items:
+                    path = self.folder / f'样本-private-test-{len(paths)}.json'
+                    path.write_bytes(data if isinstance(data, bytes) else json.dumps(data).encode())
+                    paths.append(path)
+                    args.append(str(path))
         originals = [path.read_bytes() for path in paths]
-        args = ['--compare-reports', *map(str, paths)]
         self.output.reset_mock()
         message = ''
         with patch.object(verify, 'read_product', side_effect=AssertionError), \
@@ -605,6 +613,122 @@ class OfflineGateTests(unittest.TestCase):
         output = '\n'.join([*(call.args[0] for call in self.output.call_args_list), message])
         self.assertNotRegex(output, r'[/\\]|private-test|Bearer|Traceback|OPENAI_API_KEY')
         return output
+
+    def test_compare_uses_independent_medians_and_preserves_half_microsecond_boundaries(self):
+        baseline = self.report('baseline')
+
+        def run(total, single):
+            sample = deepcopy(baseline)
+            sample['duration_ms'] = total
+            sample['checks']['suite']['duration_ms'] = single
+            return sample
+
+        # The total and the per-check outlier are intentionally on different runs.
+        baselines = [run(3000, 200), run(6000, 1000), run(4000, 1200)]
+        self.assertIn('中位数 4000.0000', self.compare_groups([*baselines, run(5999, 1499)]))
+        output = self.compare_groups([*reversed(baselines), run(6000, 1500)], blocked=True)
+        self.assertIn('耗时回归 suite 1000.0000 ms', output)
+        self.assertIn('耗时回归 总计 4000.0000 ms', output)
+        # Neither rounding a half microsecond up nor down should change the verdict.
+        even = [run(4000, 1000), run(4000, 1000.001)]
+        self.compare_groups([*even, run(4000, 1500)])
+        output = self.compare_groups([*even, run(4000, 1500.001)], blocked=True)
+        self.assertIn('耗时回归 suite 1000.0005 ms', output)
+
+    def test_compare_refuses_mixed_or_failed_baselines_and_repeated_paths(self):
+        good = self.report('baseline')
+        variants = [dict(good, baseline_sha256='0' * 64), dict(good, status='failed'),
+                    dict(good, checks={**good['checks'], 'private-test': good['checks']['suite']}),
+                    deepcopy(good), deepcopy(good), deepcopy(good)]
+        variants[3]['manifest']['dependencies']['private-test'] = 'a' * 64
+        variants[4]['checks']['suite'].update(status='failed', reason='private-test')
+        variants[5]['schema_version'] = 1
+        del variants[5]['manifest']
+        for i, bad in enumerate(variants):
+            with self.subTest(index=i):
+                self.assertIn('基准', self.compare_groups([good, bad, good], blocked=True))
+        path = str(self.folder / 'baseline.json')
+        for option in ('--compare-reports', '--compare-trends'):
+            with self.assertRaisesRegex(verify.Invalid, '重复'):
+                verify.main([option, path, path, path])
+            for arguments in ([path], [path] * 18, [path, path, option, path, path]):
+                with patch.object(sys, 'stderr'), self.assertRaises(SystemExit) as error:
+                    verify.main([option, *arguments])
+                self.assertEqual(error.exception.code, 2)
+        self.compare_groups([good] * 17)
+        for option in (['--offline'], ['--dist', 'unused'], ['--report-json', path]):
+            with patch.object(sys, 'stderr'), self.assertRaises(SystemExit) as error:
+                verify.main(['--compare-trends', path, path, *option])
+            self.assertEqual(error.exception.code, 2)
+        self.audit.assert_not_called()
+
+    @staticmethod
+    def trend(slope=1.25):
+        mib = 1024 * 1024
+        return dict(schema_version=1, measured_rounds=100, elapsed_seconds=300, poll_samples=15000,
+                    tail_rss_samples=50, tail_rss_slope_mib_per_min=slope,
+                    peak_cached_sheets=32, max_temporary_entries=0,
+                    rss_bytes=dict(baseline=300*mib, peak=355*mib, final=312*mib,
+                                   drop_from_peak=43*mib, change_from_baseline=12*mib),
+                    win32_handles=dict(baseline=296, peak=311, final=287, drop_from_peak=24, change_from_baseline=-9),
+                    sqlite_bytes=dict(baseline_after=200000, final_before=8331072, final_after=8200000,
+                                      final_reclaimed=131072, final_wal=0, final_shm=32768, max_wal_after=0))
+
+    def test_compare_trends_combines_numeric_medians_and_normalizes_database_growth(self):
+        old = [self.trend(v) for v in (0.5, 2, 1)]
+        current = self.trend(-0.078912)
+        current.update(elapsed_seconds=640, measured_rounds=200, poll_samples=32000)
+        current['sqlite_bytes'].update(final_before=16331072, final_after=16200000)
+        text = self.compare_groups(trends=[*old, current])
+        self.assertIn('时长、轮数或采样次数不同', text)
+        self.assertIn('1.000000 -> -0.078912 (-1.078912)', text)
+        self.assertIn('压缩后每轮平均净增（字节） 80000 -> 80000', text)
+        self.assertIn('Win32 句柄净增 -9 -> -9', text)
+        self.assertIn('峰值回落 43.000', text)
+        missing = dict(current, rss_bytes=None, win32_handles=None, tail_rss_samples=0, tail_rss_slope_mib_per_min=None)
+        text = self.compare_groups(trends=[old[0], missing, current])
+        self.assertIn('斜率（MiB 每分钟） 不可比，基准有效 1 份，本次可用', text)
+        self.assertIn('Win32 句柄峰值 不可比', text)
+        self.assertIn('本次缺失', self.compare_groups(trends=[current, missing]))
+        self.run.assert_not_called()
+
+    def test_compare_trends_checks_existing_budgets_and_does_not_mask_either_failure(self):
+        good = self.trend()
+        mib = 1024 * 1024
+        for key, fields, expected in [
+                ('rss_bytes', dict(final=333*mib, drop_from_peak=22*mib, change_from_baseline=33*mib), 'RSS 增长'),
+                ('rss_bytes', dict(peak=396*mib, drop_from_peak=84*mib), 'RSS 增长'),
+                ('win32_handles', dict(peak=377, drop_from_peak=90), '句柄增长'),
+                ('win32_handles', dict(peak=313, final=313, change_from_baseline=17, drop_from_peak=0), '句柄增长'),
+                ('sqlite_bytes', dict(max_wal_after=65536), 'WAL 残留')]:
+            bad = deepcopy(good)
+            bad[key].update(fields)
+            self.assertIn(expected, self.compare_groups(trends=[good, bad], blocked=True))
+            self.assertIn('资源基准', self.compare_groups(trends=[bad, good], blocked=True))
+        self.assertIn('缓存超限', self.compare_groups(trends=[good, dict(good, peak_cached_sheets=33)], blocked=True))
+        old = self.report('ok')
+        bad = dict(good, max_temporary_entries=1)
+        self.assertIn('资源趋势', self.compare_groups([old, old], [good, good]))
+        self.assertIn('临时目录', self.compare_groups([old, old], [good, bad], blocked=True))
+        text = self.compare_groups([old, dict(old, status='failed')], [good, bad], blocked=True)
+        self.assertIn('报告对比未通过', text)
+        self.assertIn('资源趋势检查未通过', text)
+
+    def test_compare_trends_rejects_untrusted_and_inconsistent_data_without_echo(self):
+        good = self.trend()
+        errors = [b'private-test', b' ' * verify._MAX_REPORT + b'{}', b'{"private-test":0,"private-test":0}',
+                  dict(good, schema_version=True), dict(good, schema_version=2), dict(good, measured_rounds=0),
+                  dict(good, elapsed_seconds=float('inf')), dict(good, tail_rss_slope_mib_per_min=float('nan')),
+                  dict(good, tail_rss_samples=1), dict(good, max_temporary_entries=-1), dict(good, rss_bytes=1),
+                  dict(good, win32_handles={'private-test': 0}), dict(good, private='Bearer private-test'),
+                  dict(good, rss_bytes=dict(good['rss_bytes'], final=1)),
+                  dict(good, sqlite_bytes=dict(good['sqlite_bytes'], final_wal=42)),
+                  dict(good, sqlite_bytes=dict(good['sqlite_bytes'], final_reclaimed=0))]
+        for index, bad in enumerate(errors):
+            with self.subTest(index=index):
+                self.assertIn('格式无效', self.compare_groups(trends=[bad, good], blocked=True))
+                self.assertIn('格式无效', self.compare_groups(trends=[good, bad], blocked=True))
+        self.run.assert_not_called()
 
     def test_compare_uses_verified_manifest_and_detects_wheel_changes_at_same_version(self):
         baseline = self.report('baseline')
