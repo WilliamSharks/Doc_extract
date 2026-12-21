@@ -1,6 +1,7 @@
 // Reuse the exact rule and workbook rows from the backend and Node golden tests.
 const auditRule = JSON.parse(atob("__AUDIT_RULE__"));
-const auditEngine = atob("__AUDIT_ENGINE__");
+const {engine:auditEngine, expected:goldenAudit, allocations:goldenAllocations, message:auditMessage}
+  = JSON.parse(atob("__AUDIT_GOLDEN__"));
 const taxRule = {type:"tax",column:"Tax",base:"Base",rate:"Rate"};
 const auditSet = {version:1, name:"Receipts", rules:[auditRule, taxRule]};
 const laterSet = {version:1, name:"Next day", rules:[
@@ -10,6 +11,7 @@ const laterSet = {version:1, name:"Next day", rules:[
 localStorage.setItem("a23.business.rules.v1", JSON.stringify({sets:[auditSet,laterSet], active:auditSet}));
 
 async function financeAuditFlow(bytes) {
+  check(businessRules.engineVersion === auditEngine, "audit-client-version");
   const files = new DataTransfer();
   files.items.add(new File([bytes], "receipts.xlsx",
     {type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}));
@@ -47,19 +49,24 @@ async function financeAuditFlow(bytes) {
   const savedDigest = fingerprint();
   check(/^[a-f0-9]{64}$/.test(savedDigest), "audit-fingerprint");
   check($("#financeAuditEngine").textContent.includes(auditEngine) && !visible($("#financeAuditCompare")), "audit-engine");
-  check(amounts() === "100/20/80/100/20/20" && grid.querySelectorAll("tbody tr").length === 7 &&
-    grid.textContent.includes("After review date") && $("#financeAuditSummary").textContent.includes("CNY"),
+  for (const key of ["gross","refund","paid","due","unpaid","overdue"]) {
+    check($('#financeAuditTotals [data-amount="' + key + '"] dd')?.textContent === goldenAudit[key], "audit-" + key);
+  }
+  check($("#financeAuditStatus").textContent === auditMessage[1] &&
+    grid.querySelectorAll("tbody tr").length === goldenAudit.entries.length &&
+    grid.textContent.includes("After review date") && $("#financeAuditSummary").textContent.includes(goldenAudit.currency),
     "audit-summary");
   click("#financeAuditScroll details summary");
   check(grid.innerText.includes("2026-07-06") && grid.innerText.includes("2026-07-04"), "audit-calendar");
   language("zh", "文档智能提取", "开始提取");
-  check($("#financeAuditTotals").textContent.includes("剩余欠付") &&
+  check($("#financeAuditStatus").textContent === auditMessage[0] && $("#financeAuditTotals").textContent.includes("剩余欠付") &&
     grid.textContent.includes("宽限截止日") && grid.textContent.includes("补班日"), "audit-zh");
   click("#financeAuditAllocations");
   await until("audit-allocations", () => grid.textContent.includes("分摊金额"));
   const values = Array.from(grid.querySelectorAll("tbody tr"), tr =>
     Array.from(tr.cells, cell => cell.textContent).join("/"));
-  check(values.join(",") === "5/2/30,4/2/10,4/1/40", "audit-payments");
+  const expected = goldenAllocations.map(a => [a.payment_row+1, a.plan_row+1, a.amount].join("/"));
+  check(values.join(",") === expected.join(","), "audit-payments");
   language("en", "Smart Document Extraction", "Start extraction");
   check(grid.textContent.includes("Allocated amount"), "audit-en");
   const row = $("#financeAuditRow");

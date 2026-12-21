@@ -2,8 +2,10 @@
 from copy import deepcopy
 from datetime import date, timedelta
 from decimal import localcontext
+import hashlib
 import json
 from pathlib import Path
+import re
 import unittest
 from unittest.mock import patch
 
@@ -27,7 +29,127 @@ def _regex(pattern):
     return dict(type='regex', column='Code', pattern=pattern)
 
 
+# Append a version on a calculation change. Each pin covers the frozen
+# inputs, declared results digest and full server-only audit (including
+# transaction dates and allocation links). Changing the fixture and its
+# results digest together cannot silently bless new math under the old ID.
+_ENGINE_PINS = {
+    '1.0.0': '26e7ac4eecef79fe6e36de8f0d8a5cbdd4639ba1997e8b4e7247017c4edd6756',
+}
+
+
+def _sha256(value):
+    raw = json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+
+def _financial_vectors(cases):
+    """Identical vectors are evaluated by the shipped JS in local_autoconfig_ui.cjs."""
+    messages = {tuple(pair): key for key, pair in cases['messages'].items()}
+
+    def verdict(findings):
+        if not findings:
+            return None
+        if len(findings) == 1:
+            item = findings[0]
+            return messages.get((item['zh'], item['en']), item)
+        return findings
+
+    expected, actual = {'engine_version': cases['engine_version']}, {'engine_version': finance.ENGINE_VERSION}
+    for group, amounts in cases['expected_amounts'].items():
+        expected[group], actual[group] = [], []
+        for entry, amount in zip(cases[group], amounts, strict=True):
+            kind, unit, base, operand, value, tolerance, reason, *options = entry
+            rule = dict(type=kind, column='Result', base='Base', tolerance=tolerance,
+                        **dict(zip(('rounding', 'precision'), options)))
+            rule['rate' if kind == 'tax' else kind] = 'Delta'
+            data = dict(Currency=unit, Base=base, Delta=operand, Result=value)
+            evidence = []
+            issues = compile_rules([rule]).row(data, line_evidence=evidence)
+            expected[group].append([reason, amount])
+            actual[group].append([verdict(issues), evidence[0] if evidence else None])
+
+    for group, options in cases['schedule_rules'].items():
+        rule = dict(type='installments', contract='ID', payment='Paid', column='Total', **options)
+        columns = cases['audit']['columns'][:len(cases[group][0]) - 1]
+        rows = [dict(zip(columns, entry[:-1], strict=True)) for entry in cases[group]]
+        check = compile_rules([rule])
+        check.prepare_installments(rows, set(columns))
+        expected[group] = [entry[-1] for entry in cases[group]]
+        actual[group] = [verdict(check.row(row)) for row in rows]
+    return expected, actual
+
+
+def _differences(before, after, path=''):
+    if isinstance(before, dict) and isinstance(after, dict):
+        for key in sorted(before.keys() | after.keys()):
+            yield from _differences(before.get(key, '<missing>'), after.get(key, '<missing>'), f'{path}.{key}')
+    elif isinstance(before, list) and isinstance(after, list):
+        if len(before) != len(after):
+            yield f'{path}.length: {len(before)} -> {len(after)}'
+        for i, (a, b) in enumerate(zip(before, after)):
+            yield from _differences(a, b, f'{path}[{i}]')
+    elif type(before) is not type(after) or before != after:
+        yield f'{path}: {before!r} -> {after!r}'
+
+
+def _verify_engine(cases):
+    expected, actual = _financial_vectors(cases)
+    expected['results_sha256'], actual['results_sha256'] = cases['results_sha256'], _sha256(actual)
+    # Audit is computed by the server only. Keep it out of the shared JS hash.
+    audit = cases['audit']
+    rows = [dict(zip(audit['columns'], values, strict=True)) for values in audit['rows']]
+    check = compile_rules([audit['rule']])
+    for view, key in [('entries', 'expected'), ('allocations', 'allocations')]:
+        report = quality_rules.installment_audit(dict(rule=0, row=0, view=view), check,
+                                                  set(audit['columns']), rows[0], rows, 0, 10)
+        expected[key] = audit[key]
+        actual[key] = report if view == 'entries' else report['entries']
+
+    expected['pin'] = _ENGINE_PINS.get(finance.ENGINE_VERSION, '<unregistered engine_version>')
+    actual['pin'] = _sha256({key: value for key, value in cases.items() if key not in ('messages', 'legacy_review')})
+    changes = list(_differences(expected, actual, 'golden'))
+    if changes:
+        raise AssertionError('Finance engine drift. Review differences, bump ENGINE_VERSION and append a new '
+                             'golden baseline for changed calculations.\n' + '\n'.join(changes))
+
+
 class QualityRuleTests(unittest.TestCase):
+    def test_finance_engine_golden_fingerprint(self):
+        cases = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))
+        _verify_engine(cases)
+        # The standalone offline gate has no Node dependency. The UI suite
+        # additionally executes this page and reproduces the same result hash.
+        html = (Path(__file__).parents[1] / 'demo.html').read_text(encoding='utf8')
+        versions = re.findall(r'''^\s*const\s+engineVersion\s*=\s*["']([^"']+)["']''', html, re.MULTILINE)
+        self.assertEqual(versions, [cases['engine_version']], 'businessRules.engineVersion drift')
+
+    def test_finance_drift_reports_in_tolerance_amounts_audit_and_stale_version(self):
+        cases = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))
+        with patch.object(finance, 'ENGINE_VERSION', 'unreleased'):
+            with self.assertRaisesRegex(AssertionError, 'unregistered engine_version'):
+                _verify_engine(cases)
+        # A silent calculation change with untouched inputs and version.
+        with patch.dict(finance._PLACES, JPY=2):
+            with self.assertRaisesRegex(AssertionError, r'precision\[0\]\[1\].*JPY 12\.5'):
+                _verify_engine(cases)
+        cases['lines'][4][2] = '99.95'  # Still within 0.01 tolerance, no warning.
+        original_audit = deepcopy(cases['audit'])
+        cases['audit']['expected']['entries'][0]['balance'] = '19'
+        cases['audit']['allocations'][0]['amount'] = '29'
+        with self.assertRaises(AssertionError) as error:
+            _verify_engine(cases)
+        self.assertNotIn('lines[4][0]', str(error.exception))
+        for item in ('lines[4][1]', 'USD 12.99', 'entries[0].balance', 'allocations[0].amount', 'results_sha256'):
+            self.assertIn(item, str(error.exception))
+        # Even a matching re-generated result hash must not replace the version pin.
+        cases['audit'] = original_audit
+        cases['expected_amounts']['lines'][4] = 'USD 12.99'
+        cases['results_sha256'] = _sha256(_financial_vectors(cases)[1])
+        with self.assertRaisesRegex(AssertionError, r'golden\.pin') as error:
+            _verify_engine(cases)
+        self.assertEqual(str(error.exception).count('golden.'), 1)
+
     def test_financial_golden_rows_and_bilingual_messages_match_vertical_results(self):
         cases = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))
         with localcontext() as context:

@@ -1,4 +1,31 @@
 {
+  "engine_version": "1.0.0",
+  "results_sha256": "bbe33195d7c62b36abde9eb561827c23634fad3664869a9bd430ff1d808997e5",
+  "expected_amounts": {
+    "lines": [
+      "CNY 0.01", "CNY -0.01", "CNY 0.01", "USD 13", "USD 13", "USD 13", "EUR 0.01",
+      "USD 1234567890123.46", null, null, null, "EUR 13", null, "CNY 87.5", "USD 10",
+      "USD 90", "EUR 90", null, null, null, null, "EUR 87.5", "EUR 87.5", "EUR 87.5",
+      "CNY 0", null, null, null, null, null
+    ],
+    "precision": [
+      "JPY 13", "JPY 12", "JPY 13", "JPY 12", "KRW 14", "KRW -12", "KRW -13", "KWD 0.101",
+      "BHD 0.1", "BHD -0.101", "KWD 0.101", "BHD 0.101", "USD 0", "CHF 0.01", null, "JPY 13",
+      "JPY 3", "JPY 2", "KWD 0.502", "KWD 0.503", "EUR 0.02", "USD 13", "JPY 12.5",
+      "KRW 13", "USD 0.2", "USD 0.2", "KWD 0.3", "CNY 0.1001", "CNY 0.1", "BHD -0.1001",
+      "EUR 0.1001", "EUR 0.1001", "CHF 0.101", null, "CNY 0.5001", "CNY 0.5", "EUR 0.7001"
+    ]
+  },
+  "schedule_rules": {
+    "contracts": {"as_of":"2026-06-30"},
+    "schedule": {"as_of":"2026-06-30"},
+    "grace_schedule": {"as_of":"2028-03-01","grace_days":2},
+    "business_schedule": {"as_of":"2026-07-07","grace_days":2,"grace_mode":"business","holidays":["2026-07-06"]},
+    "fifo_schedule": {"as_of":"2026-07-07","grace_days":2,"grace_mode":"business","holidays":["2026-07-06"],
+      "allocation":"fifo","due":"Due","planned":"Planned"},
+    "dated_schedule": {"as_of":"2026-07-07","grace_days":2,"grace_mode":"business","holidays":["2026-07-06"],
+      "workdays":["2026-07-04"],"allocation":"fifo","due":"Due","planned":"Planned","payment_date":"Date","refund":"Refund"}
+  },
   "messages": {
     "rounding1": ["税额相差不超过 0.1 个货币单位，请核对一位小数的舍入方式。","Tax differs by up to 0.1 currency units. Check one-decimal rounding."],
     "rounding4": ["税额相差不超过 0.0001 个货币单位，请核对四位小数的舍入方式。","Tax differs by up to 0.0001 currency units. Check four-decimal rounding."],

@@ -53,15 +53,18 @@ def inputs(case):
     if case == "finance":
         return {"FIXTURE": finance_sheet(False), "SECOND": finance_sheet(True)}
     if case == "finance-audit":
-        from backend import finance
-
-        data = json.loads(Path(__file__).with_name("finance_cases.json").read_text(encoding="utf-8"))["audit"]
+        # Keep the browser's expected version and results independent of the
+        # server under test, including when a stale page is served.
+        fixture = json.loads(Path(__file__).with_name("finance_cases.json").read_text(encoding="utf-8"))
+        data = fixture["audit"]
+        golden = dict(engine=fixture["engine_version"], expected=data["expected"], allocations=data["allocations"],
+                      message=fixture["messages"][data["expected"]["reason"]])
         book = Workbook()
         book.active.append(data["columns"])
         for row in data["rows"]:
             book.active.append(row)
         return {"FIXTURE": office_bytes(book), "AUDIT_RULE": json.dumps(data["rule"]).encode("ascii"),
-                "AUDIT_ENGINE": finance.ENGINE_VERSION.encode("ascii")}
+                "AUDIT_GOLDEN": json.dumps(golden).encode("ascii")}
     if case == "finance-pages":
         # Three paid installments and one future balance span four server pages.
         book = Workbook()

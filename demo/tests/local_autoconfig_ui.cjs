@@ -3235,9 +3235,12 @@ test('quality checks explain missing fields, malformed values, empty and repeate
   assert.deepEqual(p.calls.map(r => r.route), [sessionPath, statusPath]);
 });
 
+const financeCases = require('./finance_cases.json');
+const goldenVersion = financeCases.engine_version;
+
 function auditFixture() {
-  const data=require('./finance_cases.json').audit;
-  return {...data,expected:{...data.expected,source:'current',engine_version:'1.0.0',sha256:'a'.repeat(64)}};
+  const data = financeCases.audit;
+  return {...data,expected:{...data.expected,source:'current',engine_version:goldenVersion,sha256:'a'.repeat(64)}};
 }
 
 test('installment breakdown isolates the selected file, requires consent and explains the golden ledger in both languages', async () => {
@@ -3454,11 +3457,13 @@ test('snapshot replay excludes the draft, checks the saved index and digest, and
   assert.equal(field('Fingerprint').textContent,'b'.repeat(64));
   assert.equal(field('Digest').textContent,'c'.repeat(64));
   assert.equal(field('Date').textContent,'2026-07-05');
-  assert.match(field('Engine').textContent,/Snapshot engine Not recorded.*Calculation engine 1\.0\.0/);
+  assert.match(field('Engine').textContent,/Snapshot engine Not recorded/);
+  assert.ok(field('Engine').textContent.includes('Calculation engine ' + goldenVersion));
   await p.click('financeAuditAllocations');
   p.select('languageSelect','zh');
   assert.match(field('Summary').textContent,/2026-07-06.*v1.*当时规则快照/);
-  assert.match(field('Engine').textContent,/快照引擎 未记录.*本次计算引擎 1\.0\.0/);
+  assert.match(field('Engine').textContent,/快照引擎 未记录/);
+  assert.ok(field('Engine').textContent.includes('本次计算引擎 ' + goldenVersion));
   await p.click('financeAuditJson');
   assert.deepEqual(p.posts[0].body,{version:3,changes:[],rules:[],
     audit:{rule:2,row:0,version:1,source:'snapshot',format:'json'}});
@@ -3480,7 +3485,7 @@ test('financial comparison sends only active financial definitions, independent 
   const tax={type:'tax',column:'Tax',base:'Base',rate:'Rate',rounding:'HALF_EVEN',precision:{CNY:3}};
   const change=(field,before,after,type='installments',snapshot_rule=2,current_rule=0)=>
     ({field,before,after,type,snapshot_rule,current_rule});
-  const changes=[change('engine_version',null,'1.0.0',null,null,null),
+  const changes=[change('engine_version',null,goldenVersion,null,null,null),
     change('review_date','2026-07-05','2026-07-07',null,null,null),
     change('as_of','2026-07-06','2026-07-07'),change('grace_mode','calendar','business'),
     change('grace_days',0,2),change('holidays',[],['2026-07-06']),change('workdays',[],['2026-07-04']),
@@ -3499,7 +3504,8 @@ test('financial comparison sends only active financial definitions, independent 
   assert.deepEqual(body,{version:3,compare_finance:{version:1,rules:[p.reads[0].body.rules[0],{...tax,tolerance:0}]}});
   assert.doesNotMatch(JSON.stringify(body),/PrivateColumn|private rule set|changes|review_delta|draft|audit/);
   assert.match(field('DiffStatus').textContent,/Saved v1.*Not recorded.*11 changes/);
-  assert.match(field('Differences').innerHTML,/Calculation engine.*Not recorded.*1\.0\.0.*Default review date.*Installment cutoff/);
+  assert.match(field('Differences').innerHTML,/Calculation engine.*Not recorded.*Default review date.*Installment cutoff/);
+  assert.ok(field('Differences').innerHTML.includes('>' + goldenVersion + '<'));
   assert.match(field('Differences').innerHTML,/Calendar days.*Business days.*Holidays.*2026-07-06.*Make-up workdays.*2026-07-04/);
   assert.match(field('Differences').innerHTML,/Half up.*Half even.*Default precision.*CNY 3/);
   assert.equal(field('Summary').textContent,displayed);
@@ -3518,7 +3524,7 @@ test('financial comparison sends only active financial definitions, independent 
 
 test('comparison rejects stale fingerprints or invalid fields and discards a late reply on version change',async()=>{
   let finish;
-  const p=await openAuditEditor({engine:'1.0.0',compare:r=>new Promise(resolve=>{finish=values=>resolve({...r,...values});})});
+  const p=await openAuditEditor({engine:goldenVersion,compare:r=>new Promise(resolve=>{finish=values=>resolve({...r,...values});})});
   const field=key=>p.field('financeAudit'+key);
   p.select('financeAuditVersion','1');
   await tick();
@@ -3592,6 +3598,45 @@ test('audit download rejects expired versions, invalid attachments and late resp
   assert.equal(p.field('financeAuditCsv').disabled,true);
   assert.ok(p.field('financeAuditResult').classes.has('hidden'));
   assert.deepEqual(p.downloads,[]);
+});
+
+test('finance engine reproduces the shared SHA256 for exact line amounts and every ledger verdict', async () => {
+  const p = await openPage('http://localhost/');
+  const rules = p.evaluate('businessRules');
+  const actual = {engine_version:rules.engineVersion}, expected = {engine_version:goldenVersion};
+  const reasons = Object.entries(financeCases.messages);
+  function verdict(issues) {
+    if (!issues.length) return null;
+    const [{zh,en}] = issues;
+    if (issues.length === 1) return reasons.find(([, pair]) => pair[0] === zh && pair[1] === en)?.[0] ?? {zh,en};
+    return issues;
+  }
+  for (const [group, amounts] of Object.entries(financeCases.expected_amounts)) {
+    const entries = financeCases[group];
+    expected[group] = entries.map((row,i) => [row[6],amounts[i]]);
+    actual[group] = entries.map(([type,Currency,Base,Delta,Result,tolerance,,rounding,precision]) => {
+      const rule = {type, column:'Result', base:'Base', [type === 'tax' ? 'rate' : type]:'Delta', tolerance};
+      if (rounding) rule.rounding = rounding;
+      if (precision) rule.precision = precision;
+      const engine = rules.create([{taskId:'t',data:{Currency,Base,Delta,Result}}],[rule]);
+      const evidence = [];
+      return [verdict(engine.issues(0,evidence)),evidence[0] ?? null];
+    });
+  }
+  for (const [group, options] of Object.entries(financeCases.schedule_rules)) {
+    const rule = {type:'installments',contract:'ID',payment:'Paid',column:'Total',...options};
+    const entries = financeCases[group], columns = financeCases.audit.columns.slice(0,entries[0].length - 1);
+    const rows = entries.map(row => ({taskId:'t',data:Object.fromEntries(columns.map((name,i) => [name,row[i]]))}));
+    const engine = rules.create(rows,[rule]);
+    expected[group] = entries.map(row => row.at(-1));
+    actual[group] = rows.map((_,i) => verdict(engine.issues(i)));
+  }
+  // Same sorted UTF-8 payload as test_quality_rules._financial_vectors. Leaf
+  // values are canonical decimal strings, reason identifiers or null.
+  const canonical = JSON.stringify(Object.fromEntries(Object.keys(actual).sort().map(k => [k,actual[k]])));
+  actual.results_sha256 = require('node:crypto').createHash('sha256').update(canonical).digest('hex');
+  expected.results_sha256 = financeCases.results_sha256;
+  assert.deepEqual(actual,expected);
 });
 
 test('financial golden cases agree across paged and full editors, including half cents and credits', async () => {

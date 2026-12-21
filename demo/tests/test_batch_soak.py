@@ -3,6 +3,7 @@
 Run 'python -B -W default -m tests.test_batch_soak -v' to see the samples.
 Append '--long' for twelve measured rounds, or '--rounds N' for 3 to 100.
 Use '--mixed --rounds 12' or '--mixed --minutes 60' for the mixed workload.
+Add '--report-json trend.json' to save a mixed run's metrics to a new file.
 """
 import argparse
 from collections import OrderedDict
@@ -15,6 +16,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+from statistics import linear_regression
 import sys
 import tempfile
 import threading
@@ -28,7 +30,7 @@ from openpyxl import Workbook, load_workbook
 from sqlalchemy import event
 
 from tests import test_offline_acceptance as acceptance
-from backend import quality_index, storage_cleanup
+from backend import file_storage, quality_index, storage_cleanup
 
 
 _MIB = 1024 * 1024
@@ -47,6 +49,7 @@ class SoakPlan(NamedTuple):
     rounds: int = 3
     minutes: int = 0
     mixed: bool = False
+    report_json: Path | None = None
 
     def pending(self, measured, elapsed):
         # Always run three measured cycles, never interrupt a transaction for time.
@@ -56,10 +59,38 @@ class SoakPlan(NamedTuple):
 _PLAN = SoakPlan()
 
 
+def trend_target(value):
+    """Check before a long run and again when publishing. Never overwrite a report."""
+    path = Path(value).absolute()
+    if (str(path).startswith(("\\\\", "//")) or path.suffix.lower() != ".json"
+            or path.name.lower().endswith(".local.json")
+            or {part.lower() for part in path.parts} & {".git", ".codex", ".agents", ".aws", ".."}
+            or file_storage.anchored_path(path.parent, path.name) != path
+            or not path.parent.is_dir() or os.path.lexists(path)):
+        raise ValueError("Expected a new local JSON file")
+    return path
+
+
+def write_trend(path, summary):
+    path = trend_target(path)
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".a23-trend-") as staging:
+        staged = Path(staging) / "trend.json"
+        with staged.open("x", encoding="utf-8", newline="\n") as output:
+            json.dump(summary, output, allow_nan=False, indent=2)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        if os.name == "nt":
+            staged.rename(path)
+        else:
+            os.link(staged, path)
+
+
 def soak_options(argv):
     """Consume only the soak switches. Preserve unittest selectors and flags."""
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--mixed", action="store_true")
+    parser.add_argument("--report-json", action="append", metavar="PATH")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--long", action="store_true")
     group.add_argument("--rounds", action="append", metavar="N")
@@ -73,14 +104,50 @@ def soak_options(argv):
             parser.error(f"supply {flag} once with an integer from {low} to {high}")
         return int(raw)
 
+    report = None
+    if options.report_json:
+        if not options.mixed or len(options.report_json) != 1:
+            parser.error("--report-json requires --mixed and a single filename")
+        try:
+            report = trend_target(options.report_json[0])
+        except (ValueError, OSError, file_storage.HTTPException):
+            parser.error("use a new local .json file in an existing directory without links")
     if options.minutes:
         if not options.mixed:
             parser.error("--minutes requires --mixed")
-        return SoakPlan(minutes=count(options.minutes, "--minutes", 1, 60), mixed=True), rest
+        return SoakPlan(minutes=count(options.minutes, "--minutes", 1, 60), mixed=True, report_json=report), rest
     rounds = 12 if options.long or options.mixed else 3
     if options.rounds:
         rounds = count(options.rounds, "--rounds", 3, 100)
-    return SoakPlan(rounds=rounds, mixed=options.mixed), rest
+    return SoakPlan(rounds=rounds, mixed=options.mixed, report_json=report), rest
+
+
+def mixed_summary(elapsed, rss, handles, disks, temporary, samples, peak, cached):
+    """Only counters and timings. Index zero is the post-warm-up baseline."""
+    def resource(values, polled_peak):
+        if None in values or polled_peak is None:
+            return None
+        # A short peak between polls may be visible only to the round-end probe.
+        highest = max(polled_peak, max(values))
+        return dict(baseline=values[0], peak=highest, final=values[-1],
+                    drop_from_peak=highest - values[-1], change_from_baseline=values[-1] - values[0])
+
+    # Fit comparable post-GC samples, excluding transient worker peaks. Use
+    # elapsed seconds, not round numbers, because maintenance cost can vary.
+    tail = [(t, b) for t, b in zip(elapsed[1:], rss[1:]) if t >= elapsed[-1] / 2 and b is not None]
+    slope = None
+    if len(tail) >= 2 and tail[-1][0] > tail[0][0]:
+        slope = round(linear_regression(*zip(*tail)).slope * 60 / _MIB, 6)
+    before, after, wal, shm = disks[-1]
+    return dict(
+        schema_version=1, measured_rounds=len(elapsed) - 1, elapsed_seconds=round(elapsed[-1], 3),
+        poll_samples=samples, peak_cached_sheets=cached, rss_bytes=resource(rss, peak[0]),
+        win32_handles=resource(handles, peak[1]), tail_rss_samples=len(tail),
+        tail_rss_slope_mib_per_min=slope, max_temporary_entries=max(temporary),
+        sqlite_bytes=dict(baseline_after=disks[0][1], final_before=before, final_after=after,
+                          final_reclaimed=before - after, final_wal=wal, final_shm=shm,
+                          max_wal_after=max(d[2] for d in disks)),
+    )
 
 
 def process_probe(platform=sys.platform):
@@ -180,6 +247,46 @@ class ProcessProbeTests(unittest.TestCase):
             with self.subTest(args=args), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as err:
                 soak_options(args.split())
             self.assertEqual(err.exception.code, 2)
+
+    def test_mixed_trend_uses_the_second_half_of_elapsed_time_and_includes_idle_peaks(self):
+        summary = mixed_summary(
+            [0, 24, 36, 50, 90, 120], [x * _MIB for x in (110, 181, 160, 155, 100, 97)],
+            [301, 303, 311, 304, 302, 298], [(550, 440, 0, 32)] * 5 + [(700, 500, 0, 32)],
+            [0] * 6, 950, (189 * _MIB, 310), 32)
+        self.assertEqual((summary["measured_rounds"], summary["tail_rss_samples"]), (5, 2))
+        self.assertEqual(summary["tail_rss_slope_mib_per_min"], -6)
+        self.assertEqual(summary["rss_bytes"]["drop_from_peak"], 92 * _MIB)
+        self.assertEqual(summary["win32_handles"], dict(baseline=301, peak=311, final=298,
+                                                      drop_from_peak=13, change_from_baseline=-3))
+        self.assertEqual(summary["sqlite_bytes"]["final_reclaimed"], 200)
+
+    def test_mixed_report_is_optional_anonymous_and_refuses_to_replace_data(self):
+        summary = mixed_summary([0, 1, 2, 3], [None] * 4, [None] * 4, [(550, 440, 0, 0)] * 4,
+                                [0] * 4, 30, (None, None), 32)
+        for key in ("rss_bytes", "win32_handles", "tail_rss_slope_mib_per_min"):
+            self.assertIsNone(summary[key])
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "趋势-private.json"
+            args = ["--mixed", "--minutes", "5", "--report-json", str(target)]
+            plan, flags = soak_options([*args, "-v"])
+            self.assertEqual((plan.report_json, plan.minutes, flags), (target, 5, ["-v"]))
+            self.assertFalse(target.exists())
+            with patch("os.fsync", side_effect=OSError), self.assertRaises(OSError):
+                write_trend(target, summary)
+            self.assertEqual(list(target.parent.iterdir()), [])
+            write_trend(target, summary)
+            with self.assertRaises(ValueError):
+                write_trend(target, {})
+            raw = target.read_text(encoding="utf-8")
+            self.assertEqual(json.loads(raw), summary)
+            self.assertNotIn("private", raw)
+            self.assertNotIn(folder, raw)
+            self.assertNotIn(os.environ["A23_API_TOKEN"], raw)
+            for invalid in (args, args[-2:], args + args[-2:], args[:-1] + ["invalid.txt"],
+                            args[:-1] + [str(target.parent / "missing" / "save.json")]):
+                with self.subTest(invalid=invalid), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as err:
+                    soak_options(invalid)
+                self.assertEqual(err.exception.code, 2)
 
     def test_non_windows_uses_current_residency_or_reports_unavailable(self):
         self.assertEqual(process_probe("darwin")(), (None, None))
@@ -504,12 +611,13 @@ class BatchSoakTests(unittest.TestCase):
             disk = self.maintain(expected=1)
             return disk, self.verify_idle(index + 1, files_per_batch=3)
 
-        warm, _ = cycle(0)
+        warm, warm_leftovers = cycle(0)
         if not _PLAN.mixed:
             return
         gc.collect()
         monitor = ProcessWindow()
         rss, handles = ([value] for value in monitor.baseline)
+        elapsed, disks, temporary = [0.0], [warm], [warm_leftovers]
         threads = [threading.active_count()]
         print("Mixed warm-up RSS/handles", monitor.baseline, "SQLite bytes before/after/WAL/SHM", warm, flush=True)
         start = time.monotonic()
@@ -522,10 +630,13 @@ class BatchSoakTests(unittest.TestCase):
                 gc.collect()
                 with monitor.lock:
                     current = monitor.probe()
+                elapsed.append(time.monotonic() - start)
+                disks.append(disk)
+                temporary.append(leftovers)
                 rss.append(current[0])
                 handles.append(current[1])
                 threads.append(threading.active_count())
-                print("Mixed", measured, "elapsed s", round(time.monotonic() - start, 3),
+                print("Mixed", measured, "elapsed s", round(elapsed[-1], 3),
                       "RSS/handles", current, "threads", threads[-1], "SQLite bytes before/after/WAL/SHM", disk,
                       "temporary entries", leftovers, flush=True)
                 # Count retained source and revision growth separately from the 128 KiB churn fixture.
@@ -547,6 +658,10 @@ class BatchSoakTests(unittest.TestCase):
             self.assertLess(monitor.peak[0] - rss[0], 96 * _MIB)
         if None not in handles:
             self.assertLessEqual(monitor.peak[1] - handles[0], 80)
+        summary = mixed_summary(elapsed, rss, handles, disks, temporary, monitor.samples, monitor.peak, cache.peak)
+        print("Mixed trend", json.dumps(summary, allow_nan=False), flush=True)
+        if _PLAN.report_json:
+            write_trend(_PLAN.report_json, summary)
 
     def test_repeated_batches_in_one_server(self):
         probe = process_probe()

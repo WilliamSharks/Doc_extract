@@ -640,8 +640,8 @@ class RuleSet:
                     issues.setdefault((group.last, index), finance.REASONS['installments'].index(reason))
         return optional
 
-    def row(self, data, columns=None):
-        found = self._check(data, columns, self._first, vertical=False)
+    def row(self, data, columns=None, *, line_evidence=None):
+        found = self._check(data, columns, self._first, vertical=False, line_evidence=line_evidence)
         self._first = False
         self._row += 1
         return found
@@ -656,16 +656,16 @@ class RuleSet:
             results.setdefault(key, []).append(issue)
         return results
 
-    def _check(self, data, columns, first, *, vertical):
+    def _check(self, data, columns, first, *, vertical, line_evidence=None):
         if not self.rules:
             return []
         # Account for 128-digit amounts, NFKC expansion and exponents ±324
         # without changing the caller's decimal precision or rounding cents.
         with localcontext() as context:
             context.prec = 2048
-            return self._issues(data, columns, first, vertical)
+            return self._issues(data, columns, first, vertical, line_evidence)
 
-    def _issues(self, data, columns, first, vertical):
+    def _issues(self, data, columns, first, vertical, line_evidence):
         found, texts, numbers = [], {}, {}
 
         def read(name):
@@ -739,7 +739,7 @@ class RuleSet:
                 continue
             raw = read(column)
             if kind in finance.OPERANDS:
-                reason = finance.line_issue(rule, read, number, unit)
+                reason = finance.line_issue(rule, read, number, unit, evidence=line_evidence)
                 if reason:
                     warn(finance.REASONS[kind].index(reason))
             elif kind == 'sum':

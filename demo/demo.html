@@ -4136,6 +4136,7 @@
 
     // Only declarative rules. No document values, storage or DOM dependencies.
     const businessRules = (() => {
+      const engineVersion = "1.0.0"; // Keep in sync with backend/finance.py and the reviewed golden vectors.
       const formats = ["YYYY-MM-DD", "YYYY/MM/DD", "YYYY.MM.DD", "YYYYMMDD", "YYYY年MM月DD日", "DD/MM/YYYY", "MM/DD/YYYY"];
       function reject(zh, en) {
         throw Object.assign(new Error(en), { uiMessage: { zh, en } });
@@ -4496,7 +4497,7 @@
         }
         return /^[A-Z]{3}$/.test(code) ? code : "";
       }
-      function lineIssue(rule, read, unit) {
+      function lineIssue(rule, read, unit, evidence) {
         const {type, column, base} = rule, operand = rule[operands[type][1]];
         const raw = [column, base, operand].map(read);
         if (!raw.some(Boolean)) return;
@@ -4520,6 +4521,7 @@
           if (original.n < 0n || (!rate && add(deduction, original, -1n).n > 0n)) return "excess";
           expected = rate ? roundedProduct(original, add(one, change, -1n), places, rule.rounding) : add(original, deduction, -1n);
         }
+        if (Array.isArray(evidence)) evidence.push(currency + " " + showAmount(expected));
         if (!exceedsTolerance(actual, expected, rule.allowed)) return;
         if (type === "tax" && !exceedsTolerance(actual, expected, {n:1n,scale:places})) {
           return places === 2 ? "rounding" : "rounding" + places;
@@ -4897,7 +4899,7 @@
         }
         for (const group of groups.values()) prepare(group);
 
-        function issues(i) {
+        function issues(i, lineEvidence) {
           const row = rows[i], group = groups.get(row.taskId), found = [];
           const first = i === group.ids[0];
           const read = name => {
@@ -4939,7 +4941,7 @@
             }
             if (row.vertical && !Object.hasOwn(row.data, column)) continue;
             if (operands[type]) {
-              const reason = lineIssue(rule, read, rowUnit(read, group.currencies));
+              const reason = lineIssue(rule, read, rowUnit(read, group.currencies), lineEvidence);
               if (reason) warn(...financeMessages[reason]);
               continue;
             }
@@ -5039,7 +5041,7 @@
         }
         return "v1_" + (a >>> 0).toString(36) + "_" + (b >>> 0).toString(36);
       }
-      return {create, validate, validateRule, formats, operands, scheduleFields, key:rulesKey,
+      return {create, validate, validateRule, formats, operands, scheduleFields, engineVersion, key:rulesKey,
         explanation: reason => Object.hasOwn(financeMessages,reason) ? financeMessages[reason] : null};
     })();
 

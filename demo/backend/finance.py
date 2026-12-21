@@ -10,7 +10,8 @@ import unicodedata
 
 
 # Increment when a change can alter the outcome for the same ledger and rules.
-# This identifies the installed calculations, independent of the product version.
+# Mirror businessRules.engineVersion and append the reviewed golden results
+# to test_quality_rules._ENGINE_PINS when making a calculation change.
 ENGINE_VERSION = '1.0.0'
 
 
@@ -258,7 +259,7 @@ def common_unit(row_unit, amounts):
     return unit if re.fullmatch('[A-Z]{3}', unit) else ''
 
 
-def line_issue(rule, read, number, row_unit):
+def line_issue(rule, read, number, row_unit, *, evidence=None):
     kind, column = rule['type'], rule['column']
     base, operand = (rule[key] for key in OPERANDS[kind])
     if not any(read(key) for key in (column, base, operand)):
@@ -290,6 +291,10 @@ def line_issue(rule, read, number, row_unit):
         expected = (original.value * (1 - change.value)).quantize(quantum, rounding=rounding)
     else:
         expected = original.value - abs(change.value)
+    # Keep exact amounts observable even for accepted differences. Ordinary
+    # reviews do not materialize or retain these additional decimal strings.
+    if evidence is not None:
+        evidence.append(f'{unit} {_money(expected)}')
     difference = abs(actual.value - expected)
     if difference <= rule['tolerance']:
         return None

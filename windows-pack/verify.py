@@ -1,4 +1,4 @@
-"""Audit a Windows release, or run the source-only offline preflight."""
+"""Audit a Windows release, run the source preflight or compare two offline reports."""
 import argparse
 import base64
 import csv
@@ -501,6 +501,7 @@ OFFLINE_CASES = (
     'tests.test_result_quality.ResultQualityTests.test_audit_snapshot_replay_and_current_exports',
     'tests.test_result_quality.ResultQualityTests.test_audit_snapshot_rejects_untrusted_and_tampered_definitions',
     'tests.test_result_quality.ResultQualityTests.test_financial_snapshot_engine_diff_and_legacy_replay',
+    'tests.test_quality_rules.QualityRuleTests.test_finance_engine_golden_fingerprint',
     'tests.test_core_regression.ParserRegressionTests.test_multisheet_source_labels_preserve_user_headers',
     'tests.test_core_regression.ParserRegressionTests.test_pdf_page_labels_preserve_extracted_fields',
     'tests.test_core_regression.RouterCompatibilityTests.test_public_routes_remain_available',
@@ -521,15 +522,20 @@ def _elapsed(start):
     return (time.perf_counter_ns() - start) // 1000 / 1000
 
 
-def _report_target(target):
+def _report_path(target):
     path = Path(target).absolute()
     need(not str(path).startswith(('\\\\', '//')) and path.suffix.lower() == '.json'
          and not {s.lower() for s in path.parts} & {'.git', '.codex', '.agents', '.aws', '..'}
          and not path.name.lower().endswith('.local.json') and not path.name.lower().startswith('.env'),
-         '请指定本机新建的 JSON 报告文件')
+         '请指定本机 JSON 报告文件')
     safe_name(path.name)
-    need(path.parent.resolve(strict=True) == path.parent and path.parent.is_dir()
-         and not os.path.lexists(path), '报告目录必须存在且不是链接，请使用未占用的新文件名')
+    need(path.parent.resolve(strict=True) == path.parent and path.parent.is_dir(), '报告目录必须存在且不是链接')
+    return path
+
+
+def _report_target(target):
+    path = _report_path(target)
+    need(not os.path.lexists(path), '请使用未占用的新文件名')
     return path
 
 
@@ -626,11 +632,39 @@ def _run_offline_suite(checks, timed):
          '离线自检未完整执行或含跳过项')
 
 
+def _offline_modules():
+    return {'__init__', 'isolated_runtime', *(case.split('.')[1] for case in OFFLINE_CASES)}
+
+
+def _product_label(name):
+    return 'demo.' + ('public-settings' if name == '.env.example' else name.replace('/', '.'))
+
+
+def _report_manifest(inputs, lock, runtime):
+    """Fingerprint only inputs already read and validated, never absolute paths or lock text."""
+    sources = {_product_label(name): checksum for name, checksum in inputs['files'].items()
+               if name != 'requirements.txt'}
+    sources.update({name: checksum for name, checksum in inputs.items()
+                    if name.endswith(('.md', '.py', '.json', '.go', '.nsi'))})
+    dependencies = {
+        'target': digest(VERSION.encode()), 'requirements.txt': inputs['files']['requirements.txt'],
+        REQUIREMENTS_LOCK.name: inputs[REQUIREMENTS_LOCK.name], 'runtime-win312.sha256': inputs['runtime-win312.sha256'],
+        **{name.replace('/', '.'): checksum for name, checksum in runtime.items()},
+    }
+    for line in lock.splitlines():
+        if line and not line.startswith('#'):
+            # Binary changes at an unchanged package version also matter. Package
+            # names in a locally refreshed lock are not trusted public labels.
+            package = canonicalize_name(line.partition('==')[0])
+            dependencies['wheel.' + digest(package.encode())] = digest(line.encode())
+    return {'sources': sources, 'dependencies': dependencies}
+
+
 def offline_preflight(report_json=None):
     """Validate source inputs and selected in-process ASGI checks, never dist/."""
     started = time.perf_counter_ns()
     checks = {name: dict(status='not_run', duration_ms=None, reason=None) for name in (*_STAGES, *OFFLINE_CASES)}
-    report = dict(schema_version=1, status='failed', baseline_complete=False, checks=checks)
+    report = dict(schema_version=2, status='failed', baseline_complete=False, checks=checks, manifest=None)
     inputs = {'target': VERSION, 'product': PRODUCT_FILES, 'tests': OFFLINE_CASES}
     if report_json is not None:
         try:
@@ -663,17 +697,19 @@ def offline_preflight(report_json=None):
         with stage('readme'):
             need(read(SOURCE.parent / 'README.md') == files['README.md'], '根目录和 demo 的 README.md 字节不一致')
         with stage('dependencies'):
-            pins = check_requirements_lock(files['requirements.txt'], read(REQUIREMENTS_LOCK).decode('utf-8'))
+            lock = read(REQUIREMENTS_LOCK).decode('utf-8')
+            pins = check_requirements_lock(files['requirements.txt'], lock)
         with stage('runtime'):
             runtime = original_runtime(read(BASE / 'runtime-win312.sha256').decode('ascii'))
         with stage('tests'):
             # Never fall through to an unrelated installed 'tests' package.
-            modules = {'__init__', 'isolated_runtime', *(case.split('.')[1] for case in OFFLINE_CASES)}
-            for name in sorted(modules):
+            for name in sorted(_offline_modules()):
                 read(SOURCE / 'tests' / f'{name}.py')
             read(SOURCE / 'tests' / 'finance_cases.json')
             read(BASE / 'installer' / (TITLE + '.nsi'))
             read(BASE / 'launcher' / 'launcher.go')
+            if report_json is not None:
+                report['manifest'] = _report_manifest(inputs, lock, runtime)
             report['baseline_complete'] = True
         with stage('suite'):
             print(f'源码清单 {len(files)} 项，README.md 逐字节一致，Windows 依赖锁 {len(pins)} 项，运行时摘要 {len(runtime)} 项。')
@@ -695,16 +731,148 @@ def offline_preflight(report_json=None):
     print(f'依赖元数据、权限、导出安全与核心离线自检 {len(OFFLINE_CASES)} 项通过。未构建或检查安装产物。')
 
 
+_MAX_REPORT = 1024 * 1024
+_REPORT_ERROR = '报告不可读取或格式无效，请使用本机未链接且不超过 1 MiB 的离线 JSON 报告'
+
+
+def _unique_object(pairs):
+    obj = dict(pairs)
+    need(len(obj) == len(pairs), _REPORT_ERROR)
+    return obj
+
+
+def _read_report(target):
+    def checksum(value):
+        return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value)
+
+    def duration(value):
+        return type(value) in (int, float) and 0 <= value <= 86_400_000
+
+    try:
+        path = _report_path(target)
+        info = path.lstat()
+        need(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+             and not getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+             and path.resolve(strict=True) == path, _REPORT_ERROR)
+        with path.open('rb') as stream:
+            need(os.path.samestat(info, os.fstat(stream.fileno())), _REPORT_ERROR)
+            raw = stream.read(_MAX_REPORT + 1)
+        need(len(raw) <= _MAX_REPORT, _REPORT_ERROR)
+        data = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_unique_object)
+        version, complete, checks = data['schema_version'], data['baseline_complete'], data['checks']
+        fields = {'schema_version', 'baseline_complete', 'baseline_sha256', 'status', 'duration_ms', 'checks'}
+        need(type(version) is int and version in (1, 2) and type(complete) is bool
+             and data.keys() == (fields | {'manifest'} if version == 2 else fields)
+             and checksum(data['baseline_sha256']) and duration(data['duration_ms'])
+             and data['status'] in ('passed', 'failed') and isinstance(checks, dict)
+             and 0 < len(checks) <= 1024, _REPORT_ERROR)
+        for key, item in checks.items():
+            need(0 < len(key) <= 256 and isinstance(item, dict)
+                 and item.keys() == {'status', 'duration_ms', 'reason'}, _REPORT_ERROR)
+            status, ms, reason = item['status'], item['duration_ms'], item['reason']
+            need(status in ('passed', 'failed', 'not_run', 'skipped')
+                 and (ms is None if status == 'not_run' else duration(ms))
+                 and (reason is None if status in ('passed', 'not_run')
+                      else isinstance(reason, str) and 0 < len(reason) <= 256), _REPORT_ERROR)
+        if version == 2 and complete:
+            manifest = data['manifest']
+            need(isinstance(manifest, dict) and manifest.keys() == {'sources', 'dependencies'}, _REPORT_ERROR)
+            for group in manifest.values():
+                need(isinstance(group, dict) and 0 < len(group) <= 2048 and
+                     all(0 < len(key) <= 256 and checksum(sha) for key, sha in group.items()), _REPORT_ERROR)
+        else:
+            need(data.get('manifest') is None, _REPORT_ERROR)
+        return data
+    except (KeyError, TypeError, ValueError, RuntimeError, OSError):
+        raise Invalid(_REPORT_ERROR) from None
+
+
+def _public_label(name):
+    # Both files may come from another machine. Only names compiled into this
+    # verifier can be printed verbatim. Never echo paths, reasons or raw JSON.
+    if name in _PUBLIC_LABELS:
+        return name
+    if re.fullmatch(r'wheel\.[a-f0-9]{64}', name):
+        return name[:22]
+    return '#' + digest(name.encode('utf-8', 'surrogatepass'))[:16]
+
+
+_PUBLIC_LABELS = {
+    *_STAGES, *OFFLINE_CASES, 'README.md', 'verify.py', 'finance_cases.json', 'launcher.go', TITLE + '.nsi',
+    'target', 'requirements.txt', REQUIREMENTS_LOCK.name, 'runtime-win312.sha256',
+    *(_product_label(name) for name in PRODUCT_FILES), *(name + '.py' for name in _offline_modules()),
+    *('runtime.' + name for name in ORIGINAL_RUNTIME),
+}
+
+
+def compare_reports(baseline, current):
+    """Read only two reports. Manifest changes alone do not indicate a regression."""
+    old, new = _read_report(baseline), _read_report(current)
+    before, after = old['checks'], new['checks']
+    need(old['status'] == 'passed' and old['baseline_complete'] and _STAGES.keys() < before.keys()
+         and all(item['status'] == 'passed' for item in before.values()), '基准报告必须完整且全部通过')
+    blocked = new['status'] != 'passed' or not new['baseline_complete']
+    if not new['baseline_complete']:
+        print('当前报告基线不完整，无法对比输入指纹与清单。')
+    else:
+        print('输入指纹一致。' if old['baseline_sha256'] == new['baseline_sha256'] else '输入指纹已变更。')
+        if old['schema_version'] == 1 or new['schema_version'] == 1:
+            print('旧版报告没有逐项清单，仅对比总指纹、检查项和耗时。')
+            if new['schema_version'] < old['schema_version']:
+                print('当前报告丢失逐项清单。')
+                blocked = True
+        else:
+            for section, title in [('sources', '源码'), ('dependencies', '依赖')]:
+                left, right = old['manifest'][section], new['manifest'][section]
+                changed = {key for key in left.keys() & right.keys() if left[key] != right[key]}
+                for action, keys in [('新增', right.keys() - left.keys()), ('移除', left.keys() - right.keys()),
+                                     ('变更', changed)]:
+                    if keys:
+                        print(f'{title}{action} ({len(keys)}) ' + ', '.join(map(_public_label, sorted(keys))))
+
+    def slower(label, first, last):
+        # Reports have microsecond resolution. Compare integers so that decimal
+        # millisecond values exactly at either threshold count consistently.
+        first_us, last_us = round(first * 1000), round(last * 1000)
+        if last_us - first_us >= 500_000 and 2 * last_us >= 3 * first_us:
+            print(f'耗时回归 {label} {first:.3f} ms -> {last:.3f} ms')
+            return True
+        return False
+
+    for key in sorted(before.keys() | after.keys()):
+        label = _public_label(key)
+        if key not in after:
+            print(f'检查缺失 {label}')
+            blocked = True
+            continue
+        status = after[key]['status']
+        if key not in before:
+            print(f'检查新增 {label} {status}')
+        if status != 'passed':
+            print(f'检查退化 {label} {status}')
+            blocked = True
+        elif key in before and slower(label, before[key]['duration_ms'], after[key]['duration_ms']):
+            blocked = True
+    if slower('总计', old['duration_ms'], new['duration_ms']):
+        blocked = True
+    need(not blocked, '报告对比未通过，请检查当前验收结果和退化项。')
+    print('报告对比通过，未发现检查缺失、失败或显著耗时回归。')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--dist', type=Path, default=BASE/'dist')
     mode.add_argument('--offline', action='store_true', help='仅检查源码、依赖元数据和离线回归，不读取或构建发行包')
+    mode.add_argument('--compare-reports', nargs=2, type=Path, metavar=('BASELINE', 'CURRENT'),
+                      help='只读对比两份离线 JSON 报告，检查缺失、失败或耗时增长至少 50%% 且增加至少 500 ms 时阻断')
     parser.add_argument('--report-json', type=Path, metavar='PATH', help='将离线检查结果写入新建的脱敏 JSON 文件')
     args = parser.parse_args(argv)
     if args.report_json is not None and not args.offline:
         parser.error('--report-json 仅可与 --offline 一起使用')
-    if args.offline:
+    if args.compare_reports:
+        compare_reports(*args.compare_reports)
+    elif args.offline:
         offline_preflight(args.report_json)
     else:
         audit(args.dist/TITLE, args.dist/ZIP_NAME, require_frozen=args.dist.resolve() == BASE/'dist')

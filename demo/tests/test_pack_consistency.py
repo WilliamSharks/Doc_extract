@@ -1,6 +1,7 @@
 """Source-only Windows release checks. Never import the builder or open dist/."""
 import ast
 import base64
+from copy import deepcopy
 from email.message import Message
 import importlib.util
 import json
@@ -459,7 +460,7 @@ class OfflineGateTests(unittest.TestCase):
         self.timings = ''.join(f'A23_CASE {i} passed 3141592\n' for i in range(len(verify.OFFLINE_CASES)))
         self.run.return_value = Mock(returncode=0, stdout=self.timings, stderr=self.summary)
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(patch('builtins.print'))
+        self.output = self.enterContext(patch('builtins.print'))
 
     def test_offline_runs_only_selected_checks_without_build_or_user_configuration(self):
         with patch.dict(os.environ, OPENAI_API_KEY='private', A23_DATABASE_URL='private', PYTHONPATH='private'):
@@ -482,6 +483,7 @@ class OfflineGateTests(unittest.TestCase):
                            'test_every_registered_api_requires_authentication', 'test_csv_prefixes_preserve_json',
                            'test_audit_snapshot_replay_and_current_exports', 'test_audit_snapshot_rejects_untrusted',
                            'test_financial_snapshot_engine_diff_and_legacy_replay',
+                           'test_finance_engine_golden_fingerprint',
                            'test_audit_export_combines_both_views', 'test_multisheet_source_labels_preserve_user_headers'):
             self.assertTrue(any(must_cover in case for case in cases), must_cover)
         for case in cases:
@@ -560,10 +562,18 @@ class OfflineGateTests(unittest.TestCase):
         text = path.read_text(encoding='utf-8')
         self.assertNotRegex(text, r'[/\\]|private-test|Bearer|Traceback|OPENAI_API_KEY')
         data = json.loads(text)
-        self.assertEqual(data['schema_version'], 1)
+        self.assertEqual(data['schema_version'], 2)
         self.assertEqual(data['status'], 'failed' if failed else 'passed')
         self.assertRegex(data['baseline_sha256'], '^[0-9a-f]{64}$')
         self.assertGreaterEqual(data['duration_ms'], 0)
+        if data['baseline_complete']:
+            self.assertEqual(set(data['manifest']), {'sources', 'dependencies'})
+            for entries in data['manifest'].values():
+                self.assertTrue(entries)
+                for checksum in entries.values():
+                    self.assertRegex(checksum, '^[0-9a-f]{64}$')
+        else:
+            self.assertIsNone(data['manifest'])
         self.assertEqual(set(data['checks']), set(verify.OFFLINE_CASES) | set(verify._STAGES))
         for check in data['checks'].values():
             self.assertIn(check['status'], {'passed', 'not_run', 'failed', 'skipped'})
@@ -573,6 +583,159 @@ class OfflineGateTests(unittest.TestCase):
                 self.assertGreaterEqual(check['duration_ms'], 0)
             self.assertEqual(bool(check['reason']), check['status'] in {'failed', 'skipped'})
         return data
+
+    def compare(self, baseline, current, blocked=False):
+        paths = [self.folder / '已验收.json', self.folder / '当前.json']
+        for path, data in zip(paths, [baseline, current]):
+            path.write_bytes(data if isinstance(data, bytes) else json.dumps(data).encode())
+        originals = [path.read_bytes() for path in paths]
+        args = ['--compare-reports', *map(str, paths)]
+        self.output.reset_mock()
+        message = ''
+        with patch.object(verify, 'read_product', side_effect=AssertionError), \
+                patch.object(verify, 'offline_preflight', side_effect=AssertionError):
+            if blocked:
+                with self.assertRaises(verify.Invalid) as error:
+                    verify.main(args)
+                message = str(error.exception)
+            else:
+                verify.main(args)
+        self.audit.assert_not_called()
+        self.assertEqual(originals, [path.read_bytes() for path in paths])
+        output = '\n'.join([*(call.args[0] for call in self.output.call_args_list), message])
+        self.assertNotRegex(output, r'[/\\]|private-test|Bearer|Traceback|OPENAI_API_KEY')
+        return output
+
+    def test_compare_uses_verified_manifest_and_detects_wheel_changes_at_same_version(self):
+        baseline = self.report('baseline')
+        files = verify.read_product()
+        self.assertEqual(baseline['manifest']['sources']['demo.demo.html'], verify.digest(files['demo.html']))
+        self.assertIn('test_quality_rules.py', baseline['manifest']['sources'])
+        lock = verify.REQUIREMENTS_LOCK.read_text(encoding='utf-8')
+        fastapi = next(line for line in lock.splitlines() if line.startswith('fastapi=='))
+        replacement = fastapi.split(':')[0] + ':' + '0' * 64
+        changed = lock.replace(fastapi, replacement) + 'private-test==1 --hash=sha256:' + 'a' * 64 + '\n'
+        wheel = 'wheel.' + verify.digest(b'fastapi')
+        self.assertEqual(baseline['manifest']['dependencies'][wheel], verify.digest(fastapi.encode()))
+        files['demo.html'] += b'\n'
+        local_lock = self.folder / verify.REQUIREMENTS_LOCK.name
+        local_lock.write_bytes(changed.encode())
+        with patch.object(verify, 'REQUIREMENTS_LOCK', local_lock), patch.object(verify, 'read_product', return_value=files):
+            current = self.report('next')
+        self.assertEqual(current['manifest']['dependencies'][wheel], verify.digest(replacement.encode()))
+        # The real gate also compares durations. Freeze these for deterministic manifest assertions.
+        current.update(checks=deepcopy(baseline['checks']), duration_ms=baseline['duration_ms'])
+        self.assertIn('输入指纹一致', self.compare(baseline, baseline))
+        details = self.compare(baseline, current)
+        for term in ('输入指纹已变更', '源码变更', 'demo.demo.html', '依赖变更',
+                     verify.REQUIREMENTS_LOCK.name, wheel[:22], '依赖新增'):
+            self.assertIn(term, details)
+        self.assertIn('依赖移除', self.compare(current, baseline))
+        current['manifest']['sources']['private-test'] = 'f' * 64
+        del current['manifest']['sources']['verify.py']
+        details = self.compare(baseline, current)
+        self.assertIn('源码新增', details)
+        self.assertIn('源码移除 (1) verify.py', details)
+
+    def test_compare_fails_on_missing_or_regressed_checks_and_redacts_unknown_names(self):
+        baseline = self.report('baseline')
+        current = deepcopy(baseline)
+        key = 'private-test C:\\Users\\private-test'
+        current['checks'][key] = dict(status='passed', duration_ms=0, reason=None)
+        label = '#' + verify.digest(key.encode())[:16]
+        self.assertIn('检查新增 ' + label, self.compare(baseline, current))
+        self.assertIn('检查缺失 ' + label, self.compare(current, baseline, blocked=True))
+        case = verify.OFFLINE_CASES[-1]
+        for state in ('skipped', 'not_run', 'failed'):
+            item = dict(status=state, duration_ms=None if state == 'not_run' else 10,
+                        reason=None if state == 'not_run' else 'OPENAI_API_KEY=private-test')
+            current['checks'][case] = item
+            current['checks'][key] = item
+            with self.subTest(state=state):
+                # A stale top-level 'passed' cannot override the per-case evidence.
+                output = self.compare(baseline, current, blocked=True)
+                self.assertIn('检查退化 ' + case + ' ' + state, output)
+                self.assertIn('检查退化 ' + label, output)
+                self.assertIn('基准报告', self.compare(current, baseline, blocked=True))
+        failed = dict(baseline, status='failed')
+        self.assertIn('未通过', self.compare(baseline, failed, blocked=True))
+        with patch.object(verify, 'read_product', side_effect=verify.Invalid('private-test')):
+            failed = self.report('failed', failed=True)
+        output = self.compare(baseline, failed, blocked=True)
+        self.assertIn('不完整', output)
+        self.assertIn('检查退化 product failed', output)
+        self.assertNotIn('源码移除', output)
+
+    def test_compare_requires_relative_and_absolute_slowdown_per_check_and_overall(self):
+        baseline = self.report('baseline')
+        for old, new, blocked in [(0, 499.999, False), (2000, 2999.999, False), (1000, 1500, True),
+                                  (1000.002, 1500.003, True), (1000.002, 1500.002, False),
+                                  (0.001, 500.001, True), (0.001, 500.0, False),
+                                  (10, 510, True), (0, 500, True), (2800, 2000, False)]:
+            with self.subTest(old=old, new=new):
+                baseline['checks']['suite']['duration_ms'] = old
+                current = deepcopy(baseline)
+                current['checks']['suite']['duration_ms'] = new
+                output = self.compare(baseline, current, blocked=blocked)
+                self.assertEqual('耗时回归 suite ' in output, blocked)
+        baseline['duration_ms'] = 4000
+        current = dict(baseline, duration_ms=6000)
+        self.assertIn('耗时回归 总计', self.compare(baseline, current, blocked=True))
+
+    def test_compare_legacy_reports_and_reject_manifest_downgrade(self):
+        current = self.report('current')
+        legacy = dict(current, schema_version=1)
+        del legacy['manifest']
+        for other in (legacy, current):
+            self.assertIn('旧版报告', self.compare(legacy, other))
+        self.assertIn('丢失逐项清单', self.compare(current, legacy, blocked=True))
+        old = deepcopy(legacy)
+        del old['checks']['suite']
+        self.assertIn('检查缺失 suite', self.compare(legacy, old, blocked=True))
+
+    def test_compare_invalid_reports_are_rejected_without_echo(self):
+        baseline = self.report('baseline')
+        malformed = [b'private-test', b'\xff', b'[' * 1500 + b']' * 1500, b' ' * verify._MAX_REPORT + b'{}',
+                     b'{"checks": {}, "checks": []}', None, [], {}, dict(baseline, schema_version=True),
+                     dict(baseline, schema_version=3), dict(baseline, baseline_sha256='private-test'),
+                     dict(baseline, checks={}), dict(baseline, checks={'case': 1}),
+                     dict(baseline, duration_ms=True), dict(baseline, duration_ms=-1),
+                     dict(baseline, duration_ms=float('inf')), dict(baseline, duration_ms=float('nan')),
+                     dict(baseline, manifest=None), dict(baseline, manifest={'sources': {'private-test': 0}})]
+        for bad in (dict(status='unknown'), dict(duration_ms=None), dict(duration_ms=float('inf')),
+                    dict(reason='private-test')):
+            invalid = deepcopy(baseline)
+            invalid['checks']['suite'].update(bad)
+            malformed.append(invalid)
+        duplicate = json.dumps(baseline).replace('"schema_version": 2', '"schema_version": 1, "schema_version": 2')
+        malformed.append(duplicate.encode())
+        for i, invalid in enumerate(malformed):
+            with self.subTest(index=i):
+                self.assertIn('格式无效', self.compare(baseline, invalid, blocked=True))
+                self.assertIn('格式无效', self.compare(invalid, baseline, blocked=True))
+
+    def test_compare_exclusive_modes_paths_and_no_build(self):
+        args = ['--compare-reports', 'private-test.json', 'now.json']
+        for cmd in [args[:-1], [*args, '--offline'], [*args, '--dist', 'x'], [*args, '--report-json', 'x.json']]:
+            with self.subTest(cmd=cmd), patch.object(sys, 'stderr'), self.assertRaises(SystemExit) as ctx:
+                verify.main(cmd)
+            self.assertEqual(ctx.exception.code, 2)
+        for path in ('private-test.json', 'aux.json', 'data.json:alt.json', '.env.json', 'a.local.json'):
+            with self.subTest(path=path), self.assertRaisesRegex(verify.Invalid, '报告不可读取') as ctx:
+                verify.main(['--compare-reports', str(self.folder / path), args[-1]])
+            self.assertNotIn('private-test', str(ctx.exception))
+        with patch.object(Path, 'resolve', return_value=self.folder / 'linked'), self.assertRaises(verify.Invalid):
+            verify.main(args)
+        report = self.folder / 'base.json'
+        report.write_bytes(b'{}')
+        for attrs, count in [(0, 2), (stat.FILE_ATTRIBUTE_REPARSE_POINT, 1)]:
+            info = Mock(st_mode=stat.S_IFREG, st_nlink=count, st_file_attributes=attrs)
+            with patch.object(Path, 'lstat', return_value=info), patch.object(Path, 'open') as opened, \
+                    self.assertRaises(verify.Invalid):
+                verify.compare_reports(report, report)
+            opened.assert_not_called()
+        self.run.assert_not_called()
+        self.audit.assert_not_called()
 
     def test_report_binds_inputs_not_paths_times_or_output(self):
         self.run.return_value.stdout += 'Bearer private-test C:\\Users\\private-test\n'

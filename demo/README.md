@@ -423,7 +423,9 @@ python tools/benchmark_core.py
 
 With Node.js installed, the suite also starts a temporary HTTP server on a random loopback port and runs the served page's scripts to check uploads, queueing, cancellation, result checks, cleanup records and database compaction. This test uses an isolated database and temporary files. It does not render a browser or call a live model. The suite also checks the Windows file list, pinned dependencies and runtime checksum list offline without creating a package. To exercise the full model workflow, install the dependencies in `requirements.txt` and configure a cloud API or a local model service.
 
-From the repository root, run `python -B -W default windows-pack/verify.py --offline` to check the source allowlist, matching README bytes, Windows dependency metadata, runtime pins and selected tests for authentication, safe exports, financial snapshots and parsers. This check runs locally without building or inspecting release artifacts. Run the full suites separately.
+The Python and Node suites run the same versioned financial cases in `tests/finance_cases.json`. They check the calculation engine version, exact monetary results and findings against reviewed SHA256 fingerprints. Changes to the calculation policy require a new engine version and a reviewed baseline. The Edge audit scenario also checks the displayed amounts, language switch and downloaded reports.
+
+From the repository root, run `python -B -W default windows-pack/verify.py --offline` to check the source allowlist, matching README bytes, Windows dependency metadata, runtime pins and selected tests for authentication, safe exports, financial calculations, snapshots and parsers. This check runs locally without building or inspecting release artifacts. Run the full suites separately.
 
 To save a local acceptance report, choose a new JSON file in an existing directory.
 
@@ -433,7 +435,16 @@ python -B -W default windows-pack/verify.py --offline --report-json acceptance.j
 
 The report includes a SHA256 fingerprint of the checked inputs, overall status, individual outcomes, timings and fixed failure reasons. Compare fingerprints only when `baseline_complete` is true. Absolute paths, credentials and raw logs are excluded. Failed checks still produce a report when the target is writable and return a nonzero exit code. An existing file, linked destination or write error also blocks the command.
 
-The second command reruns the generated-document tests included in discovery. They start a real loopback server and replace the model transport with fixed responses. They cover mixed uploads and retry, budget enforcement, paged review, conflict resolution, rollback, duplicate decisions, downloads, cleanup and SQLite maintenance. The business benchmark follows six lines from a synthetic XLSX purchase order, DOCX contract and PDF invoice. It verifies the fields after a correction in CSV, JSON, Excel and both template formats.
+To compare a later run against a successful baseline, keep both files and run these commands from the repository root.
+
+```powershell
+python -B -W default windows-pack/verify.py --offline --report-json current.json
+python -B -W default windows-pack/verify.py --compare-reports acceptance.json current.json
+```
+
+Comparison reads the two local reports only. It lists source and dependency changes, added or missing checks, status changes and significant slowdowns. A changed file or a new passing check is informational. A missing check, unsuccessful run or slowdown of at least 50% **and** at least 500 ms overall or on the same check returns a nonzero exit code. Use comparable machines and workloads when interpreting timings. Older schema 1 reports support aggregate fingerprints and check comparisons only. They have no per-file manifest.
+
+The `tests.test_offline_acceptance` and `tests.test_business_benchmark` command reruns the generated-document tests included in discovery. They start a real loopback server and replace the model transport with fixed responses. They cover mixed uploads and retry, budget enforcement, paged review, conflict resolution, rollback, duplicate decisions, downloads, cleanup and SQLite maintenance. The business benchmark follows six lines from a synthetic XLSX purchase order, DOCX contract and PDF invoice. It verifies the fields after a correction in CSV, JSON, Excel and both template formats.
 
 A second batch contains ten installment and credit entries in CNY, USD and EUR. It checks a one-cent tax discrepancy, duplicate group membership, corrected downloads and separate per-currency formulas. The Word tests reopen generated documents to compare text, borders, styles and page fields.
 
@@ -449,7 +460,15 @@ For complex sheets use `python -B -W default -m tests.test_business_scale -v --t
 
 The third command prints samples for one warm-up and three measured rounds, with two concurrent batches per round. Append `--long` for twelve measured rounds or `--rounds 50` for a longer run (3–100). Each round checks downloads, cleanup, SQLite locks, pooled connections, Python allocations, open files and empty temporary directories. It creates reclaimable test pages in a disposable database, checks file sizes before and after compaction and verifies the write-ahead log is empty. Retained records take space. Windows reports the process working set (RSS) and native handle count. Linux reads RSS from `/proc` when available. Unsupported counters show as unavailable. Samples taken between rounds can miss short peaks and slow leaks.
 
-For a longer mixed workload run `python -B -W default -m tests.test_batch_soak -v --mixed --minutes 30` from `demo/`. Choose 1–60 minutes or use `--mixed --rounds 12` for a fixed count. The timer excludes warm-up and stops after a complete round, with at least three measured rounds. Generated Excel, Word and PDF inputs pass through a local service with simulated model responses. The run combines financial review, revisions, rollback, concurrent Excel reads, downloads, cleanup and database compaction. Allow space for retained uploads and history in the temporary test directory.
+For a longer mixed workload run this command from `demo/`. Omit `--report-json` for console output only.
+
+```powershell
+python -B -W default -m tests.test_batch_soak -v --mixed --minutes 5 --report-json trend.json
+```
+
+Choose 1–60 minutes or use `--mixed --rounds 12` for a fixed count. The timer excludes warm-up and stops after a complete round, with at least three measured rounds. Generated Excel, Word and PDF inputs pass through a local service with simulated model responses. The run combines financial review, revisions, rollback, concurrent Excel reads, downloads, cleanup and database compaction. Allow space for retained uploads and history in the temporary test directory.
+
+The summary shows baseline, peak and final RSS and Windows handles, the drop from peak, second-half RSS slope in MiB/min, SQLite sizes before and after compaction, WAL and temporary file counts. Unavailable measurements appear as `null`. Choose a new local JSON filename in an existing directory. This metrics file has a separate format from the acceptance reports used by `--compare-reports`.
 
 Discovery includes golden tests with explicit expected values for nested Word tables with merges and revisions, Excel sheets with hidden tabs, grouped headers and missing formula caches, and PDF tables spanning pages. They check missing, repeated and reordered PDF headers, ambiguous grids, source locations, repeated margins, identical body text, page counters and page-specific warnings for scans, blank pages, split rows and borderless layouts.
 
