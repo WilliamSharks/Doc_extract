@@ -181,13 +181,14 @@ def _check_report_size(size):
 class _InstallmentReport:
     """Collect both views in one ledger pass, before sending any response bytes."""
 
-    def __init__(self, response, entries, links):
+    def __init__(self, response, entries, links, refunds):
         self.response, self.entries, self.links = response, entries, links
         self.staged = self.written = 0
         # FIFO balances become known only after the last receipt. Keep these
         # pairs for at most the ledger's bounded plan count, never whole rows.
         self.balances = {}
-        self.refund_rows = {}
+        self.refunds = refunds
+        self.refund_offsets = {}
 
     def _append(self, spool, item):
         line = _json(item) + "\n"
@@ -200,6 +201,10 @@ class _InstallmentReport:
 
     def link(self, item):
         self._append(self.links, item)
+
+    def refund(self, row, values):
+        self.refund_offsets[row] = self.refunds.tell()
+        self._append(self.refunds, values)
 
     def plan(self, row, applied, balance):
         self.staged += len(applied) + len(balance)
@@ -218,9 +223,28 @@ class _InstallmentReport:
             item = json.loads(line)
             if stream is self.entries and item["row"] in self.balances:
                 item["allocated"], item["balance"] = self.balances.pop(item["row"])
-            if "refund_payment_row" in item:
-                item["refund_payment_row"] = self.refund_rows.get(item["row"])
+            if stream is self.entries and item["row"] in self.refund_offsets:
+                self.refunds.seek(self.refund_offsets.pop(item["row"]))
+                item.update(json.loads(self.refunds.readline()))
             yield item
+
+    @staticmethod
+    def _csv_records(kind, item):
+        parts = item.get("refund_splits")
+        if not parts:
+            yield kind, item
+            return
+        # Keep one entry per transaction and the legacy single-ID coordinate.
+        # Separate records never repeat the refund total in an amount column.
+        if item["refund_payment_row"] is None:
+            yield kind, item
+        for part in parts:
+            values = dict(refund_amount=part["amount"], balance_before=part["before"], balance_after=part["after"])
+            if item["refund_payment_row"] is not None:
+                yield kind, {**item, **values}
+            else:
+                yield "refund_split", dict(row=item["row"], refund_ref=part["payment_id"],
+                                           refund_payment_row=part["payment_row"], **values)
 
     def finish(self, output, version, draft, audit):
         if audit["paid"] is None:
@@ -238,16 +262,18 @@ class _InstallmentReport:
             writer = csv.writer(self, quoting=csv.QUOTE_ALL)
             columns = (*_AUDIT_COLUMNS, *provenance)
             if audit.get("targeted"):
-                columns += ("payment_id", "refund_ref", "refund_payment_row")
+                columns += ("payment_id", "refund_ref", "refund_payment_row",
+                            "refund_amount", "balance_before", "balance_after")
             writer.writerow(columns)
             common = {k: summary[k] for k in ("currency", "as_of", "allocation", "grace_mode", "grace_days", "rule")}
             common.update(version=version, draft=draft, **provenance)
             for kind, items in (("summary", (summary,)), ("entry", self._rows(self.entries)),
                                 ("allocation", self._rows(self.links))):
                 for item in items:
-                    row = dict(common, record=kind, **item)
-                    writer.writerow(_csv_cell(_json(v) if isinstance(v, bool) else v)
-                                    for v in map(row.get, columns))
+                    for record, detail in self._csv_records(kind, item):
+                        row = dict(common, record=record, **detail)
+                        writer.writerow(_csv_cell(_json(v) if isinstance(v, bool) else v)
+                                        for v in map(row.get, columns))
         else:
             self.write('{"version":' + str(version) + ',"draft":' + _json(draft) + ',"audit":{')
             for key, value in summary.items():
@@ -263,8 +289,9 @@ class _InstallmentReport:
 
 @contextmanager
 def installment_report(output):
-    with build_report(output, "Installment_Audit") as response, _spool() as entries, _spool() as links:
-        yield _InstallmentReport(response, entries, links)
+    with (build_report(output, "Installment_Audit") as response, _spool() as entries,
+          _spool() as links, _spool() as refunds):
+        yield _InstallmentReport(response, entries, links, refunds)
 
 
 def _chunks(output, columns, tables):

@@ -744,12 +744,97 @@ class ResultQualityTests(unittest.TestCase):
         self.assertEqual(self.check(**lookup)['audit'], case['expected'])
         self.assertEqual(self.engine.pool.checkedout(), 0)
 
-    def targeted_ledger(self):
+    def targeted_ledger(self, name='targeted'):
         fixture = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))
-        case = fixture['targeted']
+        case = fixture[name]
         rows = [dict(zip(case['columns'], row, strict=True)) for row in case['rows']]
         self.put(dict(mode='rows', rows=rows))
         return case['rule'], case
+
+    def test_split_pages_exports_original_order_and_snapshot_replay(self):
+        rule, case = self.targeted_ledger('split')
+        def trace(entries):
+            return [[row['row'], part['payment_row'], part['payment_id'], part['amount'], part['before'], part['after']]
+                    for row in entries for part in row['refund_splits']]
+
+        detail = self._report(rule).json()['audit']
+        self.assertEqual(trace(detail['entries']), case['splits'])
+        for i, entry in enumerate(detail['entries']):
+            page = self.check(rules=[rule], audit=dict(rule=0, row=5), offset=i, limit=1)['audit']
+            self.assertEqual(page['entries'], [entry])
+            self.assertIsNone(entry['refund_payment_row'])
+        raw = self._report(rule, 'csv').content.decode('utf-8-sig')
+        parts = [r for r in csv.DictReader(StringIO(raw)) if r['record'] == 'refund_split']
+        self.assertEqual([[int(r['row']), int(r['refund_payment_row']), r['refund_ref'], r['refund_amount'],
+                           r['balance_before'], r['balance_after']] for r in parts],
+                         [[i, j, "'" + k if k.startswith('=') else k, *rest] for i, j, k, *rest in case['splits']])
+        self.assertTrue(all(r['refund'] == r['gross'] == '' for r in parts))
+        # Refunds can be recorded out of chronological order. Resolve them in
+        # time order, then seek their own details when emitting file-order rows.
+        changes = [dict(row=5, field='Date', value='2026-07-09')]
+        expected = [[5, 3, 'B-02', '60.5', '60.5', '0'], [5, 2, '=A-01', '10.25', '70.25', '60'],
+                    [6, 4, 'C-03', '30.25', '30.25', '0'], [6, 2, '=A-01', '10', '80.25', '70.25']]
+        with patch.object(result_exports, '_spool', lambda: tempfile.SpooledTemporaryFile(
+                max_size=1, mode="w+", encoding="utf-8", newline="", dir=storage_cleanup.temp_dir())):
+            draft = self._report(rule, changes=changes).json()
+            self.assertTrue(draft['draft'])
+            self.assertEqual(trace(draft['audit']['entries']), expected)
+        self.revise(changes=changes, finance_rules=[rule])
+        self.revise(version=1, changes=[dict(row=6, field='Original', value='=A-01')], finance_rules=[rule])
+        saved = self._report(None, head=2, audit=dict(source='snapshot', version=1)).json()['audit']
+        self.assertEqual(trace(saved['entries']), expected)
+        self.assertEqual(saved['engine_version'], finance.ENGINE_VERSION)
+        self.assertEqual(self.engine.pool.checkedout(), 0)
+        self.assertFalse(list(storage_cleanup.temp_dir().iterdir()))
+
+    def test_split_validation_is_atomic_for_invalid_tail_duplicates_and_excess(self):
+        rule, case = self.targeted_ledger('split')
+        # A later refund can spend the entire balance left before a failed split.
+        for refs, error in [('C-03,FX', 'refund_scope'), ('C-03; C-03', 'refund_duplicate'),
+                            ('C-03, OTHER', 'refund_scope'), ('C-03；B-02', 'refund_total'),
+                            ('C-03;;B-02', 'refund_list'), ('C-03,', 'refund_list')]:
+            with self.subTest(refs=refs):
+                changes = [dict(row=5, field='Original', value=refs),
+                           dict(row=5, field='Refund', value='90.76' if error == 'refund_total' else '1'),
+                           dict(row=6, field='Original', value='C-03'), dict(row=6, field='Paid', value='-30.25')]
+                findings = self.check(code='business', rules=[rule], changes=changes)
+                self.assertEqual([row['row'] for row in findings['rows']], [5])
+                ledger = self.check(audit=dict(row=5, rule=0), rules=[rule], changes=changes)['audit']
+                self.assertEqual((ledger['paid'], ledger['entries'], ledger['reason']), (None, [], error))
+                self._report(rule, changes=changes, status=409)
+        self.assertEqual(self._report(rule).json()['audit']['paid'], case['paid'])
+
+    def test_split_limits_legacy_literal_punctuation_and_redacted_unused_ids(self):
+        rule, _ = self.targeted_ledger('split')
+        def changes(ref, ident='C-03'):
+            return [dict(row=4, field='Receipt', value=ident),
+                    dict(row=6, field='Original', value=ref), dict(row=6, field='Paid', value='-10')]
+
+        def lookup(edits):
+            return self.check(audit=dict(row=6, rule=0), rules=[rule], changes=edits)['audit']
+
+        for literal in ('A;B', 'C-03，=A-01', 'x,,y', 'A,A', 'x'*128):
+            item = lookup(changes(literal, literal))['entries'][6]
+            self.assertEqual(item['refund_payment_row'], 4)
+            self.assertEqual(item['refund_splits'][0]['payment_id'], literal)
+        for raw, error in [('A;'+'x'*129, 'refund_list'), (';'.join(map(str,range(17))), 'refund_list'),
+                           ('A;'+'x'*2047, 'refund_ref'), (' ;C-03', 'refund_list'), ('A;B\x7f', 'refund_ref')]:
+            self.assertEqual(lookup(changes(raw))['reason'], error)
+        long_id = '付'*128
+        item = lookup(changes('B-02;'+long_id, long_id))['entries'][6]
+        self.assertIsNone(item['refund_payment_row'])
+        self.assertEqual([r['payment_id'] for r in item['refund_splits']], [long_id])
+        secret = 'sk-private-sample-key'
+        for ref in ('=A-01,'+secret, secret+';=A-01'):
+            edits = changes(ref, secret)
+            detail = lookup(edits)
+            self.assertNotIn(secret, str(detail))
+            self.assertEqual(detail['entries'][6]['refund_ref'], '[Redacted]')
+            for fmt in ('csv', 'json'):
+                self.assertNotIn(secret, self._report(rule, fmt, changes=edits).text)
+        with patch.object(result_exports._InstallmentReport, 'refund', side_effect=OSError(errno.ENOSPC, 'private')):
+            self._report(rule, status=507)
+        self.assertFalse(list(storage_cleanup.temp_dir().iterdir()))
 
     def test_targeted_same_day_ids_paged_drafts_replay_and_reports(self):
         rule, case = self.targeted_ledger()

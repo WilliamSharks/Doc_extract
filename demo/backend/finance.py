@@ -12,7 +12,7 @@ import unicodedata
 # Increment when a change can alter the outcome for the same ledger and rules.
 # Mirror businessRules.engineVersion and append the reviewed golden results
 # to test_quality_rules._ENGINE_PINS when making a calculation change.
-ENGINE_VERSION = '1.1.0'
+ENGINE_VERSION = '1.2.0'
 
 
 AMOUNT = re.compile(
@@ -171,8 +171,14 @@ MESSAGES = {
                    'Enter a valid payment ID of up to 128 characters.'),
     'duplicate_id': ('同一合同和币种内有重复的付款流水号，请逐笔核对。',
                      'Duplicate payment ID within this contract and currency. Check the receipts.'),
-    'refund_ref': ('仅退款或红冲行须引用原付款流水号，最多 128 个字符。',
-                   'Only refunds and reversals require an original payment ID of up to 128 characters.'),
+    'refund_ref': ('仅退款或红冲行须填写有效的原付款引用。单个流水号最多 128 个字符，单格引用文本最多 2048 个字符。',
+                   'Only refunds and reversals require a valid reference. Use up to 128 characters per payment ID and 2048 per cell.'),
+    'refund_list': ('请用逗号或分号分隔 1 至 16 个原付款流水号，每个最多 128 个字符，不能有空项。',
+                    'Separate 1 to 16 original payment IDs with commas or semicolons. Each ID must be nonempty and at most 128 characters.'),
+    'refund_duplicate': ('同一笔退款不能重复引用同一原付款，请删除重复流水号。',
+                         'The same refund references a payment more than once. Remove duplicate IDs.'),
+    'refund_total': ('退款超过所列付款的剩余可退总额，本笔未扣减。',
+                     'The refund exceeds the combined available balance of the listed payments. Nothing was deducted.'),
     'refund_scope': ('未找到唯一的已入账原付款。请核对流水号、入账顺序，禁止跨文件、合同或币种冲减。',
                      'No unique posted payment matches. Check the ID and posting order. Refunds must use the same file, contract and currency.'),
     'refund_excess': ('定向冲减超过所引付款的剩余金额，不能抵扣其他付款。',
@@ -234,7 +240,8 @@ REASONS = {
     'refund': ('values', 'currency', 'excess', 'refund'),
     'installments': ('payment', 'currency', 'total', 'installments', 'overdue', 'schedule', 'coverage', 'overpaid',
                      'grace', 'allocation', 'payment_date', 'double_refund', 'over_refund', 'refund_record',
-                     'payment_id', 'duplicate_id', 'refund_ref', 'refund_scope', 'refund_excess'),
+                     'payment_id', 'duplicate_id', 'refund_ref', 'refund_scope', 'refund_excess',
+                     'refund_list', 'refund_duplicate', 'refund_total'),
 }
 ROUNDING = {'HALF_UP': ROUND_HALF_UP, 'HALF_EVEN': ROUND_HALF_EVEN}
 _PLACES = {'JPY': 0, 'KRW': 0, 'KWD': 3, 'BHD': 3}
@@ -444,6 +451,16 @@ class Posting:
     credit: Decimal
 
 
+_REF_SEPARATOR = re.compile('[,;，；]')
+MAX_REFERENCES = 16
+# Match String.trim() in the editor, including the byte order mark.
+TEXT_SPACE = ' \t\n\r\f\v\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'
+
+
+def reference_parts(text):
+    return [part.strip(TEXT_SPACE) for part in _REF_SEPARATOR.split(text, maxsplit=MAX_REFERENCES)]
+
+
 class TargetedLedger:
     """One file, rule, contract and currency. Never fall back to another receipt."""
 
@@ -471,20 +488,40 @@ class TargetedLedger:
         elif posting.credit or ref != '':
             self.errors.setdefault(row, 'refund_ref')
 
-    def reconcile(self, links=None):
-        """Consume each credit once in posting order. Keep the pre-refund balance on error."""
+    def _apply(self, day, row, ref, amount, record):
+        # Existing identifiers may themselves contain punctuation. Exact
+        # matches, including ambiguous or later receipts, never fall through.
+        refs = [ref] if ref in self.receipts else reference_parts(ref)
+        if len(refs) > MAX_REFERENCES or any(not key or len(key.encode('utf-16-le')) > 256 for key in refs):
+            return 'refund_list' if len(refs) > 1 else 'refund_ref'
+        if len(set(refs)) != len(refs):
+            return 'refund_duplicate'
+        # Validate even unused tail references. Stage up to 16 deductions
+        # locally so a bad target or shortfall cannot affect later refunds.
+        deductions = []
+        for key in refs:
+            source = self.receipts.get(key)
+            if not source or source[:2] > (day, row):
+                return 'refund_scope'
+            if amount and source[2]:
+                debit = min(amount, source[2])
+                deductions.append((key, source, debit))
+                amount -= debit
+        if amount:
+            return 'refund_total' if len(refs) > 1 else 'refund_excess'
+        for key, (posted, index, before), debit in deductions:
+            self.receipts[key] = posted, index, before - debit
+        if record:
+            record(row, len(refs) == 1, deductions)
+        return None
+
+    def reconcile(self, record=None):
+        """Resolve each credit once. Tolerance cannot authorize an overdraft."""
         self.credits.sort()
         for day, row, ref, amount in self.credits:
-            source = self.receipts.get(ref)
-            if not source or source[:2] > (day, row):
-                self.errors.setdefault(row, 'refund_scope')
-            elif amount > source[2]:
-                # The reconciliation tolerance never authorizes an overdraft.
-                self.errors.setdefault(row, 'refund_excess')
-            else:
-                self.receipts[ref] = source[0], source[1], source[2] - amount
-                if links is not None:
-                    links[row] = source[1]
+            error = self._apply(day, row, ref, amount, record)
+            if error:
+                self.errors.setdefault(row, error)
         self.credits.clear()
         return self.errors
 
@@ -785,7 +822,7 @@ class InstallmentAudit:
                 tx = entry.posting if entry else None
                 detail.update(payment_id=self._id(tx.payment_id) if tx else None,
                               refund_ref=self._id(tx.refund_ref) if tx else None,
-                              refund_payment_row=None)
+                              refund_payment_row=None, refund_splits=[])
             if self.report is not None:
                 self.report.entry(detail)
             else:
@@ -854,19 +891,26 @@ class InstallmentAudit:
                 left -= part
                 applied -= part
 
+    def _refund(self, row, single, deductions):
+        # Paged views retain the visible entries only. Export stages each
+        # refund independently since posting order may differ from row order.
+        if self.report is None and row not in self.rows:
+            return
+        parts = [dict(payment_id=self._id(key), payment_row=index, amount=_money(debit),
+                      before=_money(before), after=_money(before - debit))
+                 for key, (_, index, before), debit in deductions]
+        values = dict(refund_payment_row=parts[0]['payment_row'] if single else None, refund_splits=parts)
+        if self.report is not None:
+            self.report.refund(row, values)
+        else:
+            self.rows[row].update(values)
+
     def result(self, currency, scheduled):
         if self.targeted:
-            # Only row numbers need to survive until the spooled report is encoded.
-            links = {}
-            errors = self.targeted.reconcile(links)
+            errors = self.targeted.reconcile(self._refund if self.rows or self.report is not None else None)
             if errors:
                 row = self.header['row']
                 return self.invalid(errors[row if row in errors else min(errors)], currency)
-            if self.report is not None:
-                self.report.refund_rows = links
-            else:
-                for row, item in self.rows.items():
-                    item['refund_payment_row'] = links.get(row)
             if self.links:
                 for key, receipt in self.targeted.receipts.items():
                     if receipt[2]:

@@ -13,7 +13,7 @@ from unittest.mock import patch
 from urllib.parse import quote
 
 from fastapi import HTTPException
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 
 from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app, offline_network
@@ -434,6 +434,64 @@ class StorageCleanupTests(unittest.TestCase):
 
         with ThreadPoolExecutor(max_workers=3) as pool:
             self.assertEqual(sorted(pool.map(confirm, range(3))), [1, 409, 409])
+        self.assertEqual(len(cleanup.preview(self.db)["recent_cleanups"]), 1)
+
+    def test_interrupt_preserves_partial_audit_and_retry_requires_fresh_references(self):
+        files = [self.file(f"{i:08x}_doc.txt") for i in range(8)]
+        token = cleanup.preview(self.db)["token"]
+        remove = cleanup._remove
+
+        def interrupted(item, root):
+            if item.path == files[2]:
+                # A separate connection can see completed slices, never
+                # pending file operations or a second row for the same run.
+                with self.factory() as observer:
+                    check = observer.scalars(select(StorageCleanupAudit)).one()
+                    self.assertEqual((check.deleted, check.skipped, check.failed, check.bytes), (2, 6, 0, 8))
+            if item.path == files[3]:
+                raise KeyboardInterrupt
+            return remove(item, root)
+
+        with patch.object(cleanup, "_CHECKPOINT_FILES", 2), patch.object(cleanup, "_remove", interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                cleanup.cleanup(self.db, token)
+        self.assertFalse(self.db.in_transaction())
+        self.assertEqual([f for f in files if f.exists()], files[3:])
+        with self.factory() as fresh:
+            with self.assertRaises(HTTPException) as replay:
+                cleanup.cleanup(fresh, token)
+            self.assertEqual(replay.exception.status_code, 409)
+            fresh.add(BatchResult(batch_id="held", task_ids_json='["00000003"]', result_json="{}"))
+            fresh.commit()
+            retry = cleanup.preview(fresh)
+            self.assertEqual([item["name"] for item in retry["candidates"]], [p.name for p in files[4:]])
+            self.assertEqual(len(retry["recent_cleanups"]), 1)
+            partial = retry["recent_cleanups"][0]
+            self.assertEqual((partial["deleted"], partial["skipped"], partial["failed"], partial["bytes"]),
+                             (3, 5, 0, 12))
+            fresh.add(BatchResult(batch_id="also-held", task_ids_json='["00000004"]', result_json="{}"))
+            fresh.commit()
+            with patch.object(cleanup, "_CHECKPOINT_FILES", 2):
+                self.assertEqual(cleanup.cleanup(fresh, retry["token"]),
+                                 {"deleted": 3, "skipped": 1, "failed": 0, "bytes": 12})
+            self.assertEqual([f for f in files if f.exists()], files[3:5])
+            recent = cleanup.preview(fresh)["recent_cleanups"]
+            self.assertEqual([entry["deleted"] for entry in recent], [3, 3])
+            self.assertEqual(recent[1], partial)
+
+    def test_new_batch_between_checkpoints_protects_remaining_file(self):
+        files = [self.file(f"{i:08x}_doc.txt") for i in range(4)]
+        token = cleanup.preview(self.db)["token"]
+
+        def after_commit(_db):
+            with self.factory.begin() as writer:
+                writer.add(BatchResult(batch_id="held", task_ids_json='["00000003"]', result_json="{}"))
+
+        event.listen(self.db, "after_commit", after_commit, once=True)
+        with patch.object(cleanup, "_CHECKPOINT_FILES", 2):
+            self.assertEqual(cleanup.cleanup(self.db, token),
+                             {"deleted": 3, "skipped": 1, "failed": 0, "bytes": 12})
+        self.assertTrue(files[3].exists())
         self.assertEqual(len(cleanup.preview(self.db)["recent_cleanups"]), 1)
 
     def test_unwritable_audit_blocks_deletion_before_the_first_file_is_touched(self):

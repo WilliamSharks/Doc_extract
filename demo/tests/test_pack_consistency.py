@@ -66,7 +66,7 @@ class WindowsPackConsistencyTests(unittest.TestCase):
                          'tests/isolated_runtime.py', 'tools/benchmark_core.py'} <= scripts)
         for script in sorted(scripts | {'tests/finance_cases.json.bak', 'tests/finance_cases_v1.json',
                                         'tests/trace-10k.json', 'tests/trace-50k.json', 'tests/trace-lru.json',
-                                        'tests/trace-complex.json'}):
+                                        'tests/trace-complex.json', 'tests/trace-history.json', 'tests/trace-disk.json'}):
             leaf = Path(script).name
             with self.subTest(script=script):
                 archive = self.archive_metadata(script)

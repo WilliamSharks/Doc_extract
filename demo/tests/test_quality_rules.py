@@ -37,6 +37,7 @@ _ENGINE_PINS = {
     '1.0.0': '26e7ac4eecef79fe6e36de8f0d8a5cbdd4639ba1997e8b4e7247017c4edd6756',
     '1.0.1': '53d2992dd12ce6ab34ff6dca5426c85eb103d5f53a95edc4219aad694e89acbd',
     '1.1.0': '6281b492032ac153f529da73d08c24fa1e48ddc0ff15eab2f6fd0332dfa2bd94',
+    '1.2.0': 'f4c9bf9c564e0ec1a0cedad7dd470a8cafd7892c7ced6ccf18dc2e4ed26ea423',
 }
 # Pin additional coverage separately so expanding the ledger cannot silently
 # replace the original amounts, schedule or audit for this same engine.
@@ -44,14 +45,21 @@ _MIXED_PINS = {
     '1.0.0': '8acc4b27fbe713f46e796cbfce7c216c4f3dce9308ea385d68f065cc0db82cea',
     '1.0.1': '6b4aedcc0a962a2114cde0084cecfc32a0dbf629665028c308c5dc734d8531f2',
     '1.1.0': '305a2d618080ec09e7de3620c8c4af43c14286095913228f3191e884669ef63b',
+    '1.2.0': '3b514900102521ca5303814bd590b4c84ce78c18d94f872953e3332f60612519',
 }
 _REVERSAL_PINS = {
     '1.0.1': 'b6562f91193f7ca3cec720b0ee8959816287de2424285f152c02b086fdea4309',
     '1.1.0': '41c28ea516885193dadd5071b0e856e18f2b21300d5c253ad811723b90aa24e8',
+    '1.2.0': '10887d84bb5d8f23cdce6fa8ce29afaa6ef9dacd7e15ef253b27e09d22b1ad18',
 }
 
 _TARGETED_PINS = {
     '1.1.0': 'd8a05b91c28f1235a16cf03d6c576e4b5bc14a41b73ff31e0521cbaf770ba0b0',
+    '1.2.0': '2c8d2c551223e927c46863e810d17438156d1f81c93f5c9cc923be72dae14ce3',
+}
+
+_SPLIT_PINS = {
+    '1.2.0': '3d11a6bdb550336746f9edfd28c037d042f86a4fe78b990271fb6ba48b5d285f',
 }
 
 
@@ -176,8 +184,8 @@ def _reversal_vectors(cases):
     return expected, actual
 
 
-def _targeted_vectors(cases):
-    case = cases['targeted']
+def _targeted_vectors(cases, group='targeted'):
+    case = cases[group]
     rows = [dict(zip(case['columns'], values, strict=True)) for values in case['rows']]
     messages = {tuple(pair): key for key, pair in cases['messages'].items()}
     expected = dict(engine_version=cases['engine_version'], steps=[])
@@ -199,7 +207,11 @@ def _targeted_vectors(cases):
                                                   rows[0], rows, 0, 10)
         for key in ('gross', 'refund', 'paid'):
             expected[key], actual[key] = case[key], detail[key]
-        if view == 'entries':
+        if view == 'entries' and group == 'split':
+            expected['splits'] = case['splits']
+            actual['splits'] = [[r['row'], p['payment_row'], p['payment_id'], p['amount'], p['before'], p['after']]
+                                for r in detail['entries'] for p in r.get('refund_splits', ())]
+        elif view == 'entries':
             expected['refunds'] = case['refunds']
             actual['refunds'] = [[r['row'], r['refund_payment_row'], r['refund_ref']]
                                  for r in detail['entries'] if r.get('refund_ref')]
@@ -207,8 +219,9 @@ def _targeted_vectors(cases):
             expected['links'] = case['links']
             actual['links'] = [[r['payment_row'], r['plan_row'], r['amount'], r.get('payment_id')]
                                for r in detail['entries']]
-    expected['pin'] = _TARGETED_PINS.get(finance.ENGINE_VERSION, '<unregistered engine_version>')
-    actual['pin'] = _sha256(dict(engine_version=cases['engine_version'], targeted=case))
+    pins = _SPLIT_PINS if group == 'split' else _TARGETED_PINS
+    expected['pin'] = pins.get(finance.ENGINE_VERSION, '<unregistered engine_version>')
+    actual['pin'] = _sha256({'engine_version': cases['engine_version'], group: case})
     return expected, actual
 
 
@@ -240,7 +253,7 @@ def _verify_engine(cases):
 
     expected['pin'] = _ENGINE_PINS.get(finance.ENGINE_VERSION, '<unregistered engine_version>')
     actual['pin'] = _sha256({key: value for key, value in cases.items()
-                             if key not in ('messages', 'legacy_review', 'mixed', 'reversal', 'targeted')})
+                             if key not in ('messages', 'legacy_review', 'mixed', 'reversal', 'targeted', 'split')})
     mixed = cases['mixed']
     before, after = _financial_vectors(cases, mixed)
     before['results_sha256'], after['results_sha256'] = mixed['results_sha256'], _sha256(after)
@@ -250,6 +263,7 @@ def _verify_engine(cases):
     expected['mixed'], actual['mixed'] = before, after
     expected['reversal'], actual['reversal'] = _reversal_vectors(cases)
     expected['targeted'], actual['targeted'] = _targeted_vectors(cases)
+    expected['split'], actual['split'] = _targeted_vectors(cases, 'split')
     changes = list(_differences(expected, actual, 'golden'))
     if changes:
         raise AssertionError('Finance engine drift. Review differences, bump ENGINE_VERSION and append a new '
@@ -318,6 +332,14 @@ class QualityRuleTests(unittest.TestCase):
         self.assertIn('reversal.audits[4].allocations[0][0]: 2 -> 4', diff)
         self.assertIn('reversal.pin', diff)
         self.assertEqual(diff.count('golden.'), 2)
+
+    def test_split_drift_detects_a_wrong_intermediate_balance_even_with_matching_net(self):
+        cases = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))
+        cases['split']['splits'][1][-1] = '70.01'
+        with self.assertRaises(AssertionError) as error:
+            _verify_engine(cases)
+        self.assertIn('split.splits[1][5]', str(error.exception))
+        self.assertIn('split.pin', str(error.exception))
 
     def test_targeted_reference_drift_and_unsafe_rule_bindings(self):
         cases = json.loads(Path(__file__).with_name('finance_cases.json').read_text(encoding='utf8'))

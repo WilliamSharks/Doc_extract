@@ -30,6 +30,8 @@ _EXPIRABLE = ("uploaded", "error", "interrupted", "timed_out", "cancelled")
 _AUDIT_ERROR = "Could not record the cleanup. Refresh storage usage before trying again."
 _TTL = 300
 _PREVIEW_LIMIT = 32
+_CHECKPOINT_FILES = 512
+_MAX_CHECKPOINTS = 8
 _BUSY = "This file is still in use or referenced by saved results."
 _EXPIRED = "The cleanup preview expired or is invalid. Preview the files again."
 _UNSAFE = "The storage directory cannot be checked safely."
@@ -457,8 +459,29 @@ def trim_audit(connection):
     connection.execute(delete(table).where(table.c.id <= expired.scalar_subquery()))
 
 
+@dataclass
+class _CleanupProgress:
+    """Only aggregate progress is durable. A new preview must authorize every retry."""
+    count: int
+    audit_id: int | None = None
+    deleted: int = 0
+    skipped: int = 0
+    failed: int = 0
+    bytes: int = 0
+
+    def checkpoint(self, stats):
+        self.deleted += stats["deleted"]
+        self.skipped += stats["skipped"]
+        self.failed += stats["failed"]
+        self.bytes += stats["bytes"]
+        # Unvisited items count as skipped until a later checkpoint replaces
+        # this row. A hard stop cannot leave a false all-files-deleted record.
+        return dict(deleted=self.deleted, bytes=self.bytes, failed=self.failed,
+                    skipped=self.count - self.deleted - self.failed)
+
+
 @contextmanager
-def _deleting(db, action=None):
+def _deleting(db, action=None, *, progress=None):
     """Reserve the SQLite writer before rechecking references and preparing a manual audit."""
     outer = db.get_transaction()
     connection = db.connection()
@@ -476,14 +499,22 @@ def _deleting(db, action=None):
             if not own:
                 db.flush()
             if action:
-                # Check the audit table is writable before removing anything. Only the
-                # completed statistics become visible to readers at transaction commit.
+                # Check the audit table before removing anything. A multi-part
+                # cleanup keeps one cumulative record across writer reservations.
                 table = StorageCleanupAudit.__table__
-                row = connection.execute(insert(table).values(action=action, **stats))
-                audit_id = row.inserted_primary_key[0]
+                if progress is not None and progress.audit_id is not None:
+                    audit_id = progress.audit_id
+                    if connection.scalar(select(table.c.action).where(table.c.id == audit_id)) != action:
+                        raise HTTPException(503, _AUDIT_ERROR)
+                else:
+                    row = connection.execute(insert(table).values(action=action, **stats))
+                    audit_id = row.inserted_primary_key[0]
+                    if progress is not None:
+                        progress.audit_id = audit_id
             yield stats
             if action:
-                connection.execute(update(table).where(table.c.id == audit_id).values(**stats))
+                counts = progress.checkpoint(stats) if progress is not None else stats
+                connection.execute(update(table).where(table.c.id == audit_id).values(**counts))
                 trim_audit(connection)
             if own:
                 db.commit()
@@ -557,17 +588,32 @@ def cleanup(db, token):
     if (not plan or plan.expires <= time.monotonic() or plan.root != _root()
             or plan.policy != _retention() or plan.database != database_files(db)):
         raise HTTPException(409, _EXPIRED)
-    with _deleting(db, "cleanup") as result:
-        protected = _protected(db, plan.candidates, expiry=True, policy=plan.policy)
-        if plan.expires <= time.monotonic() or plan.policy != _retention():
-            raise HTTPException(409, _EXPIRED)
-        now = time.time_ns()
-        for item in plan.candidates:
-            outcome = "skipped"
-            if item.path not in protected and _old_enough(item, now, plan.policy):
-                outcome = _remove(item, plan.root)
-            _count(result, outcome, item)
-    return result
+    count = len(plan.candidates)
+    progress = _CleanupProgress(count)
+    # Bound both the uncommitted work and the number of full reference scans.
+    size = max(_CHECKPOINT_FILES, (count + _MAX_CHECKPOINTS - 1) // _MAX_CHECKPOINTS)
+    for start in range(0, max(count, 1), size):
+        candidates = plan.candidates[start:start + size]
+        interrupted = None
+        with _deleting(db, "cleanup", progress=progress) as result:
+            protected = _protected(db, candidates, expiry=True, policy=plan.policy)
+            if (plan.expires <= time.monotonic() or plan.policy != _retention()
+                    or plan.root != _root() or plan.database != database_files(db)):
+                raise HTTPException(409, _EXPIRED)
+            now = time.time_ns()
+            try:
+                for item in candidates:
+                    outcome = "skipped"
+                    if item.path not in protected and _old_enough(item, now, plan.policy):
+                        outcome = _remove(item, plan.root)
+                    _count(result, outcome, item)
+            except BaseException as exc:
+                # Unlinks cannot be rolled back. Save the completed counts
+                # before propagating an interruption from the file loop.
+                interrupted = exc
+        if interrupted is not None:
+            raise interrupted
+    return dict(deleted=progress.deleted, bytes=progress.bytes, skipped=progress.skipped, failed=progress.failed)
 
 
 def delete_history(db, filename=None):

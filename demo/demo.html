@@ -668,6 +668,10 @@
     #financeAuditScroll .payment-id { min-width: 7em; max-width: 18em; white-space: normal; overflow-wrap: anywhere; }
     #financeAuditScroll details { white-space: normal; max-width: 22rem; }
     #financeAuditScroll summary { white-space: nowrap; cursor: pointer; }
+    #financeAuditScroll .refund-parts { margin-top: 4px; }
+    #financeAuditScroll .refund-parts ol { padding-inline-start: 1.6em; margin: 4px 0; min-width: 13em; }
+    #financeAuditScroll .refund-parts li { border-top: 1px solid var(--line); padding: 5px 0; overflow-wrap: anywhere; }
+    #financeAuditScroll .refund-parts bdi { font-weight: 650; }
     #financeAuditScroll tr[data-selected] { background: #fff3da; box-shadow: inset 3px 0 #905500; }
     #financeAuditCompareBox { margin: 10px 0; padding-top: 8px; border-top: 1px solid var(--line); }
     #financeAuditDifferences { max-height: 38vh; overflow: auto; overflow-wrap: anywhere; }
@@ -3677,7 +3681,7 @@
                       <input id="businessPaymentId" list="businessColumns" maxlength="128" aria-describedby="businessReferenceHint"></label>
                     <label><span id="businessRefundRefLabel" data-zh="退款引用列（可选）">Refund reference column (optional)</span>
                       <input id="businessRefundRef" list="businessColumns" maxlength="128" aria-describedby="businessReferenceHint"></label>
-                    <p id="businessReferenceHint" data-zh="同时指定两列可启用定向退款。每笔付款的流水号须在同一文件、合同和币种内唯一。退款或红冲须引用已入账的原付款流水号，区分大小写。同日按原行序核对。两列均留空时沿用原分摊方式。">Set both columns for targeted refunds. Each payment ID must be unique within its file, contract and currency. Each refund or credit must reference a posted payment ID, matching case. File order breaks same-day ties. Leave both columns blank for automatic matching.</p>
+                    <p id="businessReferenceHint" data-zh="同时指定两列可启用定向退款。每笔付款的流水号须在同一文件、合同和币种内唯一，区分大小写。退款或红冲可按顺序引用最多 16 笔已入账的付款，用逗号或分号分隔（如 A01，B02）。若整串与一个流水号相同，优先按单笔处理。同日按原行序核对。两列均留空时沿用原分摊方式。">Set both columns for targeted refunds. Payment IDs are case-sensitive and must be unique within each file, contract and currency. List up to 16 posted IDs in refund order, separated by commas or semicolons (for example A01, B02). An exact match for the entire cell takes priority as a single ID. File order breaks same-day ties. Leave both columns blank for automatic matching.</p>
                     <p id="businessLedgerHint" data-zh="指定日期列后，每笔交易须填实际日期，只计入核对日及之前的收付。指定日期列、退款金额列或启用定向退款后按净额核对。退款可填负数付款，或在退款列填金额（取绝对值），同一笔请勿重复登记。">With a date column, enter the actual date for each transaction. Only payments and refunds through the review date count. The date column, refund amount column or targeted refunds enable net payment checks. Record each refund once as a negative payment or in the refund column, where its absolute value is deducted.</p>
                   </div>
                   <p id="businessInstallmentHint" data-zh="未填列名时自动识别常见列。有计划额列时，付款列填写实付金额，未到期差额不计欠付。没有计划额列时，待付或未来到期的金额视为计划，已付状态优先。没有状态和日期时按实付金额核对。">Leave column names blank to detect common headings. With a planned amount column, enter actual payments in the payment column. Future balances are not overdue. Without a plan column, pending or future payments count as planned unless marked paid. With no status or date, amounts count as paid.</p>
@@ -4140,14 +4144,14 @@
       return {raw: negative ? "-" + raw : raw, rate, unit};
     }
 
-    function validPaymentId(value) {
-      return typeof value === "string" && value.length >= 1 && value.length <= 128 &&
+    function validPaymentId(value, limit = 128) {
+      return typeof value === "string" && value.length >= 1 && value.length <= limit &&
         value.trim() === value && !/[\x00-\x1f\x7f\ud800-\udfff]/u.test(value);
     }
 
     // Only declarative rules. No document values, storage or DOM dependencies.
     const businessRules = (() => {
-      const engineVersion = "1.1.0"; // Keep in sync with backend/finance.py and the reviewed golden vectors.
+      const engineVersion = "1.2.0"; // Keep in sync with backend/finance.py and the reviewed golden vectors.
       const formats = ["YYYY-MM-DD", "YYYY/MM/DD", "YYYY.MM.DD", "YYYYMMDD", "YYYY年MM月DD日", "DD/MM/YYYY", "MM/DD/YYYY"];
       function reject(zh, en) {
         throw Object.assign(new Error(en), { uiMessage: { zh, en } });
@@ -4467,7 +4471,10 @@
       const financeMessages = {
         payment_id: ["请填写有效的付款流水号，最多 128 个字符。","Enter a valid payment ID of up to 128 characters."],
         duplicate_id: ["同一合同和币种内有重复的付款流水号，请逐笔核对。","Duplicate payment ID within this contract and currency. Check the receipts."],
-        refund_ref: ["仅退款或红冲行须引用原付款流水号，最多 128 个字符。","Only refunds and reversals require an original payment ID of up to 128 characters."],
+        refund_ref: ["仅退款或红冲行须填写有效的原付款引用。单个流水号最多 128 个字符，单格引用文本最多 2048 个字符。","Only refunds and reversals require a valid reference. Use up to 128 characters per payment ID and 2048 per cell."],
+        refund_list: ["请用逗号或分号分隔 1 至 16 个原付款流水号，每个最多 128 个字符，不能有空项。","Separate 1 to 16 original payment IDs with commas or semicolons. Each ID must be nonempty and at most 128 characters."],
+        refund_duplicate: ["同一笔退款不能重复引用同一原付款，请删除重复流水号。","The same refund references a payment more than once. Remove duplicate IDs."],
+        refund_total: ["退款超过所列付款的剩余可退总额，本笔未扣减。","The refund exceeds the combined available balance of the listed payments. Nothing was deducted."],
         refund_scope: ["未找到唯一的已入账原付款。请核对流水号、入账顺序，禁止跨文件、合同或币种冲减。","No unique posted payment matches. Check the ID and posting order. Refunds must use the same file, contract and currency."],
         refund_excess: ["定向冲减超过所引付款的剩余金额，不能抵扣其他付款。","The refund exceeds the referenced payment balance. Other payments cannot cover it."],
         payment_date: ["付款或退款日期缺失或无效，请填写实际交易日期。","Missing or invalid payment or refund date. Enter the actual transaction date."],
@@ -4647,6 +4654,78 @@
         return {paid, outstanding:remaining, unknown, overdue:overdue && (grace ? "grace" : "overdue")};
       }
 
+      function refundTargets(ref, exact) {
+        if (!validPaymentId(ref,2048)) return {error:"refund_ref"};
+        // A legacy ID can itself contain delimiters. Even a duplicate whole ID
+        // must report ambiguity instead of silently changing the refund target.
+        if (exact || !/[,;，；]/.test(ref)) return validPaymentId(ref) ? {ids:[ref]} : {error:"refund_ref"};
+        const ids = ref.split(/[,;，；]/,17).map(id => id.trim());
+        if (ids.length > 16 || !ids.every(id => validPaymentId(id))) return {error:"refund_list"};
+        if (new Set(ids).size !== ids.length) return {error:"refund_duplicate"};
+        return {ids};
+      }
+
+      function debit(balance, remaining) {
+        const delta = add(balance,remaining,-1n);
+        return delta.n < 0n ? {amount:balance, after:zero, remaining:{n:-delta.n,scale:delta.scale}} :
+          {amount:remaining, after:delta, remaining:zero};
+      }
+
+      function applyRefund({row,posted,ref,credit}, receipts) {
+        const {ids,error} = refundTargets(ref,receipts.has(ref));
+        if (error) return error;
+        let remaining = credit;
+        const changes = [];
+        for (const id of ids) {
+          const target = receipts.get(id);
+          // Validate even the unused tail. A later invalid ID or an overdraft
+          // rejects the whole transaction without consuming earlier receipts.
+          if (!target || target.posted > posted || (target.posted === posted && target.row > row)) return "refund_scope";
+          if (!remaining.n || !target.balance.n) continue;
+          const applied = debit(target.balance,remaining);
+          changes.push([target,applied.after]);
+          remaining = applied.remaining;
+        }
+        if (remaining.n) return ids.length === 1 ? "refund_excess" : "refund_total";
+        for (const [target,balance] of changes) target.balance = balance;
+      }
+
+      // Audit amounts are exact decimal strings. Expanded scientific inputs
+      // may exceed the editor's limit on the original number of characters.
+      function auditAmount(raw) {
+        if (typeof raw !== "string" || raw.length > 4096 || !/^\d+(?:\.\d+)?$/.test(raw)) return null;
+        const [whole,fraction = ""] = raw.split(".");
+        return {n:BigInt(whole+fraction),scale:fraction.length};
+      }
+      function validRefundBreakdown(entry, row) {
+        const {refund_splits:parts,refund_payment_row:source,refund_ref:ref} = entry;
+        if (!Array.isArray(parts) || parts.length > 16) return false;
+        if (ref === null) return source === null && !parts.length && (!entry.included || entry.refund === "0");
+        if (!entry.included || !parts.length || (source !== null && (!row(source) || parts.length !== 1 ||
+            parts[0]?.payment_row !== source))) return false;
+        // A masked reference cannot establish ID order. Still check every
+        // row number and debit, including the last partial debit.
+        const {ids} = ref === "[Redacted]" ? {} : refundTargets(ref,source !== null);
+        if (ref !== "[Redacted]" && (!ids || (ids.length === 1) !== (source !== null))) return false;
+        const seen = new Set();
+        let remaining = auditAmount(entry.refund), cursor = 0;
+        for (const part of parts) {
+          if (!row(part?.payment_row) || seen.has(part.payment_row) || !validPaymentId(part.payment_id)) return false;
+          seen.add(part.payment_row);
+          if (ids) {
+            // Exhausted receipts are legal list members but have no debit.
+            cursor = ids.indexOf(part.payment_id,cursor) + 1;
+            if (!cursor) return false;
+          }
+          const before = auditAmount(part.before);
+          if (!before?.n || !remaining?.n) return false;
+          const applied = debit(before,remaining);
+          if (part.amount !== showAmount(applied.amount) || part.after !== showAmount(applied.after)) return false;
+          remaining = applied.remaining;
+        }
+        return remaining.n === 0n;
+      }
+
       function checkReferences(pool, findings, affected) {
         // Invalidate every duplicate before considering credits, even if the
         // second copy appears after the refund. Future transactions are absent.
@@ -4669,21 +4748,13 @@
               receipts.set(id,null);
             } else receipts.set(id,{row:i,posted,balance:receipt});
           }
-          if (credit) {
-            if (validPaymentId(ref)) credits.push({row:i,posted,ref,credit});
-            else flag(i,"refund_ref");
-          } else if (ref) flag(i,"refund_ref");
+          if (credit) credits.push({row:i,posted,ref,credit});
+          else if (ref) flag(i,"refund_ref");
         }
         credits.sort((a,b) => a.posted === b.posted ? a.row-b.row : a.posted < b.posted ? -1 : 1);
-        for (const {row,posted,ref,credit} of credits) {
-          const target = receipts.get(ref);
-          if (!target || target.posted > posted || (target.posted === posted && target.row > row)) {
-            flag(row,"refund_scope");
-            continue;
-          }
-          const balance = add(target.balance,credit,-1n);
-          if (balance.n < 0n) flag(row,"refund_excess");
-          else target.balance = balance;
+        for (const entry of credits) {
+          const error = applyRefund(entry,receipts);
+          if (error) flag(entry.row,error);
         }
         return valid;
       }
@@ -5116,7 +5187,7 @@
         }
         return "v1_" + (a >>> 0).toString(36) + "_" + (b >>> 0).toString(36);
       }
-      return {create, validate, validateRule, formats, operands, scheduleFields, engineVersion, key:rulesKey,
+      return {create, validate, validateRule, formats, operands, scheduleFields, engineVersion, validRefundBreakdown, key:rulesKey,
         explanation: reason => Object.hasOwn(financeMessages,reason) ? financeMessages[reason] : null};
     })();
 
@@ -13275,9 +13346,15 @@
           /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(v));
         const dates = list => Array.isArray(list) && list.length <= 366 && list.every(day);
         const row = i => Number.isSafeInteger(i) && i >= 0 && i < count;
-        const reference = x => !a.targeted || ((x.payment_id === null || validPaymentId(x.payment_id)) &&
-          (x.refund_ref === null ? x.refund_payment_row === null :
-            validPaymentId(x.refund_ref) && row(x.refund_payment_row)));
+        function reference(x) {
+          if (!a.targeted) return true;
+          if (x.payment_id !== null && !validPaymentId(x.payment_id)) return false;
+          if (a.engine_version === "1.1.0" && x.refund_splits === undefined) {
+            return x.refund_ref === null ? x.refund_payment_row === null :
+              validPaymentId(x.refund_ref) && row(x.refund_payment_row);
+          }
+          return businessRules.validRefundBreakdown(x,row);
+        }
         const valid = x => a.view === "allocations" ?
           row(x?.payment_row) && row(x.plan_row) && amount(x.amount) && x.amount !== null &&
           (!a.targeted || validPaymentId(x.payment_id)) :
@@ -13313,6 +13390,18 @@
         return number(entry.deadline) + (info ? '<details><summary>' +
           pick("计日依据","Calendar details") + '</summary>' + info + '</details>' : "");
       }
+      function refundDetails(parts) {
+        if (!parts?.length) return "";
+        const labels = pick(["原付款行","冲减前","本次冲减","冲减后"],["Original payment row","Before","Applied","After"]);
+        const items = parts.map(part => {
+          const fields = ["payment_row","before","amount","after"].map((key,i) =>
+            '<div>' + labels[i] + ' <span data-field="' + key + '">' +
+            escapeHtml(key === "payment_row" ? part.payment_row+1 : part[key]) + '</span></div>');
+          return '<li><bdi>' + escapeHtml(part.payment_id) + '</bdi>' + fields.join("") + '</li>';
+        });
+        return '<details class="refund-parts"><summary>' + pick("退款冲减明细","Refund breakdown") +
+          ' · ' + parts.length + '</summary><ol>' + items.join("") + '</ol></details>';
+      }
       function table(a, allocations) {
         if (!a.entries.length) return pick("本页无可核对的明细。","No details available on this page.");
         const labels = allocations ?
@@ -13330,12 +13419,14 @@
               x.due_date,x.deadline,x.planned,x.allocated,x.balance];
           if (a.targeted) {
             values.push(x.payment_id);
-            if (!allocations) values.push(x.refund_ref,x.refund_payment_row === null ? null : x.refund_payment_row+1);
+            if (!allocations) values.push(x.refund_ref,x.refund_payment_row === null ?
+              x.refund_splits?.map(part => part.payment_row+1).join(", ") || null : x.refund_payment_row+1);
           }
           const selected = allocations ? x.plan_row === a.row || x.payment_row === a.row : x.row === a.row;
           return "<tr" + (selected ? " data-selected" : "") + ">" + values.map((value,i) => {
             if (!i) return '<th scope="row">' + value + "</th>";
             if (i === idColumn || i === idColumn+1) return '<td class="payment-id"><bdi>' + escapeHtml(number(value)) + '</bdi></td>';
+            if (i === 3 && !allocations && a.targeted) return '<td>' + escapeHtml(number(value)) + refundDetails(x.refund_splits) + '</td>';
             return "<td>" + (i === 6 ? calendar(x) : escapeHtml(number(value))) + "</td>";
           }).join("") + "</tr>";
         });
@@ -13369,8 +13460,8 @@
         el("Totals").innerHTML = aligned.map((key,i) => '<div data-amount="' + key + '"><dt>' +
           labels[i] + '</dt><dd>' + escapeHtml(number(a[key])) + '</dd></div>').join("");
         el("Basis").textContent = pick("净已付 = 累计付款 − 退款与红冲。","Net paid = gross receipts − refunds and credits. ") +
-          (a.targeted ? pick("定向退款仅冲减同一合同、同一币种内引用的原付款。同日按行序核对。剩余款项按入账顺序抵扣最早到期的计划。导出报告含付款流水号与退款引用，请妥善保管。",
-            "Targeted refunds reduce only the referenced payment in the same contract and currency. File order breaks same-day ties. Remaining payments cover the earliest plans in posting order. Keep exported payment IDs and refund references private.") :
+          (a.targeted ? pick("定向退款按引用顺序逐笔冲减同一合同、同一币种的可退余额。同日按行序核对。剩余款项按入账顺序抵扣最早到期的计划。展开退款冲减明细可查看各笔冲减前后余额。导出报告含付款流水号与退款引用，请妥善保管。",
+            "Targeted refunds use available balances in reference order within one contract and currency. File order breaks same-day ties. Remaining payments cover the earliest plans in posting order. Expand Refund breakdown to see balances before and after each debit. Keep exported payment IDs and refund references private.") :
           fifo ? pick("退款先抵同笔付款，再抵当时最近入账的可用款项。未抵完的退款结转至后续付款。同日或未指定日期列时按原行序处理。剩余付款按入账顺序抵扣最早到期的计划。分摊仅用于核对，不能证明实际凭证对应关系。",
             "Refunds reduce the same receipt first, then the latest available receipts. Excess credits carry forward to later payments. File order breaks same-day ties or applies when no date column is selected. Remaining payments cover the earliest plans in posting order. This calculation cannot establish actual voucher links.") :
             pick("按原行核对，款项不跨行分摊。","Payments apply to their own rows only."));

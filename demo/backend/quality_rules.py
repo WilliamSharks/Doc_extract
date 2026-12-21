@@ -29,7 +29,7 @@ _MAX_INSTALLMENT_GROUPS = 100_000
 _MAX_FIFO_PLANS = 100_000
 _FORMATS = ('YYYY-MM-DD', 'YYYY/MM/DD', 'YYYY.MM.DD', 'YYYYMMDD', 'YYYY年MM月DD日',
             'DD/MM/YYYY', 'MM/DD/YYYY')
-_SPACE = ' \t\n\r\f\v\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'
+_SPACE = finance.TEXT_SPACE
 _REPEAT = re.compile(r'\{([0-9]{1,4})(?:,([0-9]{1,4}))?\}')
 _MAX_PATTERN_WORK = 20_000_000
 _Test = Callable[[str], bool]
@@ -408,12 +408,16 @@ def _amount(raw: str) -> Decimal | None:
     return number.value if number else None
 
 
-def _identifier(value):
+def _identifier(value, *, reference=False):
     # Distinguish a blank optional cell from an invalid or oversized ID.
     text = _text(value)
-    if not text or (_short(text) and '\x7f' not in text):
+    if not text:
         return text
-    return None
+    maximum = 2048 if reference else 128
+    if (len(text) > maximum or re.search(r'[\x00-\x1f\x7f\ud800-\udfff]', text)
+            or len(text.encode('utf-16-le')) > 2 * maximum):
+        return None
+    return text
 
 
 def _payment_entry(data, rule, fields, day, cutoff, unit, raw, declared, *, evidence=None):
@@ -442,7 +446,8 @@ def _payment_entry(data, rule, fields, day, cutoff, unit, raw, declared, *, evid
         refund = values.get(fields['refund'], Decimal(0)) if 'refund' in fields else None
         identifiers = None
         if 'payment_id' in fields:
-            identifiers = (_identifier(data.get(fields['payment_id'])), _identifier(data.get(fields['refund_ref'])))
+            identifiers = (_identifier(data.get(fields['payment_id'])),
+                           _identifier(data.get(fields['refund_ref']), reference=True))
         entry, reason = finance.fifo_payment(actual, target, status, due, day, payment_date=payment_date,
                                              refund=refund, identifiers=identifiers)
     else:

@@ -207,7 +207,8 @@
       case "finance-pages": return financePagesFlow(bytes);
       case "finance-audit": return financeAuditFlow();
       case "finance-reversal": return financeReversalFlow();
-      case "finance-targeted": return financeTargetedFlow();
+      case "finance-targeted":
+      case "finance-split": return financeTargetedFlow();
       case "template": return templateFlow(bytes);
       case "draft": return draftFlow();
       case "conflict": return conflictFlow();

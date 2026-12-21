@@ -52,7 +52,7 @@ LOCAL_TEST_SCRIPTS = {'isolated_runtime.py', 'local_autoconfig_ui.cjs', 'local_h
 # Exclude flattened browser scripts, financial fixtures (including versioned
 # copies for upgrade tests) and local tracing benchmarks.
 LOCAL_TEST_PREFIXES = ('test_', 'browser_', 'finance_cases.', 'finance_cases_', 'trace-10k.',
-                       'trace-50k.', 'trace-lru.', 'trace-complex.')
+                       'trace-50k.', 'trace-lru.', 'trace-complex.', 'trace-history.', 'trace-disk.')
 # Public, blank deployment settings only. Compatibility aliases and parser tuning
 # knobs are not template entries. Some have different semantics when set to "".
 PUBLIC_SETTINGS = frozenset('''

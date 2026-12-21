@@ -3304,14 +3304,16 @@ test('targeted audit renders escaped payment IDs, translates reference rows and 
   const row = expected.entries[0];
   const receipt = '<img src=x>';
   const linked = {...expected,targeted:true,reason:null,total:2,entries:[
-    {...row,row:2,payment_id:receipt,refund_ref:null,refund_payment_row:null},
-    {...row,row:4,payment_id:null,refund_ref:receipt,refund_payment_row:2}
+    {...row,row:2,payment_id:receipt,refund_ref:null,refund_payment_row:null,refund_splits:[]},
+    {...row,row:4,payment_id:null,refund_ref:receipt,refund_payment_row:2,refund:'10',
+      refund_splits:[{payment_id:receipt,payment_row:2,amount:'10',before:'80',after:'70'}]}
   ]};
   const invalid = structuredClone(linked);
   invalid.entries[1].refund_payment_row = 999;
   const missing = {...linked};
   delete missing.targeted;
-  const next = [linked,{...linked,view:'allocations',total:1,
+  const legacy = {...linked,engine_version:'1.1.0',entries:linked.entries.map(({refund_splits,...entry})=>entry)};
+  const next = [linked,legacy,{...linked,view:'allocations',total:1,
     entries:[{payment_row:2,plan_row:0,amount:'60',payment_id:receipt}]},invalid,missing];
   revisionPage(p,async(_,opts)=>{
     const body = JSON.parse(opts.body);
@@ -3327,9 +3329,62 @@ test('targeted audit renders escaped payment IDs, translates reference rows and 
   p.select('languageSelect','zh');
   assert.match(grid.innerHTML,/付款流水号.*退款引用.*原付款行/);
   assert.match(p.field('financeAuditBasis').textContent,/定向退款.*妥善保管/);
+  await p.click('financeAuditCheck');
+  assert.match(grid.innerHTML,/&lt;img src=x&gt;.*>3<\/td>/);
+  assert.doesNotMatch(grid.innerHTML,/refund-parts/);
   await p.click('financeAuditAllocations');
   assert.match(grid.innerHTML,/分摊金额.*付款流水号.*&lt;img src=x&gt;/);
   for (let i=0;i<2;i++) {
+    await p.click('financeAuditCheck');
+    assert.equal(grid.innerHTML,'');
+    assert.match(p.field('financeAuditStatus').textContent,/明细不完整/);
+    assert.ok(p.field('financeAuditJson').disabled && p.field('financeAuditCsv').disabled);
+  }
+  assert.equal(next.length,0);
+});
+
+test('ordered refund details show exact debits in both languages and reject inconsistent server splits',async()=>{
+  const {rule,columns,rows,splits} = financeCases.split;
+  const active = {version:1,name:'split',rules:[rule]};
+  const ledger = rows.map(values => Object.fromEntries(columns.map((key,i) => [key,values[i]])));
+  const p = await reviewEditor([{task_id:'one',result:{mode:'rows',rows:ledger}}],
+    {savedStorage:storage([[businessStorage,JSON.stringify({sets:[active],active})]])});
+  const {expected} = auditFixture();
+  const entries = [5,6].map(row => ({...expected.entries[0],row,payment_id:null,
+    refund:row === 5 ? '70.75' : '40.25',refund_ref:ledger[row].Original,refund_payment_row:null,
+    refund_splits:splits.filter(([r])=>r===row).map(([,payment_row,payment_id,amount,before,after])=>
+      ({payment_row,payment_id,amount,before,after}))}));
+  const good = {...expected,targeted:true,reason:null,total:entries.length,entries};
+  const masked = structuredClone(good);
+  for (const item of masked.entries) {
+    item.refund_ref='[Redacted]';
+    item.refund_splits.forEach(part => {part.payment_id='[Redacted]';});
+  }
+  const next = [good,masked];
+  for (const patch of [{amount:'60.500000000000001'},{before:'-60.5'},{after:'1'},{payment_row:2},
+                       {payment_id:'=A-01'},{payment_id:'<img src=x>'}]) {
+    const broken = structuredClone(good);
+    Object.assign(broken.entries[0].refund_splits[0],patch);
+    next.push(broken);
+  }
+  for (const refund_splits of [undefined,[],entries[0].refund_splits.slice(0,1)]) {
+    next.push({...good,entries:[{...entries[0],refund_splits},entries[1]]});
+  }
+  revisionPage(p,async()=>({version:0,audit:next.shift()}));
+  p.evaluate('window').confirm=()=>true;
+  await p.click('qualityAudit');
+  const grid = p.field('financeAuditScroll');
+  assert.equal(grid.innerHTML.match(/class="refund-parts"/g)?.length,2);
+  assert.match(grid.innerHTML,/Refund breakdown · 2.*B-02.*Before .*60.5.*Applied .*60.5.*After .*0.*=A-01.*80.25.*10.25.*>70</);
+  assert.match(grid.innerHTML,/>4, 3<\/td>.*>5, 3<\/td>/);
+  p.select('languageSelect','zh');
+  assert.match(grid.innerHTML,/退款冲减明细 · 2.*C-03.*原付款行 .*冲减前 .*30.25.*本次冲减 .*30.25.*冲减后 .*0/);
+  assert.equal(p.field('financeAuditJson').disabled,false);
+  await p.click('financeAuditCheck');
+  assert.match(grid.innerHTML,/退款冲减明细 · 2.*\[Redacted\].*30.25/);
+  assert.doesNotMatch(grid.innerHTML,/A-01|B-02|C-03/);
+  const attempts = next.length;
+  for (let i=0;i<attempts;i++) {
     await p.click('financeAuditCheck');
     assert.equal(grid.innerHTML,'');
     assert.match(p.field('financeAuditStatus').textContent,/明细不完整/);
@@ -3709,10 +3764,7 @@ test('interleaved JPY and KWD contracts preserve the shared hash across partial 
   verifyFinanceVectors(p.evaluate('businessRules'), financeCases.mixed);
 });
 
-test('targeted refunds share the Python golden fingerprint across independent edits and incremental repair', async () => {
-  const p = await openPage('http://localhost/');
-  const rules = p.evaluate('businessRules');
-  const {columns, rows:source, rule, edits, results_sha256} = financeCases.targeted;
+function verifyTargetedRefunds(rules, {columns, rows:source, rule, edits, results_sha256}) {
   const rows = source.map(row => ({taskId:'one',data:Object.fromEntries(columns.map((key,i) => [key,row[i]]))}));
   const engine = rules.create(rows,[rule]);
   const findings = index => rows.flatMap((_,i) => Array.from(index.issues(i), ({zh,en}) => {
@@ -3739,6 +3791,50 @@ test('targeted refunds share the Python golden fingerprint across independent ed
     assert.deepEqual(findings(engine),[]);
   }
   assert.equal(require('node:crypto').createHash('sha256').update(JSON.stringify(actual)).digest('hex'),results_sha256);
+}
+
+test('targeted refunds share the Python golden fingerprint across independent edits and incremental repair', async () => {
+  const p = await openPage('http://localhost/');
+  verifyTargetedRefunds(p.evaluate('businessRules'),financeCases.targeted);
+});
+
+test('ordered refund splits share the Python golden fingerprint across independent edits and incremental repair', async () => {
+  const p = await openPage('http://localhost/');
+  verifyTargetedRefunds(p.evaluate('businessRules'),financeCases.split);
+});
+
+test('ordered refunds preserve literal IDs, validate all targets and never debit a rejected list',async()=>{
+  const p = await openPage('http://localhost/');
+  const rules = p.evaluate('businessRules');
+  const rule = {...financeCases.split.rule,tolerance:10};
+  const receipt = (Receipt,Paid=10) => ({Paid,Receipt});
+  const refund = (Original,Refund) => ({Refund,Original});
+  function check(entries,expected) {
+    const rows = entries.map(data => ({taskId:'x',data:{ID:'A',CCY:'CNY',Date:'2026-07-01',Paid:'',Refund:'',
+      Receipt:'',Original:'',...data}}));
+    const index = rules.create(rows,[rule]);
+    const findings = rows.flatMap((_,i)=>Array.from(index.issues(i),x=>[i,x.en]));
+    assert.deepEqual(findings,expected.map(([i,code])=>[i,financeCases.messages[code][1]]));
+  }
+  const plan = {Planned:10,Total:10,Due:'2026-07-02'};
+  const ab = [plan,receipt('A'),receipt('B')];
+  for (const [value,reason] of [['A,B,missing','refund_scope'],['A,B;A','refund_duplicate'],
+            ['A，；B','refund_list'],['A;'+ 'Z'.repeat(129),'refund_list'],['A,\tB','refund_ref']]) {
+    check([...ab,refund(value,10),refund('A',10)],[[3,reason]]);
+  }
+  check([...ab,refund('A,B',20.01),refund('A',10)],[[3,'refund_total']]);
+  check([...ab,refund('A;B',10),refund('B',10)],[]);
+  check([...ab,refund('B;A',10),refund('B',10)],[[4,'refund_excess']]);
+  check([...ab,receipt('A,B'),refund('A,B',10),refund('A',10)],[]);
+  check([...ab,receipt('A,B'),receipt('A,B'),refund('A,B',10)],
+    [[3,'duplicate_id'],[4,'duplicate_id'],[5,'refund_scope']]);
+  check([...ab,refund('A,B',10),receipt('A,B')],[[3,'refund_scope']]);
+  const ids=Array.from({length:16},(_,i)=>'P'+i);
+  const receipts=ids.map(id=>receipt(id,1));
+  check([plan,...receipts,refund(ids.join('；'),6)],[]);
+  check([plan,...receipts,refund([...ids,'P16'].join('；'),6)],[[17,'refund_list']]);
+  check([plan,...receipts,refund('P0,'+' '.repeat(2043)+'P1',2)],[]);
+  check([plan,...receipts,refund('P0,'+' '.repeat(2044)+'P1',6)],[[17,'refund_ref']]);
 });
 
 test('targeted refunds isolate files, respect posting order and never spill beyond the chosen receipt', async () => {

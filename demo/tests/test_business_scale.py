@@ -7,11 +7,12 @@ Use --trace-50k to measure extraction, random jumps, all segments and concurrent
 Use --trace-lru to alternate among 40 worksheets of 50,000 rows across ten files.
 Use --trace-complex for twelve rounds with formula caches, formats and merged cells.
 Use --trace-history for 3,000 retained batches and 6,000 revised tasks in a private WAL database.
+Use --trace-disk for 3,000 expired files, a locked file, an interruption and a fresh cleanup.
 """
 import argparse
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 import csv
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -52,6 +53,7 @@ _TRACE_50K = False
 _TRACE_LRU = False
 _TRACE_COMPLEX = False
 _TRACE_HISTORY = False
+_TRACE_DISK = False
 _MIB = 1024 * 1024
 _MASK = "#,##0.00;(#,##0.00)"
 _CURRENCIES = ("CNY", "USD", "EUR")
@@ -1106,6 +1108,160 @@ class BusinessScaleUnitTests(unittest.TestCase):
             self.assertTrue(all(not r["source_selector"] and not r["source_row_selector"] for r in group[3:]))
 
 
+@contextmanager
+def _deny_delete(target):
+    if os.name == "nt":
+        # The CRT opens without FILE_SHARE_DELETE. Keep the real handle
+        # until the interrupted pass has returned and check it still reads.
+        with target.open("rb", buffering=0) as stream:
+            yield
+            if stream.read() != b"item":
+                raise AssertionError("Locked file contents changed")
+    else:
+        # POSIX permits unlinking an open file. Only inject the sharing
+        # failure for this single path. All other unlinks hit the disk.
+        unlink = Path.unlink
+
+        def deny(path, *args, **kwargs):
+            if path == target:
+                raise PermissionError
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", deny):
+            yield
+
+
+class DiskScaleTests(unittest.TestCase):
+    def test_physical_files_lock_interruption_and_fresh_retry(self):
+        from backend import database, storage_cleanup as cleanup
+        self.enterContext(offline_network())
+        load_test_app()
+        from backend.embedded import docx_backend
+        probe = process_probe()
+        gc.collect()
+        baseline = probe()
+        with tempfile.TemporaryDirectory(dir=TEST_ROOT) as folder:
+            root = Path(folder)
+            history = root / "history"
+            history.mkdir()
+            self.enterContext(patch.dict(os.environ, HISTORY_FILE_DIR=str(history)))
+            self.enterContext(patch.object(docx_backend, "docx_BATCH_SUMMARY_DIR", root / "legacy"))
+            self.enterContext(patch.object(cleanup, "_previews", {}))
+            engine = create_engine(f"sqlite:///{root / 'disk.db'}")
+            try:
+                with engine.connect() as conn:
+                    self.assertEqual(conn.exec_driver_sql("PRAGMA journal_mode=WAL").scalar(), "wal")
+                database.Base.metadata.create_all(engine)
+                self.run_cleanup(history, sessionmaker(bind=engine), probe)
+                self.assertEqual(engine.pool.checkedout(), 0)
+                with engine.connect() as conn:
+                    self.assertEqual(conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)").first(), (0, 0, 0))
+                    self.assertEqual(conn.exec_driver_sql("PRAGMA quick_check").scalar(), "ok")
+            finally:
+                engine.dispose()
+        self.assertFalse(root.exists())
+        gc.collect()
+        final = probe()
+        if _TRACE_DISK:
+            print("Win32 handles before/after", baseline[1], final[1], "residual directories", int(root.exists()))
+            if sys.platform == "win32":
+                self.assertIsNotNone(final[1])
+                self.assertLessEqual(final[1], baseline[1])
+
+    def run_cleanup(self, history, factory, probe):
+        from backend import storage_cleanup as cleanup
+        from backend.database import BatchResult, ParseBatch, ParseTask
+        count = 3000 if _TRACE_DISK else 24
+        private = cleanup.temp_dir()
+        stamp = time.time() - 40 * 86400
+
+        def make(path):
+            path.write_bytes(b"item")
+            os.utime(path, (stamp, stamp))
+            return path
+
+        start = time.perf_counter()
+        paths = [make(history / f"Batch_Export_{n:08x}.xlsx") for n in range(count // 3)]
+        paths.extend(make(private / f"a23_learning_{n:08x}.docx") for n in range(count // 3))
+        paths.extend(make(history / f"f{n:07x}_过期.txt") for n in range(count // 3))
+        held = make(private / "a23_learning_z0000000.csv")
+        keep = {held, make(history / "batch_template_aaaaaaaa_模板.xlsx")}
+        with factory.begin() as db:
+            for n, status in enumerate(("processing", "queued", "parsed", "completed")):
+                key = f"aa{n:06x}"
+                source = make(history / f"{key}_保留.txt")
+                keep.add(source)
+                db.add(ParseTask(task_id=key, file_path=str(source), file_name="保留.txt", status=status))
+            db.add(ParseBatch(batch_id="held", jobs_json='[{"task_id":"aa000002"}]', mode="pro", template_name=""))
+            db.add(BatchResult(batch_id="saved", task_ids_json='["aa000003"]', result_json="{}"))
+        timings = {"seed": time.perf_counter() - start}
+        midpoint = count // 2
+        locked = paths[count // 4]
+        remove = cleanup._remove
+
+        class Interrupted(BaseException):
+            pass
+
+        def stop(item, root):
+            if item.path == paths[midpoint]:
+                raise Interrupted
+            return remove(item, root)
+
+        with cleanup.active_temps(held), factory() as db:
+            start = time.perf_counter()
+            plan = cleanup.preview(db)
+            timings["preview"] = time.perf_counter() - start
+            self.assertEqual([c["name"] for c in plan["candidates"]], [p.name for p in paths])
+            before = probe()[1]
+            with _deny_delete(locked), patch.object(cleanup, "_remove", stop):
+                during = probe()[1]
+                start = time.perf_counter()
+                with self.assertRaises(Interrupted):
+                    cleanup.cleanup(db, plan["token"])
+                timings["interrupted"] = time.perf_counter() - start
+            self.assertFalse(db.in_transaction())
+            after = probe()[1]
+            # Only compare exact process-wide counts in the standalone run.
+            # Discovery can retire unrelated HTTP worker threads mid-sample.
+            if os.name == "nt" and _TRACE_DISK:
+                self.assertEqual(after, before)
+                self.assertEqual(during, before + 1)
+            self.assertEqual({p for p in history.rglob("*") if p.is_file()},
+                             keep | {locked} | set(paths[midpoint:]))
+        with cleanup.active_temps(held), factory() as db:
+            # Simulate losing every process-local token and acquiring a new
+            # reference to an unvisited file. The disk and DB are authoritative.
+            cleanup._previews.clear()
+            keep.add(paths[-1])
+            db.add(BatchResult(batch_id="late", task_ids_json=json.dumps([paths[-1].name[:8]]), result_json="{}"))
+            db.commit()
+            start = time.perf_counter()
+            retry = cleanup.preview(db)
+            timings["repreview"] = time.perf_counter() - start
+            self.assertEqual([c["name"] for c in retry["candidates"]], [p.name for p in [locked, *paths[midpoint:-1]]])
+            partial = retry["recent_cleanups"][0]
+            self.assertEqual((partial["deleted"], partial["bytes"], partial["failed"], partial["skipped"]),
+                             (midpoint - 1, (midpoint - 1) * 4, 1, midpoint))
+            start = time.perf_counter()
+            stats = cleanup.cleanup(db, retry["token"])
+            timings["retry"] = time.perf_counter() - start
+            self.assertEqual(stats, dict(deleted=midpoint, bytes=midpoint * 4, failed=0, skipped=0))
+            done = cleanup.preview(db)
+            self.assertEqual(done["count"], 0)
+            self.assertEqual(len(done["recent_cleanups"]), 2)
+            latest = done["recent_cleanups"][0]
+            self.assertEqual({k: latest[k] for k in stats}, stats)
+            self.assertEqual(done["recent_cleanups"][1], partial)
+            self.assertEqual({p for p in history.rglob("*") if p.is_file()}, keep)
+            for path in keep:
+                self.assertEqual(path.read_bytes(), b"item")
+            self.assertLess(sum(timings.values()), 120, timings)
+        if _TRACE_DISK:
+            print("Candidates", count, "ms", {k: round(t * 1000, 3) for k, t in timings.items()})
+            print("First/second pass", {k: partial[k] for k in stats}, stats, "retained", len(keep),
+                  "handles before/during/after lock", before, during, after)
+
+
 class HistoryScaleTests(unittest.TestCase):
     """Only synthetic records and files in the isolated test runtime may be modified."""
 
@@ -1447,6 +1603,7 @@ if __name__ == "__main__":
     modes.add_argument("--trace-lru", action="store_true")
     modes.add_argument("--trace-complex", action="store_true")
     modes.add_argument("--trace-history", action="store_true")
+    modes.add_argument("--trace-disk", action="store_true")
     options, rest = parser.parse_known_args(sys.argv[1:])
     if options.large:
         _ROWS = 1200
@@ -1455,6 +1612,7 @@ if __name__ == "__main__":
     _TRACE_LRU = options.trace_lru
     _TRACE_COMPLEX = options.trace_complex
     _TRACE_HISTORY = options.trace_history
+    _TRACE_DISK = options.trace_disk
     target = "BusinessScaleUnitTests.test_multisheet_source_index_after_filtering" if _TRACE_10K else None
     if _TRACE_50K:
         target = "BusinessScaleUnitTests.test_segmented_source_preview"
@@ -1464,4 +1622,6 @@ if __name__ == "__main__":
         target = "BusinessScaleUnitTests.test_complex_source_offsets_under_concurrent_lru_eviction"
     if _TRACE_HISTORY:
         target = "HistoryScaleTests.test_retained_history_queries_cleanup_and_compaction"
+    if _TRACE_DISK:
+        target = "DiskScaleTests.test_physical_files_lock_interruption_and_fresh_retry"
     unittest.main(argv=[sys.argv[0], *rest], defaultTest=target)

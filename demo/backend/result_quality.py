@@ -197,6 +197,10 @@ def _public_reference(rule, value):
     # The same ID can appear on either side of the link.
     if not all(revision_diffs._business_field(rule[key]) for key in ('payment_id', 'refund_ref')):
         return '[Redacted]'
+    # Check components too: a path or token may follow a separator and
+    # would otherwise be exposed by the original multi-reference cell.
+    if any(revision_diffs._display(part) != part for part in finance.reference_parts(value)):
+        return '[Redacted]'
     return revision_diffs._display(value)
 
 
