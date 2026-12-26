@@ -36,6 +36,24 @@ async function usabilityFlow(bytes) {
   check(chips.length === 2, "long-files");
   bounds("upload", list, $("#sourceDropZonePro"), $("#startActionRow"), ...chips);
   await resize("narrow");
+  const nav = $("#workspaceNav"), toggle = $("#navToggle");
+  check(!visible(nav) && visible(toggle), "compact-navigation");
+  click("#navToggle");
+  bounds("menu", nav, ...nav.querySelectorAll("button"));
+  await press("Tab", "menu-first");
+  await press("Escape", "menu-dismiss");
+  check(!visible(nav) && document.activeElement === toggle, "menu-focus");
+  click("#navToggle");
+  click('[data-panel="learningPanel"]');
+  check(!visible(nav) && visible($("#learningPanel")) && !visible($("#startActionRow")), "open-learning");
+  click("#simpleModeBtn");
+  check(!visible($("#learningPanel")) && visible($("#simpleHome")), "simple-workspace");
+  click("#proModeBtn");
+  click("#navToggle");
+  check(nav.querySelectorAll(".active").length === 1 &&
+    nav.querySelector(".active").dataset.panel === "inputPanel", "unique-active-panel");
+  click('[data-panel="inputPanel"]');
+  check(input.files.length === 2 && !visible(nav), "preserve-selected-files");
   bounds("files", list, $("#sourceDropZonePro"), $("#startActionRow"), ...chips);
   for (const [i, chip] of chips.entries()) {
     const name = chip.querySelector(".file-chip-name");

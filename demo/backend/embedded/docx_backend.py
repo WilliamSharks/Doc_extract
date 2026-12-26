@@ -53,6 +53,9 @@ from datetime import datetime as docx_datetime
 from sqlalchemy import update
 from backend.database import write_with_retry
 from backend.database import create_parse_tasks, update_task, get_db as docx_get_db, ParseTask as docx_ParseTask
+from backend.extraction import extract_source, model_instruction
+from backend.requirement_filters import apply_filters
+from backend.llm_controller import analyze_text
 from backend.llm_controller import analyze_document as docx__primary_analyze_document
 import logging as docx_logging
 # Compatibility attributes re-exported by main.py.
@@ -65,40 +68,16 @@ docx__read_file_for_langchain = excel__read_file_for_langchain  # shared identic
 
 docx__langchain_model_kwargs = excel__langchain_model_kwargs  # shared identical helper
 
-def docx__analyze_document_with_langchain(file_path: str, engine_name: str, user_requirement: str) -> str:
-    try:
-        from langchain_core.prompts import ChatPromptTemplate
-        from langchain_openai import ChatOpenAI
-    except Exception as import_err:
-        raise RuntimeError('The primary parser failed and LangChain is unavailable.') from import_err
-    document_text = docx__read_file_for_langchain(file_path)
-    model_kwargs = docx__langchain_model_kwargs(engine_name)
-    if not model_kwargs.get('api_key'):
-        raise RuntimeError('The primary parser failed and no API key is configured for LangChain.')
-    prompt = ChatPromptTemplate.from_messages([('system', '你是稳定、保守、可复现的文档结构化抽取助手。必须严格按用户要求和模板表头抽取；只输出合法 JSON；禁止解释、前言、备注、Markdown、代码块。不得凭空增删记录；同一输入重复运行时，记录粒度、字段名和记录数量应保持一致。'), ('human', '用户要求：\n{user_requirement}\n\n文件名：{filename}\n\n文档内容：\n{document_text}')])
-    base_url = validate_base_url(model_kwargs['base_url'], model_kwargs['provider_type'])
-    with model_http_client() as client, model_request_errors():
-        llm = ChatOpenAI(model=model_kwargs['model'], base_url=base_url, api_key=model_kwargs['api_key'], temperature=0,
-                         http_client=client, timeout=model_request_timeout(), max_retries=MODEL_MAX_RETRIES)
-        chain = prompt | llm
-        storage.ensure_parse_active()
-        response = chain.invoke({'user_requirement': user_requirement, 'filename': docx_os.path.basename(file_path), 'document_text': document_text[:120000]})
-    return redact_model_text(str(getattr(response, 'content', response)), model_kwargs)
+docx__analyze_document_with_langchain = _excel_shared.excel__analyze_document_with_langchain
+
 
 def docx_analyze_document(file_path: str, engine: str='DeepSeek', user_requirement: str='') -> str:
-    try:
-        return docx__primary_analyze_document(file_path, engine=engine, user_requirement=user_requirement)
-    except (TimeoutError, ModelRequestError):
-        raise
-    except Exception as primary_err:
-        storage.ensure_parse_active()
-        docx_logger.debug('Switching to the LangChain parser (%s).', type(primary_err).__name__)
-        try:
-            return docx__analyze_document_with_langchain(file_path=file_path, engine_name=engine, user_requirement=user_requirement)
-        except (DocumentReadError, TimeoutError, ModelRequestError):
-            raise
-        except Exception as fallback_err:
-            raise ModelRequestError('Parsing failed. Check the document and model settings.', 'model') from fallback_err
+    if str(file_path).lower().endswith('.docx'):
+        text = _excel_shared.read_docx_file(file_path, formatted=True, extra_context=False)
+        return analyze_text(text, engine=engine, user_requirement=user_requirement)
+    return docx__primary_analyze_document(file_path, engine=engine, user_requirement=user_requirement)
+
+
 docx__TEMPLATE_CACHE: docx_Dict[str, docx_Dict[str, docx_Any]] = {}
 docx__TEMPLATE_CACHE_LOCK = docx_Lock()
 docx_JsonType = docx_Union[dict, list]
@@ -908,13 +887,14 @@ def docx__repair_rounded_numeric_values_from_source(final_result: docx_Dict[str,
         final_result.setdefault('numeric_source_repair', {'applied': False, 'count': 0})
     return final_result
 
-def docx_attach_trace_bundle_to_result(final_result: docx_Dict[str, docx_Any], file_path: str, source_filename: str) -> docx_Dict[str, docx_Any]:
+def docx_attach_trace_bundle_to_result(final_result: docx_Dict[str, docx_Any], file_path: str, source_filename: str, *, prepared=None, repair=True) -> docx_Dict[str, docx_Any]:
     if not isinstance(final_result, dict):
         return final_result
     try:
-        source_doc = docx_build_source_trace_document(file_path, source_filename)
+        source_doc = prepared if prepared is not None else docx_build_source_trace_document(file_path, source_filename)
         cell_index = source_doc.get('cell_index', {}) or {}
-        final_result = docx__repair_rounded_numeric_values_from_source(final_result, cell_index)
+        if repair:
+            final_result = docx__repair_rounded_numeric_values_from_source(final_result, cell_index)
         final_result['source_document'] = {'file_name': source_filename, 'file_type': source_doc.get('type', ''), 'html': source_doc.get('html', '')}
         if source_doc.get('segmented'):
             final_result['source_document'].update(segmented=True, source_sheet_name=_excel_shared.excel_layout.source_sheet())
@@ -1070,26 +1050,13 @@ def docx_save_dataframe_to_excel_with_format(df: docx_pd.DataFrame, output_path:
 docx_parse_llm_json = excel_parse_llm_json  # shared identical helper
 
 def docx_build_enhanced_requirement(user_requirement: str) -> str:
-    base_requirement = str(user_requirement or '').strip() or '请智能提取文档中的核心实体要素'
-    return f'\n【用户要求】\n{base_requirement}\n\n【最高优先级：先满足用户要求，并保持稳定完整】\n1. 先根据用户要求在目标文件原文中做筛选，再从筛选后的内容里提取并输出。\n2. 如果用户要求包含日期、时间、期间、范围、地区、对象等过滤条件，必须先过滤，不允许输出不满足条件的内容。\n3. 同一份原文、同一份用户要求，重复运行时必须输出相同的记录粒度、字段名和记录数量。\n4. 凡是满足用户要求且属于同一类抽取对象的信息，都必须全部输出；不要有时多抽、有时少抽。\n5. 不要自由发挥、不要总结、不要推断原文没有明确写出的事实；只能抽取原文直接出现或可由同一段/同一表格行明确对应的信息。\n\n【先确定“记录单位”，再抽取】\n1. 记录单位必须稳定：优先按原文中可重复出现的最小对象拆行，例如“每个人/每个地区/每个日期/每个项目/每个机构/每个指标/每个表格数据行”。\n2. 一旦确定记录单位，必须遍历全文，把所有同类且满足用户要求的记录都输出；不要只输出样例、前几条、重点条目。\n3. 如果原文是 Word 表格，通常一行就是一条记录；若一行包含多个指标，可按“行对象 + 指标”拆成多条稳定记录。\n4. 如果原文是段落列表，按每个编号、项目符号、自然段中的独立对象拆成稳定记录。\n5. 除非全文确实只有一个对象，否则不要返回单个 JSON 对象。\n\n【字段稳定规则】\n1. 优先返回 JSON 数组，每条记录都是一个对象。\n2. 同一批记录必须使用完全一致的字段名；不要第一条叫“地区”、第二条叫“城市”。\n3. 字段必须原子化，不要把多个维度拼成一个长字段名。\n4. 每条记录尽量包含 quote 字段，quote 填与该记录直接对应的原文短句或表格行内容，便于定位核对。\n5. 缺失字段填空字符串；不要因为某字段缺失而省略该记录。\n\n【输出格式硬性要求】\n1. 只输出合法 JSON，不要解释文字、前言、备注、Markdown、代码块标记。\n2. 优先输出 JSON 数组；即使只有 1 条记录，也返回只含 1 个对象的数组。\n3. 如果文档天然就是单对象说明且无法拆成多条记录，才允许返回 JSON 对象；对象字段值必须形如 {{"value": "", "quote": ""}}。\n'
+    return model_instruction(user_requirement, [])
 
 def docx_build_template_guided_requirement(user_requirement: str, template_headers: docx_List[str], template_header_to_standard: docx_Dict[str, str]=None) -> str:
-    template_headers = [str(x).strip() for x in template_headers or [] if str(x).strip()]
-    template_header_to_standard = template_header_to_standard or {}
-    if not template_headers:
-        return docx_build_enhanced_requirement(user_requirement)
-    example_one = {h: '示例值' if i == 0 else '' for i, h in enumerate(template_headers[:min(6, len(template_headers))])}
-    example_two = {h: '另一条示例值' if i == 0 else '' for i, h in enumerate(template_headers[:min(6, len(template_headers))])}
-    base_requirement = str(user_requirement or '').strip() or '请智能提取文档中的核心实体要素'
-    return f'\n【用户要求】\n{base_requirement}\n\n【最高优先级：先筛选，再按模板稳定填充】\n1. 先理解用户要求，再理解 Excel/Word 模板表头。\n2. 必须先根据用户要求在目标文件中筛选符合条件的内容，再把筛选后的内容映射到模板表头。\n3. 如果用户要求包含日期范围、时间条件、地区条件、对象条件等过滤要求，必须先过滤，后抽取，后写入。\n4. 模板只是输出结构，不得覆盖或放宽用户要求。\n5. 同一份原文、同一份模板、同一份用户要求，重复运行时必须输出相同的记录粒度和记录数量。\n\n【模板表头】\n{docx_json.dumps(template_headers, ensure_ascii=False)}\n\n【模板表头语义归一映射】\n{docx_json.dumps(template_header_to_standard, ensure_ascii=False)}\n\n【稳定抽取步骤】\n1. 先确定“记录单位”：优先按 Word 表格数据行、段落中的编号条目、项目、地区、日期、机构、人员、指标等重复对象拆行。\n2. 遍历全文/全部表格，输出所有满足用户要求且能映射到模板的记录；不要只输出样例、前几条、重点条目。\n3. 如果目标文件包含多个对象、多个地区、多个日期、多个项目、多个条目，必须拆成多行。\n4. 如果一条源记录能映射出多个模板字段，应放在同一个 JSON 对象中，不要拆散。\n5. 如果一个源行/段落包含多个并列指标，而模板是指标型结构，则按“源对象 + 指标”稳定拆成多条。\n\n【输出规则】\n1. 只能返回合法 JSON，不要解释文字，不要 Markdown，不要代码块。\n2. 必须优先输出 JSON 数组；数组中的每个对象代表模板中的一行记录。\n3. 每个对象的 key 必须尽量直接使用模板表头原名；不要新增无关字段、不要改名。\n4. 即使只提取到单条记录，也返回只含 1 个对象的 JSON 数组。\n5. 如果某个字段找不到，填空字符串；不要因为字段缺失删除整条记录。\n6. 如果某条记录不满足用户筛选条件，即使它能匹配模板，也禁止输出。\n7. 不要合并不同日期、不同地区、不同对象、不同项目的数据。\n\n【输出示例】\n{docx_json.dumps([example_one, example_two], ensure_ascii=False, indent=2)}\n'
+    return model_instruction(user_requirement, template_headers)
 
 def docx_build_text_document_extraction_requirement(user_requirement: str, template_headers: docx_List[str], template_header_to_standard: docx_Dict[str, str]=None) -> str:
-    template_headers = [str(x).strip() for x in template_headers or [] if str(x).strip()]
-    template_header_to_standard = template_header_to_standard or {}
-    header_hint = docx_json.dumps(template_headers, ensure_ascii=False) if template_headers else '[]'
-    header_map_hint = docx_json.dumps(template_header_to_standard, ensure_ascii=False) if template_header_to_standard else '{}'
-    base_requirement = str(user_requirement or '').strip() or '请智能提取文档中的核心实体要素'
-    return f'\n【用户要求】\n{base_requirement}\n\n【最高优先级：先完整抽取候选记录，再由程序做最终过滤】\n1. 本轮首要任务是尽量完整提取原文中所有可能相关的结构化候选记录，保持记录数量稳定。\n2. 不要因为日期范围、地区范围、关键词范围等筛选条件而提前丢弃边界不明确的记录；后续程序会统一过滤。\n3. 但如果某条内容明显与用户要求冲突，可以不输出。\n4. 同一份原文、同一份模板、同一份用户要求，重复运行时必须输出相同的记录粒度和候选记录数量。\n\n【稳定抽取策略】\n1. 先确定“记录单位”：Word 表格通常一行一条；列表通常一个编号/项目符号一条；段落中多个并列对象要拆成多条。\n2. 一旦确定记录单位，必须遍历全文和全部表格，把同类候选记录全部输出；不要只输出样例、前几条、重点条目。\n3. 如果原文存在日期、时间、地区、对象、指标等信息，请尽量显式拆成独立字段，尤其优先保留“日期”字段，即使模板里没有该列也尽量输出，便于后续程序过滤。\n4. 不要写总结性长段落，不要把多条记录揉成一条。\n5. 缺失字段填空字符串；不要因为某字段缺失而省略候选记录。\n\n【数值忠实规则】\n1. 数值必须逐字忠实于原文：保留原始小数精度，不得四舍五入、取整、估算、改写或自行换算单位。\n2. 原文是 53,926.71 就不得输出 53900；原文是 3,914.0 就不得自行改成其他近似值。\n3. 模板表头包含单位时，按原文对应单位提取数值；除非用户明确要求换算，否则禁止单位换算。\n4. 无法在同一条记录对应的原文段落/表格行中确认的数值宁可留空，也不要猜测。\n\n【模板表头】\n{header_hint}\n\n【模板表头语义归一映射】\n{header_map_hint}\n\n【输出规则】\n1. 只返回合法 JSON。\n2. 必须优先返回 JSON 数组；即使只有 1 条记录，也返回只含 1 个对象的数组。\n3. 每条记录尽量使用清晰、原子化、稳定一致的字段名；有模板时优先使用模板表头原名。\n4. 如果某个字段找不到，填空字符串。\n5. 不要输出解释文字、Markdown、代码块。\n'
+    return model_instruction(user_requirement, template_headers)
 
 def docx_safe_llm_json_call(virtual_filename: str, engine_name: str, prompt: str) -> docx_JsonType:
     if not virtual_filename or not docx_os.path.exists(str(virtual_filename)):
@@ -1205,140 +1172,13 @@ def docx_smart_match_labels(candidate_labels: docx_List[str], target_labels: doc
                 result[l] = ''
     return result
 
-def docx__extract_requirement_filters(user_requirement: str) -> docx_Dict[str, docx_Any]:
-    text = str(user_requirement or '').strip()
-    filters: docx_Dict[str, docx_Any] = {'date_range': None, 'include_keywords': [], 'exclude_keywords': [], 'exact_datetimes': [], 'cities': []}
-    dt_matches = docx_re.findall('20\\d{2}[/-]\\d{1,2}[/-]\\d{1,2}(?:\\s+\\d{1,2}:\\d{1,2}:\\d{1,2}(?:\\.\\d+)?)?', text)
-    for item in dt_matches:
-        val = str(item).strip().replace('/', '-')
-        if val and val not in filters['exact_datetimes']:
-            filters['exact_datetimes'].append(val)
-    city_matches = docx_re.findall('城市[：:]\\s*([A-Za-z0-9一-鿿·\\-]{2,30}(?:市|区|县|州|盟))', text)
-    for item in city_matches:
-        val = str(item).strip()
-        if val and val not in filters['cities']:
-            filters['cities'].append(val)
-    date_matches = docx_re.findall('(20\\d{2})[/-](\\d{1,2})[/-](\\d{1,2})', text)
-    if len(date_matches) >= 2:
-        start = f'{date_matches[0][0]}-{int(date_matches[0][1]):02d}-{int(date_matches[0][2]):02d}'
-        end = f'{date_matches[1][0]}-{int(date_matches[1][1]):02d}-{int(date_matches[1][2]):02d}'
-        filters['date_range'] = {'start': start, 'end': end}
-    include_match = docx_re.search('只(?:保留|填入|提取)?(.+?)(?:数据|记录)', text)
-    if include_match:
-        rough = docx_re.split('[、,，;；]\\s*', include_match.group(1).strip())
-        filters['include_keywords'] = [x.strip() for x in rough if x.strip() and len(x.strip()) <= 20]
-    exclude_match = docx_re.search('排除(.+?)(?:数据|记录|$)', text)
-    if exclude_match:
-        rough = docx_re.split('[、,，;；]\\s*', exclude_match.group(1).strip())
-        filters['exclude_keywords'] = [x.strip() for x in rough if x.strip() and len(x.strip()) <= 20]
-    return filters
+def docx__extract_requirement_filters(user_requirement):
+    return apply_filters([], user_requirement)[1]['filters']
 
-def docx__normalize_requirement_date_text(value: docx_Any) -> str:
-    text = str(value or '').strip()
-    if not text:
-        return ''
-    text = text.replace('年', '-').replace('月', '-').replace('日', '')
-    text = text.replace('/', '-').replace('.', '-')
-    m = docx_re.search('(20\\d{2})-(\\d{1,2})-(\\d{1,2})', text)
-    if not m:
-        return ''
-    return f'{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}'
 
-def docx__row_date_candidates(row: docx_Dict[str, docx_Any]) -> docx_List[str]:
-    candidates: docx_List[str] = []
-    date_aliases = {docx_normalize_label(x) for x in ['日期', '时间', '报告日期', '统计日期', '发生日期', '监测时间', 'date', 'datetime']}
-    for k, v in (row or {}).items():
-        nk = docx_normalize_label(k)
-        if nk in date_aliases or any((token in nk for token in ['日期', '时间', 'date'])):
-            normalized = docx__normalize_requirement_date_text(v)
-            if normalized:
-                candidates.append(normalized)
-        vs = str(v or '')
-        for m in docx_re.findall('20\\d{2}[/-]\\d{1,2}[/-]\\d{1,2}(?:\\s+\\d{1,2}:\\d{1,2}:\\d{1,2}(?:\\.\\d+)?)?', vs):
-            candidates.append(str(m).strip().replace('/', '-'))
-    return list(dict.fromkeys(candidates))
+def docx_apply_requirement_filters(rows, user_requirement):
+    return apply_filters(rows, user_requirement)
 
-def docx__row_text_blob(row: docx_Dict[str, docx_Any]) -> str:
-    parts: docx_List[str] = []
-    for k, v in (row or {}).items():
-        ks = str(k or '').strip()
-        vs = str(v or '').strip()
-        if ks:
-            parts.append(ks)
-        if vs:
-            parts.append(vs)
-    return ' '.join(parts)
-
-def docx_apply_requirement_filters(rows: docx_List[docx_Dict[str, docx_Any]], user_requirement: str) -> docx_Tuple[docx_List[docx_Dict[str, docx_Any]], docx_Dict[str, docx_Any]]:
-    filters = docx__extract_requirement_filters(user_requirement)
-    diagnostics: docx_Dict[str, docx_Any] = {'filters': filters, 'input_row_count': len(rows or []), 'output_row_count': len(rows or []), 'date_filtered': False}
-    if not rows:
-        return (rows, diagnostics)
-    filtered = list(rows)
-    req_dts = [str(x).strip() for x in filters.get('exact_datetimes', []) if str(x).strip()]
-    if req_dts:
-        kept: docx_List[docx_Dict[str, docx_Any]] = []
-        for row in filtered:
-            blob = docx__row_text_blob(row).replace('/', '-')
-            if any((req_dt in blob for req_dt in req_dts)):
-                kept.append(row)
-        filtered = kept
-        diagnostics['exact_datetime_filtered'] = True
-    cities = [str(x).strip() for x in filters.get('cities', []) if str(x).strip()]
-    if cities:
-        kept = []
-        for row in filtered:
-            row_city = str(row.get('城市', '') or row.get('地区', '')).strip()
-            blob = docx__row_text_blob(row)
-            if any((city == row_city or city in blob for city in cities)):
-                kept.append(row)
-        filtered = kept
-        diagnostics['city_filtered'] = True
-    date_range = filters.get('date_range')
-    if date_range and date_range.get('start') and date_range.get('end'):
-        start_dt = docx_datetime.strptime(date_range['start'], '%Y-%m-%d')
-        end_dt = docx_datetime.strptime(date_range['end'], '%Y-%m-%d')
-        kept = []
-        for row in filtered:
-            candidates = docx__row_date_candidates(row)
-            if not candidates:
-                kept.append(row)
-                continue
-            keep = False
-            for val in candidates:
-                pure = docx__normalize_requirement_date_text(val)
-                if not pure:
-                    continue
-                try:
-                    dt = docx_datetime.strptime(pure, '%Y-%m-%d')
-                except Exception:
-                    continue
-                if start_dt <= dt <= end_dt:
-                    keep = True
-                    break
-            if keep:
-                kept.append(row)
-        filtered = kept
-        diagnostics['date_filtered'] = True
-    include_keywords = [x for x in filters.get('include_keywords', []) if x]
-    if include_keywords:
-        kept = []
-        for row in filtered:
-            blob = docx__row_text_blob(row)
-            if any((keyword in blob for keyword in include_keywords)):
-                kept.append(row)
-        if kept:
-            filtered = kept
-    exclude_keywords = [x for x in filters.get('exclude_keywords', []) if x]
-    if exclude_keywords:
-        kept = []
-        for row in filtered:
-            blob = docx__row_text_blob(row)
-            if not any((keyword in blob for keyword in exclude_keywords)):
-                kept.append(row)
-        filtered = kept
-    diagnostics['output_row_count'] = len(filtered)
-    return (filtered, diagnostics)
 
 docx__sheet_row_values = excel__sheet_row_values  # shared identical helper
 
@@ -1935,133 +1775,10 @@ def docx_background_parse_task(task_id: str, file_path: str, engine_name: str, u
         task = db.query(docx_ParseTask).filter(docx_ParseTask.task_id == task_id).first()
         filename = task.file_name if task else 'Unknown file'
         db.rollback()  # Release the read connection before opening documents or waiting on a model.
-        ext = docx_os.path.splitext(file_path)[1].lower()
-        template_headers: docx_List[str] = []
-        template_header_to_standard: docx_Dict[str, str] = {}
-        if template_path and docx_os.path.exists(template_path) and template_path.lower().endswith('.xlsx'):
-            try:
-                if docx_is_task_cancelled(db, task_id):
-                    return
-                template_meta = docx_get_cached_template_metadata(template_path, engine_name, sheet_name=sheet_name)
-                if docx_is_task_cancelled(db, task_id):
-                    return
-                template_headers = docx_unique_non_empty(template_meta.get('headers', []) or [])
-                template_header_to_standard = template_meta.get('template_header_to_standard', {}) or {}
-            except docx_HTTPException as exc:
-                raise DocumentReadError(str(exc.detail)) from exc
-            except (ModelRequestError, TimeoutError):
-                raise
-            except Exception:
-                template_headers = []
-                template_header_to_standard = {}
-        if ext == '.xlsx':
-            if docx_is_task_cancelled(db, task_id):
-                return
-            excel_payload = docx_extract_excel_rows(file_path)
-            if docx_is_task_cancelled(db, task_id):
-                return
-            excel_payload['source_file'] = filename
-            excel_payload['source_columns'] = excel_payload.get('columns', [])
-            if docx_is_task_cancelled(db, task_id):
-                return
-            filtered_rows, requirement_filter_diag = docx_apply_requirement_filters(excel_payload.get('rows', []), user_requirement)
-            if docx_is_task_cancelled(db, task_id):
-                return
-            excel_payload['rows'] = filtered_rows
-            docx__refresh_rows_metadata(excel_payload)
-            excel_payload['requirement_filter'] = requirement_filter_diag
-            if not excel_payload.get('rows'):
-                final_result = {'mode': 'rows', 'columns': excel_payload.get('columns', []), 'rows': [], 'source_file': filename, 'source_file_type': 'excel', 'source_columns': excel_payload.get('columns', []), 'sheet_count': excel_payload.get('sheet_count', 0), 'sheets': excel_payload.get('sheets', []), 'requirement_filter': requirement_filter_diag, 'error_stage': 'parse_filter', 'error_message': 'The source table was read successfully, but no rows matched your filters.', 'user_requirement': user_requirement, 'format_instructions': docx_parse_table_format_instructions(user_requirement)}
-                if docx_is_task_cancelled(db, task_id):
-                    return
-                docx_attach_trace_bundle_to_result(final_result, file_path, filename)
-                if (update_task(db, task_id, 'parsed', task_result_json(final_result, engine_name), unless_cancelled=True)
-                        and not _excel_shared._needs_source(final_result)):
-                    docx_cleanup_uploaded_files_for_task(task_id, file_path=file_path)
-                return
-            if docx_is_task_cancelled(db, task_id):
-                return
-            final_result = docx_parse_excel_with_llm(excel_payload=excel_payload, filename=filename, engine_name=engine_name, user_requirement=user_requirement, template_headers=template_headers, template_header_to_standard=template_header_to_standard)
-            if docx_is_task_cancelled(db, task_id):
-                return
-            final_result['source_columns'] = excel_payload.get('columns', [])
-            final_result['source_file'] = filename
-            final_result['source_file_type'] = 'excel'
-            final_result['requirement_filter'] = requirement_filter_diag
-            final_result['user_requirement'] = user_requirement
-            final_result['format_instructions'] = docx_parse_table_format_instructions(user_requirement)
-            final_result['sheet_count'] = excel_payload.get('sheet_count', 0)
-            final_result['sheet_names'] = excel_payload.get('sheet_names', [])
-            final_result['sheets'] = excel_payload.get('sheets', [])
-        else:
-            enhanced_req = docx_build_text_document_extraction_requirement(user_requirement=user_requirement, template_headers=template_headers, template_header_to_standard=template_header_to_standard)
-            if docx_is_task_cancelled(db, task_id):
-                return
-            raw = docx_analyze_document(file_path, engine=engine_name, user_requirement=enhanced_req)
-            if docx_is_task_cancelled(db, task_id):
-                return
-            if docx_is_task_cancelled(db, task_id):
-                return
-            try:
-                parsed_data = docx_parse_llm_json(raw)
-            except Exception:
-                # New/unseen files are more likely to trigger explanatory, fenced,
-                # or partially malformed model output. Retry once with a stricter
-                # JSON-only instruction. Successful old-file behavior is untouched.
-                retry_req = enhanced_req + (
-                    '\n\n【JSON 解析失败后的唯一一次自动重试】'
-                    '\n上一次输出无法被程序解析。请重新读取同一原文并重新输出完整结果。'
-                    '\n只能输出一个合法 JSON 数组或 JSON 对象；不要 Markdown、不要代码块、不要解释、不要在 JSON 前后添加文字。'
-                    '\n字符串中的换行必须转义；不要截断 JSON；不要省略已经识别出的记录。'
-                )
-                raw_retry = docx_analyze_document(file_path, engine=engine_name, user_requirement=retry_req)
-                if docx_is_task_cancelled(db, task_id):
-                    return
-                try:
-                    parsed_data = docx_parse_llm_json(raw_retry)
-                    raw = raw_retry
-                except Exception as retry_json_err:
-                    raise ValueError('The model returned invalid JSON twice. Try a more specific instruction.') from retry_json_err
-            if docx_is_task_cancelled(db, task_id):
-                return
-            try:
-                if docx_is_task_cancelled(db, task_id):
-                    return
-                final_result = docx_detect_structured_rows(parsed_data, filename)
-                if docx_is_task_cancelled(db, task_id):
-                    return
-                if docx_is_task_cancelled(db, task_id):
-                    return
-                filtered_rows, filter_diag = docx_apply_requirement_filters(final_result.get('rows', []), user_requirement)
-                if docx_is_task_cancelled(db, task_id):
-                    return
-                final_result['rows'] = filtered_rows
-                if template_headers and filtered_rows:
-                    # Keep the original labels so preview can distinguish an
-                    # actual exact match from a synonym or an unfilled column.
-                    final_result['columns'] = docx_union_row_columns(filtered_rows)
-                    final_result['template_headers'] = template_headers
-                    final_result['template_header_map'] = match_headers(template_headers, final_result['columns'])
-                final_result['source_file_type'] = 'text_document'
-                final_result['preprocess'] = {'requirement_filtering': filter_diag}
-                final_result['user_requirement'] = user_requirement
-                final_result['format_instructions'] = docx_parse_table_format_instructions(user_requirement)
-            except Exception:
-                if docx_is_task_cancelled(db, task_id):
-                    return
-                final_result = docx_detect_field_mode(parsed_data, filename)
-                if docx_is_task_cancelled(db, task_id):
-                    return
-                final_result['source_file_type'] = 'text_document'
-                final_result['user_requirement'] = user_requirement
-            final_result['format_instructions'] = docx_parse_table_format_instructions(user_requirement)
+        final_result = extract_source(file_path, filename, engine_name, user_requirement,
+                                      template_path, sheet_name, docx_analyze_document)
         if docx_is_task_cancelled(db, task_id):
             return
-        docx_attach_trace_bundle_to_result(final_result, file_path, filename)
-        validation = docx_validate_parsed_result(final_result)
-        if docx_is_task_cancelled(db, task_id):
-            return
-        final_result['parse_validation'] = validation
         saved = update_task(db, task_id, 'parsed', task_result_json(final_result, engine_name), unless_cancelled=True)
         if saved:
             storage.write_debug_raw(task_id, final_result, engine_name)

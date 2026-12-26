@@ -3,7 +3,7 @@
 
 源 PDF 通过 pdfplumber 提取文本和表格，模板支持 .xlsx 和 .pdf，导出为 .xlsx。"""
 from backend.llm_gateway import resolve_backend_engine as _a23_resolve_backend_engine, task_error_message
-from backend.template_matching import align_rows
+from backend.template_matching import align_rows, match_headers
 
 # Declare parser dependencies explicitly so a missing helper fails at import.
 from . import excel_backend as _excel_shared
@@ -31,10 +31,11 @@ from backend.api_security import create_app, validate_save
 from backend import file_storage as storage
 from backend.layout import notice
 from backend.pdf_margins import body_page
+from backend.pdf_review import GridReview, PdfSnapshot
 from backend.pdf_tables import PAGE_FIELDS, TableReader, drop_header_echoes, header_key, trace_index, take_trace
 from backend.parser import DocumentReadError
 from backend.llm_gateway import build_openai_client, public_task_result, redact_model_text, task_result_json, task_status_response
-from backend.model_endpoint import ModelRequestError, model_request_errors
+from backend.model_endpoint import ModelRequestError, chat_output_limit, model_request_errors
 from fastapi.responses import Response as pdf_Response
 from sqlalchemy.orm import Session as pdf_Session
 import sqlalchemy as _sqlalchemy
@@ -48,6 +49,9 @@ import re as pdf_re
 import logging as pdf_logging
 import html as pdf_html
 from backend.database import create_parse_tasks, update_task, get_db as pdf_get_db, ParseTask as pdf_ParseTask
+from backend.extraction import extract_source, model_instruction, model_result
+from backend.requirement_filters import apply_filters
+from backend.llm_controller import analyze_text
 from backend.llm_controller import analyze_document as pdf__primary_analyze_document
 # Compatibility attributes re-exported by main.py.
 pdf_text = _sqlalchemy.text
@@ -92,17 +96,44 @@ def pdf__page_text(page, *, failures=None) -> str:
     return ''
 
 
-def pdf__page_content(page, page_idx: int, total_pages: int, *, failures=None, reader=None) -> str:
+def _without_table_echoes(text, tables):
+    """Avoid sending a whole table twice when its two views fall in different chunks."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    keys = [' '.join(line.split()) for line in lines]
+    for table in tables:
+        if table.rotated or table.uncertain_header or table.multilevel or table.inherited:
+            continue
+        # Only collapse an unambiguous, contiguous copy of a complete grid.
+        # A lone matching line could be a genuine heading or another record.
+        rows = [row for row in table.rows if any(row)]
+        if len(rows) < 2 or any(sum(map(bool, row)) < 2 for row in rows):
+            continue
+        expected = [' '.join(' '.join(row).split()) for row in rows]
+        matches = [i for i, first in enumerate(keys) if first == expected[0]
+                   and keys[i:i + len(rows)] == expected]
+        if len(matches) == 1:
+            start = matches[0]
+            for index in range(start, start + len(rows)):
+                lines[index] = keys[index] = ''
+    return '\n'.join(line for line in lines if line)
+
+
+def pdf__page_content(page, page_idx: int, total_pages: int, *, failures=None, reader=None, model_input=False,
+                      snapshot=None) -> str:
     """Share readable content and original page numbers across both model passes."""
     parts = []
     reader = reader or TableReader()
     tables = reader.read(page, page_idx, failures)
     text = reader.layout.ordered_text
+    raw = None
     if not text:
         with body_page(page, reader.layout.suppressed) as body:
-            text = pdf__page_text(body, failures=failures).strip()
-    # Deduplicate only the structured block. A matching text line can be
-    # a genuine heading outside the table.
+            raw_text = pdf__page_text(body, failures=failures)
+            if body is page:
+                raw = raw_text
+            text = raw_text.strip()
+    if model_input and tables and text:
+        text = _without_table_echoes(text, tables)
     if text:
         parts.extend(['【文本】', text])
     for table_idx, table in enumerate(tables, start=1):
@@ -117,9 +148,16 @@ def pdf__page_content(page, page_idx: int, total_pages: int, *, failures=None, r
             parts.append(f'--- [第 {page_idx} 页 {kind}] [表格 {table_idx}] ---')
             parts.extend(lines)
             parts.append('---')
-    if not parts:
-        return ''
-    return '\n'.join([f'[--- 第 {page_idx} 页 / 共 {total_pages} 页 ---]', *parts])
+    content = '\n'.join([f'[--- 第 {page_idx} 页 / 共 {total_pages} 页 ---]', *parts]) if parts else ''
+    if snapshot is not None:
+        if not pdf__truthy_env('PDF_TRACE_ENABLED', '1'):
+            raw = ''
+        elif raw is None:
+            raw = pdf__page_text(page)
+        content = _model_page_text(content)
+        snapshot.remember(page_idx, total_pages, raw, tables, content,
+                          clean=not text and not failures and not reader.layout.notices)
+    return content
 
 
 def _missing_page_reason(page, failures):
@@ -132,7 +170,7 @@ def _missing_page_reason(page, failures):
     return 'pdf_unreadable' if failures else 'pdf_empty'
 
 
-def pdf__read_file_for_langchain(file_path: str) -> str:
+def pdf__read_file_for_langchain(file_path: str, *, full=False, snapshot=None) -> str:
     """Read document content without sending empty pages or extraction errors."""
     if pdf_os.path.splitext(str(file_path))[1].lower() != '.pdf':
         return excel__read_file_for_langchain(file_path)
@@ -143,12 +181,14 @@ def pdf__read_file_for_langchain(file_path: str) -> str:
     truncated = False
     try:
         with pdfplumber.open(file_path) as pdf:
-            reader = TableReader(pages=pdf.pages)
+            reader = TableReader(snapshot.repeated if snapshot is not None else None, pages=pdf.pages)
             total_pages = len(pdf.pages)
             for page_idx, page in enumerate(pdf.pages, start=1):
                 failures = []
                 try:
-                    content = pdf__page_content(page, page_idx, total_pages, failures=failures, reader=reader)
+                    storage.ensure_parse_active()
+                    content = pdf__page_content(page, page_idx, total_pages, failures=failures, reader=reader,
+                                                model_input=full, snapshot=snapshot)
                     if not content:
                         code = _missing_page_reason(page, failures)
                         group = missing.setdefault(code, dict(count=0, pages=[]))
@@ -158,7 +198,7 @@ def pdf__read_file_for_langchain(file_path: str) -> str:
                 finally:
                     # pdfplumber retains objects for every page until close.
                     page.close()
-                if total_chars >= 100000 and not truncated:
+                if not full and total_chars >= 100000 and not truncated:
                     chunks.append(f'[... 内容已截断，共 {total_pages} 页，已读取 {page_idx - 1} 页 ...]')
                     notice('pdf_limit', first=page_idx, total=total_pages)
                     truncated = True
@@ -166,6 +206,7 @@ def pdf__read_file_for_langchain(file_path: str) -> str:
                     chunks.append(content)
                     total_chars += len(content)
     except Exception as exc:
+        storage.ensure_parse_active()
         raise DocumentReadError(pdf_READ_ERROR) from exc
     for code, group in missing.items():
         notice(code, total=total_pages, **group)
@@ -181,14 +222,23 @@ def pdf__llm_model_kwargs(engine_name: str) -> dict:
 
 pdf__langchain_model_kwargs = pdf__llm_model_kwargs
 
-def pdf__analyze_document_with_openai_sdk(file_path: str, engine_name: str, user_requirement: str) -> str:
-    """直接用 openai SDK（兼容 DeepSeek/Kimi）替代 LangChain 链路，无需 langchain 依赖。"""
-    document_text = pdf__read_file_for_langchain(file_path)
-    client, model_kwargs = build_openai_client(engine_name)
-    with client, model_request_errors():
-        storage.ensure_parse_active()
-        response = client.chat.completions.create(model=model_kwargs['model'], temperature=0, max_tokens=int(pdf_os.getenv('LLM_MAX_TOKENS', '4096')), messages=[{'role': 'system', 'content': '你是PDF文档结构化信息抽取助手。严格遵循用户要求，只输出最终的 JSON 结果，不要多余解释。'}, {'role': 'user', 'content': f'用户要求：\n{user_requirement}\n\n文件名：{pdf_os.path.basename(file_path)}\n\n文档内容：\n{document_text[:120000]}'}])
-    return redact_model_text(response.choices[0].message.content or '', model_kwargs)
+def _model_page_text(text):
+    # Layout extraction pads even completely empty lines to the width of the
+    # page. Preserve interior column spacing and all non-empty physical rows.
+    return '\n'.join(line.rstrip() for line in text.splitlines() if line.strip())
+
+
+def pdf__analyze_document_with_openai_sdk(file_path: str, engine_name: str, user_requirement: str, *, snapshot=None) -> str:
+    text = pdf__read_file_for_langchain(file_path, full=True, snapshot=snapshot)
+    # Put the PDF policy in every request, not just the first span.
+    if str(file_path).lower().endswith('.pdf'):
+        instruction, _, text = text.partition('\n\n')
+        user_requirement += '\n' + instruction
+        text = _model_page_text(text)
+    else:
+        user_requirement += '\n文件名：' + pdf_os.path.basename(file_path)
+    return analyze_text(text, engine=engine_name, user_requirement=user_requirement)
+
 
 def pdf__is_primary_unsupported_error(raw: str) -> bool:
     """判断主控制器返回的是"不支持该格式"错误而非真实结果。"""
@@ -218,26 +268,12 @@ def pdf__ensure_utf8_stdout():
         except Exception:
             pass
 
-def pdf_analyze_document(file_path: str, engine: str='DeepSeek', user_requirement: str='') -> str:
-    pdf__ensure_utf8_stdout()
-    _, ext = pdf_os.path.splitext(str(file_path or '').lower())
-    if ext == '.pdf':
-        return pdf__analyze_document_with_openai_sdk(file_path=file_path, engine_name=engine, user_requirement=user_requirement)
-    try:
-        raw = pdf__primary_analyze_document(file_path, engine=engine, user_requirement=user_requirement)
-        if not pdf__is_primary_unsupported_error(raw):
-            return raw
-        pdf_logger.debug('Unsupported primary format. Switching to the OpenAI SDK parser.')
-    except (TimeoutError, ModelRequestError):
-        raise
-    except Exception as primary_err:
-        pdf_logger.debug('Switching to the OpenAI SDK parser (%s).', type(primary_err).__name__)
-    try:
-        return pdf__analyze_document_with_openai_sdk(file_path=file_path, engine_name=engine, user_requirement=user_requirement)
-    except (DocumentReadError, TimeoutError, ModelRequestError):
-        raise
-    except Exception as fallback_err:
-        raise ModelRequestError('Parsing failed. Check the document and model settings.', 'model') from fallback_err
+def pdf_analyze_document(file_path: str, engine: str='DeepSeek', user_requirement: str='', *, snapshot=None) -> str:
+    if str(file_path).lower().endswith('.pdf'):
+        return pdf__analyze_document_with_openai_sdk(file_path, engine, user_requirement, snapshot=snapshot)
+    return pdf__primary_analyze_document(file_path, engine=engine, user_requirement=user_requirement)
+
+
 pdf_CANCELLED_STATUS = 'cancelled'
 
 pdf_is_task_cancelled = excel_is_task_cancelled  # shared identical helper
@@ -432,7 +468,7 @@ def pdf_parse_llm_json(raw_text: str) -> pdf_JsonType:
     raise ValueError('Could not parse JSON from the model response.')
 
 def pdf_build_enhanced_requirement(user_requirement: str) -> str:
-    return user_requirement + '\n【重要强制要求】\n你必须优先输出结构化 JSON，不要输出解释文字、前言、备注、Markdown、代码块标记。\nJSON 必须可被 json.loads 直接解析：所有 key 和字符串值必须使用英文双引号；字符串内部不能出现未转义换行，换行必须写成 \n；不要输出多个 JSON 块；不要在 JSON 后追加任何文字。\n\n优先返回 JSON 数组，每条记录都是一条可用于填表的数据行。\n每条记录请尽量拆分为原子字段，而不是把多个维度拼成一个长字段名。\n例如优先拆成：地区、日期、指标、数值、来源、备注等独立字段。\n\n【无模板时的结构化要求】\n1. 如果原文中存在多个人名、地区、时间点、项目、机构、指标或多段并列信息，必须拆成多条记录输出，优先输出 JSON 数组。\n2. 同一批记录要尽量使用一致的字段名。\n3. 如果原文是"对象 + 多个属性"的重复结构，必须按对象逐条展开。\n4. 如果原文是"时间/地区 + 指标名 + 指标值"的重复结构，必须按每个组合逐条展开。\n5. 除非全文确实只有一个对象，否则不要只返回单个 JSON 对象。\n6. 即使无法完整识别全部字段，也要先保留最稳定的公共字段，尽量形成行结构。\n'
+    return model_instruction(user_requirement, [])
 
 def pdf_llm_json_from_prompt(engine_name: str, prompt: str) -> pdf_JsonType:
     """Call the configured OpenAI-compatible model for pure JSON helper tasks.
@@ -444,7 +480,7 @@ def pdf_llm_json_from_prompt(engine_name: str, prompt: str) -> pdf_JsonType:
     client, model_kwargs = build_openai_client(engine_name)
     with client, model_request_errors():
         storage.ensure_parse_active()
-        response = client.chat.completions.create(model=model_kwargs['model'], temperature=0, max_tokens=int(pdf_os.getenv('LLM_HELPER_MAX_TOKENS', '2048')), messages=[{'role': 'system', 'content': '你是结构化 JSON 助手。只输出合法 JSON，不要 Markdown 或解释。'}, {'role': 'user', 'content': prompt}])
+        response = client.chat.completions.create(model=model_kwargs['model'], temperature=0, **chat_output_limit(model_kwargs, int(pdf_os.getenv('LLM_HELPER_MAX_TOKENS', '2048'))), messages=[{'role': 'system', 'content': '你是结构化 JSON 助手。只输出合法 JSON，不要 Markdown 或解释。'}, {'role': 'user', 'content': prompt}])
     return pdf_parse_llm_json(redact_model_text(response.choices[0].message.content or '', model_kwargs))
 
 def pdf_safe_llm_json_call(virtual_filename: str, engine_name: str, prompt: str) -> pdf_JsonType:
@@ -459,13 +495,7 @@ def pdf_safe_llm_json_call(virtual_filename: str, engine_name: str, prompt: str)
     return pdf_llm_json_from_prompt(engine_name, prompt)
 
 def pdf_build_template_guided_requirement(user_requirement: str, template_headers: pdf_List[str], template_header_to_standard: pdf_Dict[str, str]=None) -> str:
-    template_headers = [str(x).strip() for x in template_headers or [] if str(x).strip()]
-    template_header_to_standard = template_header_to_standard or {}
-    if not template_headers:
-        return pdf_build_enhanced_requirement(user_requirement)
-    example_one = {h: '示例值' if i == 0 else '' for i, h in enumerate(template_headers[:min(6, len(template_headers))])}
-    example_two = {h: '另一条示例值' if i == 0 else '' for i, h in enumerate(template_headers[:min(6, len(template_headers))])}
-    return f'\n{user_requirement}\n\n【核心任务】\n你必须先理解模板表头，再根据这些表头到目标 PDF 文件中提取信息。\n模板表头就是唯一的目标结构，不能脱离模板自由总结。\n\n【模板表头】\n{pdf_json.dumps(template_headers, ensure_ascii=False)}\n\n【模板表头语义归一映射】\n{pdf_json.dumps(template_header_to_standard, ensure_ascii=False)}\n\n【输出规则】\n1. 优先输出 JSON 数组。数组中的每个对象代表模板中的一行记录。\n0. JSON 必须可被 json.loads 直接解析：所有 key 和字符串值必须使用英文双引号；字符串内部不能出现未转义换行，换行必须写成 \n；不要输出多个 JSON 块；不要在 JSON 后追加任何文字。\n2. 每个对象的 key 必须尽量直接使用模板表头原名。\n3. 如果目标文件包含多个对象、多个地区、多个日期、多个项目、多个条目，必须拆成多行。\n4. 不允许把多个值塞进同一个字段形成长文本总结。\n5. 如果某个字段找不到，填空字符串。\n6. 只输出与模板表头对应的字段，不要输出大量无关字段。\n7. 只能返回 JSON，不要解释文字，不要 Markdown，不要代码块。\n8. 如果确实只能提取到单条记录，也优先返回只含 1 个对象的 JSON 数组。\n\n【输出示例】\n{pdf_json.dumps([example_one, example_two], ensure_ascii=False, indent=2)}\n'
+    return model_instruction(user_requirement, template_headers)
 
 def pdf_semantic_bucket(label: str) -> str:
     n = pdf_normalize_label(label)
@@ -642,7 +672,27 @@ def pdf__trace_short(value: pdf_Any, limit: int=500) -> str:
 def pdf__trace_row_text(cells: pdf_List[str]) -> str:
     return ' | '.join((str(c or '').strip() for c in cells if str(c or '').strip()))
 
-def pdf_build_pdf_source_trace(file_path: str, filename: str) -> pdf_Dict[str, pdf_Any]:
+def _page_grids(file_path, snapshot, *, trace=False):
+    """Use the primary pass when available. Standalone preview calls can read their own PDF."""
+    if snapshot is not None:
+        yield from snapshot.grids
+        return
+    import pdfplumber
+    with pdfplumber.open(file_path) as pdf:
+        reader = TableReader(pages=pdf.pages)
+        total = len(pdf.pages)
+        for number, page in enumerate(pdf.pages, 1):
+            try:
+                raw = pdf__page_text(page) if trace else ''
+                tables = reader.read(page, number)
+            finally:
+                page.close()
+            yield number, total, raw, tables
+        if not trace:
+            reader.report(total)
+
+
+def pdf_build_pdf_source_trace(file_path: str, filename: str, snapshot=None) -> pdf_Dict[str, pdf_Any]:
     """Build a lightweight source index + HTML preview for front-end provenance.
 
     The front-end already knows how to locate `[data-source-cell]`,
@@ -650,7 +700,6 @@ def pdf_build_pdf_source_trace(file_path: str, filename: str) -> pdf_Dict[str, p
     like the DOCX/XLSX source previews: pages are sections, tables have stable
     row/cell selectors, and free text is split into searchable blocks.
     """
-    import pdfplumber
     max_text_blocks_per_page = int(pdf_os.getenv('PDF_TRACE_TEXT_BLOCKS_PER_PAGE', '300'))
     max_line_chars = int(pdf_os.getenv('PDF_TRACE_LINE_CHARS', '1800'))
     max_html_chars = int(pdf_os.getenv('PDF_TRACE_MAX_HTML_CHARS', '1200000'))
@@ -658,75 +707,67 @@ def pdf_build_pdf_source_trace(file_path: str, filename: str) -> pdf_Dict[str, p
     html_parts: pdf_List[str] = []
     html_chars = 0
     truncated = False
-    with pdfplumber.open(file_path) as pdf:
-        reader = TableReader(pages=pdf.pages)
-        total_pages = len(pdf.pages)
-        for page_idx, page in enumerate(pdf.pages, start=1):
-            page_obj: pdf_Dict[str, pdf_Any] = {'page': page_idx, 'text_blocks': [], 'tables': []}
-            section_parts = [f'<section class="trace-source-sheet trace-source-pdf-page" data-source-page="{page_idx}">', f'<h3>Page {page_idx} of {total_pages}</h3>']
-            raw_text = pdf__page_text(page)
-            lines = []
-            for line in str(raw_text or '').splitlines():
-                line = line.strip()
-                if line:
-                    lines.append(line[:max_line_chars])
-                if len(lines) >= max_text_blocks_per_page:
-                    break
-            if lines:
-                section_parts.append('<div class="trace-source-text-blocks">')
-                for block_idx, line in enumerate(lines, start=1):
-                    selector = f'pdf:p{page_idx}:b{block_idx}'
-                    norm = pdf__trace_norm(line)
-                    page_obj['text_blocks'].append({'page': page_idx, 'block_index': block_idx, 'selector': selector, 'text': line, 'norm': norm})
-                    section_parts.append(f'<p data-source-block="{pdf_html.escape(selector, quote=True)}" data-source-page="{page_idx}" data-source-norm="{pdf_html.escape(norm, quote=True)}">{pdf_html.escape(line)}</p>')
-                if len(str(raw_text or '').splitlines()) > len(lines):
-                    section_parts.append('<p class="trace-source-truncated">The page preview is truncated. Table locations are still shown.</p>')
-                section_parts.append('</div>')
-            try:
-                tables = reader.read(page, page_idx)
-            finally:
-                page.close()
-            for table_idx, table in enumerate(tables, start=1):
-                # Preview the original grid, including physical header rows.
-                table_obj = {'table_index': table_idx, 'rows': [], 'headers': table.header,
-                             'header_page': table.header_page, 'header_row': table.header_index + 1}
-                section_parts.append(f'<div class="trace-source-table-wrap" data-source-table="pdf:p{page_idx}:t{table_idx}"><h3>Page {page_idx} · Table {table_idx}</h3><table class="trace-source-table trace-source-pdf-table"><tbody>')
-                for row_idx, cells in enumerate(table.rows, start=1):
-                    if not any(cells):
-                        continue
-                    row_selector = f'pdf:p{page_idx}:t{table_idx}:r{row_idx}'
-                    row_text = pdf__trace_row_text(cells)
-                    row_norm = pdf__trace_norm(row_text)
-                    cell_objs = []
-                    section_parts.append(f'<tr data-source-row="{pdf_html.escape(row_selector, quote=True)}" data-source-page="{page_idx}" data-source-row-norm="{pdf_html.escape(row_norm, quote=True)}">')
-                    for col_idx, cell_text in enumerate(cells, start=1):
-                        cell_selector = f'{row_selector}:c{col_idx}'
-                        cell_norm = pdf__trace_norm(cell_text)
-                        cell_objs.append({'page': page_idx, 'table_index': table_idx, 'row_index': row_idx, 'col_index': col_idx, 'selector': cell_selector, 'row_selector': row_selector, 'text': cell_text, 'norm': cell_norm, 'row_text': row_text, 'row_norm': row_norm})
-                        is_heading = (row_idx == table.header_index + 1 or row_idx - 1 in table.repeated
-                                      or (table.multilevel and row_idx <= table.header_index))
-                        tag = 'th' if is_heading else 'td'
-                        section_parts.append(f'<{tag} data-source-cell="{pdf_html.escape(cell_selector, quote=True)}" data-source-row="{pdf_html.escape(row_selector, quote=True)}" data-source-page="{page_idx}" data-source-col="{col_idx}" data-source-norm="{pdf_html.escape(cell_norm, quote=True)}">{pdf_html.escape(cell_text)}</{tag}>')
-                    section_parts.append('</tr>')
-                    table_obj['rows'].append({'page': page_idx, 'table_index': table_idx, 'row_index': row_idx, 'selector': row_selector, 'cells': cells, 'row_text': row_text, 'row_norm': row_norm, 'cell_meta': cell_objs})
-                    # Keep both the untouched physical grid and sparse pointers
-                    # to the real origin of any inherited grouping values.
-                    if row_idx - 1 in table.repeated:
-                        table_obj['rows'][-1]['repeated_header'] = True
-                    if row_idx - 1 in table.inherited:
-                        table_obj['rows'][-1]['inherited'] = [(col, origin + 1)
-                                                             for col, origin in table.inherited[row_idx - 1]]
-                section_parts.append('</tbody></table></div>')
-                if table_obj['rows']:
-                    page_obj['tables'].append(table_obj)
-            section_parts.append('</section>')
-            section_html = '\n'.join(section_parts)
-            if html_chars + len(section_html) <= max_html_chars:
-                html_parts.append(section_html)
-                html_chars += len(section_html)
-            else:
-                truncated = True
-            pages.append(page_obj)
+    for page_idx, total_pages, raw_text, tables in _page_grids(file_path, snapshot, trace=True):
+        page_obj: pdf_Dict[str, pdf_Any] = {'page': page_idx, 'text_blocks': [], 'tables': []}
+        section_parts = [f'<section class="trace-source-sheet trace-source-pdf-page" data-source-page="{page_idx}">', f'<h3>Page {page_idx} of {total_pages}</h3>']
+        lines = []
+        for line in str(raw_text or '').splitlines():
+            line = line.strip()
+            if line:
+                lines.append(line[:max_line_chars])
+            if len(lines) >= max_text_blocks_per_page:
+                break
+        if lines:
+            section_parts.append('<div class="trace-source-text-blocks">')
+            for block_idx, line in enumerate(lines, start=1):
+                selector = f'pdf:p{page_idx}:b{block_idx}'
+                norm = pdf__trace_norm(line)
+                page_obj['text_blocks'].append({'page': page_idx, 'block_index': block_idx, 'selector': selector, 'text': line, 'norm': norm})
+                section_parts.append(f'<p data-source-block="{pdf_html.escape(selector, quote=True)}" data-source-page="{page_idx}" data-source-norm="{pdf_html.escape(norm, quote=True)}">{pdf_html.escape(line)}</p>')
+            if len(str(raw_text or '').splitlines()) > len(lines):
+                section_parts.append('<p class="trace-source-truncated">The page preview is truncated. Table locations are still shown.</p>')
+            section_parts.append('</div>')
+        for table_idx, table in enumerate(tables, start=1):
+            # Preview the original grid, including physical header rows.
+            table_obj = {'table_index': table_idx, 'rows': [], 'headers': table.header,
+                         'header_page': table.header_page, 'header_row': table.header_index + 1}
+            section_parts.append(f'<div class="trace-source-table-wrap" data-source-table="pdf:p{page_idx}:t{table_idx}"><h3>Page {page_idx} · Table {table_idx}</h3><table class="trace-source-table trace-source-pdf-table"><tbody>')
+            for row_idx, cells in enumerate(table.rows, start=1):
+                if not any(cells):
+                    continue
+                row_selector = f'pdf:p{page_idx}:t{table_idx}:r{row_idx}'
+                row_text = pdf__trace_row_text(cells)
+                row_norm = pdf__trace_norm(row_text)
+                cell_objs = []
+                section_parts.append(f'<tr data-source-row="{pdf_html.escape(row_selector, quote=True)}" data-source-page="{page_idx}" data-source-row-norm="{pdf_html.escape(row_norm, quote=True)}">')
+                for col_idx, cell_text in enumerate(cells, start=1):
+                    cell_selector = f'{row_selector}:c{col_idx}'
+                    cell_norm = pdf__trace_norm(cell_text)
+                    cell_objs.append({'page': page_idx, 'table_index': table_idx, 'row_index': row_idx, 'col_index': col_idx, 'selector': cell_selector, 'row_selector': row_selector, 'text': cell_text, 'norm': cell_norm, 'row_text': row_text, 'row_norm': row_norm})
+                    is_heading = (row_idx == table.header_index + 1 or row_idx - 1 in table.repeated
+                                  or (table.multilevel and row_idx <= table.header_index))
+                    tag = 'th' if is_heading else 'td'
+                    section_parts.append(f'<{tag} data-source-cell="{pdf_html.escape(cell_selector, quote=True)}" data-source-row="{pdf_html.escape(row_selector, quote=True)}" data-source-page="{page_idx}" data-source-col="{col_idx}" data-source-norm="{pdf_html.escape(cell_norm, quote=True)}">{pdf_html.escape(cell_text)}</{tag}>')
+                section_parts.append('</tr>')
+                table_obj['rows'].append({'page': page_idx, 'table_index': table_idx, 'row_index': row_idx, 'selector': row_selector, 'cells': cells, 'row_text': row_text, 'row_norm': row_norm, 'cell_meta': cell_objs})
+                # Keep both the untouched physical grid and sparse pointers
+                # to the real origin of any inherited grouping values.
+                if row_idx - 1 in table.repeated:
+                    table_obj['rows'][-1]['repeated_header'] = True
+                if row_idx - 1 in table.inherited:
+                    table_obj['rows'][-1]['inherited'] = [(col, origin + 1)
+                                                         for col, origin in table.inherited[row_idx - 1]]
+            section_parts.append('</tbody></table></div>')
+            if table_obj['rows']:
+                page_obj['tables'].append(table_obj)
+        section_parts.append('</section>')
+        section_html = '\n'.join(section_parts)
+        if html_chars + len(section_html) <= max_html_chars:
+            html_parts.append(section_html)
+            html_chars += len(section_html)
+        else:
+            truncated = True
+        pages.append(page_obj)
     if truncated:
         html_parts.append('<div class="trace-source-truncated">The PDF preview is truncated. Page numbers and excerpts are preserved in the results.</div>')
     source_html = f'''<div class="trace-source-document trace-source-pdf-document" data-source-file="{pdf_html.escape(filename, quote=True)}"><div class="trace-source-title">{pdf_html.escape(filename)} (PDF source)</div>{''.join(html_parts) or '<div class="trace-empty">No text is available to preview in this PDF.</div>'}</div>'''
@@ -930,12 +971,12 @@ def pdf_build_pdf_trace_items_for_result(result: pdf_Dict[str, pdf_Any], source_
                 info.setdefault('source_row_selector', item.get('source_row_selector'))
     return items
 
-def pdf_attach_pdf_trace_to_result(result: pdf_Dict[str, pdf_Any], file_path: str, filename: str) -> pdf_Dict[str, pdf_Any]:
+def pdf_attach_pdf_trace_to_result(result: pdf_Dict[str, pdf_Any], file_path: str, filename: str, snapshot=None) -> pdf_Dict[str, pdf_Any]:
     """Attach source_document/source_trace/trace_items for PDF provenance."""
     if not isinstance(result, dict) or not pdf__truthy_env('PDF_TRACE_ENABLED', '1'):
         return result
     try:
-        bundle = pdf_build_pdf_source_trace(file_path, filename)
+        bundle = pdf_build_pdf_source_trace(file_path, filename, snapshot)
         source_trace = bundle.get('source_trace', {})
         result['source_trace'] = source_trace
         result['source_document'] = bundle.get('source_document', {})
@@ -1401,34 +1442,8 @@ pdf_extract_date_range_from_requirement = excel_extract_date_range_from_requirem
 pdf_normalize_date_text = excel_normalize_date_text  # shared identical helper
 
 def pdf_filter_rows_by_requirement_date_range(rows: pdf_List[pdf_Dict[str, pdf_Any]], columns: pdf_List[str], user_requirement: str) -> pdf_Tuple[pdf_List[pdf_Dict[str, pdf_Any]], pdf_Dict[str, pdf_Any]]:
-    start_text, end_text = pdf_extract_date_range_from_requirement(user_requirement)
-    if not start_text or not end_text:
-        return (rows, {'applied': False, 'reason': 'no date range detected'})
-    start_dt = pdf_pd.to_datetime(start_text, errors='coerce')
-    end_dt = pdf_pd.to_datetime(end_text, errors='coerce')
-    if pdf_pd.isna(start_dt) or pdf_pd.isna(end_dt):
-        return (rows, {'applied': False, 'reason': 'invalid date range', 'start': start_text, 'end': end_text})
-    date_columns = [c for c in columns or [] if pdf_is_time_like_label(c)]
-    if not date_columns and rows:
-        date_columns = [c for c in list(rows[0].keys()) if pdf_is_time_like_label(c)]
-    if not date_columns:
-        return (rows, {'applied': False, 'reason': 'no date column detected', 'start': start_text, 'end': end_text})
-    kept: pdf_List[pdf_Dict[str, pdf_Any]] = []
-    for row in rows:
-        matched = False
-        for col in date_columns:
-            normalized = pdf_normalize_date_text(row.get(col, ''))
-            if not normalized:
-                continue
-            dt = pdf_pd.to_datetime(normalized, errors='coerce')
-            if pdf_pd.isna(dt):
-                continue
-            if start_dt <= dt <= end_dt:
-                matched = True
-                break
-        if matched:
-            kept.append(row)
-    return (kept, {'applied': True, 'start': start_dt.strftime('%Y/%m/%d'), 'end': end_dt.strftime('%Y/%m/%d'), 'date_columns': date_columns, 'before_count': len(rows), 'after_count': len(kept)})
+    return apply_filters(rows, user_requirement, columns)
+
 
 def pdf__truthy_env(name: str, default: str='1') -> bool:
     value = str(pdf_os.getenv(name, default)).strip().lower()
@@ -1458,7 +1473,7 @@ def pdf__row_signature_for_dedupe(row: pdf_Dict[str, pdf_Any], headers: pdf_List
     keys = headers if headers else sorted((str(k) for k in row.keys() if str(k) not in ignored))
     values = []
     for key in keys:
-        val = str(row.get(key, '')).strip()[:120]
+        val = str(row.get(key, '')).strip()
         # Header normalization drops signs and parentheses. A credit and a
         # debit for the same invoice must not suppress one another.
         if any(c.isdecimal() for c in val):
@@ -1466,8 +1481,8 @@ def pdf__row_signature_for_dedupe(row: pdf_Dict[str, pdf_Any], headers: pdf_List
             val = pdf_re.sub(r'(?<=\d)[,，](?=\d{3}(?:\D|$))', '', val)
         else:
             val = pdf_normalize_label(val)
-        values.append(val)
-    return '||'.join(values)
+        values.append((key, val))
+    return pdf_json.dumps(values, ensure_ascii=False)
 
 def pdf__dedupe_rows_preserve_order(rows: pdf_List[pdf_Dict[str, pdf_Any]], headers: pdf_List[str]=None) -> pdf_List[pdf_Dict[str, pdf_Any]]:
     out: pdf_List[pdf_Dict[str, pdf_Any]] = []
@@ -1476,10 +1491,6 @@ def pdf__dedupe_rows_preserve_order(rows: pdf_List[pdf_Dict[str, pdf_Any]], head
         if not isinstance(row, dict):
             continue
         normalized = {str(k).strip(): excel_model_cell(v) for k, v in row.items() if str(k).strip()}
-        if headers:
-            keep_extra = {k: normalized.get(k, '') for k in ['来源页码'] if normalized.get(k, '')}
-            normalized = {h: normalized.get(h, '') for h in headers}
-            normalized.update(keep_extra)
         if not any((str(v).strip() for v in normalized.values())):
             continue
         sig = pdf__row_signature_for_dedupe(normalized, headers)
@@ -1505,7 +1516,8 @@ def pdf__compact_match_text(value: pdf_Any) -> str:
     return pdf_text.lower()
 
 def pdf__candidate_value_tokens(row: pdf_Dict[str, pdf_Any], headers: pdf_List[str]=None) -> pdf_List[str]:
-    keys = headers if headers else list(row.keys())
+    # Filter dimensions are evidence too. A generated page range never is.
+    keys = [k for k in row if k not in PAGE_FIELDS and k not in ('Source page', 'source_file', 'quote')]
     tokens: pdf_List[str] = []
     header_norms = {pdf_normalize_label(h) for h in headers or []}
     for key in keys:
@@ -1535,9 +1547,37 @@ def pdf__candidate_value_tokens(row: pdf_Dict[str, pdf_Any], headers: pdf_List[s
         ordered.append(token)
     return ordered
 
-def pdf__row_has_source_evidence(row: pdf_Dict[str, pdf_Any], source_text: str, headers: pdf_List[str]=None) -> bool:
-    """Reject hallucinated supplement rows: at least one/two values must appear in the same chunk/page text."""
-    compact_source = pdf__compact_match_text(source_text)
+def _evidence_index(text):
+    positions = {}
+    prose = []
+    for number, line in enumerate(text.splitlines()):
+        if '|' in line:
+            for cell in line.split('|'):
+                key = pdf__compact_match_text(cell)
+                if key:
+                    positions.setdefault(key, set()).add(number)
+        elif not line.startswith(('[--- 第 ', '--- [第 ', '[续表，', '【文本】', '---')):
+            prose.append(pdf__compact_match_text(line))
+    return '\n'.join(prose), positions
+
+
+def pdf__row_has_source_evidence(row: pdf_Dict[str, pdf_Any], source_text: str, headers: pdf_List[str]=None, *, index=None) -> bool:
+    """Prefer co-occurrence in a physical row over matching unrelated page values."""
+    compact_source, positions = index if index is not None else _evidence_index(source_text)
+    values = {pdf__compact_match_text(v) for k, v in row.items()
+              if k not in PAGE_FIELDS and k not in ('Source page', 'source_file', 'quote')}
+    values.discard('')
+    if values and positions:
+        matches = [positions[v] for v in values if v in positions]
+        if len(matches) == len(values):
+            # A zero or one-character ID is meaningful in its own cell.
+            first, *rest = sorted(matches, key=len)
+            if any(all(number in other for other in rest) for number in first):
+                return True
+    # A strong identifier alone cannot validate an invented amount. Prose
+    # must independently support every value, without borrowing grid cells.
+    if not values or any(value not in compact_source for value in values):
+        return False
     tokens = pdf__candidate_value_tokens(row, headers)
     if not tokens:
         return False
@@ -1578,20 +1618,16 @@ def pdf__validate_supplement_rows(rows: pdf_List[pdf_Dict[str, pdf_Any]], source
     valid: pdf_List[pdf_Dict[str, pdf_Any]] = []
     rejected = 0
     require_evidence = pdf__truthy_env('PDF_SUPPLEMENT_REQUIRE_EVIDENCE', '1')
+    index = _evidence_index(source_text) if require_evidence and rows else None
     for row in rows or []:
         if not isinstance(row, dict):
             rejected += 1
             continue
-        if headers:
-            item = {h: excel_model_cell(row.get(h)) for h in headers}
-            if row.get('来源页码'):
-                item['来源页码'] = str(row.get('来源页码', '')).strip()
-        else:
-            item = {str(k).strip(): excel_model_cell(v) for k, v in row.items() if str(k).strip()}
+        item = {str(k).strip(): excel_model_cell(v) for k, v in row.items() if str(k).strip()}
         if pdf__is_noise_supplement_row(item, headers):
             rejected += 1
             continue
-        if require_evidence and (not pdf__row_has_source_evidence(item, source_text, headers)):
+        if require_evidence and not pdf__row_has_source_evidence(item, source_text, headers, index=index):
             rejected += 1
             continue
         valid.append(item)
@@ -1600,11 +1636,14 @@ def pdf__validate_supplement_rows(rows: pdf_List[pdf_Dict[str, pdf_Any]], source
 def pdf__merge_rows_additive(base_rows: pdf_List[pdf_Dict[str, pdf_Any]], supplement_rows: pdf_List[pdf_Dict[str, pdf_Any]], headers: pdf_List[str]=None) -> pdf_Tuple[pdf_List[pdf_Dict[str, pdf_Any]], int]:
     merged: pdf_List[pdf_Dict[str, pdf_Any]] = []
     seen = set()
-    # Compare supplements on template fields only. Never replace original
-    # records with that projection or collapse distinct unmatched rows.
+    # Compare aliases on a copy. Keep additional source dimensions, e.g.
+    # two records with the same ID and amount but different dates.
     if headers:
         merged = [row for row in base_rows or [] if isinstance(row, dict)]
-        seen = {pdf__row_signature_for_dedupe(row, headers) for row in align_rows(merged, headers)}
+        keys = list(dict.fromkeys([*headers, *(k for row in supplement_rows for k in row
+                                               if k not in ('来源页码', 'source_page', 'Source page'))]))
+        seen = {pdf__row_signature_for_dedupe(row, keys) for row in align_rows(merged, keys)}
+        headers = keys
     else:
         for row in base_rows or []:
             if not isinstance(row, dict):
@@ -1620,8 +1659,8 @@ def pdf__merge_rows_additive(base_rows: pdf_List[pdf_Dict[str, pdf_Any]], supple
         if not isinstance(row, dict):
             continue
         item = {str(k).strip(): excel_model_cell(v) for k, v in row.items() if str(k).strip()}
-        if headers:
-            item = {h: item.get(h, '') for h in headers}
+        if headers and '来源页码' not in headers:
+            item.pop('来源页码', None)
         if not any((str(v).strip() for v in item.values())):
             continue
         sig = pdf__row_signature_for_dedupe(item, headers)
@@ -1632,7 +1671,7 @@ def pdf__merge_rows_additive(base_rows: pdf_List[pdf_Dict[str, pdf_Any]], supple
         added += 1
     return (merged, added)
 
-def pdf__extract_pdf_pages_for_completeness(file_path: str) -> pdf_List[pdf_Dict[str, pdf_Any]]:
+def pdf__extract_pdf_pages_for_completeness(file_path: str, *, model_input=False) -> pdf_List[pdf_Dict[str, pdf_Any]]:
     """Page-level extraction used by v5 supplement mode."""
     import pdfplumber
     pages: pdf_List[pdf_Dict[str, pdf_Any]] = []
@@ -1641,7 +1680,7 @@ def pdf__extract_pdf_pages_for_completeness(file_path: str) -> pdf_List[pdf_Dict
         total_pages = len(pdf.pages)
         for page_idx, page in enumerate(pdf.pages, start=1):
             try:
-                content = pdf__page_content(page, page_idx, total_pages, reader=reader)
+                content = pdf__page_content(page, page_idx, total_pages, reader=reader, model_input=model_input)
             finally:
                 page.close()
             if content:
@@ -1672,26 +1711,23 @@ def pdf__build_pdf_completeness_chunks(pages: pdf_List[pdf_Dict[str, pdf_Any]]) 
     return chunks
 
 def pdf__analyze_pdf_text_chunk_with_openai_sdk(chunk_text: str, engine_name: str, user_requirement: str, pages: pdf_List[int]=None) -> str:
-    client, model_kwargs = build_openai_client(engine_name)
-    page_text = '、'.join((str(p) for p in pages or []))
-    with client, model_request_errors():
-        storage.ensure_parse_active()
-        response = client.chat.completions.create(model=model_kwargs['model'], temperature=0, max_tokens=int(pdf_os.getenv('LLM_COMPLETENESS_MAX_TOKENS', pdf_os.getenv('LLM_MAX_TOKENS', '8192'))), messages=[{'role': 'system', 'content': '你是PDF分块结构化信息抽取助手。只抽取当前分块中真实出现的数据。必须完整逐行提取，不要只给示例，不要概括，不要合并多行。只输出可被 json.loads 解析的 JSON 数组，不要 Markdown，不要解释。'}, {'role': 'user', 'content': f'当前分块页码：{page_text}\n\n抽取要求：\n{user_requirement}\n\n【补漏规则】\n1. 只提取当前分块里明文出现的数据；不要猜测跨页上下文。\n2. 表格中每个数据行都要作为一条 JSON 记录输出。\n3. 如果当前分块没有符合要求的数据，返回 []。\n4. 每条记录至少填写能在原文中找到的字段；找不到的字段填空字符串。\n\n当前分块内容：\n{chunk_text[:90000]}'}])
-    return redact_model_text(response.choices[0].message.content or '', model_kwargs)
+    page_text = '、'.join(map(str, pages or []))
+    limit = int(pdf_os.getenv('LLM_COMPLETENESS_MAX_TOKENS', pdf_os.getenv('LLM_MAX_TOKENS', '8192')))
+    return analyze_text(_model_page_text(chunk_text), engine_name, user_requirement + '\n当前分块页码：' + page_text,
+                        max_output_tokens=limit)
+
 
 def pdf__coerce_chunk_parsed_to_result(parsed_data: pdf_JsonType, template_headers: pdf_List[str], filename: str, engine_name: str) -> pdf_Dict[str, pdf_Any]:
+    result = model_result(parsed_data, filename)
+    if result['mode'] == 'fields':
+        result = model_result([{key: field['value'] for key, field in result['fields'].items()}], filename)
     if template_headers:
-        result = pdf_coerce_parsed_template_result_to_rows(parsed_data, template_headers, filename, engine_name=engine_name)
-        if result.get('rows'):
-            result['rows'] = pdf_coerce_rows_to_template(result['rows'], template_headers)
-            result['columns'] = template_headers
-        return result
-    try:
-        return pdf_detect_structured_rows(parsed_data, filename)
-    except Exception:
-        field_result = pdf_detect_field_mode(parsed_data, filename)
-        upgraded = pdf_convert_fields_payload_to_general_rows(field_result.get('fields', {}), filename)
-        return upgraded if upgraded.get('mode') == 'rows' and upgraded.get('rows') else field_result
+        for row in result['rows']:
+            for target, source in match_headers(template_headers, row).items():
+                if target != source:
+                    row[target] = row.pop(source)
+        result['columns'] = pdf_union_row_columns(result['rows'])
+    return result
 
 def pdf__header_similarity_score(left: str, right: str) -> int:
     nl = pdf_normalize_label(left)
@@ -1748,7 +1784,7 @@ def pdf__map_pdf_table_headers_to_template(table_headers: pdf_List[str], templat
             used.add(best)
     return mapping
 
-def pdf__extract_aligned_pdf_table_rows(file_path: str, template_headers: pdf_List[str]) -> pdf_Tuple[pdf_List[pdf_Dict[str, pdf_Any]], pdf_Dict[str, pdf_Any]]:
+def pdf__extract_aligned_pdf_table_rows(file_path: str, template_headers: pdf_List[str], *, keep_source=False, snapshot=None, page_numbers=None) -> pdf_Tuple[pdf_List[pdf_Dict[str, pdf_Any]], pdf_Dict[str, pdf_Any]]:
     """Only supplement rows from tables whose headers clearly match the template.
 
     This avoids v3's problem: arbitrary pdfplumber table rows were merged even when
@@ -1757,56 +1793,49 @@ def pdf__extract_aligned_pdf_table_rows(file_path: str, template_headers: pdf_Li
     diagnostics = {'enabled': pdf__truthy_env('PDF_ALIGNED_TABLE_SUPPLEMENT', '1'), 'tables_seen': 0, 'tables_used': 0, 'rows': 0}
     if not diagnostics['enabled'] or not template_headers:
         return ([], diagnostics)
-    import pdfplumber
     out: pdf_List[pdf_Dict[str, pdf_Any]] = []
     min_matched = int(pdf_os.getenv('PDF_TABLE_MIN_MATCHED_HEADERS', '2'))
-    with pdfplumber.open(file_path) as pdf:
-        reader = TableReader(pages=pdf.pages)
-        for page_idx, page in enumerate(pdf.pages, start=1):
-            try:
-                tables = reader.read(page, page_idx)
-            finally:
-                page.close()
-            for table in tables:
-                diagnostics['tables_seen'] += 1
-                if not table.header or (len(table.rows) < 2 and not table.continued):
-                    continue
-                best_header_idx = -1
-                best_mapping: pdf_Dict[int, str] = {}
-                candidates = ([(table.header_index, table.header)]
-                              if table.continued or table.multilevel or table.changed_header
-                              else enumerate(table.rows[:5]))
-                for row_idx, headers in candidates:
-                    mapping = pdf__map_pdf_table_headers_to_template(headers, template_headers,
-                                                                     leaves=table.leaves,
-                                                                     exact_only=table.changed_header)
-                    if len(mapping) > len(best_mapping):
-                        best_mapping = mapping
-                        best_header_idx = row_idx
-                if len(best_mapping) < min_matched:
-                    continue
-                diagnostics['tables_used'] += 1
-                for _, cells in table.records(start=best_header_idx + 1):
-                    item = {h: '' for h in template_headers}
-                    for col_idx, tpl in best_mapping.items():
-                        if col_idx < len(cells):
-                            item[tpl] = cells[col_idx]
-                    if any((str(v).strip() for v in item.values())):
-                        item['来源页码'] = str(page_idx)
-                        out.append(item)
-        reader.report(len(pdf.pages))
+    for page_idx, _, _, tables in _page_grids(file_path, snapshot):
+        if page_numbers is not None and page_idx not in page_numbers:
+            continue
+        for table in tables:
+            diagnostics['tables_seen'] += 1
+            if not table.header or (len(table.rows) < 2 and not table.continued):
+                continue
+            best_header_idx = -1
+            best_mapping: pdf_Dict[int, str] = {}
+            candidates = ([(table.header_index, table.header)]
+                          if table.continued or table.multilevel or table.changed_header
+                          else enumerate(table.rows[:5]))
+            for row_idx, headers in candidates:
+                mapping = pdf__map_pdf_table_headers_to_template(headers, template_headers,
+                                                                 leaves=table.leaves,
+                                                                 exact_only=table.changed_header)
+                if len(mapping) > len(best_mapping):
+                    best_mapping = mapping
+                    best_header_idx = row_idx
+            if len(best_mapping) < min_matched:
+                continue
+            if keep_source and best_header_idx == table.header_index:
+                for col, name in enumerate(table.header):
+                    if (col not in best_mapping and name and name not in template_headers
+                            and table.header.count(name) == 1):
+                        best_mapping[col] = name
+            diagnostics['tables_used'] += 1
+            for _, cells in table.records(start=best_header_idx + 1):
+                item = {h: '' for h in template_headers}
+                for col_idx, tpl in best_mapping.items():
+                    if col_idx < len(cells):
+                        item[tpl] = cells[col_idx]
+                if any((str(v).strip() for v in item.values())):
+                    item['来源页码'] = str(page_idx)
+                    out.append(item)
+
     diagnostics['rows'] = len(out)
     return (out, diagnostics)
 
-def pdf_maybe_improve_pdf_completeness(file_path: str, filename: str, engine_name: str, base_requirement: str, template_headers: pdf_List[str], template_header_to_standard: pdf_Dict[str, str], current_result: pdf_Dict[str, pdf_Any]) -> pdf_Dict[str, pdf_Any]:
-    """v5 完整性补漏：追加高置信行，不覆盖基础结果。
-
-    v3/v4 的问题分别是：v3 强合并导致噪声，v4 过于保守导致仍漏。v5 改成：
-    - 基础结果永远保留；
-    - 只把“来源文本能验证”的分块候选行追加进去；
-    - 只有明确和模板表头对齐的 pdfplumber 表格才作为补充候选；
-    - 不再用分块结果整体替换基础结果。
-    """
+def pdf_maybe_improve_pdf_completeness(file_path: str, filename: str, engine_name: str, base_requirement: str, template_headers: pdf_List[str], template_header_to_standard: pdf_Dict[str, str], current_result: pdf_Dict[str, pdf_Any], *, snapshot=None) -> pdf_Dict[str, pdf_Any]:
+    """Check exact grid coverage before paying for an optional second model pass."""
     diagnostics = {'version': 'v5-additive-evidence', 'enabled': pdf__truthy_env('PDF_COMPLETENESS_RETRY', '1'), 'applied': False, 'reason': '', 'base_quality': {}, 'merged_quality': {}, 'chunk_count': 0, 'chunk_errors': [], 'chunk_rows_raw': 0, 'chunk_rows_valid': 0, 'aligned_table': {}, 'rejected_rows': 0, 'added_rows': 0}
     current_result.setdefault('pdf_completeness_diagnostics', diagnostics)
     if not diagnostics['enabled']:
@@ -1817,7 +1846,7 @@ def pdf_maybe_improve_pdf_completeness(file_path: str, filename: str, engine_nam
     base_quality = pdf__score_rows_quality(base_rows, template_headers)
     diagnostics['base_quality'] = base_quality
     try:
-        pages = pdf__extract_pdf_pages_for_completeness(file_path)
+        pages = snapshot.pages if snapshot is not None else pdf__extract_pdf_pages_for_completeness(file_path, model_input=True)
         total_chars = sum((int(p.get('chars', 0) or 0) for p in pages))
     except Exception:
         diagnostics['reason'] = 'page extraction failed'
@@ -1826,13 +1855,31 @@ def pdf_maybe_improve_pdf_completeness(file_path: str, filename: str, engine_nam
     min_chars = int(pdf_os.getenv('PDF_COMPLETENESS_MIN_CHARS', '40000'))
     min_base_rows = int(pdf_os.getenv('PDF_COMPLETENESS_MIN_BASE_ROWS', '2'))
     always = pdf__truthy_env('PDF_COMPLETENESS_ALWAYS', '0')
-    should_retry = always or len(pages) > page_threshold or total_chars > min_chars or (base_quality.get('row_count', 0) < min_base_rows)
+    min_added = int(pdf_os.getenv('PDF_SUPPLEMENT_MIN_ADDED_ROWS', '1'))
+    review = None
+    should_retry = always or len(pages) > page_threshold or total_chars > min_chars or len(base_rows) < min_base_rows
+    if snapshot is not None:
+        review = GridReview(snapshot, base_rows, template_headers, base_requirement,
+                            allow_repair=not always and pdf__truthy_env('PDF_ALIGNED_TABLE_SUPPLEMENT'))
+        diagnostics.update(verified_pages=len(review.verified), missing_grid_rows=review.missing)
+        if review.repaired is not None and review.missing >= min_added:
+            diagnostics.update(added_rows=review.missing, applied=True, reason='physical rows recovered in order',
+                               merged_quality=pdf__score_rows_quality(review.repaired, template_headers))
+            return dict(current_result, rows=review.repaired, pdf_completeness_applied=True)
+        if not always:
+            pages = [page for page in pages if page['page'] not in review.verified]
+            if not pages:
+                diagnostics['reason'] = 'no pages need a second pass'
+                return current_result
+            should_retry = should_retry or bool(review.missing)
     if not should_retry:
         diagnostics['reason'] = 'base result is likely complete enough'
         return current_result
     supplement_rows: pdf_List[pdf_Dict[str, pdf_Any]] = []
     try:
-        table_rows, table_diag = pdf__extract_aligned_pdf_table_rows(file_path, template_headers)
+        table_rows, table_diag = pdf__extract_aligned_pdf_table_rows(
+            file_path, template_headers, keep_source=True, snapshot=snapshot,
+            page_numbers={page['page'] for page in pages})
         diagnostics['aligned_table'] = table_diag
         table_source_text = '\n'.join((str(p.get('text', '')) for p in pages))
         valid_table_rows, rejected = pdf__validate_supplement_rows(table_rows, table_source_text, template_headers)
@@ -1842,11 +1889,12 @@ def pdf_maybe_improve_pdf_completeness(file_path: str, filename: str, engine_nam
         diagnostics['aligned_table'] = {'error': 'Table extraction failed.'}
     chunks = pdf__build_pdf_completeness_chunks(pages)
     diagnostics['chunk_count'] = len(chunks)
-    if template_headers:
-        chunk_req = pdf_build_template_guided_requirement(base_requirement + '\n【补漏要求】当前只处理 PDF 的一部分页面。请逐行提取这一部分中所有符合模板表头的记录；不要总结；不要合并多行；没有数据返回 []。', template_headers, template_header_to_standard)
-    else:
-        chunk_req = pdf_build_enhanced_requirement(base_requirement + '\n【补漏要求】当前只处理 PDF 的一部分页面。请逐行提取这一部分中所有符合要求的记录；不要总结；不要合并多行；没有数据返回 []。')
-    max_chunks = int(pdf_os.getenv('PDF_COMPLETENESS_MAX_CHUNKS', '80'))
+    chunk_req = model_instruction(base_requirement, template_headers) + (
+        '\n【补漏要求】只提取当前 PDF 分块中有原文依据的行，不猜测跨页内容。'
+        '优先依据结构化表格，避免重复提取普通文本中相同的表格数据。'
+    )
+    max_chunks = max(0, int(pdf_os.getenv('PDF_COMPLETENESS_MAX_CHUNKS', '80')))
+    diagnostics['skipped_chunks'] = max(0, len(chunks) - max_chunks)
     for idx, chunk in enumerate(chunks[:max_chunks], start=1):
         storage.ensure_parse_active()
         try:
@@ -1875,21 +1923,25 @@ def pdf_maybe_improve_pdf_completeness(file_path: str, filename: str, engine_nam
     if not supplement_rows:
         diagnostics['reason'] = 'no high-confidence supplement rows'
         return current_result
-    supplement_rows = pdf__dedupe_rows_preserve_order(supplement_rows, template_headers or None)
+    # Merge already tracks all accepted signatures. Projecting here would
+    # erase non-template fields before the requirement filter can see them.
     merged_rows, added_rows = pdf__merge_rows_additive(base_rows, supplement_rows, template_headers or None)
     diagnostics['added_rows'] = added_rows
     diagnostics['merged_quality'] = pdf__score_rows_quality(merged_rows, template_headers)
-    min_added = int(pdf_os.getenv('PDF_SUPPLEMENT_MIN_ADDED_ROWS', '1'))
     if added_rows < min_added:
         diagnostics['reason'] = 'no non-duplicate supplement rows accepted'
         return current_result
+    if review:
+        review.restore_order(merged_rows)
     improved = dict(current_result)
     improved['mode'] = 'rows'
     if template_headers:
         improved['columns'] = pdf_union_row_columns(merged_rows)
         improved['rows'] = merged_rows
     else:
-        columns = improved.get('columns') or pdf_union_row_columns(merged_rows)
+        columns = list(dict.fromkeys([*(improved.get('columns') or []), *pdf_union_row_columns(merged_rows)]))
+        if improved.get('columns') and not has_page_field and '来源页码' in columns:
+            columns.remove('来源页码')
         if not improved.get('columns') and not has_page_field and '来源页码' in columns and 'Source page' not in columns:
             columns[columns.index('来源页码')] = 'Source page'
             for row in merged_rows:
@@ -1914,137 +1966,14 @@ def pdf_background_parse_task(task_id: str, file_path: str, engine_name: str, us
         task = db.query(pdf_ParseTask).filter(pdf_ParseTask.task_id == task_id).first()
         filename = task.file_name if task else pdf_os.path.basename(file_path)
         db.rollback()  # Release the read connection before opening documents or waiting on a model.
-        ext = pdf_os.path.splitext(file_path)[1].lower()
-        template_headers: pdf_List[str] = []
-        template_header_to_standard: pdf_Dict[str, str] = {}
-        template_row_index = None
-        if template_path and pdf_os.path.exists(template_path):
-            t_ext = pdf_os.path.splitext(template_path)[1].lower()
-            try:
-                if t_ext == '.xlsx':
-                    template_info = pdf_extract_template_headers_from_workbook(template_path, sheet_name=sheet_name)
-                    template_headers = pdf_unique_non_empty(template_info.get('headers', []) + template_info.get('placeholder_names', []))
-                    template_row_index = template_info.get('row_index')
-                elif t_ext == '.pdf':
-                    template_info = pdf_extract_template_headers_from_pdf(template_path)
-                    template_headers = pdf_unique_non_empty(template_info.get('headers', []) or [])
-                if template_headers:
-                    _, template_header_to_standard = pdf_classify_template_headers_by_ai(template_headers, engine_name)
-            except pdf_HTTPException as exc:
-                raise DocumentReadError(str(exc.detail)) from exc
-            except (ModelRequestError, TimeoutError):
-                raise
-            except Exception:
-                # A missing AI classification must not discard known worksheet labels.
-                template_header_to_standard = {h: h for h in template_headers}
+        final_result = extract_source(file_path, filename, engine_name, user_requirement,
+                                      template_path, sheet_name, pdf_analyze_document)
         if pdf_is_task_cancelled(db, task_id):
             return
-        if ext == '.pdf':
-            repeated_headers = set()
-            # This pass needs only column and filter diagnostics. The final
-            # result's trace pass records physical locations after inference.
-            pdf_payload = pdf_extract_pdf_rows(file_path, repeated_headers=repeated_headers, with_sources=False)
-            pdf_payload['source_columns'] = pdf_payload.get('columns', [])
-            pdf_payload['date_filter'] = pdf_filter_rows_by_requirement_date_range(
-                pdf_payload.pop('rows', []), pdf_payload['source_columns'], user_requirement)[1]
-            if pdf_is_task_cancelled(db, task_id):
-                return
-            if template_headers:
-                req_prompt = pdf_build_template_guided_requirement(user_requirement, template_headers, template_header_to_standard)
-            else:
-                req_prompt = pdf_build_enhanced_requirement(user_requirement)
-            raw_llm_out = pdf_analyze_document(file_path, engine=engine_name, user_requirement=req_prompt)
-            if pdf_is_task_cancelled(db, task_id):
-                return
-            parsed_data = pdf_parse_llm_json(raw_llm_out)
-            if template_headers:
-                converted = pdf_coerce_parsed_template_result_to_rows(parsed_data, template_headers, filename, engine_name=engine_name)
-                if converted.get('mode') == 'rows' and (not converted.get('rows')):
-                    retry_req = pdf_build_template_guided_requirement(user_requirement + '\n【再次强调】如果文本中出现多条记录，必须返回 JSON 数组；如果只能识别到一条记录，也返回只含一个对象的 JSON 数组。', template_headers, template_header_to_standard)
-                    try:
-                        retry_raw = pdf_analyze_document(file_path, engine=engine_name, user_requirement=retry_req)
-                        retry_parsed = pdf_parse_llm_json(retry_raw)
-                        retry_converted = pdf_coerce_parsed_template_result_to_rows(retry_parsed, template_headers, filename, engine_name=engine_name)
-                        if retry_converted.get('rows') or retry_converted.get('mode') == 'fields':
-                            converted = retry_converted
-                    except (ModelRequestError, TimeoutError):
-                        raise
-                    except Exception:
-                        pass
-                if converted.get('mode') == 'fields':
-                    fields = converted.get('fields', {})
-                    single_row = {h: str((fields.get(h, {}) or {}).get('value', '')).strip() for h in template_headers}
-                    if any(single_row.values()):
-                        converted['preview_rows'] = [single_row]
-                converted['template_headers'] = template_headers
-                converted['template_header_row_index'] = template_row_index
-                converted['template_header_to_standard'] = template_header_to_standard
-                converted['source_columns'] = pdf_payload.get('columns', [])
-                converted['date_filter'] = pdf_payload.get('date_filter', {})
-                converted['source_file'] = filename
-                final_result = converted
-            else:
-                try:
-                    final_result = pdf_detect_structured_rows(parsed_data, filename)
-                except Exception:
-                    final_result = pdf_detect_field_mode(parsed_data, filename)
-                    upgraded_result = pdf_convert_fields_payload_to_general_rows(final_result.get('fields', {}), filename)
-                    if upgraded_result.get('mode') == 'rows' and upgraded_result.get('rows'):
-                        final_result = upgraded_result
-                    else:
-                        retry_req = pdf_build_enhanced_requirement(user_requirement + '\n【再次强调】无模板场景下，如果文本中存在多条对象、多组时间、多组地区、多项指标，必须优先返回 JSON 数组，并保持字段名一致。')
-                        try:
-                            retry_raw = pdf_analyze_document(file_path, engine=engine_name, user_requirement=retry_req)
-                            retry_parsed = pdf_parse_llm_json(retry_raw)
-                            try:
-                                final_result = pdf_detect_structured_rows(retry_parsed, filename)
-                                final_result['structure_retry_applied'] = True
-                            except Exception:
-                                retry_field = pdf_detect_field_mode(retry_parsed, filename)
-                                retry_upgraded = pdf_convert_fields_payload_to_general_rows(retry_field.get('fields', {}), filename)
-                                if retry_upgraded.get('mode') == 'rows' and retry_upgraded.get('rows'):
-                                    retry_upgraded['structure_retry_applied'] = True
-                                    final_result = retry_upgraded
-                                else:
-                                    final_result = retry_field
-                        except (ModelRequestError, TimeoutError):
-                            raise
-                        except Exception:
-                            pass
-                final_result['source_columns'] = pdf_payload.get('columns', [])
-                final_result['date_filter'] = pdf_payload.get('date_filter', {})
-                final_result['source_file'] = filename
-        else:
-            enhanced_req = pdf_build_template_guided_requirement(user_requirement=user_requirement, template_headers=template_headers, template_header_to_standard=template_header_to_standard)
-            raw = pdf_analyze_document(file_path, engine=engine_name, user_requirement=enhanced_req)
-            parsed_data = pdf_parse_llm_json(raw)
-            if template_headers:
-                converted = pdf_coerce_parsed_template_result_to_rows(parsed_data, template_headers, filename, engine_name=engine_name)
-                if converted.get('mode') == 'fields':
-                    fields = converted.get('fields', {})
-                    single_row = {h: str((fields.get(h, {}) or {}).get('value', '')).strip() for h in template_headers}
-                    if any(single_row.values()):
-                        converted['preview_rows'] = [single_row]
-                converted['template_headers'] = template_headers
-                converted['template_header_row_index'] = template_row_index
-                converted['template_header_to_standard'] = template_header_to_standard
-                final_result = converted
-            else:
-                try:
-                    final_result = pdf_detect_structured_rows(parsed_data, filename)
-                except Exception:
-                    final_result = pdf_detect_field_mode(parsed_data, filename)
-        if ext == '.pdf' and isinstance(final_result, dict):
-            try:
-                final_result = pdf_maybe_improve_pdf_completeness(file_path=file_path, filename=filename, engine_name=engine_name, base_requirement=user_requirement, template_headers=template_headers, template_header_to_standard=template_header_to_standard, current_result=final_result)
-            except Exception:
-                pdf_logger.warning('PDF completeness retry failed. Keeping the original result.')
-        if ext == '.pdf' and isinstance(final_result, dict):
-            drop_header_echoes(final_result, repeated_headers)
-            final_result = pdf_attach_pdf_trace_to_result(final_result, file_path, filename)
         if update_task(db, task_id, 'parsed', task_result_json(final_result, engine_name), unless_cancelled=True):
             storage.write_debug_raw(task_id, final_result, engine_name)
-            excel_cleanup_uploaded_files_for_task(task_id, file_path=file_path)
+            if not _excel_shared._needs_source(final_result):
+                excel_cleanup_uploaded_files_for_task(task_id, file_path=file_path)
     except Exception as exc:
         db.rollback()
         error = {'error': task_error_message(exc, engine_name), 'error_stage': 'background_parse',

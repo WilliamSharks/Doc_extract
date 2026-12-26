@@ -3,7 +3,7 @@ llm_gateway.py
 
 A23 本地/云端大模型统一网关。
 支持：
-- DeepSeek / Kimi 云端 API
+- DeepSeek / Kimi / OpenAI / Gemini 云端 API
 - Ollama / LM Studio / vLLM / Xinference / 自定义 OpenAI-compatible 本地服务
 - 通过服务端请求上下文传递配置引用；兼容读取旧编码配置
 
@@ -55,6 +55,7 @@ _PARSE_FAILED = "Parsing failed. Check the document and model settings."
 # saved errors predate the current parser and may contain paths or provider bodies.
 _TASK_MESSAGES = frozenset({
     "The Excel workbook exceeds the safe processing limit. Split it into smaller files and try again.",
+    "The structured file exceeds the reading limit. Split it into smaller tables and retry.",
     storage_errors.FULL, storage_errors.READ_ONLY, storage_errors.BUSY, storage_errors.UNAVAILABLE,
     "Could not decode the text file. Save it as UTF-8 and upload it again.",
     "Could not read the Excel workbook. Check the file and upload it again.",
@@ -64,6 +65,7 @@ _TASK_MESSAGES = frozenset({
     "No readable data rows found in the Excel workbook. Check the headers and data, then upload it again.",
     "Could not read the Office document. Check the file and upload it again.",
     "Could not read the Word document. Check the file and upload it again.",
+    "The Word template is damaged or cannot be read. Save a new .docx copy and try again.",
     "The Word document has no readable content.",
     "Word tables exceed 8 levels. Flatten the tables and upload the document again.",
     "No readable Word content remains after excluding deleted text and comments. Check the revisions and upload the document again.",
@@ -84,6 +86,7 @@ _TASK_MESSAGES = frozenset({
     "The model returned an empty string.",
     "The model returned no data.",
     "The model returned invalid JSON twice. Try a more specific instruction.",
+    "The model response was truncated. Increase the output limit or use smaller chunks.",
     "Could not parse JSON from the model response.",
     "Expected a JSON object or array.",
     "Expected field data.",
@@ -221,6 +224,7 @@ _PROVIDER_DEFAULTS = {
     "deepseek": ("https://api.deepseek.com", "deepseek-chat"),
     "kimi": ("https://api.moonshot.cn/v1", "moonshot-v1-8k"),
     "openai_compatible": ("https://api.openai.com/v1", "gpt-4o-mini"),
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.1-flash-lite"),
     "ollama": ("http://127.0.0.1:11434/v1", "qwen2.5:14b"),
     "lmstudio": ("http://127.0.0.1:1234/v1", "local-model"),
     "xinference": ("http://127.0.0.1:9997/v1", "qwen2.5-instruct"),
@@ -230,10 +234,11 @@ _PROVIDER_ENV = {
     "deepseek": ("A23_DEEPSEEK", ("DEEPSEEK", "LANGCHAIN_DEEPSEEK")),
     "kimi": ("A23_KIMI", ("KIMI", "LANGCHAIN_KIMI")),
     "openai_compatible": ("A23_OPENAI", ("OPENAI",)),
+    "gemini": (None, ()),  # Saved settings or explicitly selected A23_LLM fields only.
     "local": ("A23_LOCAL", ("LOCAL_LLM",)),
 }
 PROVIDER_LABELS = {
-    "deepseek": "DeepSeek", "kimi": "Kimi", "openai_compatible": "OpenAI-compatible",
+    "deepseek": "DeepSeek", "kimi": "Kimi", "openai_compatible": "OpenAI-compatible", "gemini": "Gemini",
     "local": "Local model", "ollama": "Ollama", "lmstudio": "LM Studio", "vllm": "vLLM",
     "xinference": "Xinference", "custom": "Custom local model",
 }
@@ -279,7 +284,7 @@ def _environment_layers(values, kind, name):
         local_name = normalize_provider_name(values.get("A23_LOCAL_PROVIDER") or name, "local")
         if name == local_name:
             managed.append(_env_fields(values, prefix))
-    elif name == bucket:
+    elif prefix and name == bucket:
         managed.append(_env_fields(values, prefix))
     return legacy, managed
 
@@ -400,6 +405,9 @@ def resolve_backend_engine(model: Any = "DeepSeek") -> str:
     model_kwargs_from_engine(model_text)  # Reject invalid endpoints before queuing work.
     if model_text.startswith(LLM_REF_PREFIX):
         return model_text
+    provider = normalize_provider_name(model_text)
+    if provider in {"openai_compatible", "gemini"}:
+        return provider
     lower = model_text.lower()
     return "Kimi" if ("kimi" in lower or "moonshot" in lower) else "DeepSeek"
 
@@ -506,13 +514,7 @@ def model_kwargs_from_engine(engine: Any) -> Dict[str, str]:
     if provider in LOCAL_PROVIDERS:
         return _config_to_kwargs({"provider_type": "local", "provider": provider})
 
-    if provider == "kimi":
-        return _config_to_kwargs({"provider_type": "cloud", "provider": "kimi"})
-
-    if provider == "openai_compatible":
-        return _config_to_kwargs({"provider_type": "cloud", "provider": "openai_compatible"})
-
-    return _config_to_kwargs({"provider_type": "cloud", "provider": "deepseek"})
+    return _config_to_kwargs({"provider_type": "cloud", "provider": _provider_bucket("cloud", provider)})
 
 
 def table_model_kwargs(engine: Any) -> Dict[str, str]:

@@ -11,7 +11,8 @@ from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError
 
 from backend.model_limits import send_with_limits
 
-CLOUD_HOSTS = {'api.deepseek.com', 'api.moonshot.cn', 'api.moonshot.ai', 'api.openai.com'}
+CLOUD_HOSTS = {'api.deepseek.com', 'api.moonshot.cn', 'api.moonshot.ai', 'api.openai.com',
+               'generativelanguage.googleapis.com'}
 LOOPBACK_HOSTS = {'localhost', '127.0.0.1', '::1'}
 MODEL_MAX_RETRIES = 0
 
@@ -52,6 +53,14 @@ def validate_base_url(value, provider_type):
         if address is not None and not address.is_global:
             raise invalid
     return url
+
+
+def chat_output_limit(config, tokens):
+    """Keep legacy compatible servers on max_tokens, including local models."""
+    official = urlsplit(config.get("base_url", "")).hostname == "api.openai.com"
+    if official and config.get("model", "").startswith("gpt-5"):
+        return {"max_completion_tokens": tokens}
+    return {"max_tokens": tokens}
 
 
 def same_origin(first, second):

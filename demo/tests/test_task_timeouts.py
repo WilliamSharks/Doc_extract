@@ -111,7 +111,8 @@ class TaskTimeoutTests(unittest.TestCase):
                 self.assert_released(task, 'timed_out')
 
     def test_cancel_active_and_queued_jobs_then_retry_only_those_ids(self):
-        from backend.embedded import docx_backend
+        # A Word output template no longer overrides the source text reader.
+        from backend.embedded import excel_backend
         started, resume, finished = threading.Event(), threading.Event(), threading.Event()
         calls, late_writes = [], []
 
@@ -132,7 +133,7 @@ class TaskTimeoutTests(unittest.TestCase):
         files = [('files', (name + '.txt', b'North')) for name in ('first', 'second', 'third')]
         files.append(('template_file', self.template()))
         with patch.dict(os.environ, {'A23_TASK_TIMEOUT_SECONDS': '20'}), \
-                patch.object(docx_backend, 'docx_background_parse_task', worker), \
+                patch.object(excel_backend, 'excel_background_parse_task', worker), \
                 ThreadPoolExecutor(max_workers=1) as executor:
             request = executor.submit(self.client.post, '/llm/parse/batch', data={'user_requirement': 'city'}, files=files)
             try:

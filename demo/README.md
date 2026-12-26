@@ -14,7 +14,9 @@ Keep the console window open while you work. Closing it stops the service. If po
 
 On first launch, the model setup page opens. Test and save your model settings. If you already have a working configuration, the app opens the main screen directly.
 
-The interface defaults to English. Use the **Language** menu on the model setup page or in the main toolbar to switch between English and Chinese. Your browser remembers the selection for this site when local storage is available.
+The English setup page offers OpenAI (ChatGPT), Google Gemini and a custom provider. The Chinese setup page offers DeepSeek, Kimi and a custom provider. Use the language menu on either screen. Switching languages keeps your edits and saved settings.
+
+For OpenAI or Gemini, enter an API key from the selected provider. You can edit the suggested model ID. Choose **Test connection**, then **Save and continue**. In the workspace, choosing another provider opens its settings for review before you switch.
 
 The app stores the access token (`.a23_token`), model settings (`A23_llm_config.local.json`), and database (`A23_data.db`) in the program folder next to `Smart Document Extraction.exe`. It does not store them elsewhere in AppData or write them to `.env`. Upgrading in the same folder preserves these files. Uninstalling also leaves your data in that folder by default.
 
@@ -47,7 +49,7 @@ The model setup page saves settings to `A23_llm_config.local.json` in the applic
 
 The optional cloud credentials are `DEEPSEEK_API_KEY`, `KIMI_API_KEY` and `OPENAI_API_KEY`. Keep the public `.env.example` template blank. Never put real credentials in source control or a support report.
 
-- Cloud model hosts must match exactly. The defaults are `api.deepseek.com`, `api.moonshot.cn`, `api.moonshot.ai`, and `api.openai.com`. Use `A23_LLM_ALLOWED_HOSTS` to add hosts.
+- Cloud model hosts must match exactly. The defaults are `api.deepseek.com`, `api.moonshot.cn`, `api.moonshot.ai`, `api.openai.com`, and `generativelanguage.googleapis.com`. Use `A23_LLM_ALLOWED_HOSTS` to add hosts.
 - Local services can use `127.0.0.1`, `localhost`, or `[::1]`. Model requests use HTTP or HTTPS with redirects disabled.
 - The default browser origins are `http://127.0.0.1:8000` and `http://localhost:8000`. Use `A23_CORS_ORIGINS` to add origins. Separate multiple values in either setting with commas.
 
@@ -172,6 +174,15 @@ Recent operations include successful, blocked and failed compactions. The report
 - Review the failure category and suggested action for each file. Filters distinguish daily budgets, provider rate limits, network failures, file format issues, template mismatches, model errors, cancellations, timeouts, interruptions and other errors. After filtering a batch, use **Retry matches only** for the visible eligible files or **Retry all available** for the entire batch.
 - Source lookup pages large result tables. Searching can locate a row on a different page. Exports use the full selected results.
 - Check partial export notices for skipped files and their reasons. Template fills also report omitted records, missing fields, and protected values. If an export fails, correct the mapping or template and retry the export from the completed results.
+
+### How extraction and filters work
+
+The source file selects the reader in both modes. Excel reads worksheet rows locally and keeps their original labels and coordinates. Word, PDF and text inputs use the configured model. The service processes long inputs in sections and joins responses in source order. Separate source rows can legitimately have the same ID, date and amount. Review duplicates before removing them.
+
+- **Specify the record and fields.** For example, enter `One row per invoice line. Include ID, date, amount and currency.` Excel worksheet labels and Word form placeholders or detail headers guide extraction. The service keeps extra columns needed for filtering and mapping. Confirm the mapping before filling.
+- **Use explicit conditions.** `Date between 2025-01-01 and 2025-01-31` includes both dates and the intervening days. `Province is Guangdong and GDP > 5000` combines province and numeric filters. `Notes contain purchase, exclude cancelled` searches for terms in record values. Use complete dates and name the measurement column. An explicit unit in a value, its column heading or a separate unit field helps compare values at different scales.
+- **Check reading notices.** The same filters run after extraction and any PDF supplement. Unclear conditions, unavailable columns and incompatible units can leave records for manual review. A province filter needs a province or region value in the input. The service does not infer a province from a city name. Complex alternatives and negation may need manual review. Business checks remain a separate review step.
+- **Check long documents.** A primary section that fails or returns invalid or truncated JSON after the correction attempt fails the task. A failed optional PDF supplement leaves the primary result available with a notice. More sections can mean more model calls. Check the source before relying on the result, especially for image-only pages and very long single lines.
 
 ### Check what was read
 
@@ -386,6 +397,8 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `main.py` | Single HTTP entry point and compatibility layer for library functions |
 | `backend/unified/application.py` | Product routes, web interface, health check, and document routing |
 | `backend/embedded/` | Internal Excel, Word, and PDF parsers in `excel_backend.py`, `docx_backend.py`, and `pdf_backend.py` |
+| `backend/extraction.py`, `backend/requirement_filters.py` | Common extraction, final conditions and result diagnostics |
+| `backend/template_hints.py` | Template field hints for model requests |
 | `backend/llm_controller.py` | Document chunking, rule-based extraction, concurrent model requests, and result merging |
 | `backend/llm_gateway.py` | Shared model configuration and client creation |
 | `backend/parser.py` | Text conversion for TXT, DOCX, and XLSX files |

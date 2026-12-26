@@ -113,6 +113,105 @@ class StructureTests(unittest.TestCase):
             self.client.delete('/llm/config').raise_for_status()
             self.assertEqual(self.client.get('/llm/config/status').json()['config']['model'], 'env-local')
 
+    def test_gemini_defaults_do_not_discover_credentials_or_allow_other_google_hosts(self):
+        from backend.model_endpoint import InvalidModelURL, validate_base_url
+
+        base = 'https://generativelanguage.googleapis.com/v1beta/openai'
+        self.assertEqual(validate_base_url(base + '/', 'cloud'), base)
+        for host in ('googleapis.com', 'other.googleapis.com', 'generativelanguage.googleapis.com.example.org'):
+            with self.subTest(host=host), self.assertRaises(InvalidModelURL):
+                validate_base_url('https://' + host + '/v1beta/openai', 'cloud')
+        with self.assertRaises(InvalidModelURL):
+            validate_base_url(base, 'local')
+
+        credentials = {key: secrets.token_urlsafe() for key in (
+            'DEEPSEEK_API_KEY', 'OPENAI_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_API_KEY', 'A23_GEMINI_API_KEY')}
+        with patch.dict(os.environ, credentials):
+            defaults = llm_gateway.model_kwargs_from_engine('Gemini')
+            self.assertEqual((defaults['provider'], defaults['base_url'], defaults['model']),
+                             ('gemini', base, 'gemini-3.1-flash-lite'))
+            self.assertFalse(defaults['api_key'])
+            self.assertEqual(llm_gateway.model_kwargs_from_engine('OpenAI')['model'], 'gpt-4o-mini')
+            self.assertNotIn('gemini', llm_gateway.provider_settings()[1])
+            self.assertEqual(self.client.post('/llm/config/save', json={'provider': 'gemini'}).status_code, 400)
+
+            key = secrets.token_urlsafe()
+            with patch.dict(os.environ, A23_LLM_PROVIDER='Gemini', A23_LLM_API_KEY=key, A23_LLM_MODEL='custom-model'):
+                active, _ = llm_gateway.provider_settings()
+                self.assertEqual((active['provider'], active['base_url'], active['model']),
+                                 ('gemini', base, 'custom-model'))
+                self.assertTrue(secrets.compare_digest(active['api_key'], key))
+
+    def test_english_cloud_probes_send_the_expected_chat_completion_parameters(self):
+        import httpx
+        from backend.model_endpoint import chat_output_limit
+
+        for provider, model, base, limit in (
+            ('openai_compatible', 'gpt-5.4-mini', 'https://api.openai.com/v1', 'max_completion_tokens'),
+            ('gemini', 'gemini-3.1-flash-lite', 'https://generativelanguage.googleapis.com/v1beta/openai', 'max_tokens'),
+        ):
+            key = secrets.token_urlsafe()
+            requests = []
+
+            def reply(transport, request):
+                requests.append(request)
+                return httpx.Response(200, json={'choices': [{'message': {'content': 'OK'}}]})
+
+            payload = {'provider_type': 'cloud', 'provider': provider, 'base_url': base, 'model': model, 'api_key': key}
+            with self.subTest(provider=provider), patch.object(httpx.HTTPTransport, 'handle_request', reply):
+                self.assertTrue(self.client.post('/llm/test', json=payload).json()['ok'])
+                self.assertEqual(len(requests), 1)
+                request = requests[0]
+                self.assertEqual(str(request.url), base + '/chat/completions')
+                self.assertTrue(secrets.compare_digest(request.headers['authorization'], 'Bearer ' + key))
+                body = json.loads(request.content)
+                self.assertEqual(body['model'], model)
+                self.assertEqual({k: v for k, v in body.items() if k.endswith('_tokens')}, {limit: 32})
+        local = {'base_url': 'http://localhost:8000/v1', 'model': 'gpt-5.4-mini'}
+        self.assertEqual(chat_output_limit(local, 100), {'max_tokens': 100})
+
+    def test_saved_openai_and_gemini_presets_route_independently(self):
+        from backend.embedded import excel_backend
+
+        presets = {
+            'openai_compatible': ('https://api.openai.com/v1', 'gpt-5.4-mini'),
+            'gemini': ('https://generativelanguage.googleapis.com/v1beta/openai', 'gemini-3.1-flash-lite'),
+        }
+        keys = {provider: secrets.token_urlsafe() for provider in presets}
+        for provider, (base, model) in presets.items():
+            payload = {'provider_type': 'cloud', 'provider': provider, 'base_url': base,
+                       'model': model, 'api_key': keys[provider]}
+            saved = self.client.post('/llm/config/save', json=payload).raise_for_status()
+            self.assertEqual(saved.json()['config']['provider'], provider)
+            self.assertFalse(any(key in saved.text for key in keys.values()))
+        response = self.client.get('/llm/config/status').raise_for_status()
+        self.assertFalse(any(key in response.text for key in keys.values()))
+        configs = response.json()['config']['provider_configs']
+        self.assertEqual(set(configs), set(presets))
+        self.assertEqual(configs['gemini']['label'], 'Gemini')
+        moved = llm_gateway.llm_config_to_kwargs({'provider': 'gemini', 'base_url': presets['openai_compatible'][0]})
+        self.assertFalse(moved['api_key'])
+
+        selected = []
+
+        def record_model(task_id, path, engine, requirement, template):
+            config = llm_gateway.model_kwargs_from_engine(engine)
+            name = config['provider']
+            same_key = secrets.compare_digest(config['api_key'], keys[name])
+            selected.append((name, config['base_url'], config['model'], same_key))
+
+        for alias, provider in [('OpenAI', 'openai_compatible'), ('openai_compatible', 'openai_compatible'),
+                                ('Gemini', 'gemini')]:
+            engine = llm_gateway.resolve_backend_engine(alias)
+            for config in (llm_gateway.model_kwargs_from_engine(engine), llm_gateway.table_model_kwargs(alias)):
+                self.assertEqual((config['provider'], config['base_url'], config['model']), (provider, *presets[provider]))
+                self.assertTrue(secrets.compare_digest(config['api_key'], keys[provider]))
+        with patch.object(excel_backend, 'excel_background_parse_task', record_model):
+            for form in ({'provider_type': 'cloud', 'provider': 'openai_compatible'}, {'provider': 'gemini'}, {}):
+                result = self.client.post('/llm/parse/batch', files={'files': ('input.txt', b'offline')}, data=form)
+                result.raise_for_status()
+        self.assertEqual(selected, [(name, *presets[name], True) for name in ('openai_compatible', 'gemini', 'gemini')])
+
     def test_legacy_custom_cloud_provider_is_used_for_status_and_parsing(self):
         from backend.embedded import excel_backend
         selected = []

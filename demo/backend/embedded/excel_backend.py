@@ -34,6 +34,9 @@ import time as excel_time
 import html as excel_html
 from copy import copy as excel_copy
 from backend.database import cancel_parse_task, create_parse_tasks, update_task, get_db as excel_get_db, ParseTask as excel_ParseTask
+from backend.extraction import extract_source, model_instruction
+from backend.requirement_filters import apply_filters
+from backend.llm_controller import analyze_text
 from backend.llm_controller import analyze_document as excel__primary_analyze_document
 import logging as excel_logging
 excel_app = create_app(title='Smart Document Extraction - Template API')
@@ -93,6 +96,8 @@ def excel__analyze_document_with_langchain(file_path: str, engine_name: str, use
     except Exception as import_err:
         raise RuntimeError('The primary parser failed and LangChain is unavailable.') from import_err
     document_text = excel__read_file_for_langchain(file_path)
+    if len(document_text) > 1800:
+        return analyze_text(document_text, engine_name, user_requirement)
     model_kwargs = excel__langchain_model_kwargs(engine_name)
     if not model_kwargs.get('api_key'):
         raise RuntimeError('The primary parser failed and no API key is configured for LangChain.')
@@ -103,23 +108,13 @@ def excel__analyze_document_with_langchain(file_path: str, engine_name: str, use
                          http_client=client, timeout=model_request_timeout(), max_retries=MODEL_MAX_RETRIES)
         chain = prompt | llm
         storage.ensure_parse_active()
-        response = chain.invoke({'user_requirement': user_requirement, 'filename': excel_os.path.basename(file_path), 'document_text': document_text[:120000]})
+        response = chain.invoke({'user_requirement': user_requirement, 'filename': excel_os.path.basename(file_path), 'document_text': document_text})
     return redact_model_text(str(getattr(response, 'content', response)), model_kwargs)
 
 def excel_analyze_document(file_path: str, engine: str='DeepSeek', user_requirement: str='') -> str:
-    try:
-        return excel__primary_analyze_document(file_path, engine=engine, user_requirement=user_requirement)
-    except (TimeoutError, ModelRequestError):
-        raise
-    except Exception as primary_err:
-        storage.ensure_parse_active()
-        excel_logger.debug('Switching to the LangChain parser (%s).', type(primary_err).__name__)
-        try:
-            return excel__analyze_document_with_langchain(file_path=file_path, engine_name=engine, user_requirement=user_requirement)
-        except (DocumentReadError, TimeoutError, ModelRequestError):
-            raise
-        except Exception as fallback_err:
-            raise ModelRequestError('Parsing failed. Check the document and model settings.', 'model') from fallback_err
+    return excel__primary_analyze_document(file_path, engine=engine, user_requirement=user_requirement)
+
+
 excel_EXCEL_MAX_ROWS = int(excel_os.getenv('EXCEL_EXTRACT_MAX_ROWS', '0'))
 excel_EXCEL_PREVIEW_ROWS = int(excel_os.getenv('EXCEL_PREVIEW_ROWS', '50'))
 excel_EXCEL_HEADER_SCAN_LIMIT = int(excel_os.getenv('EXCEL_HEADER_SCAN_LIMIT', '200'))
@@ -1124,10 +1119,12 @@ def excel__aligned_trace_sheet(result, rows, columns):
     """
     sheets = result.get('sheets')
     date_filter = result.get('date_filter') or {}
+    requirement_filter = result.get('requirement_filter') or {}
     if (result.get('source_file_type') != 'excel' or result.get('mode') != 'rows'
             or result.get('sheet_count') != 1 or not isinstance(sheets, list) or len(sheets) != 1
             or not isinstance(sheets[0], dict) or result.get('truncated')
-            or not isinstance(date_filter, dict) or date_filter.get('applied')):
+            or not isinstance(date_filter, dict) or date_filter.get('applied')
+            or not isinstance(requirement_filter, dict) or requirement_filter.get('applied')):
         return {}
     sheet = sheets[0]
     header = sheet.get('header_row_index')
@@ -1849,8 +1846,7 @@ def excel_parse_llm_json(raw_text: str) -> excel_JsonType:
     raise ValueError('Could not parse JSON from the model response.')
 
 def excel_build_enhanced_requirement(user_requirement: str) -> str:
-    base_requirement = str(user_requirement or '').strip() or '请智能提取文档中的核心实体要素'
-    return f'\n【用户要求】\n{base_requirement}\n\n【最高优先级：稳定、完整、可复现】\n1. 同一份原文、同一份用户要求，重复运行时必须输出相同的记录粒度、字段名和记录数量。\n2. 不要因为表达方式不同而有时多抽、有时少抽；凡是满足用户要求且属于同一类抽取对象的信息，都必须全部输出。\n3. 不要自由发挥、不要总结、不要推断原文没有明确写出的事实；只能抽取原文直接出现或可由同一行/同一段明确对应的信息。\n4. 如果无法确认某字段，字段值填空字符串，不要删除整条记录；只有整条记录完全不满足用户要求时才排除。\n\n【先确定“记录单位”，再抽取】\n1. 记录单位必须稳定：优先按原文中可重复出现的最小对象拆行，例如“每个人/每个地区/每个日期/每个项目/每个机构/每个指标/每个表格数据行”。\n2. 一旦确定记录单位，必须遍历全文，把所有同类记录都输出；不要只输出样例、前几条、重点条目或看起来重要的条目。\n3. 如果原文是表格，通常一行就是一条记录；若一行包含多个指标，可按“行对象 + 指标”拆成多条稳定记录。\n4. 如果原文是“时间/地区 + 指标名 + 指标值”的重复结构，必须按每个组合逐条展开。\n5. 除非全文确实只有一个对象，否则不要返回单个 JSON 对象。\n\n【字段稳定规则】\n1. 优先返回 JSON 数组，每条记录都是一个对象。\n2. 同一批记录必须使用完全一致的字段名；不要第一条叫“地区”、第二条叫“城市”，应统一为一个字段名。\n3. 字段必须原子化，不要把多个维度拼成一个长字段名。\n4. 推荐公共字段：地区、日期、对象、项目、机构、指标、数值、单位、来源、备注、quote。可根据原文调整，但整批记录必须一致。\n5. 每条记录尽量包含 quote 字段，quote 填与该记录直接对应的原文短句或表格行内容，便于定位核对。\n6. 缺失字段填空字符串；不要因为某字段缺失而省略该记录。\n\n【输出格式硬性要求】\n1. 只输出合法 JSON，不要解释文字、前言、备注、Markdown、代码块标记。\n2. 优先输出 JSON 数组；即使只有 1 条记录，也返回只含 1 个对象的数组。\n3. 如果文档天然就是单对象说明且无法拆成多条记录，才允许返回 JSON 对象；对象字段值必须形如 {{"value": "", "quote": ""}}。\n\n【JSON 数组示例】\n[\n  {{\n    "地区": "湖北省",\n    "日期": "2020-07-27",\n    "指标": "核酸检测量",\n    "数值": "12.6万份",\n    "单位": "份",\n    "quote": "当日核酸检测量约 12.6 万份"\n  }}\n]\n'
+    return model_instruction(user_requirement, [])
 
 def excel_safe_llm_json_call(virtual_filename: str, engine_name: str, prompt: str) -> excel_JsonType:
     """Only call analyze_document with a real file path.
@@ -1863,14 +1859,7 @@ def excel_safe_llm_json_call(virtual_filename: str, engine_name: str, prompt: st
     return excel_parse_llm_json(raw)
 
 def excel_build_template_guided_requirement(user_requirement: str, template_headers: excel_List[str], template_header_to_standard: excel_Dict[str, str]=None) -> str:
-    template_headers = [str(x).strip() for x in template_headers or [] if str(x).strip()]
-    template_header_to_standard = template_header_to_standard or {}
-    if not template_headers:
-        return excel_build_enhanced_requirement(user_requirement)
-    example_one = {h: '示例值' if i == 0 else '' for i, h in enumerate(template_headers[:min(6, len(template_headers))])}
-    example_two = {h: '另一条示例值' if i == 0 else '' for i, h in enumerate(template_headers[:min(6, len(template_headers))])}
-    base_requirement = str(user_requirement or '').strip() or '请智能提取文档中的核心实体要素'
-    return f'\n【用户要求】\n{base_requirement}\n\n【最高优先级：模板字段固定 + 记录数量稳定】\n1. 必须先理解模板表头，模板表头就是唯一输出结构；不要脱离模板自由总结。\n2. 输出字段必须以模板表头为准：每个对象的 key 必须直接使用模板表头原名；不要新增无关字段、不要改名、不要中英文混用。\n3. 同一份原文、同一份模板、同一份用户要求，重复运行时必须输出相同的记录粒度和记录数量。\n4. 不要因为某个模板字段缺失就删除整条记录；缺失字段填空字符串。\n5. 只有整条记录明确不满足用户要求时才排除；不得凭主观重要性删减。\n\n【模板表头】\n{excel_json.dumps(template_headers, ensure_ascii=False)}\n\n【模板表头语义归一映射】\n{excel_json.dumps(template_header_to_standard, ensure_ascii=False)}\n\n【稳定抽取步骤】\n1. 先确定“记录单位”：优先按原文表格数据行、项目、地区、日期、机构、人员、指标等重复对象拆行。\n2. 遍历全文/全表，输出所有满足用户要求且能映射到模板的记录；不要只输出样例、前几条、重点条目。\n3. 如果目标文件包含多个对象、多个地区、多个日期、多个项目、多个条目，必须拆成多行。\n4. 如果一条源记录能映射出多个模板字段，应放在同一个 JSON 对象中，不要拆散。\n5. 如果一个源行/段落包含多个并列指标，而模板是指标型结构，则按“源对象 + 指标”稳定拆成多条。\n\n【输出规则】\n1. 只能返回合法 JSON，不要解释文字，不要 Markdown，不要代码块。\n2. 必须优先输出 JSON 数组；数组中的每个对象代表模板中的一行记录。\n3. 即使只提取到单条记录，也返回只含 1 个对象的 JSON 数组。\n4. 每个对象尽量包含全部模板表头；没有找到的模板字段填空字符串。\n5. 不允许把多个值塞进一个字段形成长文本总结。\n6. 不允许输出模板之外的大量无关字段。\n7. 不要合并不同日期、不同地区、不同对象、不同项目的数据。\n\n【输出示例】\n{excel_json.dumps([example_one, example_two], ensure_ascii=False, indent=2)}\n'
+    return model_instruction(user_requirement, template_headers)
 
 def excel_semantic_bucket(label: str) -> str:
     """Lightweight generic bucketing used only as a weak heuristic.
@@ -2555,39 +2544,8 @@ def excel_normalize_date_text(value: excel_Any) -> str:
         return ''
 
 def excel_filter_rows_by_requirement_date_range(rows: excel_List[excel_Dict[str, excel_Any]], columns: excel_List[str], user_requirement: str) -> excel_Tuple[excel_List[excel_Dict[str, excel_Any]], excel_Dict[str, excel_Any]]:
-    start_text, end_text = excel_extract_date_range_from_requirement(user_requirement)
-    if not start_text or not end_text:
-        return (rows, {'applied': False, 'reason': 'no date range detected'})
-    start_dt = excel_pd.to_datetime(start_text, errors='coerce')
-    end_dt = excel_pd.to_datetime(end_text, errors='coerce')
-    if excel_pd.isna(start_dt) or excel_pd.isna(end_dt):
-        return (rows, {'applied': False, 'reason': 'invalid date range', 'start': start_text, 'end': end_text})
-    date_columns = [c for c in columns or [] if excel_is_time_like_label(c)]
-    if not date_columns and rows:
-        sample_keys = list(rows[0].keys())
-        date_columns = [c for c in sample_keys if excel_is_time_like_label(c)]
-    if not date_columns:
-        return (rows, {'applied': False, 'reason': 'no date column detected', 'start': start_text, 'end': end_text})
-    # Ledgers repeat a small set of reporting dates. Scope the cache to this
-    # filter call and bound both the number and length of retained values.
-    dates = {}
+    return apply_filters(rows, user_requirement, columns, date_normalizer=excel_normalize_date_text)
 
-    def in_range(value):
-        cache = isinstance(value, str) and len(value) <= 128
-        if cache and value in dates:
-            return dates[value]
-        normalized = excel_normalize_date_text(value)
-        dt = excel_pd.to_datetime(normalized, errors='coerce') if normalized else None
-        inside = not excel_pd.isna(dt) and start_dt <= dt <= end_dt
-        if cache and len(dates) < 256:
-            dates[value] = inside
-        return inside
-
-    kept: excel_List[excel_Dict[str, excel_Any]] = []
-    for row in rows:
-        if any(in_range(row.get(col, '')) for col in date_columns):
-            kept.append(row)
-    return (kept, {'applied': True, 'start': start_dt.strftime('%Y/%m/%d'), 'end': end_dt.strftime('%Y/%m/%d'), 'date_columns': date_columns, 'before_count': len(rows), 'after_count': len(kept)})
 
 def excel_is_conflicting_label_match(left_label: str, right_label: str) -> bool:
     left = str(left_label).strip()
@@ -3201,171 +3159,10 @@ def excel_background_parse_task(task_id: str, file_path: str, engine_name: str, 
         task = db.query(excel_ParseTask).filter(excel_ParseTask.task_id == task_id).first()
         filename = task.file_name if task else 'Unknown file'
         db.rollback()  # Release the read connection before opening documents or waiting on a model.
-        ext = excel_os.path.splitext(file_path)[1].lower()
-        template_headers: excel_List[str] = []
-        template_header_to_standard: excel_Dict[str, str] = {}
-        template_row_index = None
-        if template_path and excel_os.path.exists(template_path) and template_path.lower().endswith('.xlsx'):
-            try:
-                if excel_is_task_cancelled(db, task_id):
-                    return
-                template_info = excel_extract_template_headers_from_workbook(template_path, sheet_name=sheet_name)
-                if excel_is_task_cancelled(db, task_id):
-                    return
-                template_headers = excel_unique_non_empty(template_info.get('headers', []) + template_info.get('placeholder_names', []))
-                template_row_index = template_info.get('row_index')
-                if template_headers and ext != '.xlsx':
-                    if excel_is_task_cancelled(db, task_id):
-                        return
-                    _, template_header_to_standard = excel_classify_template_headers_by_ai(template_headers, engine_name)
-                    if excel_is_task_cancelled(db, task_id):
-                        return
-            except excel_HTTPException as exc:
-                raise DocumentReadError(str(exc.detail)) from exc
-        if ext == '.xlsx':
-            if excel_is_task_cancelled(db, task_id):
-                return
-            excel_payload = excel_extract_excel_rows(file_path)
-            if excel_is_task_cancelled(db, task_id):
-                return
-            excel_payload['source_file'] = filename
-            excel_payload['source_columns'] = excel_payload.get('columns', [])
-            if excel_is_task_cancelled(db, task_id):
-                return
-            filtered_rows, date_filter_info = excel_filter_rows_by_requirement_date_range(excel_payload.get('rows', []), excel_payload.get('columns', []), user_requirement)
-            if excel_is_task_cancelled(db, task_id):
-                return
-            excel_payload['rows'] = filtered_rows
-            excel__refresh_rows_metadata(excel_payload)
-            excel_payload['date_filter'] = date_filter_info
-            final_result = excel_payload
-            if template_headers and filtered_rows:
-                if excel_is_task_cancelled(db, task_id):
-                    return
-                # Save original field names and unmatched columns for the mapping
-                # editor. Project onto the template only when the user fills it.
-                final_result.update(template_headers=template_headers,
-                                    template_header_map=match_headers(template_headers, excel_payload['columns']),
-                                    template_header_row_index=template_row_index,
-                                    template_header_to_standard=template_header_to_standard,
-                                    excel_header_row_index=excel_payload.get('header_row_index'))
-                if excel_is_task_cancelled(db, task_id):
-                    return
-        else:
-            enhanced_req = excel_build_template_guided_requirement(user_requirement=user_requirement, template_headers=template_headers, template_header_to_standard=template_header_to_standard)
-            if excel_is_task_cancelled(db, task_id):
-                return
-            raw = excel_analyze_document(file_path, engine=engine_name, user_requirement=enhanced_req)
-            if excel_is_task_cancelled(db, task_id):
-                return
-            if excel_is_task_cancelled(db, task_id):
-                return
-            parsed_data = excel_parse_llm_json(raw)
-            if excel_is_task_cancelled(db, task_id):
-                return
-            if template_headers:
-                if excel_is_task_cancelled(db, task_id):
-                    return
-                converted = excel_coerce_parsed_template_result_to_rows(parsed_data, template_headers, filename, engine_name=engine_name)
-                if excel_is_task_cancelled(db, task_id):
-                    return
-                if converted.get('mode') == 'rows' and (not converted.get('rows')):
-                    retry_req = excel_build_template_guided_requirement(user_requirement=user_requirement + '\n【再次强调】如果文本中出现多条记录，必须返回 JSON 数组；如果只能识别到一条记录，也返回只含一个对象的 JSON 数组。', template_headers=template_headers, template_header_to_standard=template_header_to_standard)
-                    try:
-                        if excel_is_task_cancelled(db, task_id):
-                            return
-                        retry_raw = excel_analyze_document(file_path, engine=engine_name, user_requirement=retry_req)
-                        if excel_is_task_cancelled(db, task_id):
-                            return
-                        if excel_is_task_cancelled(db, task_id):
-                            return
-                        retry_parsed = excel_parse_llm_json(retry_raw)
-                        if excel_is_task_cancelled(db, task_id):
-                            return
-                        if excel_is_task_cancelled(db, task_id):
-                            return
-                        retry_converted = excel_coerce_parsed_template_result_to_rows(retry_parsed, template_headers, filename, engine_name=engine_name)
-                        if excel_is_task_cancelled(db, task_id):
-                            return
-                        if retry_converted.get('rows') or retry_converted.get('mode') == 'fields':
-                            converted = retry_converted
-                    except (ModelRequestError, TimeoutError):
-                        raise
-                    except Exception:
-                        pass
-                if converted.get('mode') == 'fields':
-                    fields = converted.get('fields', {})
-                    single_row = {h: str((fields.get(h, {}) or {}).get('value', '')).strip() for h in template_headers}
-                    if any(single_row.values()):
-                        converted['preview_rows'] = [single_row]
-                converted['template_headers'] = template_headers
-                converted['template_header_row_index'] = template_row_index
-                converted['template_header_to_standard'] = template_header_to_standard
-                final_result = converted
-            else:
-                try:
-                    if excel_is_task_cancelled(db, task_id):
-                        return
-                    final_result = excel_detect_structured_rows(parsed_data, filename)
-                    if excel_is_task_cancelled(db, task_id):
-                        return
-                except Exception:
-                    if excel_is_task_cancelled(db, task_id):
-                        return
-                    final_result = excel_detect_field_mode(parsed_data, filename)
-                    if excel_is_task_cancelled(db, task_id):
-                        return
-                    if excel_is_task_cancelled(db, task_id):
-                        return
-                    upgraded_result = excel_convert_fields_payload_to_general_rows(final_result.get('fields', {}), filename)
-                    if excel_is_task_cancelled(db, task_id):
-                        return
-                    if upgraded_result.get('mode') == 'rows' and upgraded_result.get('rows'):
-                        final_result = upgraded_result
-                    else:
-                        retry_req = excel_build_enhanced_requirement(user_requirement + '\n【再次强调】无模板场景下，如果文本中存在多条对象、多组时间、多组地区、多项指标，必须优先返回 JSON 数组，并保持字段名一致。')
-                        try:
-                            if excel_is_task_cancelled(db, task_id):
-                                return
-                            retry_raw = excel_analyze_document(file_path, engine=engine_name, user_requirement=retry_req)
-                            if excel_is_task_cancelled(db, task_id):
-                                return
-                            if excel_is_task_cancelled(db, task_id):
-                                return
-                            retry_parsed = excel_parse_llm_json(retry_raw)
-                            if excel_is_task_cancelled(db, task_id):
-                                return
-                            try:
-                                if excel_is_task_cancelled(db, task_id):
-                                    return
-                                final_result = excel_detect_structured_rows(retry_parsed, filename)
-                                if excel_is_task_cancelled(db, task_id):
-                                    return
-                                final_result['structure_retry_applied'] = True
-                            except Exception:
-                                if excel_is_task_cancelled(db, task_id):
-                                    return
-                                retry_field_result = excel_detect_field_mode(retry_parsed, filename)
-                                if excel_is_task_cancelled(db, task_id):
-                                    return
-                                if excel_is_task_cancelled(db, task_id):
-                                    return
-                                retry_upgraded = excel_convert_fields_payload_to_general_rows(retry_field_result.get('fields', {}), filename)
-                                if excel_is_task_cancelled(db, task_id):
-                                    return
-                                if retry_upgraded.get('mode') == 'rows' and retry_upgraded.get('rows'):
-                                    retry_upgraded['structure_retry_applied'] = True
-                                    final_result = retry_upgraded
-                                else:
-                                    final_result = retry_field_result
-                        except (ModelRequestError, TimeoutError):
-                            raise
-                        except Exception:
-                            pass
-        if isinstance(final_result, dict):
-            excel_attach_trace_bundle_to_result(final_result, file_path, filename)
-            final_result['user_requirement'] = user_requirement
-            final_result['format_instructions'] = excel_parse_table_format_instructions(user_requirement)
+        final_result = extract_source(file_path, filename, engine_name, user_requirement,
+                                      template_path, sheet_name, excel_analyze_document)
+        if excel_is_task_cancelled(db, task_id):
+            return
         saved = update_task(db, task_id, 'parsed', task_result_json(final_result, engine_name), unless_cancelled=True)
         if saved:
             storage.write_debug_raw(task_id, final_result, engine_name)

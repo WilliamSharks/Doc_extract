@@ -192,7 +192,6 @@ class ModelLimitsTests(unittest.TestCase):
             self.assertEqual(send.call_count, 1)
 
     def test_cancel_during_backoff_does_not_resubmit_and_preserves_global_cooldown(self):
-        from backend.embedded import excel_backend
         entered = threading.Event()
         wait = limits._wait
 
@@ -200,10 +199,8 @@ class ModelLimitsTests(unittest.TestCase):
             entered.set()
             wait(delay)
 
-        # Exercise the chunk executor with request-scoped model credentials.
-        # Explicit settings normally select the non-chunked LangChain path.
+        # Exercise the production chunk executor with request-scoped credentials.
         with api_client(load_test_app().app) as client, \
-                patch.object(excel_backend, 'excel__primary_analyze_document', llm_controller.analyze_document), \
                 patch.object(limits, '_wait', observe_backoff), \
                 patch.object(httpx.HTTPTransport, 'handle_request', side_effect=lambda *_: httpx.Response(
                     429, headers={'Retry-After': '10'})) as send, \

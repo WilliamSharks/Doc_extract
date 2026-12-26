@@ -82,7 +82,7 @@ class DocumentReadError(RuntimeError):
     """A document cannot supply usable input to the model."""
 
 
-def read_text_file(file_path: str | Path) -> str:
+def read_text_file(file_path: str | Path, *, preserve_newlines=False) -> str:
     """Decode strictly. A BOM is authoritative even if the content is damaged."""
     try:
         raw = Path(file_path).read_bytes()
@@ -99,7 +99,7 @@ def read_text_file(file_path: str | Path) -> str:
             text = raw.decode(encoding)
         except UnicodeError:
             continue
-        return text.replace("\r\n", "\n").replace("\r", "\n")
+        return text if preserve_newlines else text.replace("\r\n", "\n").replace("\r", "\n")
     raise DocumentReadError("Could not decode the text file. Save it as UTF-8 and upload it again.")
 
 
@@ -334,7 +334,7 @@ def office_source(source):
             yield stream
 
 
-def read_docx_file(file_path: str, *, formatted: bool = False) -> str:
+def read_docx_file(file_path: str, *, formatted: bool = False, extra_context: bool = True) -> str:
     """Share Word content between the primary parser and all model adapters."""
     try:
         with office_source(file_path) as stream:
@@ -384,6 +384,10 @@ def read_docx_file(file_path: str, *, formatted: bool = False) -> str:
         body_parts.append("【段落】\n" + "\n".join(paragraphs))
     body_parts.extend(tables)
     body_parts.extend(footers)
+    if not extra_context:
+        # Model input must contain each physical paragraph only once. The
+        # legacy reading view below repeats the title and selected sentences.
+        return "\n\n".join(body_parts)
     return _build_country_first_view(title=paragraphs[0] if paragraphs else "", body_text="\n\n".join(body_parts))
 
 

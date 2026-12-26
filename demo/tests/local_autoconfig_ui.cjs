@@ -2676,6 +2676,86 @@ test('late preview from the previous extraction leaves the new editor empty', as
   assert.deepEqual(p.dialogs, []);
 });
 
+test('English cloud presets route to OpenAI and Gemini while language changes preserve an explicit choice', async () => {
+  const buttons = [];
+  const p = await openPage('http://localhost/', { config: null, beforeGateway(scope) {
+    const grid = scope.document.getElementById('llmGatewayProviderGrid');
+    Object.defineProperty(grid, 'innerHTML', { set() { buttons.length = 0; } });
+    grid.appendChild = button => buttons.push(button);
+    const create = scope.document.createElement;
+    scope.document.createElement = tag => {
+      const node = create(tag);
+      if (tag === 'button') node.appendChild = child => { node.label = child; };
+      return node;
+    };
+  }});
+  const labels = () => buttons.map(btn => btn.label.textContent);
+  const fields = () => ['Provider', 'BaseUrl', 'Model'].map(name => p.field('llmGateway' + name).value);
+  assert.deepEqual(labels(), ['OpenAI (ChatGPT)', 'Google Gemini', 'Custom provider']);
+  assert.deepEqual(fields(), ['openai_compatible', 'https://api.openai.com/v1', 'gpt-5.4-mini']);
+  p.select('llmGatewayLanguageSelect', 'zh');
+  assert.deepEqual(labels(), ['DeepSeek API', 'Kimi API', '用户自定义']);
+  assert.equal(fields()[0], 'deepseek');
+  p.select('llmGatewayLanguageSelect', 'en');
+  p.type('llmGatewayApiKey', p.modelKey);
+  buttons[1].dispatchEvent(new Event('click'));
+  assert.equal(p.field('llmGatewayApiKey').value, '');
+  const gemini = ['gemini', 'https://generativelanguage.googleapis.com/v1beta/openai', 'gemini-3.1-flash-lite'];
+  assert.deepEqual(fields(), gemini);
+  p.type('llmGatewayApiKey', p.modelKey);
+  await p.click('llmGatewayTestBtn');
+  p.select('llmGatewayLanguageSelect', 'zh');
+  assert.deepEqual(fields(), gemini);
+  assert.equal(p.field('llmGatewayApiKey').value, p.modelKey);
+  await p.click('llmGatewaySaveBtn');
+  assert.equal(JSON.parse(p.local.getItem(cacheKey)).provider, 'gemini');
+  assert.deepEqual(p.calls.map(call => call.route), [sessionPath, statusPath, '/llm/test', '/llm/config/save']);
+  p.checkStorage();
+});
+
+test('workspace setup shortcuts do not switch or relabel an existing provider until saved', async () => {
+  const p = await openPage('http://localhost/');
+  const before = p.local.getItem(cacheKey);
+  for (const provider of ['gemini', 'openai_compatible']) {
+    p.select('modelSelect', 'setup:' + provider);
+    assert.ok(p.inGateway());
+    assert.equal(p.field('llmGatewayProvider').value, provider);
+    assert.equal(p.field('llmGatewayApiKey').value, '');
+    assert.equal(p.field('modelSelect').value, 'kimi');
+    await p.click('llmGatewayCancelBtn');
+    assert.ok(!p.inGateway());
+    assert.equal(p.field('llmGatewayProvider').value, 'kimi');
+    assert.equal(p.local.getItem(cacheKey), before);
+  }
+  assert.deepEqual(p.calls.map(call => call.route), [sessionPath, statusPath]);
+  p.checkStorage();
+});
+
+test('model setup only offers to reuse a saved key for the selected service and leaves the field empty', async () => {
+  const page = await openPage('http://localhost/');
+  await page.click('llmReconfigureBtn');
+  const key = page.field('llmGatewayApiKey');
+  const url = page.field('llmGatewayBaseUrl').value;
+  assert.match(key.placeholder, /Saved key/);
+  assert.equal(key.value, '');
+  assert.equal(page.field('llmGatewayCloudBtn').getAttribute('aria-pressed'), 'true');
+  page.type('llmGatewayBaseUrl', 'https://example.com/v1');
+  assert.doesNotMatch(key.placeholder, /Saved key/);
+  page.type('llmGatewayBaseUrl', url);
+  page.type('llmGatewayProvider', 'other');
+  assert.doesNotMatch(key.placeholder, /Saved key/);
+  page.type('llmGatewayProvider', 'kimi');
+  page.select('llmGatewayLanguageSelect', 'zh');
+  assert.match(key.placeholder, /已保存密钥/);
+  await page.click('llmGatewayLocalBtn');
+  assert.equal(page.field('llmGatewayLocalBtn').getAttribute('aria-pressed'), 'true');
+  assert.equal(page.field('llmGatewayCloudBtn').getAttribute('aria-pressed'), 'false');
+  assert.match(key.placeholder, /可留空/);
+  assert.equal(key.value, '');
+  assert.deepEqual(page.calls.map(call => call.route), [sessionPath, statusPath]);
+  page.checkStorage();
+});
+
 test('local model setup can switch languages after testing without another test or changing credentials', async () => {
   const page = await openPage('http://localhost/', { config: null });
   await page.click('llmGatewayLocalBtn');

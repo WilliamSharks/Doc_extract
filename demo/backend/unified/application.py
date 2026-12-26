@@ -106,7 +106,8 @@ from backend.file_storage import (
     safe_filename, store_sources, stored_history_path, validate_upload, queue_parse, TEMPLATE_TYPES, max_batch_files,
 )
 from backend.local_config import PROJECT_ROOT, delete_model_settings, save_provider
-from backend.model_endpoint import ModelRequestError, model_http_client, validate_base_url
+from backend.extraction import BatchTemplate, with_examples
+from backend.model_endpoint import ModelRequestError, chat_output_limit, model_http_client, validate_base_url
 from backend.parser import DocumentReadError, read_text_file
 from backend.template_matching import detail_rows, parse_mapping
 from fastapi.responses import FileResponse, JSONResponse
@@ -181,20 +182,6 @@ async def health_check():
     return {"status": "healthy", "module": "unified", "learning_center_loaded": a23_learning_service is not None}
 
 
-def _legacy_primary_parser(primary):
-    def parse(file_path: str, engine: str = "DeepSeek", user_requirement: str = ""):
-        # Preserve the existing parser choice for requests with an explicit model configuration.
-        if _decode_llm_config(engine):
-            raise RuntimeError("Using the supplied OpenAI-compatible settings instead of the legacy parser.")
-        return primary(file_path, engine=engine, user_requirement=user_requirement)
-    return parse
-
-
-for _backend in (main_excel, main_docx, main_pdf):
-    _backend._primary_analyze_document = _legacy_primary_parser(_backend._primary_analyze_document)
-del _backend
-
-
 def _is_filesystem_path(value):
     return value.startswith(("/", "\\")) or ntpath.isabs(value)
 
@@ -246,7 +233,7 @@ def test_llm_connection(payload: dict = Body(...)):
     if not config["api_key"]:
         return {"ok": False, "error": "Enter the API key for this cloud service."}
     body = {"model": config["model"], "messages": [{"role": "user", "content": "请只回复 OK"}],
-            "temperature": 0, "max_tokens": 32, "stream": False}
+            "temperature": 0, **chat_output_limit(config, 32), "stream": False}
     try:
         with model_http_client(probe=True) as client:
             response = client.post(url, json=body, headers={"Authorization": "Bearer " + config["api_key"]})
@@ -354,9 +341,13 @@ def _backend_for_single_parse(task_id: str, template_file: UploadFile | None, db
 
 
 def _backend_for_source(source_name: str, template_file: UploadFile | None):
-    if use_main_docx(template_file) or (is_docx(source_name) and not use_main_pdf(template_file)):
+    # The source selects the reader. Output templates only supply field hints.
+    if is_docx(source_name):
         return main_docx
-    if use_main_pdf(template_file) or is_pdf(source_name):
+    if is_pdf(source_name):
+        return _require_main_pdf()
+    # Keep the historical PDF guide route for plain text API clients.
+    if use_main_pdf(template_file) and not _lower_filename(source_name).endswith(".xlsx"):
         return _require_main_pdf()
     return main_excel
 
@@ -365,6 +356,8 @@ def _queue_batch(background_tasks, sources, template_file, template_path, engine
                  source_sheets=None):
     # Mixed batches and retries must always use the same source-specific worker.
     readers = main_docx.parse_background_tasks(background_tasks, template_path, sheet_name)
+    if template_path:
+        template_path = BatchTemplate(template_path)
     for task_id, name, path in sources:
         worker = _backend_for_source(name, template_file).background_parse_task
         with layout.capture((source_sheets or {}).get(task_id, "")):
@@ -374,7 +367,8 @@ def _queue_batch(background_tasks, sources, template_file, template_path, engine
 def _batch_requirement(requirement, names):
     if a23_learning_service is not None:
         try:
-            return a23_learning_service.enhance_requirement(requirement, source_name=" ".join(names))
+            return with_examples(requirement, a23_learning_service.enhance_requirement(
+                requirement, source_name=" ".join(names)))
         except Exception:
             pass
     return requirement
@@ -1009,11 +1003,11 @@ async def parse_document(
             _a23_learning_task = db.query(main_excel.ParseTask).filter(main_excel.ParseTask.task_id == task_id).first()
             if _a23_learning_task and getattr(_a23_learning_task, "file_path", None):
                 with layout.capture(source_sheet_name):
-                    user_requirement = a23_learning_service.enhance_requirement(
+                    user_requirement = with_examples(user_requirement, a23_learning_service.enhance_requirement(
                         user_requirement,
                         source_path=str(stored_history_path(_a23_learning_task.file_path)),
                         source_name=getattr(_a23_learning_task, "file_name", ""),
-                    )
+                    ))
         except Exception:
             pass
     effective_model = _route_effective_model(

@@ -15,7 +15,9 @@ from unittest.mock import patch
 # Set the runtime paths before importing any backend, including the data writer.
 _TEST_DIR = tempfile.TemporaryDirectory(prefix="a23-regression-")
 atexit.register(_TEST_DIR.cleanup)
-TEST_ROOT = Path(_TEST_DIR.name)
+# Match the canonical path stored by the uploader. Windows may return a TEMP
+# directory with different casing from the same directory on disk.
+TEST_ROOT = Path(_TEST_DIR.name).resolve()
 
 
 @atexit.register
