@@ -2,9 +2,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
+import errno
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -12,7 +14,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 from urllib.parse import quote
 
 from fastapi import HTTPException
@@ -20,7 +22,7 @@ from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 
 from tests.isolated_runtime import TEST_ROOT, api_client, load_test_app, offline_network
-from backend import database, file_storage as storage, storage_cleanup as cleanup
+from backend import database, file_storage as storage, storage_cleanup as cleanup, storage_errors
 from backend.database import BatchResult, ParseBatch, ParseTask, ParseTaskOwner, StorageCleanupAudit
 
 
@@ -36,7 +38,17 @@ from backend import database, storage_cleanup as cleanup
 from backend.embedded import docx_backend
 docx_backend.docx_BATCH_SUMMARY_DIR = root / "batch_summaries"
 cleanup._CHECKPOINT_FILES = 2
-target, mode = sys.argv[1:]
+target, mode, locked = sys.argv[1:]
+if locked and os.name != "nt":
+    # POSIX permits unlinking open files. Emulate a Windows sharing
+    # violation only for the handle held by the parent.
+    unlink = Path.unlink
+    def deny_locked(path, *args, **kwargs):
+        if path == Path(locked):
+            raise PermissionError
+        return unlink(path, *args, **kwargs)
+    Path.unlink = deny_locked
+
 def wait_for(signal):
     limit = time.monotonic() + 45
     while not (root / signal).exists():
@@ -530,10 +542,11 @@ class StorageCleanupTests(unittest.TestCase):
             self.assertEqual([entry["deleted"] for entry in recent], [3, 3])
             self.assertEqual(recent[1], partial)
 
-    def _cleanup_child(self, target, mode):
+    def _cleanup_child(self, target, mode, locked=None):
         env = {**os.environ, "A23_DATABASE_URL": "sqlite:///" + self.database_path.as_posix(),
                "PYTHONIOENCODING": "utf-8"}
-        return subprocess.Popen([sys.executable, "-B", "-W", "default", "-c", _CLEANUP_CHILD, target.name, mode],
+        return subprocess.Popen([sys.executable, "-B", "-W", "default", "-c", _CLEANUP_CHILD,
+                                 target.name, mode, str(locked or "")],
                                 cwd=Path(__file__).resolve().parents[1], env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, encoding="utf-8")
 
@@ -589,8 +602,8 @@ class StorageCleanupTests(unittest.TestCase):
         self.assertEqual((finished["deleted"], finished["bytes"], finished["failed"]), (4, 16, 0))
         self.assertEqual(list(self.history.iterdir()), [protected])
 
-    def _kill_cleanup(self, target, completed):
-        with self._cleanup_child(target, "kill") as child:
+    def _kill_cleanup(self, target, completed, *, locked=None):
+        with self._cleanup_child(target, "kill", locked) as child:
             try:
                 self._await_children([child], "owner")
                 self.assertFalse(target.exists())
@@ -600,6 +613,7 @@ class StorageCleanupTests(unittest.TestCase):
                     snapshot = cleanup.preview(peer)
                     audit = snapshot["recent_cleanups"][0]
                     self.assertEqual((audit["status"], audit["deleted"]), ("running", completed))
+                    self.assertEqual(audit["failed"], int(locked is not None))
                     row = peer.scalars(select(StorageCleanupAudit).filter_by(status="running")).one()
                     self.assertTrue(row.pending)
                     for private in (str(self.history), target.name, snapshot["token"]):
@@ -689,6 +703,108 @@ class StorageCleanupTests(unittest.TestCase):
         self.assertEqual(sum(row["bytes"] for row in audits), 28)
         self.assertEqual(set(self.history.iterdir()), {held, files[5]})
         self.assertEqual(self.db.connection().exec_driver_sql("PRAGMA quick_check").scalar_one(), "ok")
+
+    def test_compound_crashes_locked_file_and_disk_full_retry(self):
+        from backend.database_maintenance import cleanup_gate
+
+        active = self.task("abcd1111", "processing")
+        retained = self.file("abcd2222_archive.txt")
+        self.db.add(BatchResult(batch_id="kept", task_ids_json='["abcd2222"]', result_json="{}"))
+        self.db.commit()
+        files = [self.file(f"{i:08x}_item.txt") for i in range(9)]
+        locked = files[0]
+        columns = StorageCleanupAudit.__table__.c
+        audits = select(columns.status, columns.deleted, columns.bytes, columns.failed, columns.skipped,
+                        columns.pending).order_by(columns.id)
+
+        def inspect_after_failure():
+            self.assertFalse(self.db.in_transaction())
+            # A peer must be able to reserve both the OS lease and the DB writer.
+            with self.factory() as peer, cleanup_gate(peer):
+                peer.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                return peer.execute(audits).all()
+
+        # On Windows this real CRT handle denies FILE_SHARE_DELETE across both exits.
+        with locked.open("rb", buffering=0) as handle:
+            self._kill_cleanup(files[2], completed=1, locked=locked)
+            before = inspect_after_failure()
+            self.assertEqual(before[0][:5], ("running", 1, 4, 1, 7))
+            self.assertTrue(before[0].pending)
+            # Force genuine SQLITE_FULL only on the recovery update. The
+            # connection-local trigger and page cap die with this connection.
+            conn = self.db.connection()
+            pages = conn.exec_driver_sql("PRAGMA page_count").scalar_one()
+            self.assertEqual(conn.exec_driver_sql(f"PRAGMA max_page_count={pages}").scalar_one(), pages)
+            conn.exec_driver_sql(
+                "CREATE TEMP TRIGGER fill_disk AFTER UPDATE OF status ON storage_cleanup_audit "
+                "WHEN NEW.status='interrupted' BEGIN "
+                "UPDATE storage_cleanup_audit SET pending=zeroblob(1048576) WHERE id=NEW.id; END")
+            with self.assertRaises(HTTPException) as full:
+                cleanup.preview(self.db)
+            self.assertEqual(full.exception.__cause__.orig.sqlite_errorcode, sqlite3.SQLITE_FULL)
+            self.assertEqual((full.exception.status_code, full.exception.detail), (507, storage_errors.FULL))
+            self.assertEqual(inspect_after_failure(), before)
+            self.db.get_bind().dispose()
+            retry = cleanup.preview(self.db)
+            first = ("interrupted", 2, 8, 1, 6, None)
+            self.assertEqual(self.db.execute(audits).all(), [first])
+            self.db.close()
+
+            self._kill_cleanup(files[4], completed=1, locked=locked)
+            second = ("interrupted", 2, 8, 1, 4, None)
+            cleanup.recover_interrupted()
+            self.assertEqual(inspect_after_failure(), [first, second])
+            with self.assertRaises(HTTPException) as stale:
+                cleanup.cleanup(self.db, retry["token"])
+            self.assertEqual(stale.exception.status_code, 409)
+            self.assertEqual(handle.read(), b"item")
+
+        # ENOSPC after two successful unlinks must leave the pre-committed
+        # manifest intact. Never replay it over a newly registered reference.
+        self.task("00000005", "queued", files[5])
+        self.db.commit()
+        token = cleanup.preview(self.db)["token"]
+        with patch.object(cleanup, "_CHECKPOINT_FILES", 2), patch.object(
+                self.db, "commit", wraps=self.db.commit, side_effect=[DEFAULT, OSError(errno.ENOSPC, str(self.root))]):
+            with self.assertRaises(HTTPException) as error:
+                cleanup.cleanup(self.db, token)
+        self.assertEqual((error.exception.status_code, error.exception.detail), (507, storage_errors.FULL))
+        failed = inspect_after_failure()
+        self.assertEqual(failed[:2], [first, second])
+        self.assertEqual(failed[2][:5], ("running", 0, 0, 0, 4))
+        self.assertTrue(failed[2].pending)
+        self.assertEqual(set(self.history.iterdir()), {active, retained, files[5], files[7], files[8]})
+        final = cleanup.preview(self.db)
+        self.task("00000007", "processing", files[7])
+        self.db.commit()
+        self.assertEqual(cleanup.cleanup(self.db, final["token"]), dict(deleted=1, skipped=1, bytes=4, failed=0))
+        cleanup.recover_interrupted()
+        self.assertEqual(inspect_after_failure(), [first, second, ("interrupted", 2, 8, 0, 2, None),
+                                                   ("completed", 1, 4, 0, 1, None)])
+        self.assertEqual(set(self.history.iterdir()), {active, retained, files[5], files[7]})
+        self.assertEqual(self.db.connection().exec_driver_sql("PRAGMA integrity_check").scalar_one(), "ok")
+
+    def test_transient_inventory_failures_preserve_pending_proof(self):
+        path = self.file("10000000_item.txt")
+        pending = cleanup._manifest(self.history, [cleanup._inspect(path)])
+        self.db.add(StorageCleanupAudit(action="cleanup", status="running", pending=pending,
+                                        deleted=0, bytes=0, skipped=1, failed=0))
+        self.db.commit()
+        path.unlink()
+        for code, status in ((errno.ENOSPC, 507), (errno.EBUSY, 423)):
+            with patch.object(Path, "iterdir", side_effect=OSError(code, str(self.root))):
+                with self.assertLogs(cleanup.__name__, "WARNING") as log:
+                    cleanup.recover_interrupted()
+                self.assertNotIn(str(self.root), str(log.output))
+                with self.assertRaises(HTTPException) as unavailable:
+                    cleanup.preview(self.db)
+                self.assertEqual(unavailable.exception.status_code, status)
+                self.assertNotIn(str(self.root), unavailable.exception.detail)
+                self.assertFalse(self.db.in_transaction())
+        row = self.db.scalars(select(StorageCleanupAudit)).one()
+        self.assertEqual((row.status, row.pending, row.deleted), ("running", pending, 0))
+        audit, = cleanup.preview(self.db)["recent_cleanups"]
+        self.assertEqual((audit["status"], audit["deleted"], audit["bytes"]), ("interrupted", 1, 4))
 
     def test_recovery_write_failure_rolls_back_and_releases_gate(self):
         keep = self.file("1234abcd_keep.txt")

@@ -24,6 +24,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from backend import database, file_storage as storage
 from backend.file_storage import directory_ok as _directory_ok
 from backend.database import BatchResult, ParseBatch, ParseTask, ParseTaskOwner, SessionLocal, StorageCleanupAudit
+from backend.storage_errors import storage_error
 
 
 _AUDIT_LIMIT = 50
@@ -521,8 +522,8 @@ def _reserved(db, *, audit=True):
         except BaseException as exc:
             if own:
                 db.rollback()
-            if audit and isinstance(exc, SQLAlchemyError):
-                raise HTTPException(503, _AUDIT_ERROR) from exc
+            if audit and isinstance(exc, (OSError, SQLAlchemyError)):
+                raise (storage_error(exc) or HTTPException(503, _AUDIT_ERROR)) from exc
             raise
 
 
@@ -626,7 +627,13 @@ def _missing(pending, skipped):
         if (len(missing) <= min(skipped, _MAX_SEGMENT)
                 and all(type(size) is int and size >= 0 for size in missing) and sum(missing) < 2**63):
             return len(missing), sum(missing)
-    except (OSError, HTTPException, TypeError, ValueError, KeyError, AttributeError, RecursionError):
+    except (OSError, HTTPException) as exc:
+        # Disk pressure or a sharing violation can prevent a complete scan.
+        # Defer reconciliation rather than discard the committed manifest.
+        failure = storage_error(exc)
+        if failure and failure.status_code in (423, 507):
+            raise failure from None
+    except (TypeError, ValueError, KeyError, AttributeError, RecursionError):
         pass  # An unsafe or unreadable inventory cannot justify additional deletion counts.
     return 0, 0
 
@@ -672,8 +679,8 @@ def preview(db):
     try:
         _recover(db)
         audit_id = _preview_epoch(db.connection())
-    except (OSError, SQLAlchemyError):
-        raise HTTPException(503, _AUDIT_ERROR) from None
+    except (OSError, SQLAlchemyError) as exc:
+        raise (storage_error(exc) or HTTPException(503, _AUDIT_ERROR)) from None
     root = _root()
     policy = _retention()
     reserved = database_files(db)
@@ -718,8 +725,8 @@ def cleanup(db, token):
         gate = cleanup_gate(db)
     except BlockingIOError:
         raise HTTPException(409, _EXPIRED) from None
-    except (OSError, SQLAlchemyError):
-        raise HTTPException(503, _AUDIT_ERROR) from None
+    except (OSError, SQLAlchemyError) as exc:
+        raise (storage_error(exc) or HTTPException(503, _AUDIT_ERROR)) from None
     with gate:
         # A peer may still have an unused token from before another process
         # died. Reconcile before a second pass can change the evidence.
@@ -752,8 +759,8 @@ def _confirmed_cleanup(db, plan):
                 candidates = []
             try:
                 pending = _manifest(plan.root, candidates)
-            except OSError:
-                raise HTTPException(409, _UNSAFE) from None
+            except OSError as exc:
+                raise (storage_error(exc) or HTTPException(409, _UNSAFE)) from None
             progress.save(connection, "running", pending)
         interrupted = None
         with _reserved(db) as (connection, _):

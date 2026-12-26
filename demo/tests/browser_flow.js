@@ -245,6 +245,7 @@
       case "finance-audit": return financeAuditFlow();
       case "finance-reversal": return financeReversalFlow();
       case "finance-editor": return financeEditorFlow();
+      case "finance-conflict": return financeEditorFlow(true);
       case "finance-targeted":
       case "finance-exact":
       case "finance-split": return financeTargetedFlow();

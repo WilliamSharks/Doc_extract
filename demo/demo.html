@@ -687,8 +687,14 @@
     #refundEditor h3, #refundEditor p { margin: 0; }
     #refundEditor h3 { font-size: 18px; }
     #refundEditor .refund-body { padding: 12px 18px; }
-    #refundEditor #refundHint { font-size: 13px; line-height: 1.6; }
-    #refundChoices { max-height: 43vh; overflow: auto; margin-top: 8px; scroll-padding: 6px; }
+    #refundEditor :is(#refundHint, #refundSuggestHint) { font-size: 13px; line-height: 1.6; }
+    #refundFilters { display: flex; align-items: center; gap: 6px 12px; flex-wrap: wrap; margin-top: 12px; }
+    #refundFilters label { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+    #refundFilters label:first-child { flex: 1 1 15rem; }
+    #refundSearch { flex: 1; min-width: 5em; padding: 7px; }
+    #refundAvailable { width: 1rem; height: 1rem; }
+    #refundCount { font-size: 13px; margin-top: 6px; }
+    #refundChoices { max-height: 36vh; overflow: auto; margin-top: 8px; scroll-padding: 6px; }
     #refundChoices .refund-item {
       display: grid; grid-template-columns: minmax(8em, 1fr) minmax(7em, .72fr) minmax(6em, .6fr);
       gap: 10px; padding: 12px 6px; border-top: 1px solid var(--line); align-items: center;
@@ -3810,6 +3816,15 @@
                 </div>
                 <div class="refund-body">
                   <p id="refundHint" data-zh="仅列出本合同同币种、退款时已入账的可用付款。可退额已加回本笔冲减，保留其他退款占用。最多选择 16 笔，写回后请保存修订。">Only posted payments for this contract and currency are eligible. Balances restore this refund and reserve all others. Choose up to 16 payments, then save the revision after applying.</p>
+                  <div id="refundFilters">
+                    <label><span data-zh="搜索流水号">Search payment ID</span>
+                      <input id="refundSearch" type="search" autocomplete="off" maxlength="128" aria-controls="refundChoices"></label>
+                    <label><input id="refundAvailable" type="checkbox" checked aria-controls="refundChoices">
+                      <span data-zh="仅看有可退余额">Refundable balance only</span></label>
+                    <button id="refundSuggest" class="btn" type="button" aria-describedby="refundSuggestHint" data-zh="自动分摊">Auto-fill</button>
+                  </div>
+                  <p id="refundSuggestHint" data-zh="按筛选范围内的原付款行序重新分配整笔退款，替换已选金额。可微调后写回。">Replace all amounts using matching payments in row order across pages. Adjust before applying.</p>
+                  <div id="refundCount" role="status" aria-live="polite"></div>
                   <div id="refundChoices" role="group" aria-label="Eligible payments" data-zh-aria-label="可用原付款"></div>
                   <div id="refundPages" class="quality-line hidden">
                     <button id="refundPrev" class="btn" type="button" data-zh="上一页付款">Previous payments</button>
@@ -5486,6 +5501,7 @@
         "请选择提取结果中已有的单元格或行。": "Select existing result cells or rows.",
         "请使用不超过 32,767 个字符的普通单元格值。": "Use plain cell values of at most 32,767 characters.",
         "本次修改过多，请减少修改量后保存。": "Too many result changes. Save a smaller selection.",
+        "退款超过原付款可退余额。请重新分摊退款后再保存。": "Refund exceeds the available payment balance. Reallocate the refund before saving.",
         "此结果已有新版本，请刷新后再保存。": "This result has changed. Reload it before saving.",
         "此结果已有新版本，请刷新后再翻页。": "This result has changed. Reload it before requesting another page.",
         "需要完整提取结果才能读取此页。": "A complete extraction result is required to load this page.",
@@ -13221,6 +13237,7 @@
           if (!t) return;
           session = null;
           t.request?.abort?.();
+          if (t.timer != null) clearTimeout(t.timer);
           panel.close?.();
           panel.classList.add("hidden");
           list.innerHTML = "";
@@ -13231,7 +13248,7 @@
           field("Message").textContent = message;
           field("Message").dataset.error = error ? "1" : "0";
         }
-        function validatePage(t, result, offset) {
+        function validatePage(t, result, offset, options) {
           const a = result?.audit, r = t.basis.rules[0];
           const invalid = () => { throw ui.error("付款明细已变化或不完整，请重新打开审计。",
             "Payment details changed or are incomplete. Reopen the breakdown."); };
@@ -13246,17 +13263,32 @@
               (t.page && a.refund !== t.page.refund) || a.offset !== offset || a.limit !== size ||
               !Number.isSafeInteger(a.total) || a.total < 0 || a.total > t.s.file.count ||
               !Array.isArray(a.entries) || a.entries.length !== Math.min(size,a.total-offset)) invalid();
-          const ids = new Set(), rows = new Set();
-          for (const p of a.entries) {
-            if (!Number.isSafeInteger(p?.payment_row) || p.payment_row < 0 || p.payment_row >= t.s.file.count ||
-                rows.has(p.payment_row) || !validPaymentId(p.payment_id) || ids.has(p.payment_id) ||
-                /[,;，；]/.test(p.payment_id) || p.payment_id === "[Redacted]" || !auditAmount(p.available)?.n ||
-                (p.selected !== null && (!auditAmount(p.selected)?.n || offset ||
-                  add(auditAmount(p.available),auditAmount(p.selected),-1n).n < 0n))) invalid();
-            ids.add(p.payment_id);
-            rows.add(p.payment_row);
+          function checkEntries(entries, suggested) {
+            const ids = new Set(), rows = new Set();
+            let previous = -1, remaining = auditAmount(a.refund);
+            for (const p of entries) {
+              const available = auditAmount(p?.available), amount = auditAmount(p?.selected);
+              if (!Number.isSafeInteger(p?.payment_row) || p.payment_row < 0 || p.payment_row >= t.s.file.count ||
+                  rows.has(p.payment_row) || !validPaymentId(p.payment_id) || ids.has(p.payment_id) ||
+                  /[,;，；]/.test(p.payment_id) || p.payment_id === "[Redacted]" || !available ||
+                  (!available.n && options.available_only !== false) ||
+                  (p.selected !== null && (!amount?.n || offset || add(available,amount,-1n).n < 0n))) invalid();
+              if (suggested) {
+                if (p.payment_row <= previous || !amount || amount.scale > a.refund_precision || p.selected.length > 128) invalid();
+                previous = p.payment_row;
+                remaining = add(remaining,amount,-1n);
+              }
+              ids.add(p.payment_id);
+              rows.add(p.payment_row);
+            }
+            if (suggested && entries.length && remaining.n) invalid();
           }
+          checkEntries(a.entries,false);
           if (a.entries.filter(p => p.selected !== null).length > 16) invalid();
+          if (options.suggest) {
+            if (!Array.isArray(a.suggestions) || a.suggestions.length > Math.min(a.total,16)) invalid();
+            checkEntries(a.suggestions,true);
+          }
           return a;
         }
         function evaluate(t) {
@@ -13282,14 +13314,16 @@
           }
           const value = parts.join(", ");
           field("Difference").textContent = showAmount(difference);
-          if (!a.total) error = pick("没有可拆分的付款。请检查流水号、入账日期和剩余可退额。",
+          if (!a.total && !t.query && !t.selected.size) error = pick("没有可拆分的付款。请检查流水号、入账日期和剩余可退额。",
             "No eligible payments. Check the IDs, posting dates and remaining balances.");
           else if (value.length > 2048 || t.selected.size > 16) error = pick("最多 16 笔，退款引用不能超过 2048 个字符。",
             "Use up to 16 payments and 2048 characters in the reference.");
           else if (!error && difference.n) error = difference.n > 0n ?
             pick("请继续分配剩余退款。","Allocate the remaining refund.") : pick("已超出退款总额。","The split exceeds the refund.");
           notice(error || pick("金额已核对，可写回。","The split balances. Ready to apply."),!!error);
-          field("Apply").disabled = !!error || !!t.request;
+          field("Apply").disabled = !!error || !!t.request || t.waiting;
+          field("Count").textContent = (a.total ? pick("匹配 " + a.total + " 笔","Matching payments: " + a.total) :
+            pick("没有匹配的付款。","No matching payments.")) + pick(" · 已选 " + t.selected.size + " 笔"," · Selected: " + t.selected.size);
           return error ? null : value;
         }
         function draw(t) {
@@ -13299,12 +13333,13 @@
           list.innerHTML = a.entries.map(p => {
             const row = p.payment_row, selected = t.selected.get(row);
             const label = pick("原付款行 ","Payment row ") + (row+1);
+            const disabled = auditAmount(p.available).n ? "" : " disabled";
             return '<div class="refund-item"><label><input type="checkbox" data-refund-check="' + row + '"' +
-              (selected ? ' checked' : '') + '> <bdi>' + escapeHtml(p.payment_id) + '</bdi><br>' + label +
+              (selected ? ' checked' : '') + disabled + '> <bdi>' + escapeHtml(p.payment_id) + '</bdi><br>' + label +
               ' · ' + pick("可退 ","Available ") + p.available + '</label><label>' + pick("冲减金额","Refund amount") +
               '<input type="text" inputmode="decimal" autocomplete="off" maxlength="128" data-refund-input="' + row +
               '" aria-label="' + label + ' · ' + pick("冲减金额","Refund amount") + '" value="' +
-              escapeHtml(selected?.value ?? "") + '"></label><div>' + pick("冲减后","After") +
+              escapeHtml(selected?.value ?? "") + '"' + disabled + '></label><div>' + pick("冲减后","After") +
               '<br><strong data-refund-left="' + row + '"></strong></div></div>';
           }).join("");
           list.scrollTop = 0;
@@ -13316,7 +13351,7 @@
         }
         function update(event) {
           const t = session, {refundCheck,refundInput} = event.target.dataset;
-          if (!t?.page || t.request || (refundCheck === undefined && refundInput === undefined)) return;
+          if (!t?.page || t.request || t.waiting || event.target.disabled || (refundCheck === undefined && refundInput === undefined)) return;
           const row = Number(refundCheck ?? refundInput), p = t.page.entries.find(x => x.payment_row === row);
           if (!p) return;
           const check = list.querySelector('[data-refund-check="' + row + '"]');
@@ -13332,18 +13367,31 @@
           else t.selected.delete(row);
           evaluate(t);
         }
-        async function request(t, offset, value = null) {
-          if (t.request || session !== t) return;
+        function busy(t, loading, saving = false) {
+          field("Suggest").disabled = loading || !t.page?.total;
+          field("Search").disabled = field("Available").disabled = !t.page || saving;
+          if (loading) field("Apply").disabled = field("Prev").disabled = field("Next").disabled = true;
+          list.inert = loading;
+          panel.setAttribute("aria-busy",String(loading));
+        }
+        async function request(t, offset, value = null, mode = "") {
+          if (t.request || t.waiting || session !== t) return;
           const s = t.s, saving = value !== null;
+          // Revalidate the full proposed split, including selections hidden by search.
+          const options = {};
+          const query = field("Search").value.trim(), only = field("Available").checked;
+          if (!saving) {
+            if (query) options.search = query;
+            if (!only) options.available_only = false;
+            if (mode === "suggest") options.suggest = true;
+          }
           const rule = t.basis.rules[0], name = rule.refund_ref;
           const changes = saving ? t.basis.changes.filter(x => x.row !== t.row || x.field !== name) : t.basis.changes;
           if (saving) changes.push({row:t.row,field:name,value});
-          const body = {...t.basis, changes, offset, limit:size, audit:{...t.basis.audit, row:t.row, view:"refunds"}};
+          const body = {...t.basis, changes, offset, limit:size, audit:{...t.basis.audit, row:t.row, view:"refunds", ...options}};
           const req = t.request = controller();
           const current = () => session === t && active(s) && s.basis === t.basis && t.request === req;
-          field("Apply").disabled = field("Prev").disabled = field("Next").disabled = true;
-          list.inert = true;
-          panel.setAttribute("aria-busy","true");
+          busy(t,true,saving);
           notice(saving ? pick("正在复核整份账本…","Rechecking the ledger…") : pick("正在读取可退余额…","Loading balances…"));
           try {
             const response = await apiJson(endpoint(s) + "/result/quality",{
@@ -13351,8 +13399,8 @@
               body:JSON.stringify(body)
             });
             if (!current()) return;
-            const a = validatePage(t,response,offset);
-            if (!saving && t.page && t.page.total !== a.total) throw ui.error("付款列表已变化，请重新打开明细。","Payments changed. Reopen the breakdown.");
+            const a = validatePage(t,response,offset,options);
+            if (!saving && mode !== "filter" && t.page && t.page.total !== a.total) throw ui.error("付款列表已变化，请重新打开明细。","Payments changed. Reopen the breakdown.");
             if (saving) {
               const parts = a.entries.filter(p => p.selected !== null);
               const issue = businessRules.explanation(a.reason);
@@ -13372,27 +13420,38 @@
             if (!t.page) for (const p of a.entries) {
               if (p.selected !== null) t.selected.set(p.payment_row,{...p,value:p.selected});
             }
+            if (a.suggestions?.length && options.suggest) {
+              t.selected = new Map(a.suggestions.map(p => [p.payment_row,{...p,value:p.selected}]));
+            }
             t.request = null;
+            t.query = query;
+            t.only = only;
             t.page = a;
             draw(t);
+            if (options.suggest && !a.suggestions.length) notice(pick(
+              "按当前筛选和币种精度，前 16 笔可用付款不足以分摊。已保留原分配。",
+              "The first 16 eligible matches cannot cover this refund at the currency precision. Previous amounts kept."),true);
           } catch (error) {
             if (!current()) return;
             t.request = null;
-            if (t.page) draw(t);
+            if (t.page) {
+              field("Search").value = t.query;
+              field("Available").checked = t.only;
+              draw(t);
+            }
             ui.set(field("Message"),ui.failure("无法核对拆分","Could not verify the split",error));
             field("Message").dataset.error = "1";
           } finally {
-            if (session === t) {
-              list.inert = false;
-              panel.setAttribute("aria-busy","false");
-            }
+            if (session === t && !t.request && !t.waiting) busy(t,false);
           }
         }
         function start(opener,row) {
           const s = state;
           if (!usable(s) || session || s.request || resultRevisions.busy() || !Number.isSafeInteger(row) ||
               row < 0 || row >= s.file.count) return;
-          session = {s,opener,row,basis:s.basis,selected:new Map()};
+          session = {s,opener,row,basis:s.basis,selected:new Map(),waiting:false};
+          field("Search").value = field("Count").textContent = "";
+          field("Available").checked = true;
           field("Pages").classList.add("hidden");
           field("Difference").textContent = "—";
           panel.classList.remove("hidden");
@@ -13404,6 +13463,27 @@
           if (e.target.dataset.refundEdit !== undefined) start(e.target,Number(e.target.dataset.refundEdit));
         });
         el("Repair").addEventListener("click",e => start(e.target,state?.data?.row));
+        function filter(debounce) {
+          const t = session;
+          if (!t?.page || field("Search").disabled) return;
+          t.request?.abort?.();
+          t.request = null;
+          if (t.timer != null) clearTimeout(t.timer);
+          t.waiting = true;
+          busy(t,true);
+          const load = () => {
+            t.timer = null;
+            t.waiting = false;
+            void request(t,0,null,"filter");
+          };
+          if (debounce && typeof setTimeout === "function") t.timer = setTimeout(load,180);
+          else load();
+        }
+        ime.onInput(field("Search"),() => filter(true));
+        field("Available").addEventListener("change",() => filter(false));
+        field("Suggest").addEventListener("click",() => {
+          if (session?.page && !field("Suggest").disabled) void request(session,0,null,"suggest");
+        });
         field("Cancel").addEventListener("click",() => dismiss());
         field("Apply").addEventListener("click",() => {
           const t = session;
@@ -15146,7 +15226,14 @@
       function hasAny(results) {
         try { return find(results, true); } catch (_) { return false; }
       }
-      return {clear, begin, schedule, flush, capture, finish, adopt, hasAny, pending:() => !!available.length};
+      // A full table remount starts a new writer. Keep ownership only of our
+      // previous raw copies so capture can retire them after the new write.
+      function rebuild(render) {
+        const copies = new Map(owned);
+        render();
+        for (const [key,copy] of copies) owned.set(key,copy);
+      }
+      return {clear, begin, schedule, flush, capture, finish, adopt, rebuild, hasAny, pending:() => !!available.length};
     })();
 
     const revisionMerge = (() => {
@@ -15739,7 +15826,7 @@
         updateOutputPanelState();
       }
 
-      async function submit(action, items) {
+      async function submit(action, items, merging = []) {
         const headers = {"Content-Type":"application/json"};
         if (action === "revisions") {
           const paged = resultPager.editing();
@@ -15747,10 +15834,16 @@
           // Bind only applied rules on the final write, never to a draft or a merge plan.
           const rules = activeBusinessRules(), key = rulesKey(rules);
           const financial = rules.filter(r => businessRules.operands[r.type]);
+          // Merge plans carry the remote review key. A different key cannot
+          // waive the balance check on a locally applied targeted rule.
+          const applied = new Set(merging.filter(d => d.rules_key === key).map(d => d.task_id));
+          const targeted = financial.some(r => r.refund_ref);
           if (financial.length) items = items.map(item => {
-            if (item.rules_key !== key) return item;
             const day = paged ? resultPager.reviewDate(item.task_id,key) : qualityReview.reviewDate();
             if (paged && day === undefined) return item;
+            // A rejected merge keeps the server's review key on the draft.
+            // A second Save must still check the locally reviewed ledger.
+            if (item.rules_key !== key && !(targeted && (paged || applied.has(item.task_id)))) return item;
             return {...item,finance_rules:financial,...(day ? {finance_review_date:day} : {})};
           });
         }
@@ -15909,14 +16002,23 @@
             }
             fresh.set(item.task_id, result);
           }
-          const response = resolved.length ? await submit("revisions", resolved) : [];
+          let response = [], reallocate = false;
+          try {
+            if (resolved.length) response = await submit("revisions", resolved, state.drafts);
+          } catch (error) {
+            // A version conflict needs another comparison. A balance rejection
+            // has already rolled back every item, including unrelated edits.
+            if (stale() || error.status !== 422 || ui.english(ui.reason(error)) !==
+                "Refund exceeds the available payment balance. Reallocate the refund before saving.") throw error;
+            reallocate = true;
+          }
           if (stale()) {
             if (operation === token) ui.set(el("Status"), ui.msg("合并已提交，页面还有新修改。请再次保存以核对新版本。",
               "Merge submitted. New edits are still on this page. Save again to check the latest version."));
             return;
           }
           if (paged) {
-            resultPager.saved(response,resolved,fresh);
+            resultPager.saved(response,resolved,fresh,reallocate);
             revisionMerge.clear();
             dirty = false;
           } else {
@@ -15928,15 +16030,28 @@
               if (job) job.result = task.result;
             }
           }
-          revisionDrafts.capture([]);
-          revisionDrafts.finish(state.entry);
+          if (!reallocate) {
+            revisionDrafts.capture([]);
+            revisionDrafts.finish(state.entry);
+          }
           invalidateOutput();
           if (!paged) {
-            resetDocEditorForNewResult();
-            renderResults();
+            const rebuild = () => { resetDocEditorForNewResult(); renderResults(); };
+            if (reallocate) {
+              revisionDrafts.rebuild(rebuild);
+              for (const item of resolved) qualityReview.recover(item);
+            } else rebuild();
           }
           el("File").value = String(currentResults.indexOf(choice));
           history();
+          if (reallocate) {
+            changed();
+            if (revisionDrafts.capture(payload())) revisionDrafts.finish(state.entry);
+            ui.set(el("Status"),ui.msg(
+              "原付款可退余额已变化，合并未保存。已按最新版本重算并保留草稿。请重新分摊退款后再保存。",
+              "Payment balances changed. The merge was not saved. Balances were recalculated with the draft on the latest version. Reallocate the refund before saving."));
+            return;
+          }
           ui.set(el("Status"), resolved.length ? ui.msg("合并已保存，已载入最新结果。","Merge saved. Latest results loaded.") :
             ui.msg("已采用服务端结果，没有额外写入。","Server results loaded. No extra revision was needed."));
         } catch (error) {
@@ -17363,11 +17478,12 @@
         page.revision = revision;
         if (page.result_page) page.result_page.version = revision.version;
       }
-      function saved(response, drafts, fresh = null) {
+      function saved(response, drafts, fresh = null, reallocate = false) {
         const v = view;
         duplicates.close(v);
         const updates = new Map(response.map(({task_id,revision},i) => [task_id,{revision,changes:drafts[i].changes}]));
         const jobs = new Map((activeRun?.jobs || []).map(job => [job.task_id,job]));
+        const rebased = new Map(reallocate ? drafts.map(d => [d.task_id,d]) : []);
         for (const id of (fresh || updates).keys()) {
           const index = v.indices.get(id), visible = index === v.index;
           const first = fresh?.get(id).first || v.first[index];
@@ -17385,6 +17501,17 @@
           v.edits.delete(id);
           v.decisions.delete(id);
           v.checkedRules.delete(id);
+          // Reapply the resolved cells and review decisions before querying
+          // the new head. No full result or off-page cell reads are needed.
+          const draft = rebased.get(id);
+          if (draft) {
+            if (draft.changes.length) v.edits.set(id,new Map(draft.changes.map(c => [coord(c.row,c.field),c])));
+            const rows = new Map();
+            for (const state of ["confirmed","pending","cleared"]) {
+              for (const row of draft.review_delta?.[state] || []) rows.set(row,state);
+            }
+            if (rows.size) v.decisions.set(id,{key:draft.rules_key,rows});
+          }
           if (visible) {
             v.stale = false;
             v.page = page;

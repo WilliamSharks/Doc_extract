@@ -3757,6 +3757,134 @@ async function pagedRefundEditor() {
   return {p,c,path,body};
 }
 
+test('refund search waits for IME, ignores stale matches and preserves hidden edits on insufficient suggestions', async()=>{
+  const {p,field,open,answers,checks,amount,node,last}=await openReceiptEditor();
+  const search=field('Search'), only=field('Available');
+  await open();
+  assert.equal(only.checked,true);
+  amount(4,'9.25');
+  let resolve;
+  answers.push(new Promise(r=>{resolve=r;}));
+  inputEvent(p,search,'compositionstart');
+  search.value='流';
+  inputEvent(p,search,'input');
+  assert.equal(checks.length,1);
+  inputEvent(p,search,'compositionend');
+  assert.equal(checks.at(-1).audit.search,'流');
+  assert.ok(last.disabled);
+  const initial=receiptChoices();
+  const matches={...initial,total:1,entries:[initial.entries[1]]};
+  answers.push(matches);
+  search.value='  b-02 ';
+  inputEvent(p,search,'input');
+  await tick();
+  assert.equal(checks.at(-1).audit.search,'b-02');
+  resolve({...initial,total:0,entries:[]});
+  await tick();
+  assert.match(field('Count').textContent,/Matching payments: 1.*Selected: 2/);
+  assert.equal(node('input3').value,'30');
+  assert.equal(node('input4'),undefined);
+  assert.equal(field('Difference').textContent,'1');
+  answers.push({...matches,suggestions:[]});
+  await p.click('refundSuggest');
+  assert.equal(checks.at(-1).audit.suggest,true);
+  assert.match(field('Message').textContent,/Previous amounts kept/);
+  const exhausted={payment_id:'No money',payment_row:8,available:'0',selected:null};
+  answers.push({...matches,total:2,entries:[...matches.entries,exhausted]});
+  only.checked=false;
+  inputEvent(p,only,'change');
+  await tick();
+  assert.equal(checks.at(-1).audit.available_only,false);
+  assert.ok(node('check8').disabled && node('input8').disabled);
+  answers.push(initial);
+  search.value='';
+  inputEvent(p,search,'input');
+  await tick();
+  assert.equal(node('input4').value,'9.25');
+  assert.equal(field('Difference').textContent,'1');
+  assert.deepEqual(draftItems(p.local),[]);
+});
+
+test('refund auto-fill replaces the whole proposal only for balanced, ordered and precise amounts',async()=>{
+  const {p,open,answers,checks,node,amount,field,last}=await openReceiptEditor();
+  await open();
+  const all=receiptChoices();
+  const a={...all.entries[2],selected:'30'}, b={...all.entries[1],selected:'10.25'};
+  for (const suggestions of [[a,b,a],[b,a],[a,{...b,selected:'10.250'}],[a],[{...a,selected:'30.01'},{...b,selected:'10.24'}]]) {
+    answers.push({...all,suggestions});
+    await p.click('refundSuggest');
+    assert.match(field('Message').textContent,/Payment details changed/);
+    assert.equal(node('input4').value,'10.25');
+  }
+  answers.push({...all,suggestions:[a,b]});
+  await p.click('refundSuggest');
+  assert.equal(node('input4').value,'');
+  assert.equal(node('check4').checked,false);
+  assert.equal(node('input2').value,'30');
+  assert.equal(node('left2').textContent,'0');
+  assert.equal(field('Difference').textContent,'0');
+  assert.equal(last.disabled,false);
+  amount(2,'15.25');
+  amount(3,'25');
+  answers.push({...all,total:0,entries:[]});
+  field('Search').value='unrelated';
+  inputEvent(p,field('Search'),'input');
+  await tick();
+  assert.match(field('Count').textContent,/No matching payments/);
+  assert.equal(last.disabled,false);
+  answers.push(receiptChoices(true));
+  await p.click('refundApply');
+  assert.equal(checks.at(-1).audit.search,undefined);
+  assert.equal(checks.at(-1).audit.suggest,undefined);
+  assert.deepEqual(draftItems(p.local)[0].changes,[refundChange]);
+});
+
+test('paged refund conflict rolls back, keeps resolved draft, and rechecks balances against the new version',async()=>{
+  const {p,c,path,body}=await pagedRefundEditor();
+  await p.reply(path,{version:2,audit:receiptChoices()});
+  c.edit();
+  await p.click('refundApply');
+  await p.reply(path,{version:2,audit:receiptChoices(true)});
+  await p.reply(path,findings([]));
+  await p.click('resultPageSave');
+  const draft=body().items[0];
+  assert.ok(draft.finance_rules[0].refund_ref);
+  await p.reply('/results/revisions',Object.assign(new Error('stale'),{status:409}));
+  const plan={...conflictPlan(draft,3),changes:draft.changes,rules_key:'remote-key',
+    review_delta:{confirmed:[],pending:[6],cleared:[]}};
+  await p.reply('/results/revisions/plan',{items:[plan]});
+  await p.click('revisionMergeApply');
+  const {ledger}=splitAuditData(financeCases.exact,true);
+  ledger[2].Paid='50.25';
+  ledger[4].Paid='60.25';
+  const latest=pagedRows(0,{version:3});
+  latest.revision.rules_key=plan.rules_key;
+  await p.reply('/task/one/result/page',{...latest,rows:ledger,columns:financeCases.exact.columns});
+  const merged=body().items[0];
+  assert.equal(merged.version,3);
+  assert.deepEqual(merged.finance_rules,draft.finance_rules);
+  await p.reply('/results/revisions',Object.assign(new Error(
+    'Refund exceeds the available payment balance. Reallocate the refund before saving.'),{status:422}));
+  assert.equal(body().version,3);
+  assert.deepEqual(body().changes,[refundChange]);
+  await p.reply(path,findings([],{version:3,rules_changed:true}));
+  assert.match(p.grid(),/50\.25.*=A-01:15\.25, B-02:25/s);
+  assert.equal(p.evaluate('revisionMerge.active()'),false);
+  assert.equal(p.evaluate('resultRevisions.dirty()'),true);
+  assert.equal(p.requests.length,0);
+  assert.deepEqual(draftItems(p.local).map(d=>[d.version,d.changes]),[[3,[refundChange]]]);
+  assert.match(p.field('revisionStatus').textContent,/Reallocate the refund/);
+  p.select('languageSelect','zh');
+  assert.match(p.field('revisionStatus').textContent,/请重新分摊退款/);
+  await p.click('resultPageSave');
+  assert.equal(body().items[0].version,3);
+  assert.deepEqual(body().items[0].finance_rules,draft.finance_rules);
+  await p.reply('/results/revisions',Object.assign(new Error(
+    'Refund exceeds the available payment balance. Reallocate the refund before saving.'),{status:422}));
+  assert.match(p.field('revisionStatus').textContent,/请重新分摊退款/);
+  assert.equal(p.requests.length,0);
+});
+
 test('refund candidate pages retain unsaved allocations, cap selections and reject changed totals',async()=>{
   const {p,c,path,body}=await pagedRefundEditor();
   const initial = receiptChoices();

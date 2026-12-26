@@ -78,6 +78,103 @@ class ResultRevisionTests(unittest.TestCase):
             self.assertIn('no-store', response.headers['cache-control'])
             return response.json()['items']
 
+    def refund_task(self, key, *, large=False):
+        rule = dict(type='installments', allocation='fifo', contract='Contract', column='Total', payment='Paid',
+                    due='Due', planned='Plan', payment_id='ID', refund_ref='Original', as_of='2026-06-01')
+        rows = [
+            dict(Contract='X', CCY='CNY', Paid={'value': 75}, ID='A', Plan=100, Total=100, Due='2026-05-01'),
+            dict(Contract='X', CCY='CNY', Paid=100, ID='B'),
+            # Unrelated pre-existing overdraws must not block edits to X/CNY.
+            dict(Contract='Y', CCY='CNY', Paid=5, ID='A'),
+            dict(Contract='Y', CCY='CNY', Paid=-10, Original='A'),
+            dict(Contract='X', CCY='USD', Paid=5, ID='A'),
+            dict(Contract='X', CCY='USD', Paid=-10, Original='A'),
+        ]
+        if large:
+            rows.extend({} for _ in range(300))
+        rows.append(dict(Contract='X', CCY='CNY', Paid=-40, Original='B:40'))
+        self.add(key, dict(mode='rows', rows=rows, source_document={'html': 'x' * (300000 if large else 1)}))
+        return rule, len(rows) - 1
+
+    def test_concurrent_refund_merge_rechecks_balances_before_any_write(self):
+        rule, row = self.refund_task('ledger')
+        local = edit('ledger', 'A:30, B:10', row=row, field='Original')
+        with api_client(self.app) as peer:
+            remote = edit('ledger', 5, field='Paid', finance_rules=[rule])
+            peer.post('/results/revisions', json={'items': [remote]}).raise_for_status()
+        self.assertEqual(self.save(dict(local, finance_rules=[rule]), status=409), revisions._CONFLICT)
+        merged, = self.plan(local)
+        self.assertEqual(merged.pop('conflicts'), [])
+        self.assertEqual(merged.pop('skipped_reviews'), 0)
+        self.assertEqual(merged['version'], 1)
+        merged['finance_rules'] = [rule]
+        # The two changed cells are disjoint. An optimistic version check
+        # alone would allow A to be debited 30 even though only 5 remain.
+        error = self.save(edit('a', 99), merged, status=422)
+        self.assertEqual(error, 'Refund exceeds the available payment balance. Reallocate the refund before saving.')
+        self.assertNotIn('revision', self.get('a'))
+        result = self.get('ledger')
+        self.assertEqual(result['revision']['version'], 1)
+        self.assertEqual(result['rows'][row]['Original'], 'B:40')
+        self.assertEqual(result['rows'][0]['Paid']['value'], 5)
+        draft = dict(version=1, rules=[rule], changes=merged['changes'], audit=dict(view='refunds', row=row, rule=0))
+        options = self.client.post('/task/ledger/result/quality', json=draft).raise_for_status().json()['audit']
+        self.assertEqual(options['reason'], 'refund_excess')
+        self.assertEqual([(p['payment_id'], p['available']) for p in options['entries']], [('A', '5'), ('B', '100')])
+        merged['changes'][0]['value'] = 'A:5, B:35'
+        self.assertEqual(self.save(merged)[0]['version'], 2)
+        self.assertEqual(self.get('ledger')['rows'][row]['Original'], 'A:5, B:35')
+        self.assertEqual(self.engine.pool.checkedout(), 0)
+
+    def test_paged_remote_split_blocks_receipt_reduction_and_snapshot_key_bypass(self):
+        rule, row = self.refund_task('large', large=True)
+        local = edit('large', 10, field='Paid')
+        with patch.object(revisions, '_load', side_effect=AssertionError('read entire task')):
+            self.save(edit('large', 'A:30, B:10', field='Original', row=row, rules_key='key', finance_rules=[rule]))
+            self.save(local, status=409)
+            merged, = self.plan(local)
+            self.assertEqual(merged.pop('conflicts'), [])
+            merged.pop('skipped_reviews')
+            self.assertEqual(merged['rules_key'], 'key')
+            # Same rule key can rely on the saved snapshot. A new receipt
+            # amount of zero removes A entirely from the posted ledger.
+            self.assertEqual(self.save(merged, status=422), revisions._REFUND)
+            self.save(edit('large', 0, field='Paid', version=1, finance_rules=[rule]), status=422)
+            self.save(dict(task_id='large', version=1, review_delta={'confirmed': [1]}))
+            self.save(dict(merged, version=2, finance_rules=[]), status=422)
+            self.save(edit('large', 30, field='Paid', version=2, finance_rules=[rule]))
+        data = self.get('large')
+        self.assertEqual(data['revision']['version'], 3)
+        self.assertEqual(data['rows'][row]['Original'], 'A:30, B:10')
+        self.assertEqual(data['rows'][0]['Paid']['value'], 30)
+        self.assertEqual(self.engine.pool.checkedout(), 0)
+
+    def test_rebased_split_cannot_use_a_zeroed_or_renamed_receipt(self):
+        for task, field, value in [('zero', 'Paid', 0), ('renamed', 'ID', 'new')]:
+            rule, row = self.refund_task(task)
+            self.save(edit(task, value, field=field, finance_rules=[rule]))
+            for reference in ('A:10, B:30', 'A, B', 'A'):
+                with self.subTest(task=task, reference=reference):
+                    draft = edit(task, reference, field='Original', row=row)
+                    self.save(draft, status=409)
+                    merged, = self.plan(draft)
+                    self.assertEqual(merged.pop('conflicts'), [])
+                    merged.pop('skipped_reviews')
+                    self.assertEqual(self.save(dict(merged, finance_rules=[rule]), status=422), revisions._REFUND)
+                    self.assertEqual(self.get(task)['revision']['version'], 1)
+
+    def test_refund_guard_blocks_combined_shortfall_but_keeps_unbound_legacy_edits(self):
+        rule, row = self.refund_task('ledger')
+        options = dict(finance_rules=[rule], confirmed=[row])
+        item = edit('ledger', 'A, B', field='Original', row=row, **options)
+        item['changes'].append(dict(row=row, field='Paid', value=-175.01))
+        self.assertEqual(self.save(item, status=422), revisions._REFUND)
+        item['changes'][1]['value'] = -175
+        self.assertEqual(self.save(item)[0]['version'], 1)
+        # No targeted bindings in a legacy edit. The application cannot
+        # presume that a column called Original is a refund split.
+        self.assertEqual(self.save(edit('ledger', 1, version=1, field='Paid'))[0]['version'], 2)
+
     def test_read_only_merge_plan_preserves_unrelated_edits_and_rechecks_version_on_save(self):
         first = edit('a', 'Remote', confirmed=[1])
         first['changes'].append(dict(row=1, field='City', value='Paris'))

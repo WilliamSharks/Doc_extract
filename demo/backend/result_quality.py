@@ -72,7 +72,17 @@ def _parameters(task_id, payload):
     rules = quality_rules.compile_rules(payload.get('rules', []))
     if 'audit' in payload:
         audit = payload['audit']
-        if (not isinstance(audit, dict) or not audit.keys() <= {'row', 'rule', 'view', 'version', 'format', 'source'}
+        fields = {'row', 'rule', 'view', 'version', 'format', 'source'}
+        if isinstance(audit, dict) and audit.get('view') == 'refunds':
+            fields.update(('search', 'available_only', 'suggest'))
+            search = audit.get('search', '')
+            if (not isinstance(search, str) or len(search) > 128
+                    or re.search(r'[\x00-\x1f\x7f\ud800-\udfff]', search)
+                    or len(search.encode('utf-16-le')) > 256
+                    or type(audit.get('available_only', True)) is not bool
+                    or type(audit.get('suggest', False)) is not bool):
+                raise HTTPException(400, _INVALID)
+        if (not isinstance(audit, dict) or not audit.keys() <= fields
                 or type(audit.get('row')) is not int or not 0 <= audit['row'] < 2**63
                 or type(audit.get('rule')) is not int or not 0 <= audit['rule'] < 32
                 or audit.get('source', 'current') not in ('snapshot', 'current')

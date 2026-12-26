@@ -1,4 +1,5 @@
 """Versioned result edits. Never use a client-provided copy as the original extraction."""
+from contextlib import closing
 from datetime import datetime, timezone
 import json
 import math
@@ -9,7 +10,7 @@ from fastapi import HTTPException
 from sqlalchemy import func, insert, literal, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
-from backend import quality_rules
+from backend import finance, quality_rules
 from backend.database import ParseTask, ResultRevision, write_with_retry
 
 
@@ -22,6 +23,7 @@ _INCOMPLETE = 'Only complete extraction results can be revised.'
 _MISSING = 'No original result is available to restore.'
 _FAILED = 'Could not save result changes. Try again later.'
 _RULES = 'The review rules have changed. Save the full review state.'
+_REFUND = 'Refund exceeds the available payment balance. Reallocate the refund before saving.'
 _ID = re.compile(r'[A-Za-z0-9_-]{1,64}')
 _UNSAFE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]')
 _MAX_BYTES = 16 * 1024 * 1024
@@ -186,7 +188,82 @@ def _review(item, state, count):
     return rules_key, confirmed, pending, confirmed.copy() if 'confirmed' in item else set()
 
 
-def _change(data, item, state):
+def _applied_finance(db, item, state, snapshot):
+    # A paged client can keep the same applied rules without resending them.
+    # Carry those bindings through a review-only save too. An unbound legacy
+    # edit or a new rule key cannot imply a binding.
+    key = item.get('rules_key', state['rules_key'] if 'review_delta' in item else '')
+    if not snapshot and item['version'] and key and key == state['rules_key']:
+        from backend import revision_history
+        prior = revision_history.finance_snapshot(db, item['task_id'], item['version'])
+        if prior and any('refund_ref' in rule for rule in prior['rules']):
+            return dict(prior, engine_version=finance.ENGINE_VERSION)
+    return snapshot
+
+
+def _check_refunds(db, item, snapshot, rows, names, changed):
+    """Reconcile related cells under the same writer lock as the version check."""
+    from backend import result_pages
+
+    if not snapshot:
+        return
+    columns = {name for _, name in changed}
+    bindings = []
+    for rule in snapshot['rules']:
+        if 'refund_ref' not in rule:
+            continue
+        fields = finance.schedule_fields(rule, names)
+        if fields and columns & {rule['contract'], rule['column'], rule['payment'], *fields.values(),
+                                 *finance.currency_columns(names)}:
+            bindings.append(rule)
+    if not bindings:
+        return
+
+    touched = {index for index, _ in changed}
+
+    def records(original):
+        if not original and isinstance(rows, list):
+            for row in rows:
+                yield row or {}
+            return
+        # A SQLite window contains only the changed rows. Stream the other
+        # payments and refunds without loading source documents or evidence.
+        with closing(result_pages.iter_rows(db, item['task_id'], raw=True)) as stream:
+            for index, prior in enumerate(stream):
+                yield rows[index] if not original and index in touched else prior
+
+    def issues(original):
+        review = quality_rules.replay_finance(dict(rules=bindings))
+        with closing(records(original)) as source:
+            review.prepare_installments(source, names)
+        reasons = finance.REASONS['installments']
+        return {key: reasons[code] for key, code in review._installment_issues.items()
+                if reasons[code] in ('refund_excess', 'refund_total', 'refund_scope')}
+
+    # A different ledger may already contain a finding. Compare against the
+    # locked head only if necessary. Zeroing a receipt can also strand an
+    # unchanged reference, which the ledger reports as an unavailable ID.
+    prior = None
+    for (row, index), reason in issues(False).items():
+        rule = bindings[index]
+        reference = rule['refund_ref']
+        if reason == 'refund_scope' and not item['version'] and columns == {reference}:
+            # At first review an unresolved standalone legacy ID can still
+            # be flagged for manual review. Never extend this to a split or
+            # a rebased edit whose receipt could have disappeared.
+            value = changed.get((row, reference))
+            if isinstance(value, str) and len(finance.reference_parts(value)) == 1 and (
+                    finance.reference_assignment(value)[1] is None):
+                continue
+        if any((row, rule[k]) in changed for k in ('refund_ref', 'payment', 'refund') if k in rule):
+            raise HTTPException(422, _REFUND)
+        if prior is None:
+            prior = issues(True)
+        if prior.get((row, index)) != reason:
+            raise HTTPException(422, _REFUND)
+
+
+def _change(data, item, state, *, db=None, snapshot=None):
     rows, names, fields = _layout(data)
     count = len(rows) if rows is not None else len(names)
     rules_key, confirmed, pending, explicit = _review(item, state, count)
@@ -219,6 +296,8 @@ def _change(data, item, state):
             confirmed.discard(index)
             pending.add(index)
 
+    if changed and rows is not None and db is not None:
+        _check_refunds(db, item, snapshot, rows, names, changed)
     if changed and rows is not None and isinstance(data.get('preview_rows'), list):
         data['preview_rows'] = rows[:len(data['preview_rows'])]
     if changed and isinstance(data.get('trace_items'), list):
@@ -329,7 +408,8 @@ def _save_window(db, item, finance_rules):
     try:
         data = windows.project(db, key, {c['row'] for c in changes}, changes=changes)
         state = _metadata(head.metadata_json)
-        changed, samples = _change(data, item, state)
+        finance_rules = _applied_finance(db, item, state, finance_rules)
+        changed, samples = _change(data, item, state, db=db, snapshot=finance_rules)
         delta = revision_history.window_delta(db, key) if head.version else ()
     except windows.Unsupported:
         # No mutation has taken place, including when a legacy snapshot needs
@@ -386,7 +466,8 @@ def apply(db, payload, *, restore=False, rollback=False):
                 changed, samples = 0, []
             else:
                 data = _decode(task.result_json)
-                changed, samples = _change(data, item, state)
+                finance_rules = _applied_finance(db, item, state, finance_rules)
+                changed, samples = _change(data, item, state, db=db, snapshot=finance_rules)
                 raw = json.dumps(data, ensure_ascii=False, allow_nan=False) if changed else task.result_json
                 del data
             saved[key] = _store(db, key, task, revision, state, changed=changed, samples=samples, restore=restore,

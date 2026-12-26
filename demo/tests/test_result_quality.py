@@ -819,6 +819,60 @@ class ResultQualityTests(unittest.TestCase):
         for extra in (dict(version=0),dict(format='csv'),dict(format='json'),dict(source='snapshot')):
             self.check(rules=[rule], audit={**audit, **extra}, status=400)
 
+    def test_refund_filters_and_suggestions_reserve_balances_across_the_full_ledger(self):
+        rule, _ = self.targeted_ledger('exact')
+
+        def page(*changes, **options):
+            edits = [dict(row=row, field=field, value=value) for row, field, value in changes]
+            return self.check(rules=[rule], changes=edits, offset=0, limit=1,
+                              audit=dict(rule=0, row=6, view='refunds', suggest=True, **options))['audit']
+
+        # Existing C/B deductions stay pinned for browsing. Automatic amounts
+        # use A/B in source order and include matches outside this response.
+        data = page()
+        self.assertEqual((data['total'], len(data['entries']), data['entries'][0]['payment_id']), (3, 1, 'C-03'))
+        self.assertEqual(data['suggestions'], [
+            dict(payment_row=2, payment_id='=A-01', available='30', selected='30'),
+            dict(payment_row=3, payment_id='B-02', available='40', selected='10.25')])
+        found = page(search=' b-0 ')
+        self.assertEqual((found['total'], found['entries'][0]['payment_id'], found['suggestions']), (1, 'B-02', []))
+        for key in ('other', 'fx', 'future', 'nonexistent'):
+            result = page(search=key, available_only=False)
+            self.assertEqual((result['total'], result['entries'], result['suggestions']), (0, [], []))
+        # A concurrent decrease exhausts A, which may be inspected but cannot be suggested.
+        reduced = (2, 'Paid', '50.25')
+        self.assertEqual(page(reduced, search='a-01')['total'], 0)
+        zero = page(reduced, search='a-01', available_only=False)
+        self.assertEqual((zero['total'], zero['entries'][0]['available'], zero['suggestions']), (1, '0', []))
+        self.assertEqual([x['selected'] for x in page(reduced)['suggestions']], ['40', '0.25'])
+        self.assertEqual(page((2, 'Paid', '80.259'))['suggestions'], [
+            dict(payment_row=2, payment_id='=A-01', available='30.009', selected='30'),
+            data['suggestions'][1]])
+        self.assertEqual(page((6, 'Paid', '-40.251'))['suggestions'], [])
+        self.assertEqual(page(), data)  # No proposal or overlay was persisted.
+
+    def test_refund_suggestions_respect_limit_currency_precision_and_search_bounds(self):
+        rule = dict(type='installments', column='Total', contract='ID', payment='Paid', planned='Plan',
+                    due='Due', allocation='fifo', payment_id='Receipt', refund_ref='Original')
+        rows = [dict(ID='X', CCY='JPY', Paid='1.99', Receipt=f'流水{i}', Original='', Plan='', Due='', Total='')
+                for i in range(80)]
+        rows[0].update(Plan=100, Total=100, Due='2025-02-01')
+        rows.append(dict(ID='X', CCY='JPY', Paid=-17, Original=''))
+        self.put(dict(mode='rows', rows=rows))
+        audit = dict(row=80, rule=0, view='refunds')
+        for bad in (dict(search='x' * 129), dict(search='💰' * 65), dict(search='abc\n'),
+                    dict(search=None), dict(available_only=1), dict(suggest='true'),
+                    dict(view='entries', search='流水'), dict(view='allocations', suggest=True)):
+            self.check(status=400, rules=[rule], audit={**audit, **bad})
+        result = self.check(rules=[rule], audit=dict(audit, suggest=True))['audit']
+        self.assertEqual(result['suggestions'], [])  # Would need 17 payments after flooring to whole yen.
+        edits = [dict(row=80, field='Paid', value='-16')]
+        parts = self.check(rules=[rule], changes=edits, audit=dict(audit, suggest=True))['audit']['suggestions']
+        self.assertEqual([(p['payment_row'], p['selected']) for p in parts], [(i, '1') for i in range(16)])
+        lookup = self.check(rules=[rule], audit=dict(audit, search='流水79'))['audit']
+        self.assertEqual((lookup['total'], lookup['entries'][0]['payment_row']), (1, 79))
+        self.assertNotIn('suggestions', lookup)
+
     def test_refund_editor_paginates_receipts_and_pins_off_page_selections(self):
         rule = dict(type='installments', column='Total', contract='ID', payment='Paid', planned='Plan',
                     due='Due', allocation='fifo', payment_id='Receipt', refund_ref='Original', precision={'JPY':1})

@@ -1,7 +1,7 @@
 """Financial labels and explicit currency evidence. No rate lookup or conversion."""
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_EVEN, ROUND_HALF_UP
 from functools import lru_cache
 from itertools import chain
 import hashlib
@@ -779,6 +779,7 @@ class InstallmentAudit:
         self.transactions = []
         self.targeted = TargetedLedger() if 'payment_id' in rule else None
         self.refund_target = None
+        self.refund_options = request if request.get('view') == 'refunds' else None
         self.display_id = display_id
         self.payment_ids = {}
         self.gross = self.refund = self.due = self.unpaid = self.overdue = Decimal(0)
@@ -991,26 +992,52 @@ class InstallmentAudit:
             if index != row or reason in ('payment_id', 'duplicate_id'):
                 return self.invalid(reason, currency)
         receipts = self.targeted.receipts
+        options = self.refund_options
+        search = options.get('search', '').strip().casefold()
+        available_only = options.get('available_only', True)
+
+        def public(key):
+            return key != '[Redacted]' and not _REF_SEPARATOR.search(key) and self._id(key) == key
+
+        if any(not public(key) for key in selected):
+            return self.invalid('refund_scope', currency)
+
+        def candidates(keys):
+            for key in keys:
+                day, index, balance = receipts[key]
+                if (day, index) > (target.day, row) or (search and search not in key.casefold()):
+                    continue
+                available = balance + selected.get(key, 0)
+                if (available or not available_only) and public(key):
+                    yield key, index, available
+
+        def item(key, index, available, amount):
+            return dict(payment_id=key, payment_row=index, available=_money(available), selected=_money(amount))
+
+        # Keep the existing debit pins on the first page irrespective of suggestions.
+        ordered = chain(selected, (k for k in receipts if k not in selected))
         count, entries = 0, []
-        # The selected IDs (at most 16) come first, even on a large ledger.
-        for key in chain(selected, (k for k in receipts if k not in selected)):
-            day, index, balance = receipts[key]
-            if (day, index) > (target.day, row):
-                continue
-            debit = selected.get(key)
-            available = balance + debit if debit is not None else balance
-            if not available:
-                continue
-            if self._id(key) != key or key == '[Redacted]' or _REF_SEPARATOR.search(key):
-                if debit is not None:
-                    return self.invalid('refund_scope', currency)
-                continue
+        for key, index, available in candidates(ordered):
             if count in self.window:
-                entries.append(dict(payment_id=key, payment_row=index, available=_money(available),
-                                    selected=_money(debit)))
+                entries.append(item(key, index, available, selected.get(key)))
             count += 1
-        return dict(self.header, currency=currency, refund_precision=places, refund=_money(target.credit),
-                    explicit=explicit, reason=errors.get(row), entries=entries, total=count)
+        result = dict(self.header, currency=currency, refund_precision=places, refund=_money(target.credit),
+                      explicit=explicit, reason=errors.get(row), entries=entries, total=count)
+        if options.get('suggest'):
+            # Receipt insertion order is file order. Never round a receipt up,
+            # spend a fractional minor unit or return a partial replacement.
+            remaining, parts = target.credit, []
+            unit = Decimal(1).scaleb(-places)
+            for key, index, available in candidates(receipts):
+                amount = min(remaining, available).quantize(unit, rounding=ROUND_DOWN)
+                if not amount:
+                    continue
+                parts.append(item(key, index, available, amount))
+                remaining -= amount
+                if not remaining or len(parts) == MAX_REFERENCES:
+                    break
+            result['suggestions'] = [] if remaining else parts
+        return result
 
     def result(self, currency, scheduled):
         if self.header['view'] == 'refunds':
