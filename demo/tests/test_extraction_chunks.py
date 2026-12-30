@@ -249,3 +249,49 @@ class ExtractionChunkTests(unittest.TestCase):
             with self.assertRaisesRegex(ModelRequestError, "truncated"):
                 controller.analyze_text("one\ntwo")
         self.assertEqual(model.call_count, 3)
+
+    def test_clients_are_reused_within_one_document_and_closed_between_tasks(self):
+        opened = []
+        real = controller.build_openai_client
+
+        def create(engine):
+            client, config = real(engine)
+            opened.append(client)
+            return client, config
+
+        def respond(*args):
+            return httpx.Response(200, json={"model": "offline", "choices": [
+                {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "[]"}}]})
+
+        with patch.object(controller, "build_openai_client", create), \
+                patch.object(controller, "PARA_REQUEST_WORKERS", 1), \
+                patch.object(controller, "_prepare_chunks", return_value=["a\n", "b\n", "c\n"]), \
+                patch.object(httpx.HTTPTransport, "handle_request", side_effect=respond) as send:
+            for count in (1, 2):
+                self.assertEqual(controller.analyze_text("rows", "ollama"), "[]")
+                self.assertEqual(len(opened), count)
+                self.assertTrue(opened[-1].is_closed())
+                self.assertEqual(send.call_count, count * 3)
+                self.assertIsNone(controller._requests.get())
+
+    def test_cancelled_pool_closes_in_flight_clients_only_on_return(self):
+        pool = controller._DocumentRequests("ollama")
+        with pool.lease() as (client, _):
+            pool.close()
+            self.assertFalse(client.is_closed())
+            with self.assertRaises(TimeoutError), pool.lease():
+                self.fail("cancelled worker obtained a client")
+        self.assertTrue(client.is_closed())
+
+    def test_throttle_reduces_only_current_document_concurrency_and_recovers(self):
+        import os
+        with patch.dict(os.environ, {"A23_MODEL_MAX_CONCURRENCY": "2", "A23_DAILY_TOKEN_BUDGET": "0"}):
+            pool = controller._DocumentRequests("ollama")
+            pool.throttled()
+            self.assertEqual(pool.limit, 1)
+            self.assertEqual(controller._DocumentRequests("ollama").limit, 2)
+            for _ in range(4):
+                pool.completed()
+            self.assertEqual(pool.limit, 2)
+            with patch.dict(os.environ, {"A23_DAILY_TOKEN_BUDGET": "20000"}):
+                self.assertEqual(controller._DocumentRequests("ollama").maximum, 1)

@@ -10,6 +10,7 @@ import unicodedata
 from backend import requirement_filters as filters
 from backend.file_storage import ensure_parse_active, max_upload_bytes
 from backend.parser import DocumentReadError, read_text_file
+from backend.template_hints import is_fill_only
 from backend.template_matching import match_headers
 
 
@@ -26,6 +27,9 @@ _ALL = re.compile(r"(?:全部|所有|每条|每行|完整|全部原始)?(?:的)?
                   r"|(?:all|each|every)(?:\s+(?:the\s+)?(?:data|fields?|rows?|records?|columns?|details?))?"
                   r"|rows?|records?|data|按模板(?:字段)?提取|按表头提取|逐行提取", re.I)
 _DEFAULT = {"请根据用户要求从目标文件中提取信息并输出 json", "请智能提取文档中的核心实体要素"}
+_TEMPLATE_REQUEST = re.compile(
+    r"(?:请|麻烦)?(?:帮我)?(?:按(?:照)?|根据)(?:模板(?:字段)?|表头)(?:提取|抽取)(?:所有|全部)?(?:数据|记录|明细)?"
+    r"|(?:please\s+)?(?:fill(?:\s+in)?|populate)\s+(?:the\s+)?(?:template|form)")
 _ROW_SUFFIX = re.compile(r"[,;。]?\s*(?:每(?:条|笔|个)?(?:记录|明细)?一行|一条一行|逐行提取|"
                          r"one row per record|one record per row)$", re.I)
 _HEADER = re.compile(r"(?:编号|序号|姓名|名称|日期|时间|金额|数量|价格|备注|城市|省份|地区|项目|部门|电话|地址|状态|结论)$"
@@ -35,7 +39,7 @@ _HEADER = re.compile(r"(?:编号|序号|姓名|名称|日期|时间|金额|数�
 
 class StructuredRow(dict):
     """Keep physical provenance outside the schema and serialized row."""
-    __slots__ = ("source_index", "line_index", "source_text", "source_header")
+    __slots__ = ("source_index", "line_index", "source_text", "source_header", "has_data")
 
     def __init__(self, values, source_index, source_text, line_index=None):
         super().__init__(values)
@@ -43,6 +47,8 @@ class StructuredRow(dict):
         self.line_index = line_index
         self.source_text = source_text
         self.source_header = None
+        # A requested column may be empty in an otherwise legitimate record.
+        self.has_data = any(v is not None and (not isinstance(v, str) or v.strip()) for v in self.values())
 
 
 def _norm(value):
@@ -105,7 +111,7 @@ def _filter_only(request, body, columns):
     return label in {column, plain} or (plain in filters._GDP and label in filters._GDP)
 
 
-def local_columns(requirement, headers, columns) -> list[str] | None:
+def local_columns(requirement, headers, columns, *, allow_template_fill=True) -> list[str] | None:
     """Return source columns in requested order, or None if a model must interpret the task."""
     columns = list(columns)
     if not columns or len(columns) > MAX_COLUMNS or len(headers or ()) > MAX_COLUMNS:
@@ -123,8 +129,14 @@ def local_columns(requirement, headers, columns) -> list[str] | None:
     targets = match_headers(headers, columns) if headers else {}
     if headers and len(targets) != len(headers):
         return None
+    if allow_template_fill and targets and request not in names:
+        # Only a complete, one-to-one template mapping qualifies. Keep the
+        # source columns and their order for the normal mapping and trace steps.
+        task = _ROW_SUFFIX.sub("", request).strip()
+        if is_fill_only(task) or _TEMPLATE_REQUEST.fullmatch(task):
+            return columns
     body = _ROW_SUFFIX.sub("", _COMMAND.sub("", request)).strip()
-    if request in _DEFAULT or _ALL.fullmatch(body) and body not in names:
+    if request in _DEFAULT or (_ALL.fullmatch(body) and body not in names):
         return columns
     if _COMMAND.match(request):
         fields = re.sub(r"^(?:字段|列名|以下字段|columns?|fields?)\s*:\s*", "", body)
@@ -151,7 +163,9 @@ def _csv_rows(text):
     # csv reader materializes it. Quoted separators and newlines are data.
     quoted = False
     width = 1
-    for mark in re.finditer(r'["\r\n,]', text):
+    for index, mark in enumerate(re.finditer(r'["\r\n,]', text), 1):
+        if index % 262144 == 0:
+            ensure_parse_active()
         if mark[0] == '"':
             if not quoted and mark.start() and text[mark.start()-1] not in ',\r\n"':
                 return None
@@ -165,7 +179,7 @@ def _csv_rows(text):
     reader = csv.reader(stream, strict=True)
     columns = [c.strip() for c in next(reader, [])]
     if len(columns) < 2 or any(not any(ch.isalpha() for ch in c) or c.startswith(("=", "+", "-", "@"))
-                               or "\n" in c for c in columns):
+                               or "\n" in c or "\r" in c for c in columns):
         return None
     if len(set(map(_norm, columns))) != len(columns):
         return None
@@ -208,9 +222,11 @@ def _json_rows(text):
     # Flat records require at most three levels, counting an optional wrapper.
     # Bound punctuation outside strings before allocating Python containers.
     depth = containers = commas = 0
-    starts, spans = [], []
+    objects, spans = [], []
     quoted = False
-    for mark in re.finditer(r'\\.|["{}\[\],]', text):
+    for index, mark in enumerate(re.finditer(r'\\.|["{}\[\],:]', text), 1):
+        if index % 262144 == 0:
+            ensure_parse_active()
         if mark[0] == '"':
             quoted = not quoted
         elif not quoted:
@@ -218,19 +234,23 @@ def _json_rows(text):
                 depth += 1
                 containers += 1
                 if mark[0] == "{":
-                    starts.append(mark.start())
+                    objects.append([mark.start(), 0])
                 if depth > 3:
                     return None
             elif mark[0] in ("}", "]"):
                 if mark[0] == "}":
-                    if not starts:
+                    if not objects:
                         return None
-                    start = starts.pop()
+                    start, _ = objects.pop()
                     if depth > 1:
                         spans.append((start, mark.end()))
                 depth -= 1
             elif mark[0] == ",":
                 commas += 1
+            elif mark[0] == ":" and objects:
+                objects[-1][1] += 1
+                if objects[-1][1] > MAX_COLUMNS:
+                    raise DocumentReadError(_LIMIT)
             if containers > MAX_ROWS + 2 or commas > MAX_CELLS:
                 raise DocumentReadError(_LIMIT)
     # Preserve the original decimal/exponent token rather than converting to

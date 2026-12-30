@@ -94,10 +94,21 @@ class BilingualInterfaceTests(unittest.TestCase):
 
     def test_backend_messages_have_chinese_translations(self):
         english = {en for _, en in self.pairs}
+        # The standalone toolbox serves Chinese API details and translates in its own page.
+        tools = (ROOT / 'pdf-tools.html').read_text(encoding='utf-8')
+        table, _ = json.JSONDecoder(object_pairs_hook=list).raw_decode(
+            tools, tools.index('{', tools.index('const pdfToolMessages =')))
+        self.assertEqual(len(table), len(dict(table)))
+        for original, translation in table:
+            self.assertRegex(original, CHINESE)
+            self.assertTrue(translation.strip())
+            self.assertNotRegex(translation, CHINESE)
+        toolbox = dict(table)
         missing = []
         for path in sorted((ROOT / 'backend').rglob('*.py')):
             for line, message in api_messages(ast.parse(path.read_bytes())):
-                if message not in english:
+                translations = toolbox if path == ROOT / 'backend' / 'pdf_tools.py' else english
+                if message not in translations:
                     missing.append((path.name, line, message))
         self.assertEqual(missing, [])
 

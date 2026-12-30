@@ -230,10 +230,14 @@
 
   /*__SCENARIO__*/
   async function run() {
+    if ("__CASE__".startsWith("pdf-layout-")) return pdfLayoutFlow(bytes);
+    if ("__CASE__" === "pdf-offline") return pdfToolsFlow(bytes, true);
+    if ("__CASE__" === "pdf-setup") return pdfToolsFlow(bytes, false, true);
     await until("session", () => $("#a23AccessToken:disabled") && $("#llmGatewayStatus.ok") &&
       visible($("#languageSelect")) && !document.body.classList.contains("llm-gateway-active"));
     check(sessionStorage.getItem(key) !== "failed", "previous-page");
     switch ("__CASE__") {
+      case "pdf-tools": return pdfToolsFlow(bytes);
       case "dpi": return dpiFlow();
       case "ime": return imeFlow();
       case "keyboard": return keyboardFlow();

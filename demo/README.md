@@ -12,13 +12,68 @@ Keep the console window open while you work. Closing it stops the service. If po
 
 ## First run and local data
 
-On first launch, the model setup page opens. Test and save your model settings. If you already have a working configuration, the app opens the main screen directly.
+On first launch, the model setup page opens. Test and save your model settings for extraction. If you already have a working configuration, the app opens the main screen directly. On the local computer you can also use **Offline PDF tools** before setting up a model.
 
-The English setup page offers OpenAI (ChatGPT), Google Gemini and a custom provider. The Chinese setup page offers DeepSeek, Kimi and a custom provider. Use the language menu on either screen. Switching languages keeps your edits and saved settings.
+The full app defaults to English. Use the language menu to switch between English and Chinese. The English setup page offers OpenAI (ChatGPT), Google Gemini and a custom provider. The Chinese setup page offers DeepSeek, Kimi and a custom provider. Switching languages keeps your edits and saved settings.
 
 For OpenAI or Gemini, enter an API key from the selected provider. You can edit the suggested model ID. Choose **Test connection**, then **Save and continue**. In the workspace, choosing another provider opens its settings for review before you switch.
 
 The app stores the access token (`.a23_token`), model settings (`A23_llm_config.local.json`), and database (`A23_data.db`) in the program folder next to `Smart Document Extraction.exe`. It does not store them elsewhere in AppData or write them to `.env`. Upgrading in the same folder preserves these files. Uninstalling also leaves your data in that folder by default.
+
+## PDF tools
+
+All 28 tools process files on the local computer. They work offline with the components described below. You can use them without a model, API key or external PDF service.
+
+**In Smart Document Extraction**, choose **Offline PDF tools** on the setup screen or in the workspace, or open [the local toolbox](http://127.0.0.1:8000/#pdf-tools). Remote extraction sessions cannot open it. Closing the tools preserves your source list, template, instructions and model settings. Toolbox jobs stay out of extraction history.
+
+**For the standalone Windows edition**, extract the complete offline PDF toolbox ZIP from `windows-pack/dist/` to a writable local folder. Keep the `LibreOffice` folder beside the toolbox executable. The executable includes its own runtime and RapidOCR models. Double-click it, keep the console open and use the temporary `127.0.0.1` address shown there if the browser does not open. Choose **Exit** after saving your results. This edition has no extraction workspace.
+
+### Process and save files
+
+1. Drop files on a tool in the catalog or choose a tool and add files in its workspace. Click a filename to switch documents. To reorder, drag a file to the insertion line, click its number to set the position, or focus its row and press Alt + ↑ or ↓. For insertion, the first PDF is pinned as the destination. Enter `0` to insert at the beginning.
+2. In Organize, Extract, Rotate and Delete, click thumbnails to toggle selections. Shift-click the other end of a range to select or deselect it. Use the eye icon to preview without changing your selection. Extract and Rotate start with all pages selected. Use Clear before choosing individual pages in output order, or type a range such as `1,3-5`. For a manual split, `1-2,3-5` creates two files.
+3. Choose **Process files** for the current tool or **Add to queue** to continue working. With independent tasks, a failure in one file leaves other results available. Operations that combine files run together. Open **Tasks** to view progress and conversion notes, cancel a job or retry with the original settings. Running work stops at the next cancellation check.
+4. Compare a single unprotected PDF output with the original in the preview, then choose **Download**. Multiple outputs from one request download together in `PDF-tools.zip`. From **Tasks**, preview supported files, download successful results together or continue with another compatible tool. Local previews of Office documents can differ from the application used to open a download.
+5. In the full app, use **Process files** and then **Add to extraction** from an idle workspace to append one unprotected PDF, DOCX or XLSX. Only **Start extraction** submits the files using the configured provider. Cloud extraction still requires a network connection.
+
+The current tab holds up to 30 batches and 100 tasks, including finished work. Save results before clearing tasks, reloading or closing the toolbox. Uploads and conversions may use temporary files on the computer. The browser checks for 384 MiB of retained files before accepting more work. Download and clear finished tasks if prompted.
+
+**Save result session** downloads a local `.pdftasks` file. **Restore local session** appends the completed outputs to Tasks without rerunning conversions. Sessions exclude inputs, passwords, unfinished work, original files returned unchanged by compression and tool settings. Store the file privately. The session format adds no encryption and may contain unprotected output. The browser can prompt before closing a tab with running jobs or unsaved results.
+
+#### Review results before printing
+
+* Merge shows the output range of each source. Split shows color-coded groups. Extract lists the page order and destination names. Insert blank pages using either adjacent sheet or a standard paper size.
+* Compare original and compressed detail at up to 8×. If a rewrite cannot save space, the result notes explain why. Check first and last imposed sheets, empty cells, cut lines and long-page scaling. Invoice printing includes 12 A4 layouts.
+* Set paper orientation and margins in the image binding preview. For multi-frame TIFF files, select frames in the preview or type a frame range. Selected frames retain their original order and rotate together.
+* Place up to eight stamps, hold Alt to suspend snapping, and set tiled watermark spacing or alternating page positions. Five local style slots exclude text and file data. Export styles to reuse them when the standalone port changes. Check first, last, odd and even page numbers together.
+
+| Goal | Options and output |
+| --- | --- |
+| Organize pages | Select odd, even or individual pages, or invert a selection. Drag a selected page to move the group, or choose **Move to…** to enter its new starting position. Undo or redo changes. Use **Find blanks** on a single PDF and review suggested pages before deleting. |
+| Crop, divide or resize | Draw the crop box or enter its dimensions and margins in millimeters. Divide pages evenly or drag custom cut lines. Edit one page at a time or copy its settings to specified pages. Match the width of a reference page or enter a target width. |
+| Prepare for printing | Place pages or invoices on A2, A3, A4, A5 or actual-size sheets with optional dashed guides. Grids support 1 to 6 rows and columns. Join pages edge to edge in a horizontal or vertical strip. Long strips scale down proportionally if either side exceeds 14,400 points. |
+| Reduce file size | Lossless compression keeps original image pixels. Balanced and strong settings can reduce image detail. If rewriting would increase the file size, the tool returns the input PDF. |
+| Add marks | Place a stamp on individual pages or copy the position to other pages. Drag single watermarks, adjust angle and opacity, or tile a watermark. Check font substitutions and exact placement in the preview. |
+| Number pages | Choose single pages, mirrored positions for duplex printing or two numbers per spread. Set a starting number, minimum digits and an optional cover skip. `{page}` advances over selected pages. `{total}` counts the full document, excludes a skipped cover and doubles for spreads. |
+| Work with images | Combine individual images and TIFF frames into a PDF, render selected pages as PNG or JPEG at 72 to 300 DPI, or extract embedded pictures as PNG. High-resolution pages render in groups. Limits still apply to each image (25 million pixels), rendered pages per request (960 million pixels) and total output size. |
+
+### Convert Office files and scans
+
+**Office to PDF.** Auto prefers local LibreOffice, which is required for legacy DOC, XLS and PPT. DOCX, XLSX and PPTX can use the built-in renderer. For Excel, keep print settings, fit to page width or fit each sheet to one page. Save current formula results first. Compare output with the source. Font checks sample the first eight output pages at most. Estimated Excel scaling, declared fonts missing from the sample and page-count changes are review hints. A declared font may simply be unused. Files with macros or external connections may be rejected.
+
+**PDF to Office.** **Smart** balances layout and editability. **Prefer editable content** favors flowing text, compact rows and native objects. **Preserve appearance** uses a full-page picture and skips OCR. Conversion follows visible page boundaries, including rotated, cropped and divided pages. Word can distinguish aligned prose columns from tables. PowerPoint can recreate simple filled rectangles as movable shapes. Complex graphics may remain pictures. Check slide notes and conversion messages.
+
+**Excel output.** By default each selected page gets a sheet. Optional type detection converts unambiguous amounts, percentages and dates while keeping codes, leading zeros, long numbers and formula-like strings as text. Merge consecutive pages when each contains one table with the same column headings. Verify values and header alignment before calculating totals.
+
+**Scanned pages.** Local OCR is enabled by default for recognition. It reads image-only pages and large scans mixed with native text. Existing page numbers and other native text are retained. Blank pages keep their place. When OCR fails, the page keeps its image and the converter reports the affected page. Small images, uncommon layouts and faint scans can still lose text. Review decimal points, identifiers and table columns.
+
+**Other installations.** The standalone offline ZIP includes LibreOffice and OCR. For the full app or a source installation, place `LibreOffice/program/` beside the application executable or under `demo/`, use a standard local LibreOffice installation, or set `PDF_TOOLS_SOFFICE` to the absolute path of the local LibreOffice executable. OCR needs RapidOCR with compatible local models or Tesseract on `PATH` with at least one of `eng`, `chi_sim` or `chi_tra`. Restart the service after changing components. You can check Tesseract languages with `tesseract --list-langs`.
+
+**Passwords and originals.** Use a protected PDF only with its known owner password. Group files with different passwords into separate runs. Passwords may contain up to 127 UTF-8 bytes. Only **Protect PDF** writes a password-protected output. Keep signed originals because rewriting can invalidate digital signatures. A stamp adds a visible mark only. Cropping and tiling can leave hidden content recoverable. Use a dedicated redaction tool for confidential information.
+
+**Batch limits.** Defaults are 20 MiB per file and 20 files per request. Each request allows at most 100 files, 64 MiB of input and 1,000 PDF pages. Outputs must fit within 128 MiB and 1,000 files. Office conversions allow 50 MiB of output, 200 selected pages per PDF and 30 OCR pages per request. Reduce the range or DPI if necessary.
+
+For developers, run `python -B -X utf8 windows-pack/offline_pdf/regression_samples.py` from the repository root with the synthetic test archive in `qa-a23/ppddff-review/`. Append `--source` for the Python launcher. The seven checks cover visible content, mixed scans, blank pages, layout, Excel values, independent tasks and image rendering.
 
 ## Portable version for Windows
 
@@ -37,7 +92,7 @@ uvicorn main:app --host 127.0.0.1 --port 8000
 
 Open `http://127.0.0.1:8000/` or `http://localhost:8000/` on the same computer. The home page establishes a session using an HttpOnly cookie. After the initial setup, select **Reconfigure model** on the main screen to reopen the settings page.
 
-In model setup, **Tab** and **Shift+Tab** cycle through available controls. The dialog scrolls to keep keyboard focus visible, including on a scaled display. When you reopen settings, choose **Back to workspace** or press **Esc** to discard unsaved changes and return to the button that opened it. First setup, a reset and an expired session still require a valid connection and model configuration.
+In model setup, **Tab** and **Shift+Tab** cycle through available controls. The dialog scrolls to keep keyboard focus visible, including on a scaled display. When you reopen settings, choose **Back to workspace** or press **Esc** to discard unsaved changes and return to the button that opened it. A valid session and a working model configuration are required to enter the extraction workspace. The PDF tools require only the session.
 
 In Windows high contrast mode, keyboard focus has a solid outline. Selected model buttons are underlined. Dashed edges mark unsaved cells, differences and pending reviews. A double line marks confirmed reviews.
 
@@ -64,6 +119,9 @@ Each running service process shares one request queue across documents, chunks, 
 | `A23_MODEL_MAX_CONCURRENCY` | 4 | 1 to 16 | Maximum simultaneous model requests |
 | `A23_MODEL_MIN_INTERVAL_MS` | 200 | 0 to 60000 | Minimum milliseconds between starts, including retries. Zero disables spacing |
 | `A23_MODEL_MAX_RETRIES` | 2 | 0 to 3 | Extra attempts per request. Zero disables automatic retries |
+| `A23_MODEL_KEEPALIVE` | 1 | 0 or 1 | Allow cloud extraction to reuse an idle HTTPS connection for matching provider settings |
+
+For built-in cloud hosts on the standard HTTPS port, the service keeps up to eight idle connections per process for reuse within 15 seconds. Each connection has a single borrower. The SDK client, cookies and headers are separate for each lease. The pool rotates healthy connections and avoids near-expiry sockets when fresher ones are available. TCP and TLS each have an eight-second timeout. The first attempt for a parallel chunk uses three seconds per stage when retries are available and no daily budget is configured. A smaller configured timeout always takes precedence. Reading the model response keeps the normal timeout. Set `A23_MODEL_KEEPALIVE=0` to restore fresh transports and the original connection timeout. Local models and connection tests keep their own connections.
 
 If the provider returns HTTP 429 or a temporary network error, the service waits before trying that request again. With the defaults, a request gets at most three attempts including the first. A 429 also delays other requests in the same process. An explicit quota exhaustion response or a requested delay above 30 seconds ends the retry sequence. Check your quota before resubmitting. If a connection drops after the provider receives a request, another attempt can incur another charge.
 
@@ -177,11 +235,24 @@ Recent operations include successful, blocked and failed compactions. The report
 
 ### How extraction and filters work
 
-The source file selects the reader in both modes. Excel reads worksheet rows locally and keeps their original labels and coordinates. Word, PDF and text inputs use the configured model. The service processes long inputs in sections and joins responses in source order. Separate source rows can legitimately have the same ID, date and amount. Review duplicates before removing them.
+The source file selects the reader in both modes. Excel reads worksheet rows locally. A regular comma-separated table or a flat JSON array with consistent keys can also be read locally for direct extraction, column selection and supported filters. A JSON object with one array named `rows`, `data`, `records`, `items` or `result` is supported. Ambiguous files, semantic requests and learned examples use the configured model. The structured reader enforces limits of 20 MiB, 100,000 rows, 256 columns, 500,000 cells and 131,072 characters per value. Split larger files if prompted.
 
+Word, PDF and other text inputs use the configured model. A mixed batch reuses the template field names. Long inputs are processed in sections and joined in source order. Distinct source rows can have identical values. Review duplicates before removing them.
+
+- **Fill a template from CSV or JSON.** For a regular table and an unambiguous match for every template field, simple requests such as `Please fill the template` and `Populate the form` or their supported Chinese equivalents use local extraction. The original columns and row order remain available for review. Instructions that require interpretation, conflicting columns and learned examples still use the model.
+- **Check a Word match.** Numeric checks and source links reuse paragraph matches within a document. A change in the compared values or fields triggers a new match. Ambiguous paragraphs still require review.
+- **Review single-column PDF reports.** For simple cloud form filling, the reader can combine complete records from a long report with repeated measures. On a short, single-page report it can label the numbers and verify the model's choices against the source. If those choices fail verification, extraction restarts from the original page text. Tables and uncertain layouts keep the ordinary PDF workflow.
+
+- **Use an exact status or a period.** A status filter uses the designated status field. Ask for a substring explicitly when needed. A year, month or quarter selects that entire period. In a list of provinces, any listed province qualifies. An additional numeric threshold must also be met.
+- **Review PDF evidence.** The service reuses one pass over the PDF for text, tables, source coordinates and checks. Verified table pages can skip the second model pass. A clearly matched physical row can restore a missing record in place. A conflicting value without a unique match is flagged for review.
 - **Specify the record and fields.** For example, enter `One row per invoice line. Include ID, date, amount and currency.` Excel worksheet labels and Word form placeholders or detail headers guide extraction. The service keeps extra columns needed for filtering and mapping. Confirm the mapping before filling.
 - **Use explicit conditions.** `Date between 2025-01-01 and 2025-01-31` includes both dates and the intervening days. `Province is Guangdong and GDP > 5000` combines province and numeric filters. `Notes contain purchase, exclude cancelled` searches for terms in record values. Use complete dates and name the measurement column. An explicit unit in a value, its column heading or a separate unit field helps compare values at different scales.
-- **Check reading notices.** The same filters run after extraction and any PDF supplement. Unclear conditions, unavailable columns and incompatible units can leave records for manual review. A province filter needs a province or region value in the input. The service does not infer a province from a city name. Complex alternatives and negation may need manual review. Business checks remain a separate review step.
+- **Check reading notices.** The same filters run after extraction and any PDF supplement. In instructions for several tables, put the city and its timestamp together in each section. Repeating the same timestamp is supported. Ambiguous groups, unavailable columns or incompatible units can leave records for manual review. A province filter needs a province or region value in the input. The service does not infer a province from a city name.
+- **Verify coverage.** Check the result against the source when the service flags an unmatched template field, a blank cell, a repeated record, an unverified PDF passage or a difference from an explicitly requested row count. Repeated source rows are retained. An empty optional cell may be intentional. Business checks remain a separate review step.
+- **Cloud extraction.** With a suitable template the model can return column names once and a sequence of value arrays. The service validates each array against the headers and restores the original row dictionaries before filtering and tracing. A malformed compact reply triggers one correction in object format. Set `A23_COMPACT_ROWS=0` to use the object format throughout.
+- **Automatic form filling.** For a simple fill request, the service can ask the cloud model to map lettered values to template columns or read a shared sentence layout once. It checks the selected amounts and record order against the source. If a check fails, it sends the original text through ordinary extraction, which costs extra requests. Custom instructions and filters keep the full prompt. Pure paragraph HTML and HTM can omit markup in cloud requests while keeping the original source for review.
+- **Result caching.** The cache is off by default. To opt in, set `A23_EXTRACTION_CACHE=1` before starting the service. Eligible results with complete source evidence may then be reused in the same authenticated browser scope while the service runs. Set `A23_EXTRACTION_CACHE=0` for live timing tests. API clients can bypass reuse for one request with `X-A23-Cache-Scope: off`. This setting controls the project's own result cache. A provider may independently reuse input prefixes.
+  An enabled cache holds up to 64 results for 900 seconds, with a 32 MiB payload budget per process. Override these limits with `A23_EXTRACTION_CACHE_MAX_ENTRIES`, `A23_EXTRACTION_CACHE_TTL_SECONDS` and `A23_EXTRACTION_CACHE_MIB`. Change `A23_EXTRACTION_CACHE_VERSION` to invalidate existing entries.
 - **Check long documents.** A primary section that fails or returns invalid or truncated JSON after the correction attempt fails the task. A failed optional PDF supplement leaves the primary result available with a notice. More sections can mean more model calls. Check the source before relying on the result, especially for image-only pages and very long single lines.
 
 ### Check what was read
@@ -195,7 +266,7 @@ The source file selects the reader in both modes. Excel reads worksheet rows loc
 - **Excel formulas** use the last value saved by the spreadsheet application. Missing cached values stay empty. The notice includes a count and up to five cell addresses per affected sheet. Recalculate in Excel, save and upload again. The service cannot check whether a saved value is current.
 - **Excel values** use ISO dates and retain time components. Common formats preserve leading zeros, thousands separators, decimal places, percentages and short quoted labels. Currency and accounting formats include ¥, $, € and parenthesized negatives. Supported formats can have separate sections for positive, negative, zero and text values. Accounting dashes for numeric zero become an explicit zero. Extra stored digits are kept. Conditional formats and conflicting units fall back to the stored value.
 - **Financial checks** accept common currency signs and accounting negatives. Percentage ranges use fractions. For example, set a maximum of `0.125` for `12.50%`. For invoices, set a sum rule for **Net Amount** plus **Tax Amount** against **Gross Amount**. Sum and subtotal rules on recognized monetary fields flag conflicting explicit currencies even when the figures add up. Keep separate totals for each currency. The app does not convert currencies.
-- **PDF** keeps pages with readable text or tables. A page containing images without readable text or tables may need OCR. Check the listed pages against the original. Blank pages and page reading errors are reported separately. Each group lists up to 60 page numbers and its full count. The service does not run OCR. If the whole file is unreadable, add a text layer before retrying.
+- **PDF** keeps pages with readable text or tables. A page containing images without readable text or tables may need OCR. Check the listed pages against the original. Blank pages and page reading errors are reported separately. Each group lists up to 60 page numbers and its full count. Extraction does not run OCR automatically. For scans, use **Offline PDF tools** to convert the pages to Word or Excel with local OCR, review the output and submit the converted file.
 - **Tables spanning PDF pages** can reuse the previous page's headers when adjacent ruled tables have matching column positions, compatible data types and evidence of continuity. A repeated heading is excluded from structured data. The source preview retains the original page and row positions. If column counts differ or continuity is unclear, the tables stay separate. Check the indicated pages against the original, especially the first data row. Blank and image-only pages interrupt continuation.
 - **PDF margins** are checked on documents with at least three pages. The reader omits recurring, isolated headers, footers and matching page counters from extraction text. It checks physical position and preserves matching body text and table cells. The original page preview remains available for comparison. Unusual margins, rotated pages and uncertain counters may still appear.
 - **PDF layout warnings** identify possible borderless columns or a record split across a page break. Check column alignment in the source. For a split, compare the indicated page's first row with the previous page's last row. The reader keeps the fragments separate and leaves unruled text available for review.
@@ -399,11 +470,17 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `backend/embedded/` | Internal Excel, Word, and PDF parsers in `excel_backend.py`, `docx_backend.py`, and `pdf_backend.py` |
 | `backend/extraction.py`, `backend/requirement_filters.py` | Common extraction, final conditions and result diagnostics |
 | `backend/template_hints.py` | Template field hints for model requests |
+| `backend/structured_input.py`, `backend/pdf_review.py` | Local CSV and JSON extraction, PDF coverage and source order |
+| `backend/pdf_prose.py`, `backend/template_normalization.py` | Sentence-level evidence checks, targeted review of missing records and template-specific scalar values |
+| `backend/pdf_text_flow.py`, `backend/extraction_cache.py` | Safe layout padding removal for the model and optional scoped result reuse |
 | `backend/llm_controller.py` | Document chunking, rule-based extraction, concurrent model requests, and result merging |
 | `backend/llm_gateway.py` | Shared model configuration and client creation |
 | `backend/parser.py` | Text conversion for TXT, DOCX, and XLSX files |
 | `backend/layout.py`, `backend/excel_layout.py` | Per-file reading notices, source worksheet selection and formula cache checks |
 | `backend/excel_segments.py` | Bounded worksheet row offsets for XLSX source previews |
+| `pdf-tools.html`, `backend/pdf_tools.py`, `backend/pdf_tool_common.py` | In-memory task queue, authenticated requests, progress, cancellation and downloads |
+| `backend/pdf_pages.py`, `backend/pdf_marks.py` | Page editing, print layouts, overlays and images |
+| `backend/pdf_office.py`, `backend/pdf_office_import.py` | Editable Office output, local OCR, built-in rendering and LibreOffice conversion |
 | `backend/pdf_tables.py` | PDF table continuity, repeated and merged headers and exact source row matching |
 | `backend/pdf_margins.py` | Repeated PDF margins and page counters |
 | `backend/pdf_layout.py` | Two-column reading order, spanning headings, captions, rotation, unruled columns and dense bilingual tables |
@@ -429,7 +506,7 @@ The service keeps the newest 100 fully successful batch entries by default. Set 
 | `backend/file_storage.py`, `backend/storage_cleanup.py` | Uploads, task queue, timeouts, storage inventory, reference checks and cleanup audit |
 | `backend/template_matching.py`, `backend/excel_template.py`, `backend/word_template.py` | Field mapping and safe template filling |
 
-A valid access token or an established local session is required for `/upload`, `/llm/parse`, `/llm/parse/batch`, `/tasks`, `/usage/today`, `/usage/history`, `/usage/export`, `/task/{task_id}/result`, `/save`, `/batch/save`, and the export, template filling, editing, Learning center, and model configuration routes. Older code can still access `main.excel_*`, `main.docx_*`, and `main.pdf_*`.
+A valid access token or an established local session is required for `/pdf-tools` and its operations, `/upload`, `/llm/parse`, `/llm/parse/batch`, `/tasks`, `/usage/today`, `/usage/history`, `/usage/export`, `/task/{task_id}/result`, `/save`, `/batch/save`, and the export, template filling, editing, Learning center, and model configuration routes. Older code can still access `main.excel_*`, `main.docx_*`, and `main.pdf_*`.
 
 ## Regression tests and offline benchmarks
 
@@ -441,6 +518,8 @@ python -B -W default -m unittest tests.test_offline_acceptance tests.test_busine
 python -B -W default -m tests.test_batch_soak -v
 python -B -W default -m tests.test_business_scale -v
 node tests/local_autoconfig_ui.cjs
+node tests/extraction_cache_ui.cjs
+node tests/extraction_cache_ui.cjs
 python tools/benchmark_core.py
 ```
 

@@ -38,17 +38,23 @@ class ModelLimits:
 # A chunk can outlive its supervisory future when an SDK call is stuck.
 # Even then it must never start another request or retry.
 _chunk = ContextVar('model_chunk', default=None)
+_parallel_first = ContextVar('parallel_first', default=False)
 _MAX_BACKOFF = 30.0
 _POLL = 0.05
 
 
 @contextmanager
-def chunk_budget(deadline, stopped):
-    token = _chunk.set((deadline, stopped))
+def chunk_budget(deadline, stopped, *, on_throttle=None, parallel=False):
+    token = _chunk.set((deadline, stopped, on_throttle, parallel))
     try:
         yield
     finally:
         _chunk.reset(token)
+
+
+def first_parallel_attempt():
+    """Only a replayable multi-chunk request with retry capacity can use a shorter handshake."""
+    return _parallel_first.get()
 
 
 def _check_active():
@@ -186,13 +192,22 @@ def send_with_limits(send, *, replayable, model=''):
         # so the next one sees its predecessor's actual reported consumption.
         policy = ModelLimits(1, policy.interval, policy.retries)
     retries = policy.retries if replayable else 0
+    chunk = _chunk.get()
+    parallel = bool(chunk and chunk[3] and retries and not budget.tokens and not budget.requests)
     for attempt in range(retries + 1):
         try:
             with _gate.slot(policy, retry=attempt > 0, model=model) as charge:
-                response = send()
+                token = _parallel_first.set(parallel and attempt == 0)
+                try:
+                    response = send()
+                finally:
+                    _parallel_first.reset(token)
                 charge.record(response)
                 if response.status_code != 429:
                     return response
+                chunk = _chunk.get()
+                if chunk and chunk[2]:
+                    chunk[2]()
                 requested = _retry_after(response)
                 delay = max(requested, _backoff(attempt))
                 _gate.defer(min(delay, _MAX_BACKOFF))

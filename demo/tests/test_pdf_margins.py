@@ -38,6 +38,55 @@ class PdfMarginTests(unittest.TestCase):
         self.path.write_bytes(pdf_bytes(*pages))
         return self.app.pdf__read_file_for_langchain(self.path)
 
+    def test_sample_reuses_only_bounded_plain_text_without_changing_input(self):
+        from pdfplumber.page import Page
+        from backend import pdf_margins
+        pages = [label("Body", 32, 200)] * 3
+        parse = Page.parse_objects
+        parsed = []
+
+        def count(page):
+            parsed.append(page.page_number)
+            return parse(page)
+
+        with patch.object(Page, "parse_objects", count):
+            text = self.read(*pages)
+            self.assertEqual(parsed, [1, 2, 3])
+            parsed.clear()
+            with patch.object(pdf_margins, "_SAMPLE_GLYPHS", 8):
+                self.assertEqual(self.read(*pages), text)
+            self.assertEqual(parsed, [1, 2, 3, 3])
+            parsed.clear()
+            with patch.object(pdf_margins, "_SAMPLE_GLYPHS", 0):
+                self.assertEqual(self.read(*pages), text)
+            self.assertEqual(parsed, [1, 2, 3, 1, 2, 3])
+            parsed.clear()
+            self.read(pages[0], grid(FIRST), pages[2])
+            self.assertEqual(parsed, [1, 2, 3, 2])
+            parsed.clear()
+            self.read(*pages[:2])
+            self.assertEqual(parsed, [1, 2])
+
+    def test_failed_main_pass_releases_unread_sample_pages(self):
+        from pdfplumber.page import Page
+        from backend.embedded import pdf_backend
+        closed = []
+        close = Page.close
+
+        def record(page):
+            if hasattr(page, "_objects"):
+                closed.append(page.page_number)
+            close(page)
+
+        def stop(*args, **kwargs):
+            self.assertEqual(closed, [])
+            raise RuntimeError("stop")
+
+        with patch.object(Page, "close", record), patch.object(pdf_backend, "pdf__page_content", stop):
+            with self.assertRaises(DocumentReadError):
+                self.read(*([label("Body", 32, 200)] * 3))
+        self.assertEqual(closed, [1, 2, 3])
+
     def test_running_margins_do_not_block_continuation_or_erase_original_preview(self):
         pages = [decorated(grid(rows), n) for n, rows in enumerate(
             [FIRST, CONTINUATION[:1], CONTINUATION[1:]], 1)]

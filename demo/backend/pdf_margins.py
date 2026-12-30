@@ -8,6 +8,9 @@ import re
 # pages keep their text intact, even if another page supplied an apparent match.
 _MAX_CHARS = 40_000
 _SAMPLE_SIZE = 9
+# Only keep simple text pages between the margin scan and the main pass.
+# Count glyphs across the whole pass, not per page.
+_SAMPLE_GLYPHS = 10_000
 _PAGE = re.compile(
     r"(?:page|第)?\s*(\d{1,6})\s*页?(?:\s*(?:/\s*共?|of|共)\s*(\d{1,6})\s*页?)?", re.I)
 _BUSINESS = re.compile(
@@ -133,10 +136,22 @@ def inside(char, boxes):
                for left, top, right, bottom in boxes)
 
 
+@contextmanager
+def sampled_pages():
+    """Close any pending pages even when parsing fails or is cancelled early."""
+    pending = {}
+    try:
+        yield pending
+    finally:
+        for page in pending.values():
+            page.close()
+        pending.clear()
+
+
 class Margins:
     """Keep a small set of signatures, never pages, images or full document text."""
 
-    def __init__(self, pages):
+    def __init__(self, pages, *, pending=None):
         self.total = len(pages)
         self.keys = set()
         sample = min(_SAMPLE_SIZE, self.total)
@@ -144,22 +159,31 @@ class Margins:
             return
         counts = Counter()
         alongside_body = set()
+        remaining = _SAMPLE_GLYPHS if pending is not None and self.total == sample else 0
         for i in range(sample):
             pos = i * (self.total - 1) // (sample - 1)
             page = pages[pos]
             if not hasattr(type(page), "filter"):
                 continue
+            keep = False
             try:
                 if inspectable(page) and not page.rotation and not any(map(tilted, page.chars)):
                     keys = {key for key, _ in _candidates(page, pos + 1, self.total)}
                     if keys and _has_body(page):
                         alongside_body.update(keys)
                     counts.update(keys)
+                    # pdfplumber already holds parsed objects on this page.
+                    # Avoid a second parse; never retain images or drawings.
+                    if len(page.chars) <= remaining and page.objects.keys() == {"char"}:
+                        remaining -= len(page.chars)
+                        pending[pos + 1] = page
+                        keep = True
             except Exception:
                 # A damaged sample must not prevent the normal per-page diagnosis.
                 continue
             finally:
-                page.close()
+                if not keep:
+                    page.close()
         self.keys = {key for key, count in counts.items() if count >= 3 and 3 * count >= 2 * sample}
         # A set of short records can consist solely of identical edge text.
         # Require independent evidence of a body or a verified counter pattern

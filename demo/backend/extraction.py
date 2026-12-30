@@ -1,17 +1,19 @@
 """One extraction contract for native rows, model responses and optional supplements."""
 import os
+import re
 from threading import Lock
 
 from fastapi import HTTPException
 
-from backend import layout
+from backend import extraction_cache, layout
 from backend.file_storage import ensure_parse_active
 from backend.parser import DocumentReadError
 from backend.pdf_tables import drop_header_echoes
 from backend.requirement_filters import apply_filters
 from backend.structured_input import read_structured
-from backend.template_hints import template_hint, word_template_headers
-from backend.template_matching import match_headers
+from backend.template_hints import TemplateInstruction, template_hint, word_template_headers
+from backend.template_matching import is_blank, match_headers
+from backend.template_normalization import normalize_template_rows, separate_measure_notes
 
 
 class _WithExamples(str):
@@ -29,18 +31,14 @@ def with_examples(original, enhanced):
 
 def model_instruction(requirement, headers):
     task = str(requirement or "").strip() or "请智能提取文档中的核心实体要素"
-    return (
+    text = (
         "【用户要求】\n" + task + "\n"
         "【逐条提取】\n"
-        "按原文顺序提取全部候选。表格通常一行一条，编号列表一项一条，并列对象逐一展开。"
-        "同一对象的字段放在一起，不拼接不同记录，不合并原文中重复出现的明细，不只返回示例。"
-        "先完整读取候选，再由程序按条件筛选。即使用户只要求部分列，也保留用于筛选的原始字段"
-        "（日期、地区、指标值及其单位等），不确定是否在范围内时保留候选。\n"
-        "仅提取当前原文直接支持的内容。保留编号前导零、正负号、原始数值精度、单位和币种，"
-        "不得估算、舍入或自行换算。无依据的字段留空，不得从其他记录或参考样本复制。"
-        "字段名统一，多条记录输出 JSON 对象数组，无记录输出 []，只返回合法 JSON。\n"
+        "表格逐行、列表逐项、并列对象逐一展开。提取全部候选供程序筛选，"
+        "保留日期、地区、指标值等筛选依据，范围不明时保留。\n"
         + template_hint(headers)
     )
+    return TemplateInstruction(text, headers, task=task) if headers else text
 
 
 class BatchTemplate(str):
@@ -145,6 +143,16 @@ def _filter_result(result, requirement):
         indices = {id(row): i for i, row in enumerate(kept)}
         repairs["items"] = [dict(item, row_index=indices[id(rows[item["row_index"]])])
                             for item in repairs["items"] if id(rows[item["row_index"]]) in indices]
+    normalization = result.get("template_normalization") or {}
+    correction = normalization.get("excluded_other_count")
+    if correction and len(rows) != len(kept):
+        corrected_row = rows[correction["row_index"]]
+        for i, row in enumerate(kept):
+            if row is corrected_row:
+                correction["row_index"] = i
+                break
+        else:
+            del normalization["excluded_other_count"]
     result["rows"] = kept
     excel.excel__refresh_rows_metadata(result)
 
@@ -154,15 +162,18 @@ def _structured_result(records, filename, ext):
     from backend.embedded import excel_backend as excel
 
     columns = list(records[0])
-    rows = []
+    rows, origins = [], {}
     for record in records:
-        row = {key: excel.excel_model_cell(value) for key, value in record.items()}
-        if any(str(v).strip() for v in row.values()):
-            rows.append((row, record))
-    result = dict(mode="rows", rows=[row for row, _ in rows], columns=columns,
+        if not record.has_data:
+            continue
+        row = {key: value if isinstance(value, str) else excel.excel_model_cell(value)
+               for key, value in record.items()}
+        rows.append(row)
+        origins[id(row)] = record
+    result = dict(mode="rows", rows=rows, columns=columns,
                   source_file=filename, source_file_type="text_document", source_columns=columns,
                   extraction_method="native_" + ext[1:])
-    return result, {id(row): record for row, record in rows}
+    return result, origins
 
 
 def _structured_trace(result, records, origin):
@@ -209,6 +220,42 @@ def _structured_trace(result, records, origin):
                 row_index=index, col_index=col, field_context=key))
 
 
+def _check_coverage(result, headers, requirement, *, model_rows):
+    """Flag possible gaps without claiming that optional blanks are extraction errors."""
+    if result.get("mode") != "rows":
+        return
+    rows = result["rows"]
+    check = result["parse_validation"]
+    pending = result.get("pdf_completeness_diagnostics", {}).get("pending_fragments", 0)
+    if pending:
+        check["pending_fragments"] = pending
+        layout.notice("pdf_pending_records", count=pending)
+    expected = set(re.findall(r"(?:应有|应提取|要求提取|预期|应返回|应输出)\s*(\d{1,7})\s*(?:行|条(?:记录)?)", requirement or ""))
+    if len(expected) == 1:
+        check["expected_rows"] = int(expected.pop())
+        if check["expected_rows"] != len(rows):
+            layout.notice("row_count_mismatch", count=len(rows), expected=check["expected_rows"])
+    if not headers:
+        return
+    mapping = result["template_header_map"]
+    check["unmapped_fields"] = [h for h in headers if h not in mapping][:30]
+    blanks = {h: sum(is_blank(row.get(k)) for row in rows) for h, k in mapping.items()}
+    check["blank_cells"] = sum(blanks.values())
+    check["blank_fields"] = dict([(h, n) for h, n in blanks.items() if n][:30])
+    if not model_rows or not rows:
+        return
+    if check["blank_cells"] or len(mapping) < len(headers):
+        layout.notice("template_blanks", count=check["blank_cells"], unmapped=len(headers) - len(mapping))
+    # Include dates, IDs and other source dimensions. Identical detail rows
+    # can be genuine, so preserve their multiplicity and original trace.
+    columns = result["columns"]
+    if len(columns) * len(rows) <= 500000:
+        duplicates = len(rows) - len({tuple(str(row.get(k, "")).strip() for k in columns) for row in rows})
+        check["repeated_rows"] = duplicates
+        if duplicates:
+            layout.notice("repeated_rows", count=duplicates)
+
+
 def extract_source(path, filename, engine, instruction, template_path, sheet_name, analyze):
     """Read → extract → supplement/repair → filter → trace. Never filter preview rows."""
     # Adapters import this orchestrator and also expose legacy standalone routes.
@@ -216,6 +263,12 @@ def extract_source(path, filename, engine, instruction, template_path, sheet_nam
 
     ext = os.path.splitext(path)[1].lower()
     original = getattr(instruction, "original", instruction)
+    ensure_parse_active()
+    key = extraction_cache.make_key(path, filename, engine, instruction, template_path, sheet_name)
+    cached = extraction_cache.get(key)
+    if cached is not None:
+        ensure_parse_active()
+        return cached
     headers, header_index = _template(template_path, sheet_name, ext)
     ensure_parse_active()
     word_source = None
@@ -259,9 +312,10 @@ def extract_source(path, filename, engine, instruction, template_path, sheet_nam
             # a rounded model value. Trace row numbers are assigned after filtering.
             try:
                 word_source = word.docx_build_source_trace_document(path, filename)
-                word.docx__repair_rounded_numeric_values_from_source(result, word_source.get("cell_index") or {})
+                word.docx_repair_numbers(result, word_source)
             except Exception:
                 word.docx_logger.warning("Word numeric source check unavailable.")
+        normalize_template_rows(result, headers, original, source=word_source)
 
     ensure_parse_active()
     _filter_result(result, original)
@@ -272,6 +326,8 @@ def extract_source(path, filename, engine, instruction, template_path, sheet_nam
                       template_header_map=match_headers(headers, columns))
         if ext == ".xlsx":
             result["excel_header_row_index"] = result.get("header_row_index")
+        elif native is None:
+            separate_measure_notes(result, original)
     result["user_requirement"] = original
     result["format_instructions"] = excel.excel_parse_table_format_instructions(original)
     ensure_parse_active()
@@ -285,4 +341,7 @@ def extract_source(path, filename, engine, instruction, template_path, sheet_nam
     else:
         excel.excel_attach_trace_bundle_to_result(result, path, filename)
     result["parse_validation"] = word.docx_validate_parsed_result(result)
+    _check_coverage(result, headers, original, model_rows=ext != ".xlsx" and native is None)
+    ensure_parse_active()
+    extraction_cache.put(key, result)
     return result

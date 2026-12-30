@@ -1,8 +1,42 @@
 """Task-local PDF page data and exact, occurrence-aware checks against physical rows."""
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
+import re
 
 from backend.pdf_tables import PAGE_FIELDS, header_key
+from backend.structured_input import local_columns
+
+
+_ID = re.compile(r"(?:(?:order|invoice|item|record|line|transaction|customer)?[ _-]?(?:id|code)|"
+                 r"(?:订单|单据|商品|交易|项目|客户|记录)?(?:编号|编码|单号)|序号)", re.I)
+_NUMBER = re.compile(r"[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?%?")
+
+
+def _correct_numeric(physical, base):
+    """One disagreeing numeric value needs an unambiguous ID and corroborating fields."""
+    labels = [key for key in physical[0] if _ID.fullmatch(key)]
+    if len(labels) != 1 or len(physical[0]) < 3:
+        return 0
+    label = labels[0]
+    lookup = {str(row[label]).strip(): row for row in base}
+    if ("" in lookup or len(lookup) != len(base) or
+            len({str(row[label]).strip() for row in physical}) != len(physical)):
+        return 0
+    corrections = 0
+    for source in physical:
+        row = lookup.pop(str(source[label]).strip(), None)
+        if row is None:
+            continue
+        different = [key for key in source if str(row[key]).strip() != str(source[key]).strip()]
+        if not different:
+            continue
+        if len(different) != 1 or sum(bool(str(v).strip()) for v in source.values()) < 3:
+            return 0
+        field = different[0]
+        if not _NUMBER.fullmatch(str(source[field])) or not _NUMBER.fullmatch(str(row[field])):
+            return 0
+        corrections += 1
+    return 0 if lookup else corrections
 
 
 def _key(row):
@@ -54,6 +88,9 @@ class GridReview:
         self.positions = defaultdict(list)
         self.repaired = None
         self.missing = 0
+        self.corrected = 0
+        self.conflict = False
+        self.can_check_missing = False
         occurrences = defaultdict(deque)
         for row in base:
             occurrences[_key(row)].append(row)
@@ -87,16 +124,28 @@ class GridReview:
             else:
                 eligible = False
 
-        # A missing occurrence is not interchangeable with a conflicting
-        # model value. Rebuild only if every candidate has a physical match.
-        if (not eligible or not allow_repair or not base or not self.missing
-                or len(schemas) != 1 or any(occurrences.values())):
+        # Only a homogeneous, fully scoped table can supply new records.
+        if not eligible or not base or len(schemas) != 1:
             return
         schema = next(iter(schemas))
         if not set(template).issubset(schema) or any(set(row) != schema for row in base):
             return
-        from backend.structured_input import can_extract_locally
-        if not can_extract_locally(requirement, template, list(ordered[0])):
+        # Simple form filling alone does not authorize new PDF records.
+        selected = local_columns(requirement, template, list(ordered[0]), allow_template_fill=False)
+        if not selected or set(selected) != schema:
+            return
+        self.can_check_missing = bool(self.missing)
+        if not allow_repair:
+            return
+        if any(occurrences.values()):
+            self.corrected = _correct_numeric(ordered, base)
+            if not self.corrected:
+                self.conflict = True
+                return
+            self.missing -= self.corrected
+        if not self.missing and not self.corrected:
+            if ordered != base:
+                self.repaired = ordered
             return
         self.repaired = ordered
         self.verified = candidates

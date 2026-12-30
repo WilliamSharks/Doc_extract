@@ -12,6 +12,7 @@ import re
 import stat
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from zipfile import ZipInfo
@@ -187,7 +188,8 @@ class WindowsPackConsistencyTests(unittest.TestCase):
     def test_product_imports_have_windows_distributions(self):
         pins = verify.check_requirements_lock(self.files['requirements.txt'], self.lock)
         local = {Path(name).parts[0].removesuffix('.py') for name in self.files if name.endswith('.py')}
-        aliases = {'docx': 'python-docx', 'dotenv': 'python-dotenv', 'multipart': 'python-multipart'}
+        aliases = {'docx': 'python-docx', 'dotenv': 'python-dotenv', 'multipart': 'python-multipart',
+                   'PIL': 'pillow', 'pptx': 'python-pptx', 'pdfminer': 'pdfminer-six'}
         target = tuple(map(int, verify.TARGET_ENV['python_version'].split('.')))
         imported = set()
         for name, source in self.files.items():
@@ -469,7 +471,12 @@ class WindowsPackConsistencyTests(unittest.TestCase):
 class OfflineGateTests(unittest.TestCase):
     def setUp(self):
         self.audit = self.enterContext(patch.object(verify, 'audit'))
-        self.run = self.enterContext(patch.object(verify.subprocess, 'run'))
+        # Scope the runner spy to verify. A cold platform import can run Windows
+        # "ver" through the shared subprocess module while loading soak tests.
+        self.run = Mock()
+        runner = SimpleNamespace(run=self.run, DEVNULL=verify.subprocess.DEVNULL,
+                                 TimeoutExpired=verify.subprocess.TimeoutExpired)
+        self.enterContext(patch.object(verify, 'subprocess', runner))
         self.summary = f'Ran {len(verify.OFFLINE_CASES)} tests in 0.123s\n\nOK\n'
         self.timings = ''.join(f'A23_CASE {i} passed 3141592\n' for i in range(len(verify.OFFLINE_CASES)))
         self.run.return_value = Mock(returncode=0, stdout=self.timings, stderr=self.summary)

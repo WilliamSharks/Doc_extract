@@ -551,5 +551,5 @@ def build_openai_client(engine: Any) -> tuple[OpenAI, Dict[str, str]]:
         config["api_key"] = api_key
 
     client = OpenAI(api_key=api_key or "local", base_url=validate_base_url(base_url, config["provider_type"]),
-                    http_client=model_http_client(), timeout=model_request_timeout(), max_retries=MODEL_MAX_RETRIES)
+                    http_client=model_http_client(config=config), timeout=model_request_timeout(), max_retries=MODEL_MAX_RETRIES)
     return client, config

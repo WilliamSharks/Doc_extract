@@ -5,11 +5,13 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from openpyxl import Workbook
 
 from tests.isolated_runtime import TEST_ROOT, offline_network
 from backend import structured_input as native
-from backend.extraction import model_result, with_examples
+from backend.extraction import extract_source, model_result, with_examples
 from backend.parser import DocumentReadError
 from backend.requirement_filters import apply_filters
 
@@ -85,6 +87,15 @@ class StructuredInputTests(unittest.TestCase):
         self.assertEqual([(r.source_index, r.line_index) for r in records], [(0, None), (1, None), (2, None)])
         self.assertTrue(all(isinstance(row, native.StructuredRow) for row in records))
 
+    def test_projection_preserves_real_rows_even_if_the_requested_field_is_empty(self):
+        source = [{"ID": value, "Note": None} for value in (0, False, None, "", " ", "001")]
+        records = self.read(json.dumps(source), "Extract Note", ext="json")
+        self.assertEqual([row.has_data for row in records], [True, True, False, False, False, True])
+        self.assertEqual(records, [{"Note": None}] * len(source))
+        records = self.read('ID,Note\n0,\n,\n001,""', "Extract Note")
+        self.assertEqual([row.has_data for row in records], [True, False, True])
+        self.assertEqual(records, [{"Note": ""}] * 3)
+
     def test_template_and_date_filter_keep_fields_needed_after_extraction(self):
         request = "只提取 2025-02-01 至 2025-02-28 的明细，每笔一行"
         data = "ID,Date,Amount\n001,2025-01-31,2\n001,2025-02-15,2\n001,2025-03-01,3"
@@ -94,6 +105,50 @@ class StructuredInputTests(unittest.TestCase):
         self.assertIsNone(self.read(data, request, ["ID", "Contact"]))
         self.assertIsNone(self.read(data, "Extract ID", ["ID", "Amount"]))
         self.assertIsNone(self.read(data.replace("Date", "Label"), request))
+
+    def test_plain_template_requests_keep_all_rows_and_trace_without_calling_model(self):
+        template = self.directory / "template.xlsx"
+        workbook = Workbook()
+        workbook.active.append(["金额", "姓名"])
+        workbook.save(template)
+        workbook.close()
+        expected = [{"Name": "甲", "ID": "001", "Amount": "007.500"}] * 2
+        analyze = Mock(side_effect=AssertionError("Unexpected model request"))
+        for ext, text in (("csv", "Name,ID,Amount\n甲,001,007.500\n甲,001,007.500"),
+                          ("json", json.dumps({"rows": expected}))):
+            path = self.directory / ("rows." + ext)
+            path.write_text(text, encoding="utf-8")
+            baseline = None
+            for task in ("按模板提取", "请按模板提取", "请按模板填表", "自动填表", "请按照模板字段提取全部明细。",
+                         "麻烦帮我按照模板自动填写表格！", "请按模板填表，每条一行", "Please fill in the template."):
+                with self.subTest(ext=ext, task=task):
+                    result = extract_source(str(path), path.name, "ollama", task, str(template), "", analyze)
+                    self.assertEqual(result["extraction_method"], "native_" + ext)
+                    self.assertEqual(result["rows"], expected)
+                    self.assertEqual(result["columns"], ["Name", "ID", "Amount"])
+                    self.assertEqual(result["template_header_map"], {"金额": "Amount", "姓名": "Name"})
+                    self.assertEqual(result["parse_validation"]["blank_cells"], 0)
+                    self.assertEqual([i["source_block"] for i in result["trace_items"]],
+                                     ["record-0"] * 3 + ["record-1"] * 3)
+                    if baseline is None:
+                        baseline = result["trace_items"]
+                    self.assertEqual(result["trace_items"], baseline)
+        analyze.assert_not_called()
+
+    def test_fill_shortcut_requires_unambiguous_mapping_and_a_complete_instruction(self):
+        headers = ["姓名", "金额"]
+        for task in ("请按模板提取", "请按模板填表", "自动填表"):
+            with self.subTest(task=task):
+                self.assertEqual(native.local_columns(task, headers, headers), headers)
+                self.assertIsNone(native.local_columns(task, headers, headers, allow_template_fill=False))
+                self.assertFalse(native.can_extract_locally(task, [], headers))
+                self.assertFalse(native.can_extract_locally(task, headers, ["Name", "Full name", "金额"]))
+                self.assertFalse(native.can_extract_locally(task, headers, ["姓名", "金额（美元）"]))
+                self.assertFalse(native.can_extract_locally(task, ["姓名", "姓名"], headers))
+                self.assertFalse(native.can_extract_locally(with_examples("其他要求", task), headers, headers))
+                for suffix in ("，仅保留第一行", "，换算为万元", "后按金额排名", "并补齐缺失数据", "\n人工样本"):
+                    self.assertFalse(native.can_extract_locally(task + suffix, headers, headers))
+        self.assertFalse(native.can_extract_locally("Fill in the form and calculate totals", headers, headers))
 
     def test_local_route_needs_the_entire_filter_and_no_additional_semantics(self):
         columns = ["省份", "城市", "GDP（亿元）"]

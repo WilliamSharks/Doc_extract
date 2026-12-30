@@ -80,6 +80,79 @@ class RequirementFilterTests(unittest.TestCase):
         self.assertSkipped([{"发票日期": "2024-01-01"}], "支付日期从2025-01-01到2025-01-31")
         self.assertSkipped([{"Invoice date": "2024-01-01"}], "Due date between 2025-01-01 and 2025-01-31")
 
+    def test_three_air_tables_share_a_timestamp_and_preserve_all_stations(self):
+        at = "2025-11-25 09:00:00.0"
+        later = "2025-11-25 10:00:00.0"
+        rows = [{"城市": city, "监测时间": stamp, "创建时间": at, "站点编码": code}
+                for city, stamp, code in [
+                    ("潍坊市", at, "001"), ("德州市", later, "002"), ("临沂市", at, "003"),
+                    ("德州市", at, "004"), ("德州市", at, "005"), ("青岛市", at, "006")]]
+        request = "完成填表工作。\r\n" + "\r\n".join(
+            f"表{num}：\r\n\t监测时间：{at}\r\n\t城市：{city}"
+            for num, city in zip("一二三", ["德州市", "潍坊市", "临沂市"]))
+        kept, diag = apply_filters(rows, request)
+        self.assertEqual([id(r) for r in kept], [id(rows[i]) for i in (0, 2, 3, 4)])
+        self.assertEqual(diag["date_columns"], ["监测时间"])
+        self.assertEqual(diag["filters"]["exact_datetimes"], ["2025-11-25 09:00:00"])
+        self.assertEqual(diag["filters"]["cities"], ["德州市", "潍坊市", "临沂市"])
+        self.assertTrue(diag["city_filtered"] and diag["date_filtered"])
+        self.assertFalse(diag["warnings"])
+        json.dumps(diag)
+
+    def test_repeated_dates_normalize_without_turning_a_range_into_an_open_bound(self):
+        rows = [{"监测时间": f"2025-11-25 {t}:00:00", "创建时间": "2025-11-25 09:00:00"}
+                for t in ("08", "09", "10")]
+        for request in ("提取监测时间：2025-11-25 09:00:00；监测时间：2025年11月25日 09:00:00",
+                        "监测时间：2025-11-25 09:00:00，监测时间：2025/11/25 09:00:00"):
+            selected, diag = apply_filters(rows, request)
+            self.assertEqual(selected, rows[1:2])
+            self.assertFalse(diag["warnings"])
+            self.assertEqual(diag["filters"]["exact_datetimes"], ["2025-11-25 09:00:00"])
+        selected, diag = apply_filters(rows, "监测时间从2025-11-25 09:00:00至2025-11-25 09:00:00")
+        self.assertEqual(selected, rows[1:2])
+        self.assertFalse(diag["filters"]["exact_datetimes"])
+        dates = [{"日期": f"2025-11-{d}"} for d in (24, 25, 26)]
+        self.assertEqual(apply_filters(dates, "日期：2025-11-25，日期：2025年11月25日")[0], dates[1:2])
+        self.assertEqual(apply_filters(dates, "日期2025-11-25及以前，日期2025-11-25及以前")[0], dates[:2])
+        self.assertEqual(apply_filters(dates, "日期2025-11-25之后，日期2025-11-25之后")[0], dates[-1:])
+        self.assertSkipped(dates, "日期2025-11-25及以前，日期2025-11-25及以后")
+        self.assertSkipped(rows, "监测时间：2025-11-25 09:00:00；创建时间：2025-11-25 09:00:00")
+
+    def test_city_time_pairs_do_not_cross_match_or_duplicate_source_rows(self):
+        a, b = "2025-11-25 09:00:00", "2025-11-25 10:00:00"
+        rows = [{"城市": city, "监测时间": time} for city in ("德州市", "潍坊市", "临沂市") for time in (a, b)]
+        for request in (f"表一：监测时间：{a}\n城市：德州市\n表二：监测时间：{b}\n城市：潍坊市",
+                        f"表1：城市:德州，监测时间:{a}；表2：城市:潍坊，监测时间:{b}",
+                        f"城市:德州市 监测时间:{a}；城市:潍坊市 监测时间:{b}",
+                        f"监测时间:{a}\n城市:德州\n监测时间:{b}\n城市:潍坊",
+                        f"城市:德州市，监测时间:{a}；城市:潍坊市，监测时间:{b}；城市:德州，监测时间:{a}"):
+            with self.subTest(request=request):
+                kept, diag = apply_filters(rows, request)
+                self.assertEqual(kept, [rows[0], rows[3]])
+                self.assertEqual(diag["filters"]["exact_datetimes"], [a, b])
+                self.assertIsNone(diag["filters"]["date_range"])
+                self.assertFalse(diag["warnings"])
+        # A city can occur in several tables. Each selected source row still appears once.
+        request = f"表一：城市:德州市，监测时间:{a}；表二：城市:德州，监测时间:{b}"
+        self.assertEqual(apply_filters(rows, request)[0], rows[:2])
+
+    def test_uncertain_groups_do_not_silently_drop_rows_or_use_creation_time(self):
+        a, b = "2025-11-25 09:00:00", "2025-11-25 10:00:00"
+        rows = [{"城市": "德州", "监测时间": a}, {"城市": "潍坊", "监测时间": a},
+                {"城市": "临沂", "监测时间": b}, {"城市": "潍坊", "监测时间": "待核实"}]
+        valid = f"表1：城市:德州，监测时间:{a}；表2：城市:潍坊，监测时间:{b}"
+        kept, diag = apply_filters(rows, valid)
+        self.assertEqual(kept, [rows[0], rows[3]])
+        self.assertTrue(diag["warnings"])
+        for request in (f"表1：城市:德州，监测时间:{a}；表2：城市:潍坊",
+                        f"表1：城市:德州，监测时间:{a}；表2：监测时间:{b}",
+                        f"城市：德州、潍坊，监测时间：{a}和{b}",
+                        f"城市：德州\n城市：潍坊\n监测时间：{a}\n监测时间：{b}"):
+            with self.subTest(request=request):
+                self.assertSkipped(rows, request)
+        self.assertSkipped([{"城市": "德州", "创建时间": b}], valid)
+        self.assertSkipped([{"监测时间": b, "站点": "德州"}], valid)
+
     def test_natural_periods_are_closed_and_include_leap_day(self):
         rows = [{"日期": day} for day in (
             "2023-12-31", "2024-01-01", "2024-02-01", "2024-02-29 23:59:59",

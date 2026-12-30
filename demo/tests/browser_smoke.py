@@ -20,6 +20,10 @@ import uvicorn
 
 
 DEMO = Path(__file__).resolve().parents[1]
+# Edge enforces a minimum outer window width. Use the isolated keyboard
+# runner's emulated content area to exercise the exact CSS breakpoints.
+PDF_VIEWPORTS = {'pdf-layout-wide': (1280, 900), 'pdf-layout-narrow': (840, 950),
+                 'pdf-layout-phone': (390, 844), 'pdf-layout-contrast': 'forced175'}
 # Expected invalid drafts in addition to the two ledger views and two downloads.
 REFUND_DRAFTS = {'finance-targeted': 1, 'finance-split': 4, 'finance-exact': 14}
 
@@ -53,14 +57,20 @@ def run_browser(binary, root, origin, downloads, case):
                    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
                    f'--proxy-server=http://127.0.0.1:{sink.getsockname()[1]}', '--proxy-bypass-list=<-loopback>;' + origin]
         if case in ('usability', 'keyboard', 'ime', 'dpi', 'finance', 'finance-pages', 'finance-audit',
-                    'finance-reversal', 'finance-editor', 'finance-conflict', *REFUND_DRAFTS):
+                    'finance-reversal', 'finance-editor', 'finance-conflict', *REFUND_DRAFTS,
+                    'pdf-offline', *PDF_VIEWPORTS):
             from tests.browser_keys import run_with_keys
-            html = run_with_keys(command + ['--window-size=1024,768'], root, env, origin)
+            # The standalone flow opens dozens of previews. Use real timers
+            # and read just the status marker over the isolated browser pipe.
+            initial = (1600, 1100) if case == 'pdf-offline' else PDF_VIEWPORTS.get(case, 'desktop')
+            html = run_with_keys(command + ['--window-size=1024,768'], root, env, origin,
+                                 initial_viewport=initial, english=case == 'pdf-layout-narrow')
         else:
             command.extend(['--window-size=1600,1100', '--dump-dom', '--timeout=10000',
                             '--virtual-time-budget=60000', origin + '/'])
             result = subprocess.run(command, cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True,
-                                    timeout=22, creationflags=subprocess.CREATE_NO_WINDOW)
+                                    timeout=22,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
             html = result.stdout
             if html.strip() == b'<html><head></head><body></body></html>':
                 return False
@@ -71,6 +81,12 @@ def run_browser(binary, root, origin, downloads, case):
         status = marker[1].decode() if marker else 'no instrumented DOM'
         detail = re.findall(rb'data-(?:step|failure)="[a-zA-Z0-9-]+"', html[:1024])
         raise RuntimeError(f'Browser smoke failed ({status}, {detail})')
+    if case in PDF_VIEWPORTS:
+        width = re.search(rb'\bdata-rendered-width="(\d+)"', html[:1024])
+        viewport = PDF_VIEWPORTS[case]
+        if not width or isinstance(viewport, tuple) and int(width[1]) != viewport[0]:
+            raise RuntimeError('Unexpected PDF viewport width')
+        print(f'{case} checked 28 tools at {int(width[1])} CSS pixels.', flush=True)
     return True
 
 
@@ -82,7 +98,8 @@ SCRIPTS = {'export': '', 'draft': 'browser_revisions.js', 'conflict': 'browser_r
            **dict.fromkeys(REFUND_DRAFTS, 'browser_finance_targeted.js'),
            **dict.fromkeys(('finance-editor', 'finance-conflict'), 'browser_finance_editor.js'),
            'usability': 'browser_usability.js', 'keyboard': 'browser_keyboard.js', 'ime': 'browser_ime.js',
-           'dpi': 'browser_dpi.js'}
+           'dpi': 'browser_dpi.js', **dict.fromkeys(('pdf-tools', 'pdf-offline', 'pdf-setup'), 'browser_pdf_tools.js'),
+           **dict.fromkeys(PDF_VIEWPORTS, 'browser_pdf_layout.js')}
 
 
 def batch_reader(cancelled, reads):
@@ -122,6 +139,29 @@ def check_batch(reads):
 
 
 def check_requests(case, responses, tasks, reads, protected):
+    if case in PDF_VIEWPORTS:
+        allowed = {('/', 200), ('/favicon.ico', 204), ('/pdf-tools/capabilities', 200),
+                   ('/pdf-tools/preview', 200), ('/pdf-tools/inspect', 200), ('/pdf-tools/image-proof', 200)}
+        # 24 other PDF inputs across the catalog, three OCR estimates and
+        # three more originals in the switch/reuse flows. Short first files
+        # get their dimensions directly from preview.
+        if (tasks or protected or set(responses) - allowed or responses['/', 200] != 1
+                or responses['/pdf-tools/preview', 200] < 24 or responses['/pdf-tools/inspect', 200] != 30):
+            raise RuntimeError(f'Unexpected PDF layout test requests: {responses}')
+        return
+    if case == 'pdf-offline':
+        expected = Counter({('/', 200): 1, ('/pdf-tools/preview', 200): 43,
+                            ('/pdf-tools/delete', 200): 4, ('/pdf-tools/inspect', 200): 4,
+                            ('/pdf-tools/compress', 200): 1, ('/pdf-tools/image-proof', 200): 2,
+                            ('/pdf-tools/image-pdf', 200): 1, ('/pdf-tools/layout-proof', 200): 2,
+                            ('/pdf-tools/capabilities', 200): 1,
+                            ('/pdf-tools/organize', 200): 1, ('/pdf-tools/crop', 200): 2,
+                            ('/pdf-tools/tile', 200): 1, ('/pdf-tools/stamp', 200): 2, ('/quit', 204): 1})
+        responses.pop(('/favicon.ico', 204), None)
+        responses.pop(('/pdf-tools/progress', 200), None)
+        if responses != expected or protected != [True] or tasks:
+            raise RuntimeError(f'Unexpected standalone PDF requests or download headers: {responses}')
+        return
     # Allow only the expected stale revision and the rejected over-refund after rebase.
     failures = {key: n for key, n in responses.items() if key[1] != 200}
     conflict = case in ('conflict', 'finance-pages', 'finance-conflict')
@@ -132,7 +172,7 @@ def check_requests(case, responses, tasks, reads, protected):
         raise RuntimeError(f'{case}: unexpected HTTP errors {failures}')
     loads = {'export': 2, 'draft': 3, 'quality': 2, 'duplicates': 2, 'finance-pages': 3}.get(case, 1)
     batch = case in ('batch', 'duplicates', 'finance')
-    single = not batch and case != 'dpi'
+    single = not batch and case not in ('dpi', 'pdf-tools', 'pdf-setup')
     exact = {'/': loads, '/auth/local-session': loads, '/llm/config/status': loads,
              '/source/sheets': int(single), '/upload': int(single), '/llm/parse': int(single),
              '/llm/parse/batch': int(batch), '/export/excel': int(case == 'export'),
@@ -165,16 +205,21 @@ def check_requests(case, responses, tasks, reads, protected):
         exact.update({'/autofill/sheets': 1, '/autofill/preview': 3, '/autofill': 1, '/download/*': 1})
     if case in ('ime', 'dpi'):
         exact.update({'/tasks': 2 if case == 'ime' else 0, '/llm/test': 0, '/llm/config/save': 0, '/llm/config': 0})
+    if case in ('pdf-tools', 'pdf-setup'):
+        exact.update({'/pdf-tools': 1, '/pdf-tools/preview': 2,
+                      '/pdf-tools/organize': 1, '/llm/test': 0, '/llm/config/save': 0, '/llm/config': 0})
+    else:
+        exact['/pdf-tools'] = 0
     for path, expected in exact.items():
         if responses[path, 200] != expected:
             raise RuntimeError(f'{case}: expected {expected} successful requests for {path}, got {responses[path, 200]}')
-    files = {'export': 1, 'template': 1, 'duplicates': 2, 'finance-audit': 2,
+    files = {'export': 1, 'template': 1, 'pdf-tools': 1, 'pdf-setup': 1, 'duplicates': 2, 'finance-audit': 2,
              **dict.fromkeys(REFUND_DRAFTS, 2)}.get(case, 0)
     if len(protected) != files or not all(protected):
         raise RuntimeError(f'{case}: expected {files} protected attachments without private URL parameters')
-    if case == 'dpi':
+    if case in ('dpi', 'pdf-tools', 'pdf-setup'):
         if tasks:
-            raise RuntimeError('The DPI-only scenario must not open tasks')
+            raise RuntimeError(f'The {case} scenario must not open tasks')
         return
     if case == 'batch':
         check_batch(reads)
@@ -235,6 +280,7 @@ def check_requests(case, responses, tasks, reads, protected):
 
 
 def run_flow(binary, case, root, app):
+    from backend import local_config
     from backend.unified import application
     from tests.isolated_runtime import offline_network
     from tests.browser_fixtures import check_downloads, inputs
@@ -266,7 +312,7 @@ def run_flow(binary, case, root, app):
             await send({'type': 'http.response.start', 'status': status, 'headers': []})
             await send({'type': 'http.response.body', 'body': b''})
             return
-        if download := re.fullmatch(r'/_smoke/download/(xlsx|csv|json)', path):
+        if download := re.fullmatch(r'/_smoke/download/(xlsx|csv|json|pdf)', path):
             # Virtual timers may elapse before the Windows download manager
             # renames its partial file. Only the test server has this route.
             for _ in range(100):
@@ -297,7 +343,7 @@ def run_flow(binary, case, root, app):
                 responses[path, message['status']] += 1
                 if path == '/task/*/cancel' and message['status'] == 200 and scope['query_string'] == b'queued_only=true':
                     cancelled.set()
-                if (path in ('/export/excel', '/results/duplicates/export', '/download/*') or
+                if (path in ('/export/excel', '/results/duplicates/export', '/download/*', '/pdf-tools/organize') or
                         (path == '/task/*/result/quality' and b'content-disposition' in dict(message['headers']))):
                     headers = dict(message['headers'])
                     query = parse_qs(scope['query_string'].decode('ascii'), keep_blank_values=True)
@@ -331,20 +377,44 @@ def run_flow(binary, case, root, app):
             # BackgroundTasks. Each sequential retry gets its own signal.
             parsed.put_nowait(None)
 
-    page = (DEMO / 'demo.html').read_bytes()
     flow = Path(__file__).with_name('browser_flow.js').read_bytes()
     extra = Path(__file__).with_name(SCRIPTS[case]).read_bytes() if SCRIPTS[case] else b''
+    if case == 'pdf-offline':
+        from zipfile import ZipFile
+        for group in ('batch', 'session', 'images', 'marks', 'pages'):
+            extra += b'\n' + Path(__file__).with_name(f'browser_pdf_{group}.js').read_bytes()
+        samples = DEMO.parent / 'qa-a23' / 'ppddff-review' / '离线复测样本.zip'
+        if samples.is_file():
+            with ZipFile(samples) as z:
+                for key, name in (('A', 'three-pages'), ('B', 'another-three')):
+                    extra = extra.replace(f'__BATCH_{key}__'.encode(), b64encode(z.read(f'06/{name}.pdf')))
+        else:
+            extra = extra.replace(b'__BATCH_A__', b'__FIXTURE__').replace(b'__BATCH_B__', b'__FIXTURE__')
     script = flow.replace(b'/*__SCENARIO__*/', extra).replace(b'__CASE__', case.encode())
-    for name, content in inputs(case).items():
+    standalone = case == 'pdf-offline' or case in PDF_VIEWPORTS
+    fixture = 'pdf-tools' if standalone or case == 'pdf-setup' else case
+    for name, content in inputs(fixture).items():
         script = script.replace(f'__{name}__'.encode(), b64encode(content))
-    (root / 'demo.html').write_bytes(page.replace(b'<title>', b'<script>' + script + b'</script><title>', 1))
+    if not standalone:
+        page = (DEMO / 'demo.html').read_bytes()
+        (root / 'demo.html').write_bytes(page.replace(b'<title>', b'<script>' + script + b'</script><title>', 1))
     with (offline_network(), patch.object(application, 'PROJECT_ROOT', root),
+          patch.object(local_config, 'CONFIG_PATH', root / 'no-model.json') if case == 'pdf-setup' else nullcontext(),
           batch_reader(cancelled, reads) if case == 'batch' else nullcontext(),
           socket.socket() as listener, ThreadPoolExecutor() as worker):
         listener.bind(('127.0.0.1', 0))
         listener.listen(8)
         host, port = listener.getsockname()
+        if standalone:
+            sys.path.insert(0, str(DEMO.parent / 'windows-pack' / 'offline_pdf'))
+            try:
+                from launcher import OfflinePDF
+            finally:
+                sys.path.pop(0)
+            app = OfflinePDF(port, cancelled.set)
+            app.html = app.html.replace('<title>', '<script>' + script.decode() + '</script><title>', 1)
         config = uvicorn.Config(monitor, host=host, port=port, ws='none', proxy_headers=False,
+                                lifespan='off' if standalone else 'auto',
                                 log_config=None, access_log=False, timeout_graceful_shutdown=5)
         server = uvicorn.Server(config)
         serving = worker.submit(asyncio.run, server.serve(sockets=[listener]))
@@ -367,7 +437,11 @@ def run_flow(binary, case, root, app):
             server.should_exit = True
             serving.result(timeout=12)
     check_requests(case, responses, tasks, reads, protected)
-    check_downloads(case, downloads)
+    if case in PDF_VIEWPORTS:
+        if list(downloads.iterdir()):
+            raise RuntimeError('The layout check should not download any files')
+    else:
+        check_downloads(fixture, downloads)
     print(f'{binary.name} {case} OK on attempt {attempt}, 0 console messages, 0 page errors.', flush=True)
 
 

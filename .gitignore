@@ -32,6 +32,7 @@ Smart Document Extraction.zip
 
 # Local environments, QA runs and caches
 /qa-a23/
+/.tool-deps/
 venv/
 .venv/
 __pycache__/

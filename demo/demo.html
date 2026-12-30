@@ -202,6 +202,18 @@
     }
     body.simple-mode .topbar { padding-top: 24px; }
     body.simple-mode .simple-brand { display: flex; margin-right: auto; }
+    #pdfToolboxOpen:not([hidden]), #pdfToolboxSetup:not([hidden]) {
+      display: inline-flex; gap: 7px; align-items: center; color: var(--accent);
+      border: 1px solid #7fe9dd50; border-radius: 14px; background: var(--accent-soft);
+      min-height: 40px; padding: 8px 14px; font-size: 14px; white-space: nowrap; cursor: pointer;
+    }
+    #pdfToolboxOpen:hover, #pdfToolboxSetup:hover { color: var(--accent-hover); border-color: var(--accent); }
+    #pdfToolboxDialog {
+      width: 100%; height: 100%; max-width: none; max-height: none; padding: 0; border: 0;
+      background: var(--bg); color: var(--text); overflow: hidden; margin: 0;
+    }
+    #pdfToolboxDialog iframe { display: block; width: 100%; height: 100%; border: 0; }
+    body:has(#pdfToolboxDialog[open]) { overflow: hidden; }
     .language-picker, .model-select-wrap { display: none; min-width: 0; align-items: center; gap: 8px; }
     .language-picker, body.pro-mode .model-select-wrap { display: inline-flex; }
     .model-select-wrap { flex: 1 1 160px; max-width: 100%; margin-right: auto; gap: 12px; }
@@ -2898,6 +2910,7 @@
       <div class="llm-setup-footer">
         <div class="llm-gateway-status" id="llmGatewayStatus" role="status" aria-live="polite" data-zh="正在检查服务连接…">Checking service connection…</div>
         <div class="llm-secondary-actions">
+          <button id="pdfToolboxSetup" type="button" hidden aria-haspopup="dialog" data-zh="离线 PDF 工具箱">Offline PDF tools</button>
           <button class="llm-gateway-btn" id="llmGatewayResetBtn" type="button" data-zh="恢复默认">Reset to defaults</button>
           <button class="llm-gateway-btn" id="llmGatewayCancelBtn" type="button" hidden data-zh="返回工作区">Back to workspace</button>
         </div>
@@ -2939,6 +2952,7 @@
     </symbol>
   </defs></svg>
 
+  <dialog id="pdfToolboxDialog" aria-label="PDF tools" data-zh-aria-label="PDF 工具箱"></dialog>
   <div class="page">
     <aside class="sidebar">
       <div class="brand">
@@ -2998,6 +3012,10 @@
           </select>
         </div>
 
+        <button id="pdfToolboxOpen" type="button" hidden aria-haspopup="dialog">
+          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M5 2h9l5 5v15H5zM14 2v6h5M8 12h8m-8 4h5"/></svg>
+          <span data-zh="离线 PDF 工具箱">Offline PDF tools</span>
+        </button>
         <button class="llm-reconfigure-btn" id="llmReconfigureBtn" aria-haspopup="dialog" aria-controls="llmGatewayPage" aria-expanded="false" type="button" data-zh="重新配置大模型">Model settings</button>
 
         <div class="mode-switch">
@@ -5445,6 +5463,7 @@
       } catch (_) {}
 
       const translations = {
+        "请在本机打开 PDF 工具箱。": "Open PDF tools on the local computer.",
         "文档智能提取": "Smart Document Extraction",
         "请仅提供单个任务编号或一组任务编号。": "Provide either task_id or task_ids.",
         "修订请求格式有误。": "Invalid result revision request.",
@@ -6091,6 +6110,10 @@
     try { sessionStorage.removeItem("a23.access.token"); } catch (_) {}
     let localSessionActive = false;
     let gatewayCanReturn = false;
+    // Only an opted-in, authenticated server can enable cross-request reuse.
+    // Keep this random identifier in the page, never in cookies, storage or URLs.
+    let extractionCacheScope = "";
+    tokenField.addEventListener?.("input", () => { extractionCacheScope = ""; });
 
     function requireGateway() {
       gatewayCanReturn = false;
@@ -6099,6 +6122,7 @@
     }
 
     function setLocalSession(active) {
+      extractionCacheScope = "";
       localSessionActive = active;
       tokenField.disabled = active;
       ui.set(tokenField, active ? "已建立本机会话" : "输入服务访问令牌", "placeholder");
@@ -6126,7 +6150,22 @@
       if (!localSessionActive && !token) throw new Error(ui.text("请先输入服务访问令牌"));
       const headers = new Headers(options.headers);
       if (token) headers.set("Authorization", "Bearer " + token);
+      const sameOrigin = endpoint.origin === location.origin;
+      if (sameOrigin && extractionCacheScope && options.method === "POST" &&
+          /^\/(?:llm\/parse(?:\/batch)?|batches\/[^/]+\/retry)$/.test(endpoint.pathname)) {
+        headers.set("X-A23-Cache-Scope", extractionCacheScope);
+      }
       const response = await window.fetch(endpoint, { ...options, headers, credentials: "include", redirect: "error" });
+      // A tool response must not reset the extraction cache or reopen model setup.
+      if (endpoint.pathname === "/pdf-tools" || endpoint.pathname.startsWith("/pdf-tools/")) return response;
+      if (sameOrigin && response.ok && response.headers?.get?.("X-A23-Extraction-Cache") === "1") {
+        if (!extractionCacheScope && window.crypto?.getRandomValues) {
+          const bytes = window.crypto.getRandomValues(new Uint8Array(16));
+          extractionCacheScope = Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("");
+        }
+      } else if (response.ok) {
+        extractionCacheScope = "";
+      }
       if (response.status === 401) {
         setLocalSession(false);
         requireGateway();
@@ -18782,6 +18821,18 @@
       if (!item || typeof item !== "object") return "";
       const n = item.count;
       switch (item.code) {
+        case "pdf_pending_records":
+          return ui.choose(`PDF 中有 ${n} 个片段未能与完整记录对应，请对照原文检查是否漏行或漏值。`,
+            `${n} PDF passages could not be matched to complete records. Check the source for missing rows or values.`);
+        case "row_count_mismatch":
+          return ui.choose(`要求提取 ${item.expected} 行，实际返回 ${n} 行。请检查筛选条件和明细。`,
+            `Expected ${item.expected} rows and received ${n}. Review the filters and records.`);
+        case "template_blanks":
+          return ui.choose(`模板中有 ${item.unmapped} 个字段未匹配，已匹配列有 ${n} 个空值。请核对原文与列映射。`,
+            `${item.unmapped} template fields are unmapped. Matched columns contain ${n} blank cells. Check the source and mappings.`);
+        case "repeated_rows":
+          return ui.choose(`检测到 ${n} 行内容与前面的记录完全一致。已保留这些行，请核对是否为独立明细。`,
+            `${n} rows match earlier records exactly. They were kept for review in case they are separate entries.`);
         case "filter_uncertain":
           return ui.choose("部分筛选条件无法可靠判断，已保留待核对的记录。请检查日期、地区、数值和单位。",
             "Some filters could not be evaluated reliably. Review the retained records, including dates, regions, values and units.");
@@ -18791,6 +18842,9 @@
         case "excel_row_limit":
           return ui.choose("Excel 数据超过已配置的提取行数，部分行未读取。请调整行数限制或拆分工作表。",
             "The configured extraction limit omitted Excel rows. Raise the limit or split the worksheet.");
+        case "pdf_grid_conflict":
+          return ui.choose("PDF 表格与首轮结果存在差异，无法确认每条记录的对应关系。已保留首轮结果，请核对原表。",
+            "The PDF grid and initial results disagree. The original results were kept because row matches were ambiguous. Check the source table.");
         case "pdf_supplement_incomplete":
           return ui.choose("PDF 已完成首轮提取，但部分页面未完成补漏检查。请对照原文核对。",
             "Primary PDF extraction finished. Some pages could not be rechecked for missing records.");
@@ -19896,12 +19950,14 @@
   }
 
   window.addEventListener("focusin", event => {
+    if ($("pdfToolboxDialog").open) return;
     if (!document.body.classList.contains("llm-gateway-active") ||
         event.target === gateway || gateway.contains(event.target)) return;
     focusGateway(gatewayStops()[0]);
   }, true);
 
   onKey(window, event => {
+    if ($("pdfToolboxDialog").open) return;
     if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey ||
         !document.body.classList.contains("llm-gateway-active")) return;
     const stops = gatewayStops();
@@ -20211,6 +20267,102 @@
 })();
 </script>
 
+<script>
+(() => {
+  const dialog = document.getElementById("pdfToolboxDialog");
+  // Remote workspaces retain their normal extraction workflow. Only local pages
+  // can offer the offline file picker or send documents to the PDF router.
+  if (location.protocol !== "http:" || location.origin !== API_BASE ||
+      !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) return;
+  let opening = false;
+  async function toolRequest(path, options) {
+    if (!/^\/pdf-tools(?:\/[a-z-]+)?$/.test(path)) throw new Error("Invalid PDF tool");
+    const response = await apiFetch(path, options);
+    if (response.status === 401 || response.status === 403) {
+      throw new Error(ui.choose("无法使用本机会话，请重新打开本机工具箱。", "Local session unavailable. Reopen the local PDF tools."));
+    }
+    return response;
+  }
+  async function openToolbox() {
+    if (opening || dialog.open) return;
+    opening = true;
+    try {
+      const existing = dialog.querySelector("iframe");
+      if (existing) {
+        dialog.showModal();
+        existing.contentWindow.dispatchEvent(new Event("pdf-workspace-open"));
+        return;
+      }
+      const response = await toolRequest("/pdf-tools");
+      if (!response.ok) throw new Error(ui.choose("无法载入 PDF 工具箱", "Could not load PDF tools"));
+      const frame = document.createElement("iframe");
+      frame.title = ui.choose("PDF 工具箱", "PDF tools");
+      frame.srcdoc = await response.text();
+      dialog.append(frame);
+      dialog.showModal();
+    } catch (error) {
+      alert(error.message);
+    } finally { opening = false; }
+  }
+  for (const id of ["pdfToolboxSetup", "pdfToolboxOpen"]) {
+    const button = document.getElementById(id);
+    button.hidden = false;
+    button.addEventListener("click", openToolbox);
+  }
+  function clearToolboxHash() {
+    if (dialog.open) return;
+    if (location.hash === "#pdf-tools") history.replaceState(history.state, "", location.pathname + location.search);
+  }
+  function closeToolbox() {
+    dialog.close();
+    clearToolboxHash();
+  }
+  // Closing the dialog (including Escape and handoff) must keep the same browsing
+  // context. Only an explicit, confirmed exit or a final unload discards it.
+  dialog.addEventListener("close", clearToolboxHash);
+  window.addEventListener("pagehide", event => {
+    if (!event.persisted) dialog.replaceChildren();
+  });
+  // The toolbox follows the workspace chrome, independently of light paper
+  // surfaces inside document previews. No extraction preferences are shared.
+  function workspaceTheme() {
+    const scheme = getComputedStyle(document.body).colorScheme;
+    return scheme === "light" || scheme === "dark" ? scheme : null;
+  }
+  const themeObserver = new MutationObserver(() => {
+    dialog.querySelector("iframe")?.contentWindow?.dispatchEvent(new Event("pdf-workspace-theme"));
+  });
+  for (const node of [document.documentElement, document.body]) {
+    themeObserver.observe(node, { attributes: true, attributeFilter: ["class", "style", "data-theme"] });
+  }
+  // Keep authentication and pending extraction state in the main workspace.
+  window.pdfWorkspace = {
+    get theme() { return workspaceTheme(); },
+    request: toolRequest,
+    close: closeToolbox,
+    discard() {
+      closeToolbox();
+      dialog.replaceChildren();
+    },
+    canAdd: () => dialog.open && !document.body.classList.contains("llm-gateway-active"),
+    add(file) {
+      // Check task state at the moment of the explicit handoff. A background
+      // task may have started or finished while the user edited the document.
+      if (!this.canAdd() || trackingActive()) return false;
+      const mode = currentMode();
+      addSourceFiles(mode, getModeRefs(mode), [file]);
+      closeToolbox();
+      if (mode === "pro") showPanel("inputPanel");
+      return true;
+    }
+  };
+  function openFromHash() {
+    if (location.hash === "#pdf-tools") void openToolbox();
+  }
+  window.addEventListener("hashchange", openFromHash);
+  void localSessionSetup.then(openFromHash);
+})();
+</script>
 
 
 <!-- ==================== A23 系统学习中心 V2：证据自动对齐 + 黄红人工复核 ==================== -->

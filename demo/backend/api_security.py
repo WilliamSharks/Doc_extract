@@ -18,6 +18,7 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException
 
+from backend import extraction_cache
 from backend.file_storage import max_batch_files, max_upload_bytes
 from backend.local_config import access_token
 from backend.llm_gateway import model_config_scope
@@ -180,12 +181,15 @@ class APIAccessMiddleware:
         if scope['method'] in {'GET', 'HEAD'} and path in {'/', '/index.html', '/favicon.ico', '/health'}:
             return await self.app(scope, receive, send)
         headers = Headers(scope=scope)
+        cache_enabled = False
 
         async def send_private(message):
             if message['type'] == 'http.response.start':
                 out = MutableHeaders(scope=message)
                 out['Cache-Control'] = 'private, no-store'
                 out['X-Content-Type-Options'] = 'nosniff'
+                if cache_enabled:
+                    out['X-A23-Extraction-Cache'] = '1'
                 if 'Content-Disposition' in out:
                     out['Content-Security-Policy'] = "default-src 'none'; sandbox"
             await send(message)
@@ -202,11 +206,20 @@ class APIAccessMiddleware:
 
         scheme, _, bearer = headers.get('Authorization', '').partition(' ')
         supplied = bearer if scheme.lower() == 'bearer' else headers.get('X-A23-Token', '')
+        identity = b'token:' + self.token
         if not secrets.compare_digest(supplied.encode(), self.token):
             cookie = Request(scope).cookies.get(LOCAL_SESSION_COOKIE, '') if self.local_sessions else ''
             credential = self._local_session_credential(scope, headers) if cookie else None
             if credential is None or not secrets.compare_digest(cookie.encode(), credential.encode()):
                 return await _unauthorized(scope, receive, send_private)
+            identity = b'local:' + credential.encode()
+
+        # A service token can still be used for remote extraction. PDF files
+        # from the offline workspace must never be processed on a remote host.
+        pdf_tool = path == '/pdf-tools' or path.startswith('/pdf-tools/')
+        if pdf_tool and _local_origin(scope, headers) is None:
+            return await JSONResponse({'detail': 'Open PDF tools on the local computer.'}, 403)(
+                scope, receive, send_private)
 
         # Custom revision/quality readers accept raw JSON irrespective of the declared MIME.
         mime = headers.get('content-type', '').partition(';')[0].lower().strip()
@@ -215,6 +228,8 @@ class APIAccessMiddleware:
         scanner = JsonDepth() if raw_json or not mime or mime == 'application/json' or mime.endswith('+json') else None
         slots = {'/llm/parse/batch': max_batch_files() + 1, '/learning/samples': 2}.get(path, 1)
         limit = slots * max_upload_bytes() + 1024 * 1024 if multipart else max_json_bytes()
+        if multipart and pdf_tool:
+            limit = min(64 * 1024 * 1024, max_batch_files() * max_upload_bytes()) + 1024 * 1024
         detail = _TOO_LARGE if multipart else 'The request body exceeds the size limit.'
         length = headers.get('content-length', '')
         if (len(headers.getlist('content-type')) > 1 or len(headers.getlist('content-length')) > 1
@@ -242,7 +257,12 @@ class APIAccessMiddleware:
                     raise HTTPException(400, 'Invalid or excessively nested JSON.') from None
             return message
 
-        return await self.app(scope, limited_receive, send_private)
+        if pdf_tool:
+            return await self.app(scope, limited_receive, send_private)
+        scopes = headers.getlist('x-a23-cache-scope')
+        client_scope = headers.get('x-a23-cache-scope', '') if len(scopes) <= 1 else 'off'
+        with extraction_cache.request_scope(identity, client_scope) as cache_enabled:
+            return await self.app(scope, limited_receive, send_private)
 
 
 def create_app(*, title, local_sessions=False, lifespan=None):

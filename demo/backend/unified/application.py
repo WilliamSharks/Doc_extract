@@ -109,6 +109,7 @@ from backend.local_config import PROJECT_ROOT, delete_model_settings, save_provi
 from backend.extraction import BatchTemplate, with_examples
 from backend.model_endpoint import ModelRequestError, chat_output_limit, model_http_client, validate_base_url
 from backend.parser import DocumentReadError, read_text_file
+from backend.pdf_tools import router as pdf_tools_router
 from backend.template_matching import detail_rows, parse_mapping
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy.orm import Session
@@ -163,6 +164,7 @@ async def _lifespan(app):
 
 
 app = create_app(title="Smart Document Extraction", local_sessions=True, lifespan=_lifespan)
+app.include_router(pdf_tools_router)
 
 
 # ==================== A23 系统学习中心 V1（增量模块） ====================

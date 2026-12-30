@@ -34,21 +34,22 @@ ZIP_NAME = TITLE + '.zip'
 VERSION = '3.12.10'
 SITE = 'runtime/Lib/site-packages/'
 PTH = 'python312.zip\n.\n..\nLib/site-packages\nimport site\n'
-ROOT_FILES = ('.env.example', '.gitignore', 'main.py', 'demo.html', 'llm_gateway.py',
+ROOT_FILES = ('.env.example', '.gitignore', 'main.py', 'demo.html', 'pdf-tools.html', 'llm_gateway.py',
               'requirements.txt', 'README.md', 'ARCHITECTURE.md', 'OPTIMIZATION_NOTES.md')
 MODULES = '''__init__ api_security batch_history data_writer database database_maintenance excel_layout file_storage finance generic_date_normalizer layout
-generic_regex_rule_library llm_controller llm_gateway local_config model_endpoint model_limits model_usage parser
-template_matching template_hints extraction requirement_filters structured_input pdf_review excel_template word_template storage_cleanup storage_errors sqlite_recovery data_snapshot snapshot_archive
-usage_reports result_revisions result_exports
+generic_regex_rule_library html_text_flow llm_controller llm_gateway local_config model_endpoint model_limits model_usage parser prose_batch value_references
+template_matching template_hints template_normalization extraction extraction_cache requirement_filters structured_input pdf_review pdf_prose pdf_text_flow excel_template word_template storage_cleanup storage_errors sqlite_recovery data_snapshot snapshot_archive
+usage_reports result_revisions result_exports pdf_tool_common pdf_tool_inspect pdf_tools pdf_pages pdf_page_objects pdf_marks pdf_compression
+pdf_office pdf_office_compat pdf_office_import pdf_print_slides pdf_print_word pdf_scan_quality
 revision_history revision_diffs result_pages revision_merge editor_settings result_quality quality_rules revision_windows
-batch_duplicates duplicate_review duplicate_retention quality_index editor_html pdf_tables pdf_margins pdf_layout
+batch_duplicates duplicate_review duplicate_retention quality_index editor_html pdf_tables pdf_table_layout pdf_table_styles pdf_margins pdf_layout
 excel_segments embedded/__init__ embedded/docx_backend embedded/excel_backend embedded/pdf_backend
 learning/__init__ learning/router learning/service unified/__init__ unified/application'''.split()
 PRODUCT_FILES = (*ROOT_FILES, *(f'backend/{m}.py' for m in MODULES), 'learning_data/README.txt')
 # Prevent flattened tests and tools even if those source directories are absent.
 # Apply this only to the product manifest. Wheels may use the same basenames.
 LOCAL_TEST_SCRIPTS = {'isolated_runtime.py', 'local_autoconfig_ui.cjs', 'local_http_smoke.cjs',
-                      'review_fixture.cjs', 'benchmark_core.py'}
+                      'review_fixture.cjs', 'extraction_cache_ui.cjs', 'benchmark_core.py'}
 # Exclude flattened browser scripts, financial fixtures (including versioned
 # copies for upgrade tests) and local tracing benchmarks.
 LOCAL_TEST_PREFIXES = ('test_', 'browser_', 'finance_cases.', 'finance_cases_', 'trace-10k.',
@@ -58,11 +59,13 @@ LOCAL_TEST_PREFIXES = ('test_', 'browser_', 'finance_cases.', 'finance_cases_', 
 PUBLIC_SETTINGS = frozenset('''
 A23_API_TOKEN A23_CORS_ORIGINS A23_LLM_ALLOWED_HOSTS HISTORY_FILE_DIR
 A23_MAX_UPLOAD_BYTES A23_MAX_JSON_BYTES A23_MAX_BATCH_FILES A23_MAX_CONCURRENT_TASKS
-A23_MODEL_MAX_CONCURRENCY A23_MODEL_MIN_INTERVAL_MS A23_MODEL_MAX_RETRIES
+A23_MODEL_MAX_CONCURRENCY A23_MODEL_MIN_INTERVAL_MS A23_MODEL_MAX_RETRIES A23_MODEL_KEEPALIVE
 A23_DAILY_REQUEST_BUDGET A23_DAILY_TOKEN_BUDGET A23_BUDGET_WARNING_PERCENT A23_USAGE_RETENTION_DAYS
 A23_TASK_TIMEOUT_SECONDS A23_BATCH_HISTORY_LIMIT A23_STORAGE_RETENTION_DAYS A23_TEMP_RETENTION_HOURS
 A23_DATABASE_URL A23_SQLITE_TIMEOUT A23_REVISION_MAX_CHANGES A23_REVISION_HISTORY_LIMIT
 A23_RESULT_PAGE_SIZE A23_QUALITY_PAGE_SIZE A23_QUALITY_CACHE_MIB
+A23_COMPACT_ROWS A23_EXTRACTION_CACHE A23_EXTRACTION_CACHE_TTL_SECONDS
+A23_EXTRACTION_CACHE_MAX_ENTRIES A23_EXTRACTION_CACHE_MIB A23_EXTRACTION_CACHE_VERSION
 A23_DUPLICATE_EXPORT_MAX_ROWS A23_DUPLICATE_RETENTION_DAYS A23_DRAFT_RETENTION_DAYS A23_DRAFT_CAPACITY_KIB
 DEEPSEEK_API_KEY KIMI_API_KEY OPENAI_API_KEY
 '''.split())

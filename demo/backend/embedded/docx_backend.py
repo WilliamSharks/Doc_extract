@@ -299,6 +299,9 @@ def docx__trace_numeric_canonical(value: docx_Any) -> str:
         return ''
     return text.replace(',', '').lstrip('+')
 
+_TRACE_NUMBER = docx_re.compile(r'[-+]?\d[\d,，]*(?:\.\d+)?%?')
+
+
 def docx__trace_text_contains_value(source_text: docx_Any, value: docx_Any) -> bool:
     """Type-aware value matching; numeric values are matched as complete numbers."""
     value_text = str(value if value is not None else '').strip()
@@ -306,7 +309,7 @@ def docx__trace_text_contains_value(source_text: docx_Any, value: docx_Any) -> b
         return False
     canonical = docx__trace_numeric_canonical(value_text)
     if canonical:
-        tokens = docx_re.findall(r'[-+]?\d[\d,，]*(?:\.\d+)?%?', str(source_text or ''))
+        tokens = _TRACE_NUMBER.findall(str(source_text or ''))
         return any(docx__trace_numeric_canonical(token) == canonical for token in tokens)
     norm = docx__trace_norm(value_text)
     source_norm = docx__trace_norm(source_text)
@@ -315,6 +318,60 @@ def docx__trace_text_contains_value(source_text: docx_Any, value: docx_Any) -> b
 def docx__trace_blocks_from_index(cell_index: docx_Dict[str, docx_Any]) -> docx_List[docx_Dict[str, docx_Any]]:
     blocks = cell_index.get('__blocks__') if isinstance(cell_index, dict) else None
     return [b for b in (blocks or []) if isinstance(b, dict) and str(b.get('text') or b.get('value') or '').strip()]
+
+
+class _ParagraphIndex:
+    """One Word source, shared only between numeric repair and provenance."""
+
+    def __init__(self, cell_index):
+        self.blocks = docx__trace_blocks_from_index(cell_index)
+        self.source = self._snapshot(self.blocks)
+        self.entries = [
+            (block, docx__trace_norm(text),
+             {docx__trace_numeric_canonical(m[0]) for m in _TRACE_NUMBER.finditer(text)})
+            for block, (_, text) in zip(self.blocks, self.source)
+        ]
+        self.matches = {}
+
+    @staticmethod
+    def _snapshot(blocks):
+        return [(str(b.get('selector') or ''), str(b.get('text') or b.get('value') or '')) for b in blocks]
+
+    def current(self, cell_index):
+        return self.source == self._snapshot(docx__trace_blocks_from_index(cell_index))
+
+    def candidates(self, values):
+        # Mirror the scorer's exact numeric and substring text comparison. Keep
+        # every occurrence in source order, including ties and repeated labels.
+        numbers = set()
+        strings = []
+        for value in values:
+            canonical = docx__trace_numeric_canonical(value)
+            if canonical:
+                numbers.add(canonical)
+            elif norm := docx__trace_norm(value):
+                strings.append(norm)
+        for block, text, tokens in self.entries:
+            if not numbers.isdisjoint(tokens) or any(part in text for part in strings):
+                yield block
+
+    def match(self, pairs):
+        # Filters may reorder rows. Repair, normalization and inherited fields
+        # may also change their content, so a row number or object ID is unsafe.
+        key = tuple((p['field'], p['value']) for p in pairs)
+        if key in self.matches:
+            return self.matches[key]
+        # The original scorer rejects every paragraph with no strong identity
+        # hit if any such field is present. Otherwise it needs at least one hit.
+        identities = [value for field, value in key if docx__trace_is_identity_field_name(field)
+                      and not docx__trace_is_weak_locator_value(value)]
+        candidates = self.candidates(identities or [value for _, value in key])
+        best = _rank_paragraphs(candidates, pairs)
+        if (len(self.matches) < 1024 and len(key) <= 64
+                and sum(len(k) + len(v) for k, v in key) <= 2048):
+            self.matches[key] = best
+        return best
+
 
 def docx__trace_score_source_block_for_pairs(block: docx_Dict[str, docx_Any], pairs: docx_List[docx_Dict[str, docx_Any]]) -> docx_Tuple[int, docx_Dict[str, docx_Any]]:
     block_text = str(block.get('text') or block.get('value') or '')
@@ -367,7 +424,7 @@ def docx__trace_score_source_block_for_pairs(block: docx_Dict[str, docx_Any], pa
     score -= missing_identity_count * 55
     return (score, {'hit_count': hit_count, 'identity_hit_count': identity_hit_count, 'strong_hit_count': strong_hit_count, 'numeric_hit_count': numeric_hit_count, 'weak_hit_count': weak_hit_count})
 
-def docx__trace_find_block_for_result_row(cell_index: docx_Dict[str, docx_Any], row: docx_Dict[str, docx_Any], columns: docx_List[str]) -> docx_Dict[str, docx_Any]:
+def docx__trace_find_block_for_result_row(cell_index: docx_Dict[str, docx_Any], row: docx_Dict[str, docx_Any], columns: docx_List[str], *, paragraphs=None) -> docx_Dict[str, docx_Any]:
     if not isinstance(row, dict):
         return {'selector': '', 'confidence': 0}
     pairs = []
@@ -376,9 +433,12 @@ def docx__trace_find_block_for_result_row(cell_index: docx_Dict[str, docx_Any], 
         if value is None or not str(value).strip() or str(value).strip() in {'—', '-'}:
             continue
         pairs.append({'field': str(col), 'value': str(value).strip(), 'col_index': idx})
-    blocks = docx__trace_blocks_from_index(cell_index)
-    if not pairs or not blocks:
+    if not pairs:
         return {'selector': '', 'confidence': 0}
+    return (paragraphs or _ParagraphIndex(cell_index)).match(pairs)
+
+
+def _rank_paragraphs(blocks, pairs):
     ranked = []
     for block in blocks:
         score, details = docx__trace_score_source_block_for_pairs(block, pairs)
@@ -395,16 +455,14 @@ def docx__trace_find_block_for_result_row(cell_index: docx_Dict[str, docx_Any], 
     selector = '' if best_score < threshold or ambiguous else str(best.get('selector') or '')
     return {'selector': selector, 'confidence': int(best_score), 'second_confidence': int(second_score), 'ambiguous': ambiguous, 'match_details': details, 'text': docx__trace_clip(best.get('text') or best.get('value') or '', 1500)}
 
-def docx__trace_find_value_block_selector(cell_index: docx_Dict[str, docx_Any], value: docx_Any, row_context: docx_Any='', field_context: docx_Any='', row_label: docx_Any='') -> docx_Dict[str, docx_Any]:
-    blocks = docx__trace_blocks_from_index(cell_index)
-    if not blocks or not str(value or '').strip():
+def docx__trace_find_value_block_selector(cell_index: docx_Dict[str, docx_Any], value: docx_Any, row_context: docx_Any='', field_context: docx_Any='', row_label: docx_Any='', *, paragraphs=None) -> docx_Dict[str, docx_Any]:
+    if not str(value or '').strip():
         return {'selector': '', 'confidence': 0}
+    blocks = (paragraphs or _ParagraphIndex(cell_index)).candidates([value])
     context_tokens = docx__trace_context_tokens(row_label, row_context)
     ranked = []
     for block in blocks:
         block_text = str(block.get('text') or block.get('value') or '')
-        if not docx__trace_text_contains_value(block_text, value):
-            continue
         score = 105 if not docx__trace_is_weak_locator_value(value) else 58
         block_norm = docx__trace_norm(block_text)
         for token in context_tokens:
@@ -635,7 +693,7 @@ def docx__trace_score_source_row_for_result_row(source_row: docx_Dict[str, docx_
     score -= max(0, missing_strong_count - 2) * 10
     return (score, {'hit_count': hit_count, 'strong_hit_count': strong_hit_count, 'identity_hit_count': identity_hit_count, 'weak_hit_count': weak_hit_count})
 
-def docx__trace_find_row_selector(cell_index: docx_Dict[str, docx_Any], row: docx_Dict[str, docx_Any], columns: docx_List[str]) -> docx_Dict[str, docx_Any]:
+def docx__trace_find_row_selector(cell_index: docx_Dict[str, docx_Any], row: docx_Dict[str, docx_Any], columns: docx_List[str], *, source_rows=None) -> docx_Dict[str, docx_Any]:
     """Find the physical source row for an extracted result row.
 
     This returns a row selector such as ``Sheet1!135`` or ``t0-r134``. The front
@@ -655,7 +713,8 @@ def docx__trace_find_row_selector(cell_index: docx_Dict[str, docx_Any], row: doc
         pairs.append({'field': str(col), 'value': text, 'col_index': idx})
     if not pairs:
         return {'selector': '', 'confidence': 0}
-    source_rows = docx__trace_source_rows_from_index(cell_index)
+    if source_rows is None:
+        source_rows = docx__trace_source_rows_from_index(cell_index)
     if not source_rows:
         return {'selector': '', 'confidence': 0}
     best: docx_Dict[str, docx_Any] | None = None
@@ -709,10 +768,14 @@ def docx__trace_append_item(items: docx_List[docx_Dict[str, docx_Any]], item: do
             safe_item[optional_key] = docx__trace_clip(item.get(optional_key, ''), 1000) if optional_key in {'row_label', 'row_context', 'field_context'} else item.get(optional_key)
     items.append(safe_item)
 
-def docx_build_trace_items_for_result(result_data: docx_Dict[str, docx_Any], source_filename: str, cell_index: docx_Dict[str, str]) -> docx_List[docx_Dict[str, docx_Any]]:
+def docx_build_trace_items_for_result(result_data: docx_Dict[str, docx_Any], source_filename: str,
+                                      cell_index: docx_Dict[str, docx_Any], *, inherited_blocks=None,
+                                      paragraphs=None) -> docx_List[docx_Dict[str, docx_Any]]:
     items: docx_List[docx_Dict[str, docx_Any]] = []
     if not isinstance(result_data, dict):
         return items
+    if paragraphs is None or not paragraphs.current(cell_index):
+        paragraphs = _ParagraphIndex(cell_index)
     if isinstance(result_data.get('fields'), dict):
         for field_name, info in result_data.get('fields', {}).items():
             if isinstance(info, dict):
@@ -724,7 +787,8 @@ def docx_build_trace_items_for_result(result_data: docx_Dict[str, docx_Any], sou
                 quote = ''
                 item_source = source_filename
             source_selector = docx__trace_find_selector(cell_index, value, row_context=quote, field_context=field_name)
-            block_match = docx__trace_find_value_block_selector(cell_index, value, row_context=quote, field_context=field_name)
+            block_match = docx__trace_find_value_block_selector(
+                cell_index, value, row_context=quote, field_context=field_name, paragraphs=paragraphs)
             docx__trace_append_item(items, {
                 'id': f'field-{len(items)}', 'field': field_name, 'value': value, 'quote': quote,
                 'search_text': quote or value, 'source_file': item_source, 'source_selector': source_selector,
@@ -733,6 +797,7 @@ def docx_build_trace_items_for_result(result_data: docx_Dict[str, docx_Any], sou
             })
     rows = result_data.get('rows') or result_data.get('preview_rows') or []
     if isinstance(rows, list) and rows:
+        source_rows = docx__trace_source_rows_from_index(cell_index)
         columns = result_data.get('columns') or result_data.get('template_headers') or []
         if not columns:
             seen: docx_List[str] = []
@@ -745,8 +810,12 @@ def docx_build_trace_items_for_result(result_data: docx_Dict[str, docx_Any], sou
         for row_idx, row in enumerate(rows):
             if not isinstance(row, dict):
                 continue
-            row_match = docx__trace_find_row_selector(cell_index, row, columns)
-            block_match = docx__trace_find_block_for_result_row(cell_index, row, columns)
+            # Shared values belong to the report heading. Exclude them when
+            # locating the detail, even if the same value occurs in a table.
+            inherited = (inherited_blocks or {}).get(id(row), {})
+            detail = {k: v for k, v in row.items() if k not in inherited} if inherited else row
+            row_match = docx__trace_find_row_selector(cell_index, detail, columns, source_rows=source_rows)
+            block_match = docx__trace_find_block_for_result_row(cell_index, detail, columns, paragraphs=paragraphs)
             source_row_selector = str(row_match.get('selector') or '')
             source_row_confidence = row_match.get('confidence', 0)
             source_block = str(block_match.get('selector') or '')
@@ -771,12 +840,19 @@ def docx_build_trace_items_for_result(result_data: docx_Dict[str, docx_Any], sou
                 value = row.get(col, '')
                 if value is None or str(value).strip() == '':
                     continue
-                source_selector = docx__trace_find_selector(cell_index, value, row_context=row_context, field_context=col, row_label=row_label, col_index=col_idx)
-                item_block = block_match if source_block else docx__trace_find_value_block_selector(cell_index, value, row_context=row_context, field_context=col, row_label=row_label)
+                if col in inherited:
+                    source_selector = ''
+                    item_block = {'selector': inherited[col], 'confidence': 1 if inherited[col] else 0, 'text': ''}
+                else:
+                    source_selector = docx__trace_find_selector(cell_index, value, row_context=row_context, field_context=col, row_label=row_label, col_index=col_idx)
+                    item_block = block_match if source_block else docx__trace_find_value_block_selector(
+                        cell_index, value, row_context=row_context, field_context=col,
+                        row_label=row_label, paragraphs=paragraphs)
                 docx__trace_append_item(items, {
                     'id': f'r{row_idx}-c{col_idx}', 'field': col, 'value': value, 'quote': '', 'search_text': value,
                     'source_file': source_filename, 'source_selector': source_selector,
-                    'source_row_selector': source_row_selector, 'source_row_confidence': source_row_confidence,
+                    'source_row_selector': '' if col in inherited else source_row_selector,
+                    'source_row_confidence': 0 if col in inherited else source_row_confidence,
                     'source_block': item_block.get('selector', ''), 'source_block_confidence': item_block.get('confidence', 0),
                     'source_context': item_block.get('text', source_context),
                     'row_index': row_idx, 'col_index': col_idx, 'row_label': row_label,
@@ -788,7 +864,15 @@ def docx_build_trace_items_for_result(result_data: docx_Dict[str, docx_Any], sou
                 break
     return items
 
-def docx__repair_rounded_numeric_values_from_source(final_result: docx_Dict[str, docx_Any], cell_index: docx_Dict[str, docx_Any]) -> docx_Dict[str, docx_Any]:
+def docx_repair_numbers(final_result, source_doc):
+    """Prepare a temporary lookup for the later post-filter trace pass."""
+    cell_index = source_doc.get('cell_index') or {}
+    paragraphs = _ParagraphIndex(cell_index)
+    source_doc['_paragraphs'] = paragraphs
+    return docx__repair_rounded_numeric_values_from_source(final_result, cell_index, paragraphs=paragraphs)
+
+
+def docx__repair_rounded_numeric_values_from_source(final_result: docx_Dict[str, docx_Any], cell_index: docx_Dict[str, docx_Any], *, paragraphs=None) -> docx_Dict[str, docx_Any]:
     """Conservatively restore rounded numeric values from the matched source block.
 
     This does not invent missing fields and does not change identity/date/id fields.
@@ -805,7 +889,7 @@ def docx__repair_rounded_numeric_values_from_source(final_result: docx_Dict[str,
     if not columns:
         return final_result
 
-    numeric_re = docx_re.compile(r'[-+]?\d[\d,，]*(?:\.\d+)?%?')
+    paragraphs = paragraphs or _ParagraphIndex(cell_index)
     skip_field_re = docx_re.compile(r'日期|时间|年份|年度|编码|编号|序号|ID|id|邮编|电话|手机|身份证|代码')
     repairs: docx_List[docx_Dict[str, docx_Any]] = []
 
@@ -822,14 +906,14 @@ def docx__repair_rounded_numeric_values_from_source(final_result: docx_Dict[str,
         return {'number': number, 'percent': is_percent, 'text': text}
 
     for row_index, row in enumerate(rows):
-        block = docx__trace_find_block_for_result_row(cell_index, row, columns)
+        block = docx__trace_find_block_for_result_row(cell_index, row, columns, paragraphs=paragraphs)
         if not block or block.get('ambiguous') or int(block.get('confidence') or 0) < 82:
             continue
         source_text = str(block.get('text') or '')
         if not source_text:
             continue
         candidates = []
-        for token in numeric_re.findall(source_text):
+        for token in _TRACE_NUMBER.findall(source_text):
             parsed = parse_number(token)
             if parsed is not None:
                 parsed['source_text'] = token
@@ -894,11 +978,13 @@ def docx_attach_trace_bundle_to_result(final_result: docx_Dict[str, docx_Any], f
         source_doc = prepared if prepared is not None else docx_build_source_trace_document(file_path, source_filename)
         cell_index = source_doc.get('cell_index', {}) or {}
         if repair:
-            final_result = docx__repair_rounded_numeric_values_from_source(final_result, cell_index)
+            final_result = docx_repair_numbers(final_result, source_doc)
         final_result['source_document'] = {'file_name': source_filename, 'file_type': source_doc.get('type', ''), 'html': source_doc.get('html', '')}
         if source_doc.get('segmented'):
             final_result['source_document'].update(segmented=True, source_sheet_name=_excel_shared.excel_layout.source_sheet())
-        final_result['trace_items'] = docx_build_trace_items_for_result(final_result, source_filename, cell_index)
+        final_result['trace_items'] = docx_build_trace_items_for_result(
+            final_result, source_filename, cell_index, inherited_blocks=source_doc.pop('_inherited_blocks', None),
+            paragraphs=source_doc.pop('_paragraphs', None))
     except Exception:
         final_result['source_document'] = {'file_name': source_filename, 'file_type': docx_os.path.splitext(str(file_path).lower())[1].lstrip('.'), 'html': '<div class="trace-source-document"><p>Could not locate the source.</p></div>'}
         final_result['trace_items'] = []

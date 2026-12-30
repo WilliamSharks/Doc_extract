@@ -73,6 +73,12 @@ def refund_drafts(case, data, messages):
 
 
 def inputs(case):
+    if case == "pdf-tools":
+        from docx import Document
+        from tests.test_pdf_marks import document
+        template = Document()
+        template.add_paragraph("Amount: {{Amount}}")
+        return {"FIXTURE": document(3)[1], "PDF_TEMPLATE": office_bytes(template)}
     if case in ("finance-editor", "finance-conflict"):
         case = "finance-exact"
     if case == "dpi":
@@ -248,6 +254,14 @@ def check_targeted(files, scenario):
 def check_downloads(case, downloads):
     paths = list(downloads.iterdir())
     files = {path.suffix.lower().lstrip("."): path for path in paths}
+    if case == "pdf-tools":
+        from pypdf import PdfReader
+        if len(paths) != 1 or "pdf" not in files:
+            raise RuntimeError("Expected one PDF download")
+        pages = PdfReader(files["pdf"]).pages
+        if [(p.extract_text().strip(), p.rotation) for p in pages] != [("Source 3", 0), ("Source 1", 90)]:
+            raise RuntimeError("The downloaded PDF does not match the edited page order and rotation")
+        return
     expected = {"duplicates": {"csv", "json"}, "finance-audit": {"csv", "json"},
                 **dict.fromkeys(_REFUND_CASES, {"csv", "json"}),
                 "template": {"xlsx"}, "export": {"xlsx"}}.get(case, set())

@@ -34,7 +34,7 @@ def _reload_main_frame(call, read_message, loaded, frame, loader):
 def _press(call, chord):
     shifted = chord in ('Shift+Tab', 'Shift+Enter')
     key = chord.removeprefix('Shift+') if shifted else chord
-    code = {'Tab': 9, 'Enter': 13, 'Escape': 27}[key]
+    code = {'Tab': 9, 'Enter': 13, 'Escape': 27, 'ArrowLeft': 37, 'ArrowRight': 39}[key]
     method = 'Input.dispatchKeyEvent'
     # CDP's Shift flag (8) must also be present on the main key's release.
     event = dict(key=key, code=key, windowsVirtualKeyCode=code, nativeVirtualKeyCode=code,
@@ -53,7 +53,7 @@ def _press(call, chord):
             call(method, type='keyUp', modifiers=0, **shift)
 
 
-def run_with_keys(command, root, env, origin):
+def run_with_keys(command, root, env, origin, *, initial_viewport='desktop', english=False):
     """Launch the disposable browser with the smoke runner's existing isolation flags."""
     import _winapi
     import msvcrt
@@ -87,7 +87,7 @@ def run_with_keys(command, root, env, origin):
                                        stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
 
         step = 'launch'
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + (30 if initial_viewport == 'desktop' else 65)
         channel = msvcrt.get_osfhandle(reader)
         buffer = bytearray()
         serial = 0
@@ -138,7 +138,10 @@ def run_with_keys(command, root, env, origin):
 
         def resize(viewport):
             # Keep the same physical content area when scaling the laptop viewport.
-            if viewport in ('desktop', 'narrow'):
+            if isinstance(viewport, tuple):
+                width, height = viewport
+                scale = 1
+            elif viewport in ('desktop', 'narrow'):
                 call('Emulation.setEmulatedMedia', features=[])
                 width, height = (1024, 768) if viewport == 'desktop' else (390, 844)
                 scale = 1
@@ -157,13 +160,13 @@ def run_with_keys(command, root, env, origin):
         try:
             target = call('Target.createTarget', url='about:blank')['targetId']
             session = call('Target.attachToTarget', targetId=target, flatten=True)['sessionId']
-            resize('desktop')
+            resize(initial_viewport)
             call('Page.bringToFront')
             call('Page.enable')
             call('Runtime.enable')
             call('Page.setLifecycleEventsEnabled', enabled=True)
             step = 'navigate'
-            navigation = call('Page.navigate', url=origin + '/')
+            navigation = call('Page.navigate', url=origin + ('/#en' if english else '/'))
             if 'errorText' in navigation:
                 raise RuntimeError('Keyboard smoke navigation failed')
             # The load notification can precede the navigation reply. Exclude

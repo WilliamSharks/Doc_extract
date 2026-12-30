@@ -202,7 +202,7 @@ _OFFICE_PARTS = 4096
 
 def validate_office_archive(source, extension):
     """Bound the package before the Office libraries materialize XML or shared strings."""
-    member = 'word/document.xml' if extension == '.docx' else 'xl/workbook.xml'
+    member = {'.docx': 'word/document.xml', '.pptx': 'ppt/presentation.xml'}.get(extension, 'xl/workbook.xml')
     try:
         with ZipFile(source) as archive:
             archive.getinfo('[Content_Types].xml')

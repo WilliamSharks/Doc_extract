@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from decimal import Decimal, localcontext
 from functools import lru_cache
+from typing import NamedTuple
 import operator
 import re
 import unicodedata
@@ -111,9 +112,37 @@ def _bounds(match, timed):
     return start, start + period - timedelta(microseconds=1)
 
 
-def _date_spec(text, names, warnings, periods):
-    days = [m for m in _STAMP.finditer(text)
+def _date_stamps(text):
+    return [m for m in _STAMP.finditer(text)
             if not _schema_date(text[max(0, m.start()-48):m.start()].rstrip(), text[m.end():m.end()+32].lstrip())]
+
+
+class _DateSpec(NamedTuple):
+    start: date | None
+    end: date | None
+    columns: list[str]
+    single: bool
+
+
+def _date_fields(left, names, periods):
+    columns = [name for name in names if _DATE_NAME.search(str(name))]
+    label = re.sub(rf"(?:{_FROM}|{_TO}|between|after|before|[<>]|早于|晚于)$", "", left, flags=re.I)
+    label = _key(label).rstrip(":=为在从自")
+    specific = re.search(r"(?:开票|付款|支付|交易|结算|签订|到期|开始|结束|统计|报告|订单|发票|监测|采样|创建|更新)(?:日期|时间)$|"
+                         r"(?:invoice|order|due|trade|transaction|start|end|report|payment|delivery)date$", label)
+    if periods and not specific:
+        period_columns = [name for name in names if _PERIOD_COLUMN.fullmatch(_key(name))]
+        columns = [name for name in period_columns if label.endswith(_key(name))] or columns or period_columns
+    explicit = [name for name in columns if label.endswith(_key(name))]
+    if specific:
+        return [name for name in explicit if _key(name).endswith(specific[0])]
+    if explicit:
+        return [max(explicit, key=lambda c: len(_key(c)))]
+    return columns
+
+
+def _date_spec(text, names, warnings, periods):
+    days = _date_stamps(text)
     if days and periods:
         warnings.append("Mixed calendar periods and dates require review")
         return None
@@ -131,14 +160,29 @@ def _date_spec(text, names, warnings, periods):
         start, end = _period_bounds(first) if periods else _bounds(first, timed)
         if len(days) > 1:
             link = text[first.end():days[1].start()].strip().lower()
-            if len(days) != 2 or not (re.fullmatch(r"到|至|[-~—–]|to|through|until", link)
-                                      or (link == "and" and left.lower().endswith("between"))):
+            is_range = len(days) == 2 and (re.fullmatch(r"到|至|[-~—–]|to|through|until", link)
+                                           or (link == "and" and left.lower().endswith("between")))
+            if is_range:
+                _, end = _period_bounds(days[1]) if periods else _bounds(days[1], timed)
+                if start > end:
+                    raise ValueError
+                return _DateSpec(start, end, _date_fields(left, names, periods), False)
+            elif not periods and all(_bounds(m, timed) == (start, end) for m in days[1:]):
+                # Collapse repeated literal selectors, never opposite bounds or
+                # constraints on different columns that happen to use the same day.
+                prefixes = [text[max(0, m.start()-80):m.start()].rstrip() for m in days]
+                targets = {tuple(_date_fields(prefix, names, False)) for prefix in prefixes}
+                boundary = rf"(?:{_FROM}|{_TO}|[<>]|早于|晚于|\bbefore|\bafter)$"
+                suffixes = {match[0] if (match := re.match(r"及以前|及之前|及以后|及之后|为止|起|之前|之后",
+                                                            text[m.end():m.end()+16].lstrip())) else ""
+                            for m in days}
+                if len(targets) > 1 or len(suffixes) > 1 or any(re.search(boundary, p, re.I) for p in prefixes):
+                    warnings.append("Ambiguous repeated date constraints")
+                    return None
+            else:
                 warnings.append("Ambiguous date selection")
                 return None
-            _, end = _period_bounds(days[1]) if periods else _bounds(days[1], timed)
-            if start > end:
-                raise ValueError
-        elif re.search(rf"(?:{_TO})$", left, re.I) or re.match(r"及以前|及之前|为止", right):
+        if re.search(rf"(?:{_TO})$", left, re.I) or re.match(r"及以前|及之前|为止", right):
             start = None
         elif re.search(rf"(?:{_FROM})$", left, re.I) or re.match(r"及以后|及之后|起", right):
             end = None
@@ -151,20 +195,7 @@ def _date_spec(text, names, warnings, periods):
     except ValueError:
         warnings.append("Invalid date range")
         return None
-    columns = [name for name in names if _DATE_NAME.search(str(name))]
-    label = re.sub(rf"(?:{_FROM}|{_TO}|between|after|before|[<>]|早于|晚于)$", "", left, flags=re.I)
-    label = _key(label).rstrip(":=为在从自")
-    specific = re.search(r"(?:开票|付款|支付|交易|结算|签订|到期|开始|结束|统计|报告|订单|发票)(?:日期|时间)$|"
-                         r"(?:invoice|order|due|trade|transaction|start|end|report|payment|delivery)date$", label)
-    if periods and not specific:
-        period_columns = [name for name in names if _PERIOD_COLUMN.fullmatch(_key(name))]
-        columns = [name for name in period_columns if label.endswith(_key(name))] or columns or period_columns
-    explicit = [name for name in columns if label.endswith(_key(name))]
-    if specific:
-        return start, end, [name for name in explicit if _key(name).endswith(specific[0])]
-    if explicit:
-        columns = [max(explicit, key=lambda c: len(_key(c)))]
-    return start, end, columns
+    return _DateSpec(start, end, _date_fields(left, names, periods), True)
 
 
 def _date_test(start, end, columns, normalizer):
@@ -480,6 +511,103 @@ def _unsupported_logic(text):
     return False
 
 
+_SECTION = re.compile(
+    r"(?:第\s*[一二三四五六七八九十\d]+\s*张?表|(?:表格?|组|\btable|\bgroup)\s*[一二三四五六七八九十\d]+)"
+    r"[ \t]*(?:[:、.]|(?=\r?\n))", re.I)
+
+
+class _CityDates(NamedTuple):
+    city_field: str
+    cities: list[str]
+    spec: _DateSpec
+
+
+def _city_date_groups(text, names):
+    """Only pair dates with cities inside explicit tables or self-contained clauses."""
+    if not _PLACE.search(text) or not _STAMP.search(text):
+        return text, []
+    parts = _SECTION.split(text)
+    if len(parts) >= 3:
+        common, blocks = parts[0], parts[1:]
+        if not any(_STAMP.search(block) for block in blocks):
+            return text, []  # A shared time preceding all the tables.
+    else:
+        clauses = [(c, bool(_STAMP.search(c)), bool(_PLACE.search(c))) for c in re.split(r"[;。\n]+", text)]
+        blocks = [c for c, stamp, place in clauses if stamp and place]
+        labels = [(c, stamp) for c, stamp, place in clauses if stamp != place]
+        stamp_count = sum(stamp for _, stamp in labels)
+        if not blocks and stamp_count >= 2 and len(labels) - stamp_count >= 2:
+            # Repeated alternating labels are unambiguous. Do not zip arbitrary
+            # lists of cities and times solely because their lengths match.
+            if len(labels) % 2 or any(a[1] == b[1] for a, b in zip(labels, labels[1:])):
+                raise ValueError("Unpaired city and time labels")
+            blocks = [a[0] + "\n" + b[0] for a, b in zip(labels[::2], labels[1::2])]
+        elif len(blocks) < 2:
+            return text, []
+        elif labels:
+            raise ValueError("Unassigned city or timestamp")
+        common = "\n".join(c for c, stamp, place in clauses if not stamp and not place)
+    if _date_stamps(common) or _PLACE.search(common) or any(_periods(common, names)):
+        raise ValueError("Unassigned city or timestamp")
+    city_fields = [name for name in names if _key(name) in _PLACES["cities"]]
+    if len(city_fields) != 1:
+        raise ValueError("No unique city column")
+
+    groups = []
+    for block in blocks:
+        local_warnings = []
+        spec = _date_spec(block, names, local_warnings, list(_periods(block, names)))
+        remaining = _STAMP.sub(" ", block)
+        # Keep either label order, including two labels on the same line.
+        remaining = re.sub(r"\s+(?=(?:[\u4e00-\u9fff]{0,5}(?:时间|日期)|date|time)\s*[:=])", ",", remaining, flags=re.I)
+        locations = list(_places(remaining, local_warnings))
+        if (not spec or len(spec.columns) != 1 or local_warnings or len(locations) != 1
+                or locations[0][0] != "cities" or not locations[0][1]
+                or _unsupported_logic(block) or _COMPARE.search(remaining)
+                or _KEYWORD.search(remaining) or _STATUS_EQUAL.search(remaining)):
+            raise ValueError("Incomplete or ambiguous city and time group")
+        cities = list(dict.fromkeys(place.strip() for place in locations[0][1] if place.strip()))
+        if not cities or any(re.search(r"[:=<>]", city) for city in cities):
+            raise ValueError("Ambiguous city label")
+        groups.append(_CityDates(city_fields[0], cities, spec))
+    return common, groups
+
+
+def _group_test(groups, normalizer, filters):
+    """Index predicates by city, keeping row multiplicity and original order."""
+    by_city, predicates = {}, {}
+    assignments = filters["city_date_groups"] = []
+    city_field = groups[0].city_field
+    for _, cities, (start, end, columns, single) in groups:
+        key = (columns[0], start, end)
+        if key not in predicates:
+            predicates[key] = _date_test(start, end, columns, normalizer)
+        for city in cities:
+            by_city.setdefault(_place_name(city), {})[key] = predicates[key]
+        assignments.append({"cities": cities, "column": columns[0],
+                            "start": start.isoformat() if start else "", "end": end.isoformat() if end else ""})
+        if single and isinstance(start, datetime) and end:
+            filters["exact_datetimes"].append(start.isoformat(sep=" "))
+    filters["cities"] = list(dict.fromkeys(city for group in groups for city in group.cities))
+    filters["exact_datetimes"] = list(dict.fromkeys(filters["exact_datetimes"]))
+    normalize = lru_cache(maxsize=256)(_place_name)
+
+    def check(row):
+        raw = _text(row.get(city_field))
+        if not raw or len(raw) > 128:
+            return None
+        status = False
+        for (column, _, _), test in by_city.get(normalize(raw), {}).items():
+            decision = test(row) if _text(row.get(column)) else None
+            if decision:
+                return True
+            if decision is None:
+                status = None
+        return status
+
+    return check
+
+
 def apply_filters(rows, requirement, columns=None, *, date_normalizer=None):
     """Return matching original row objects in input order and JSON-safe diagnostics."""
     data = rows if isinstance(rows, list) else list(rows or ())
@@ -523,18 +651,34 @@ def apply_filters(rows, requirement, columns=None, *, date_normalizer=None):
         data = kept
         diag["applied"] = diag[kind + "_filtered"] = True
 
+    try:
+        text, groups = _city_date_groups(text, names)
+    except ValueError as exc:
+        warnings.append(str(exc))
+        text, groups = "", []
     periods = list(_periods(text, names))
     spec = _date_spec(text, names, warnings, periods)
+    if not spec and warnings and _PLACE.search(text):
+        text, periods = "", []  # Do not apply one half of an ambiguous city/time condition.
+    if groups:
+        fields = list(dict.fromkeys(group.spec.columns[0] for group in groups))
+        diag["date_columns"] = fields
+        apply("date", [groups[0].city_field, *fields], _group_test(groups, date_normalizer, filters))
+        diag["city_filtered"] = diag["date_filtered"]
+        # Distinct points do not form a continuous time range.
+        if all(group.spec == groups[0].spec for group in groups):
+            spec = groups[0].spec
     if spec:
-        start, end, fields = spec
+        start, end, fields, single = spec
         timed = isinstance(start or end, datetime)
         fmt = "%Y/%m/%d %H:%M:%S.%f" if timed else "%Y/%m/%d"
         diag.update(start=start.strftime(fmt) if start else "",
                     end=end.strftime(fmt) if end else "", date_columns=fields)
-        if timed and start and end and len(list(_STAMP.finditer(text))) == 1:
+        if timed and start and end and single:
             filters["exact_datetimes"] = [start.isoformat(sep=" ")]
         filters["date_range"] = {"start": start.isoformat() if start else "", "end": end.isoformat() if end else ""}
-        apply("date", fields, _date_test(start, end, fields, date_normalizer))
+        if not groups:
+            apply("date", fields, _date_test(start, end, fields, date_normalizer))
     if periods:
         # Keep adjacent constraints visible, e.g. 只保留2025年2月合格的记录.
         parts = []
@@ -548,7 +692,7 @@ def apply_filters(rows, requirement, columns=None, *, date_normalizer=None):
         places = [place.strip() for place in places if place.strip()]
         filters[category].extend(places)
     for category, labels in _PLACES.items():
-        if not filters[category]:
+        if not filters[category] or (groups and category == "cities"):
             continue
         fields = [key for key in names if _key(key) in labels]
         accepted = {_place_name(place) for place in filters[category]}

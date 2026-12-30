@@ -452,9 +452,9 @@ def _can_continue(tail, fragment, *, start=0):
 class TableReader:
     """One per PDF pass. Carry only the prior page's last table, never a page object."""
 
-    def __init__(self, repeated_headers=None, *, pages=()):
+    def __init__(self, repeated_headers=None, *, pages=(), pending=None):
         self.tail = None
-        self.margins = Margins(pages)
+        self.margins = Margins(pages, pending=pending)
         self.layout = PageLayout()
         self.warnings = {}
         self._page_warnings = set()
